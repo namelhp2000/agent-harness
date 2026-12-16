@@ -1,0 +1,983 @@
+<script setup lang="ts">
+import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
+import { ElMessage, ElMessageBox } from 'element-plus'
+import {
+  ChatDotRound, Clock, Coin, Connection, Cpu, Delete, Edit, MagicStick, Menu, Monitor,
+  Plus, Promotion, Refresh, Setting, Tools, User, UserFilled, VideoPause, Warning,
+} from '@element-plus/icons-vue'
+import { api, ApiError, refreshAccessToken } from './api'
+import { auth, can, canAny, logout } from './auth'
+import { buildRoutes, firstRoute, resolveRoute } from './router'
+import { getToken } from './token'
+import type {
+  AgentProfile, ApprovalRequest, BackgroundTask, MenuNode, Meta, SessionDetail, SessionSummary, TimelineItem,
+} from './types'
+import ToolCard from './components/ToolCard.vue'
+import ConfigCenter from './components/ConfigCenter.vue'
+import UserAdmin from './components/UserAdmin.vue'
+import RoleAdmin from './components/RoleAdmin.vue'
+import MenuAdmin from './components/MenuAdmin.vue'
+import ProfileView from './components/ProfileView.vue'
+import SystemView from './components/SystemView.vue'
+import LogCenterView from './components/LogCenterView.vue'
+
+const agents = ref<AgentProfile[]>([])
+const currentAgent = ref('default')
+const meta = ref<Meta | null>(null)
+const sessions = ref<SessionSummary[]>([])
+const session = ref<SessionDetail | null>(null)
+const timeline = ref<TimelineItem[]>([])
+const input = ref('')
+const injection = ref('')
+const running = ref(false)
+const models = ref<string[]>([])
+const routePath = ref('')
+const approvalQueue = ref<ApprovalRequest[]>([])
+const stats = ref({ iterations: 0, toolCalls: 0, durationMs: 0, input: 0, output: 0 })
+const chatScroll = ref<HTMLElement | null>(null)
+const autoScroll = ref(true)
+const backgroundTasks = ref<BackgroundTask[]>([])
+const backgroundTasksError = ref('')
+const backgroundTaskDetail = ref<BackgroundTask | null>(null)
+let backgroundTimer: number | null = null
+
+let assistantDraft: string | null = null
+let abortController: AbortController | null = null
+let sequence = 0
+const nowId = (prefix: string) => `${prefix}-${Date.now()}-${sequence++}`
+
+const activeApproval = computed(() => approvalQueue.value[0])
+const approvalArgs = computed(() => {
+  if (!activeApproval.value) return ''
+  try {
+    return JSON.stringify(JSON.parse(activeApproval.value.argumentsJson || '{}'), null, 2)
+  } catch {
+    return activeApproval.value.argumentsJson
+  }
+})
+const currentTitle = computed(() => session.value?.title || '新会话')
+const capabilityTags = computed(() => {
+  if (!meta.value) return []
+  return [
+    ...meta.value.tools.slice(0, 10).map((tool) => ({ text: tool.name, kind: 'tool' })),
+    ...meta.value.skills.map((skill) => ({
+      text: skill.sourceType && skill.sourceType !== 'directory'
+        ? `${skill.name} [${skill.sourceType}]`
+        : skill.name,
+      kind: 'skill',
+    })),
+    ...meta.value.mcp.map((server) => ({ text: server.name, kind: 'mcp' })),
+  ]
+})
+
+const iconMap: Record<string, unknown> = {
+  ChatDotRound, Setting, Cpu, Coin, Tools, Connection, MagicStick, User, UserFilled, Monitor, Menu,
+}
+
+/** 菜单树（目录/页面，按钮不进入导航），完全由后端下发；visible=false 只在侧边栏隐藏，路由仍然有效。 */
+const navGroups = computed(() =>
+  auth.menuTree
+    .filter((node) => node.visible !== false && (node.type === 'directory' || node.type === 'page'))
+    .map((node) => ({
+      node,
+      pages: node.type === 'directory'
+        ? (node.children || []).filter((child) => child.type === 'page' && child.visible !== false)
+        : [],
+    }))
+    .filter((group) => group.node.type === 'page' || group.pages.length > 0),
+)
+
+const routes = computed(() => buildRoutes())
+const currentRoute = computed(() => routes.value.find((item) => item.path === routePath.value) || null)
+const currentPage = computed(() => currentRoute.value?.page || null)
+const configTab = computed(() => currentPage.value?.component === 'config'
+  ? currentPage.value.route?.split('/').filter(Boolean).pop() || ''
+  : '')
+const isChatPage = computed(() => currentPage.value
+  ? currentPage.value.component === 'chat'
+  : routes.value.length > 0)
+
+// 菜单/角色/用户授权变化后，后端下发的菜单树会更新；这里重新跑一次路由守卫，
+// 让侧边栏、路由表与当前页面立即按新权限生效（无权限页面自动回退）。
+watch(() => auth.menuTree, () => {
+  if (auth.token) applyRoute()
+})
+
+onMounted(async () => {
+  window.addEventListener('hashchange', applyRoute)
+  applyRoute()
+  if (can('chat.use')) {
+    await Promise.all([loadAgents(), refreshSessions()])
+    await loadMeta()
+    await refreshBackgroundTasks()
+    backgroundTimer = window.setInterval(refreshBackgroundTasks, 4000)
+  }
+  if (canAny('agents.view', 'models.view', 'tools.view', 'mcp.view', 'skills.view')) {
+    try {
+      const snapshot = await api.config(currentAgent.value)
+      const config = (snapshot.config || {}) as { models?: Record<string, unknown> }
+      models.value = Object.keys(config.models || {})
+    } catch {
+      models.value = []
+    }
+  }
+})
+
+onUnmounted(() => {
+  window.removeEventListener('hashchange', applyRoute)
+  if (backgroundTimer !== null) window.clearInterval(backgroundTimer)
+})
+
+/** Hash 路由守卫：路由表来自后端菜单树，未授权的路径不在表中，直接回退到第一个可见页面。 */
+function applyRoute() {
+  // 登出后组件已卸载，残留的 hashchange 监听不应再改写地址或弹权限提示。
+  if (!auth.token) return
+
+  const matched = resolveRoute(location.hash)
+  if (!matched) {
+    const fallback = firstRoute()
+    if (!fallback) {
+      routePath.value = ''
+      return
+    }
+
+    if (location.hash && location.hash !== '#/' && location.hash !== '#') {
+      ElMessage.warning('当前账号没有访问该页面的权限')
+    }
+    location.hash = `#${fallback.path}`
+    return
+  }
+
+  routePath.value = matched.path
+}
+
+function navigate(path: string) {
+  if (location.hash === `#${path}`) applyRoute()
+  else location.hash = `#${path}`
+}
+
+function iconOf(node: MenuNode) {
+  return iconMap[node.icon || ''] || Setting
+}
+
+async function onUserCommand(command: string) {
+  if (command === 'profile') {
+    navigate('/profile')
+  } else if (command === 'logout') {
+    await logout()
+    location.hash = '#/'
+    ElMessage.success('已退出登录')
+  }
+}
+
+async function loadAgents() {
+  try {
+    const result = await api.agents()
+    agents.value = result.agents
+    if (!result.agents.some((agent) => agent.id === currentAgent.value)) {
+      currentAgent.value = result.defaultAgent || result.agents[0]?.id || 'default'
+    }
+  } catch (error) {
+    fail(error)
+  }
+}
+
+async function loadMeta() {
+  try {
+    meta.value = await api.meta(currentAgent.value)
+  } catch (error) {
+    fail(error)
+  }
+}
+
+async function changeAgent() {
+  await loadMeta()
+  if (session.value) await openSession(session.value.sessionId)
+}
+
+async function changeApprovalMode(mode: string) {
+  try {
+    const result = await api.approvalMode(mode)
+    if (meta.value) meta.value.approvalMode = result.mode
+    ElMessage.success(`审批模式：${result.mode}`)
+  } catch (error) {
+    fail(error)
+    await loadMeta()
+  }
+}
+
+async function refreshSessions() {
+  try {
+    sessions.value = await api.sessions()
+  } catch (error) {
+    fail(error)
+  }
+}
+
+async function newSession() {
+  if (running.value) {
+    ElMessage.warning('本轮运行中，请先停止')
+    return
+  }
+  try {
+    const detail = await api.createSession()
+    session.value = detail
+    timeline.value = []
+    stats.value = { iterations: 0, toolCalls: 0, durationMs: 0, input: 0, output: 0 }
+    await refreshSessions()
+  } catch (error) {
+    fail(error)
+  }
+}
+
+async function openSession(id: string) {
+  if (running.value && id !== session.value?.sessionId) {
+    ElMessage.warning('本轮运行中，暂不能切换会话')
+    return
+  }
+  try {
+    const detail = await api.session(id)
+    session.value = detail
+    timeline.value = detail.items.map(mapTimeline)
+    await scrollToBottom()
+    await refreshBackgroundTasks()
+  } catch (error) {
+    fail(error)
+  }
+}
+
+function mapTimeline(item: SessionDetail['items'][number], index: number): TimelineItem {
+  const base: TimelineItem = { id: `history-${index}`, type: item.type as TimelineItem['type'] }
+  if (item.type === 'tool') {
+    return {
+      ...base,
+      callId: item.callId || undefined,
+      name: item.name || undefined,
+      arguments: item.arguments || undefined,
+      result: item.result || undefined,
+      isError: item.isError ?? undefined,
+      status: item.isError ? 'error' : 'done',
+    }
+  }
+  return { ...base, text: item.text || '' }
+}
+
+async function renameSession(item: SessionSummary) {
+  try {
+    const result = await ElMessageBox.prompt('新的会话标题', '重命名会话', {
+      inputValue: item.title,
+      inputValidator: (value) => (value && value.trim().length <= 80 ? true : '标题长度需在 1-80 个字符之间'),
+    })
+    await api.renameSession(item.sessionId, result.value.trim())
+    await refreshSessions()
+    if (session.value?.sessionId === item.sessionId) {
+      session.value.title = result.value.trim()
+    }
+  } catch (error) {
+    if (error !== 'cancel') fail(error)
+  }
+}
+
+async function deleteSession(item: SessionSummary) {
+  try {
+    await ElMessageBox.confirm(`确定删除会话「${item.title}」？`, '删除会话', { type: 'warning' })
+  } catch {
+    return
+  }
+  try {
+    await api.deleteSession(item.sessionId)
+    if (session.value?.sessionId === item.sessionId) {
+      session.value = null
+      timeline.value = []
+    }
+    await refreshSessions()
+    ElMessage.success('会话已删除')
+  } catch (error) {
+    fail(error)
+  }
+}
+
+function appendAssistant(text: string) {
+  if (!text) return
+  if (!assistantDraft) {
+    const id = nowId('assistant')
+    assistantDraft = id
+    timeline.value.push({ id, type: 'assistant', text: '' })
+  }
+  const item = timeline.value.find((entry) => entry.id === assistantDraft)
+  if (item) item.text = (item.text || '') + text
+  scheduleScroll()
+}
+
+function addNote(text: string, noteKind: TimelineItem['noteKind'] = 'info') {
+  timeline.value.push({ id: nowId('note'), type: 'system', text, noteKind })
+  scheduleScroll()
+}
+
+async function send() {
+  const message = input.value.trim()
+  if (!message || running.value) return
+  if (!session.value) await newSession()
+  if (!session.value) return
+
+  input.value = ''
+  timeline.value.push({ id: nowId('user'), type: 'user', text: message })
+  assistantDraft = null
+  running.value = true
+  autoScroll.value = true
+  stats.value = { iterations: 0, toolCalls: 0, durationMs: 0, input: 0, output: 0 }
+  abortController = new AbortController()
+  await scrollToBottom()
+
+  try {
+    await streamChat(
+      { sessionId: session.value.sessionId, message, agent: currentAgent.value },
+      handleEvent,
+      abortController.signal,
+    )
+  } catch (error) {
+    if ((error as Error)?.name !== 'AbortError') {
+      fail(error)
+      addNote(String((error as Error)?.message || error), 'error')
+    }
+  } finally {
+    running.value = false
+    abortController = null
+    assistantDraft = null
+    await refreshSessions()
+    await refreshBackgroundTasks()
+  }
+}
+
+function stop() {
+  abortController?.abort()
+  addNote('已请求停止本轮运行。', 'warning')
+}
+
+async function inject() {
+  const message = injection.value.trim()
+  if (!message || !session.value) return
+  try {
+    await api.inject(session.value.sessionId, message)
+    injection.value = ''
+    ElMessage.success('插话已入队，将在下一次模型调用前生效')
+  } catch (error) {
+    fail(error)
+  }
+}
+
+// ---------------- 后台任务（Background Agents） ----------------
+
+const backgroundStatusText: Record<string, string> = {
+  queued: '排队中',
+  running: '运行中',
+  completed: '已完成',
+  failed: '失败',
+  cancelled: '已取消',
+  timedOut: '已超时',
+}
+
+const backgroundStatusType: Record<string, string> = {
+  queued: 'info',
+  running: 'warning',
+  completed: 'success',
+  failed: 'danger',
+  cancelled: 'info',
+  timedOut: 'danger',
+}
+
+async function refreshBackgroundTasks() {
+  if (!can('chat.use')) return
+  try {
+    const result = await api.backgroundTasks(session.value?.sessionId)
+    backgroundTasks.value = result.enabled ? result.tasks : []
+    backgroundTasksError.value = result.enabled ? '' : '后台智能体未启用'
+    if (backgroundTaskDetail.value) {
+      const latest = result.tasks.find((task) => task.id === backgroundTaskDetail.value?.id)
+      if (latest) backgroundTaskDetail.value = latest
+    }
+  } catch (error) {
+    backgroundTasksError.value = error instanceof Error ? error.message : '后台任务加载失败'
+  }
+}
+
+function openBackgroundTask(task: BackgroundTask) {
+  backgroundTaskDetail.value = task
+}
+
+async function cancelBackgroundTask(task: BackgroundTask) {
+  try {
+    await api.cancelBackgroundTask(task.id)
+    ElMessage.success('已请求取消后台任务')
+    await refreshBackgroundTasks()
+  } catch (error) {
+    fail(error)
+  }
+}
+
+function handleEvent(event: string, data: Record<string, any>) {
+  switch (event) {
+    case 'run_start':
+      if (data.sessionId && session.value) session.value.sessionId = data.sessionId
+      break
+    case 'model_request':
+      stats.value.iterations = Number(data.iteration || stats.value.iterations)
+      break
+    case 'delta':
+      appendAssistant(String(data.text || ''))
+      break
+    case 'tool_start':
+      assistantDraft = null
+      timeline.value.push({
+        id: nowId('tool'),
+        type: 'tool',
+        callId: data.callId,
+        name: data.name,
+        category: data.category,
+        arguments: data.argumentsJson,
+        status: 'running',
+      })
+      scheduleScroll()
+      break
+    case 'tool_end': {
+      const item = timeline.value.find((entry) => entry.type === 'tool' && entry.callId === data.callId)
+      if (item) {
+        item.result = data.result ?? data.preview ?? ''
+        item.isError = Boolean(data.isError)
+        item.status = data.isError ? 'error' : 'done'
+        item.durationMs = data.durationMs
+      } else {
+        // 审批被拒绝时后端只发 tool_end（没有 tool_start），这里补一张结果卡片。
+        timeline.value.push({
+          id: nowId('tool'),
+          type: 'tool',
+          callId: data.callId,
+          name: data.name,
+          category: data.category,
+          arguments: data.argumentsJson,
+          result: data.result ?? data.preview ?? '',
+          isError: Boolean(data.isError),
+          status: data.isError ? 'error' : 'done',
+          durationMs: data.durationMs,
+        })
+      }
+      scheduleScroll()
+      break
+    }
+    case 'approval_required':
+      approvalQueue.value.push({
+        callId: data.callId,
+        name: data.name,
+        category: data.category,
+        argumentsJson: data.argumentsJson,
+        timeoutSeconds: Number(data.timeoutSeconds || 300),
+        receivedAt: Date.now(),
+      })
+      scheduleApprovalTimeout(data.callId, Number(data.timeoutSeconds || 300))
+      break
+    case 'approval_decided':
+      addNote(`审批结果：${data.name} ${data.approved ? '已允许' : '已拒绝'}`, data.approved ? 'success' : 'warning')
+      break
+    case 'message_injected':
+      addNote(`已注入${data.role === 'user' ? '用户' : ''}消息：${data.text}`, 'info')
+      break
+    case 'compaction':
+      addNote(`上下文压缩：移除 ${data.removedMessages} 条，保留 ${data.remainingMessages} 条`, 'info')
+      break
+    case 'warning':
+      addNote(String(data.message || '运行警告'), 'warning')
+      break
+    case 'error':
+      addNote(String(data.message || '运行失败') + (data.hint ? `\n提示：${data.hint}` : ''), 'error')
+      ElMessage.error(String(data.message || '运行失败'))
+      break
+    case 'run_complete':
+      stats.value = {
+        iterations: Number(data.iterations || 0),
+        toolCalls: Number(data.toolCalls || 0),
+        durationMs: Number(data.durationMs || 0),
+        input: Number(data.usage?.input || 0),
+        output: Number(data.usage?.output || 0),
+      }
+      break
+    case 'done':
+      if (data.sessionId && session.value) session.value.sessionId = data.sessionId
+      break
+    case 'cancelled':
+      addNote(String(data.message || '本轮已取消'), 'warning')
+      break
+  }
+}
+
+function scheduleApprovalTimeout(callId: string, seconds: number) {
+  window.setTimeout(() => {
+    const index = approvalQueue.value.findIndex((item) => item.callId === callId)
+    if (index >= 0) {
+      approvalQueue.value.splice(index, 1)
+      addNote('审批等待超时，已按拒绝处理。', 'warning')
+    }
+  }, Math.max(1, seconds) * 1000 + 1500)
+}
+
+async function decideApproval(approved: boolean, always: boolean) {
+  const approval = activeApproval.value
+  if (!approval) return
+  try {
+    await api.decideApproval(approval.callId, approved, always ? 'always' : 'once')
+    approvalQueue.value = approvalQueue.value.filter((item) => item.callId !== approval.callId)
+    ElMessage.success(approved ? '已允许工具调用' : '已拒绝工具调用')
+  } catch (error) {
+    fail(error)
+  }
+}
+
+async function streamChat(
+  payload: Record<string, unknown>,
+  onEvent: (event: string, data: Record<string, any>) => void,
+  signal: AbortSignal,
+  allowRefresh = true,
+) {
+  const token = getToken()
+  const response = await fetch('/api/chat', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      ...(token ? { Authorization: `Bearer ${token}` } : {}),
+    },
+    body: JSON.stringify(payload),
+    signal,
+  })
+
+  // 访问令牌过期：先刷新再重放一次，避免长会话中直接报“未授权”。
+  if (response.status === 401 && allowRefresh && !signal.aborted && (await refreshAccessToken())) {
+    return streamChat(payload, onEvent, signal, false)
+  }
+
+  if (!response.ok) {
+    let message = `请求失败（HTTP ${response.status}）`
+    try {
+      const data = await response.json()
+      message = data.error || message
+    } catch {
+      // ignore
+    }
+    throw new ApiError(message, response.status)
+  }
+  if (!response.body) throw new Error('浏览器不支持流式响应')
+
+  const reader = response.body.getReader()
+  const decoder = new TextDecoder()
+  let buffer = ''
+
+  while (true) {
+    const { done, value } = await reader.read()
+    buffer += decoder.decode(value, { stream: !done }).replace(/\r\n/g, '\n')
+    let index = buffer.indexOf('\n\n')
+    while (index >= 0) {
+      dispatch(buffer.slice(0, index), onEvent)
+      buffer = buffer.slice(index + 2)
+      index = buffer.indexOf('\n\n')
+    }
+    if (done) {
+      if (buffer.trim()) dispatch(buffer, onEvent)
+      break
+    }
+  }
+}
+
+function dispatch(block: string, onEvent: (event: string, data: Record<string, any>) => void) {
+  let event = 'message'
+  const dataLines: string[] = []
+  for (const rawLine of block.split('\n')) {
+    const line = rawLine.trimEnd()
+    if (line.startsWith('event:')) event = line.slice(6).trim()
+    else if (line.startsWith('data:')) dataLines.push(line.slice(5).trimStart())
+  }
+  if (!dataLines.length) return
+  try {
+    onEvent(event, JSON.parse(dataLines.join('\n')))
+  } catch {
+    // 心跳或非 JSON 数据忽略。
+  }
+}
+
+function scheduleScroll() {
+  if (autoScroll.value) void scrollToBottom()
+}
+
+async function scrollToBottom() {
+  await nextTick()
+  const element = chatScroll.value
+  if (element) element.scrollTop = element.scrollHeight
+}
+
+function onScroll() {
+  const element = chatScroll.value
+  if (!element) return
+  autoScroll.value = element.scrollHeight - element.scrollTop - element.clientHeight < 80
+}
+
+function quickPrompt(text: string) {
+  input.value = text
+  void send()
+}
+
+async function handleConfigChanged() {
+  await loadAgents()
+  await loadMeta()
+  try {
+    const snapshot = await api.config(currentAgent.value)
+    const config = (snapshot.config || {}) as { models?: Record<string, unknown> }
+    models.value = Object.keys(config.models || {})
+  } catch {
+    // ignore
+  }
+}
+
+function fail(error: unknown) {
+  if (error instanceof ApiError) {
+    ElMessage.error(error.fields?.length ? error.fields.join('；') : error.message)
+  } else if (error instanceof Error) {
+    ElMessage.error(error.message)
+  } else {
+    ElMessage.error(String(error))
+  }
+}
+</script>
+
+<template>
+  <div class="app-shell">
+    <header class="topbar">
+      <div class="brand">
+        <div class="brand-mark">AH</div>
+        <div>
+          <div class="brand-title">Agent Harness</div>
+          <div class="brand-sub">Console · Config</div>
+        </div>
+      </div>
+
+      <nav class="main-nav">
+        <span class="route-chip">{{ currentPage?.name || '工作台' }}</span>
+      </nav>
+
+      <div class="top-controls">
+        <el-select v-model="currentAgent" size="small" style="width: 150px" @change="changeAgent">
+          <el-option v-for="agent in agents" :key="agent.id" :label="`${agent.name} (${agent.id})`" :value="agent.id" />
+        </el-select>
+        <el-select
+          :model-value="meta?.approvalMode" size="small" style="width: 130px"
+          :disabled="!can('approval.mode')"
+          @change="(value: string) => changeApprovalMode(value)"
+        >
+          <el-option v-for="mode in meta?.approvalModes || []" :key="mode" :label="`审批: ${mode}`" :value="mode" />
+        </el-select>
+        <span v-if="meta" class="chip" :class="meta.isMock ? 'warn dot' : 'ok dot'">
+          {{ meta.provider }} / {{ meta.model }}
+        </span>
+      </div>
+
+      <span class="top-spacer" />
+
+      <el-button size="small" :icon="Plus" :disabled="!can('chat.use')" @click="newSession">新会话</el-button>
+      <el-dropdown trigger="click" @command="onUserCommand">
+        <el-button size="small" :icon="User">{{ auth.user?.displayName || auth.user?.username || '账号' }}</el-button>
+        <template #dropdown>
+          <el-dropdown-menu>
+            <el-dropdown-item v-if="can('profile')" command="profile">个人中心</el-dropdown-item>
+            <el-dropdown-item command="logout" :divided="can('profile')">退出登录</el-dropdown-item>
+          </el-dropdown-menu>
+        </template>
+      </el-dropdown>
+    </header>
+
+    <div class="workspace">
+      <aside class="menu-rail">
+        <div class="rail-caption">导航</div>
+        <template v-for="group in navGroups" :key="group.node.code">
+          <button
+            v-if="group.node.type === 'page'"
+            class="rail-item" :class="{ active: currentPage?.code === group.node.code }"
+            @click="navigate(group.node.route || '/')"
+          >
+            <el-icon><component :is="iconOf(group.node)" /></el-icon>
+            <span>{{ group.node.name }}</span>
+          </button>
+          <div v-else class="rail-group">
+            <div class="rail-group-title">
+              <el-icon><component :is="iconOf(group.node)" /></el-icon>
+              <span>{{ group.node.name }}</span>
+            </div>
+            <button
+              v-for="page in group.pages" :key="page.code"
+              class="rail-item rail-child" :class="{ active: currentPage?.code === page.code }"
+              :title="page.description"
+              @click="navigate(page.route || '/')"
+            >
+              <el-icon><component :is="iconOf(page)" /></el-icon>
+              <span>{{ page.name }}</span>
+            </button>
+          </div>
+        </template>
+        <div v-if="!navGroups.length" class="rail-empty">没有可访问的菜单</div>
+        <div class="rail-foot">
+          <div class="rail-user">{{ auth.user?.displayName || auth.user?.username }}</div>
+          <div class="rail-roles">{{ auth.user?.roles.join(' / ') || '无角色' }}</div>
+        </div>
+      </aside>
+
+      <aside v-if="isChatPage" class="sidebar">
+        <div class="sidebar-head">
+          <el-button style="flex: 1" type="primary" plain :icon="Plus" @click="newSession">新建会话</el-button>
+          <el-button :icon="Refresh" circle @click="refreshSessions" />
+        </div>
+        <div class="session-list">
+          <div
+            v-for="item in sessions" :key="item.sessionId"
+            class="session-item" :class="{ active: item.sessionId === session?.sessionId }"
+            @click="openSession(item.sessionId)"
+          >
+            <div class="session-title">{{ item.title }}</div>
+            <div class="session-meta">
+              <span>{{ item.messageCount }} 条 · {{ item.tokenEstimate }} tok</span>
+              <span v-if="can('chat.use')" class="session-actions" @click.stop>
+                <el-button text size="small" :icon="Edit" @click="renameSession(item)" />
+                <el-button text size="small" type="danger" :icon="Delete" @click="deleteSession(item)" />
+              </span>
+            </div>
+          </div>
+          <div v-if="!sessions.length" style="padding: 16px; color: var(--muted); font-size: 12px; text-align: center">
+            暂无历史会话
+          </div>
+        </div>
+        <div v-if="meta" class="sidebar-foot">
+          <div class="cap-row"><span>工具</span><b>{{ meta.tools.length }}</b></div>
+          <div class="cap-row"><span>技能</span><b>{{ meta.skills.length }}</b></div>
+          <div class="cap-row"><span>MCP 工具</span><b>{{ meta.mcp.reduce((sum, item) => sum + item.tools.length, 0) }}</b></div>
+          <div class="cap-tags">
+            <span v-for="tag in capabilityTags" :key="tag.kind + tag.text" class="chip">{{ tag.text }}</span>
+          </div>
+          <div class="bg-panel">
+            <div class="bg-head">
+              <span>后台任务 · {{ backgroundTasks.length }}</span>
+              <el-button text size="small" :icon="Refresh" @click="refreshBackgroundTasks" />
+            </div>
+            <div v-if="backgroundTasksError" class="bg-empty">{{ backgroundTasksError }}</div>
+            <div v-else-if="backgroundTasks.length === 0" class="bg-empty">暂无后台任务</div>
+            <div
+              v-for="task in backgroundTasks" :key="task.id" class="bg-item"
+              @click="openBackgroundTask(task)"
+            >
+              <span class="bg-name" :title="task.prompt">{{ task.title }}</span>
+              <el-tag size="small" :type="backgroundStatusType[task.status] || 'info'">
+                {{ backgroundStatusText[task.status] || task.status }}
+              </el-tag>
+              <el-button
+                v-if="task.status === 'queued' || task.status === 'running'"
+                text size="small" type="danger" @click.stop="cancelBackgroundTask(task)"
+              >取消</el-button>
+            </div>
+          </div>
+        </div>
+      </aside>
+
+      <main v-if="isChatPage" class="chat-panel">
+        <div class="chat-head">
+          <el-icon><ChatDotRound /></el-icon>
+          <span>{{ currentTitle }}</span>
+          <span v-if="session">· {{ session.messageCount }} 条消息</span>
+          <span class="top-spacer" />
+          <span v-if="running">
+            <el-icon class="is-loading"><Clock /></el-icon>
+            迭代 {{ stats.iterations }} · 工具 {{ stats.toolCalls }}
+          </span>
+          <span v-else-if="stats.durationMs">
+            上轮 {{ stats.iterations }} 迭代 / {{ stats.toolCalls }} 工具 / {{ stats.durationMs }} ms
+            <template v-if="stats.input || stats.output"> · {{ stats.input }}/{{ stats.output }} tok</template>
+          </span>
+        </div>
+
+        <div ref="chatScroll" class="chat-scroll" @scroll="onScroll">
+          <div v-if="!timeline.length" class="empty-state">
+            <el-icon :size="42" color="#6d7cff"><MagicStick /></el-icon>
+            <h2>开始一次智能体运行</h2>
+            <p>
+              当前档案 <b>{{ meta?.agentName || currentAgent }}</b>，
+              可用工具 {{ meta?.tools.length || 0 }} 个、技能 {{ meta?.skills.length || 0 }} 个。
+              输入问题后，工具调用、审批与流式输出会实时展示在这里。
+            </p>
+            <div class="quick-prompts">
+              <el-button size="small" @click="quickPrompt('请介绍你的能力与当前可用工具')">介绍能力</el-button>
+              <el-button size="small" @click="quickPrompt('现在几点了？')">查看时间</el-button>
+              <el-button size="small" @click="quickPrompt('列出工作目录的文件')">列目录</el-button>
+            </div>
+          </div>
+
+          <template v-for="item in timeline" :key="item.id">
+            <div v-if="item.type === 'user' || item.type === 'assistant'" class="msg" :class="item.type">
+              <div class="msg-avatar">{{ item.type === 'user' ? '你' : 'AI' }}</div>
+              <div class="msg-body">
+                <div class="bubble">{{ item.text }}</div>
+              </div>
+            </div>
+            <ToolCard v-else-if="item.type === 'tool'" :item="item" />
+            <div v-else class="note" :class="item.noteKind">{{ item.text }}</div>
+          </template>
+        </div>
+
+        <div class="composer">
+          <div v-if="running" class="inject-row">
+            <el-icon color="#fbbf24"><Promotion /></el-icon>
+            <el-input
+              v-model="injection" size="small" placeholder="运行中插话：将在下一次模型调用前注入"
+              @keydown.enter.exact.prevent="inject"
+            />
+            <el-button size="small" :disabled="!injection.trim() || !can('chat.use')" @click="inject">插话</el-button>
+          </div>
+          <div class="composer-box">
+            <el-input
+              v-model="input" type="textarea" :autosize="{ minRows: 2, maxRows: 6 }"
+              resize="none" placeholder="输入消息，Enter 发送，Shift+Enter 换行"
+              :disabled="running || !can('chat.use')" @keydown.enter.exact.prevent="send"
+            />
+            <el-button v-if="!running" type="primary" size="large" :icon="Promotion" :disabled="!input.trim() || !can('chat.use')" @click="send">
+              发送
+            </el-button>
+            <el-button v-else type="danger" size="large" :icon="VideoPause" :disabled="!can('chat.use')" @click="stop">停止</el-button>
+          </div>
+          <div class="composer-hint">
+            <span>模型输出与工具调用通过 SSE 实时推送</span>
+            <span v-if="meta?.messageInjectionEnabled">支持运行中插话</span>
+          </div>
+        </div>
+      </main>
+
+      <section v-if="!isChatPage" class="page-area">
+        <ConfigCenter
+          v-if="currentPage?.component === 'config'" inline :model-value="true" :tab="configTab"
+          :models="models" @changed="handleConfigChanged"
+        />
+        <UserAdmin v-else-if="currentPage?.component === 'users'" inline :model-value="true" @changed="refreshSessions" />
+        <MenuAdmin v-else-if="currentPage?.component === 'menus'" />
+        <RoleAdmin v-else-if="currentPage?.component === 'roles'" inline :model-value="true" />
+        <ProfileView v-else-if="currentPage?.component === 'profile'" inline :model-value="true" />
+        <SystemView v-else-if="currentPage?.component === 'maintenance'" inline :model-value="true" />
+        <LogCenterView v-else-if="currentPage?.component === 'logs'" inline :model-value="true" />
+        <div v-else class="empty-page">
+          <p>当前账号没有可访问的页面，请联系管理员分配角色。</p>
+          <el-button @click="onUserCommand('logout')">退出登录</el-button>
+        </div>
+      </section>
+    </div>
+
+    <el-dialog
+      :model-value="Boolean(activeApproval)" width="min(620px, 92vw)"
+      :show-close="false" :close-on-click-modal="false" :close-on-press-escape="false"
+      title="工具调用需要审批"
+    >
+      <template v-if="activeApproval">
+        <div style="display: flex; gap: 8px; align-items: center; margin-bottom: 10px">
+          <el-icon color="#fbbf24"><Warning /></el-icon>
+          <b style="font-family: var(--mono)">{{ activeApproval.name }}</b>
+          <el-tag size="small">{{ activeApproval.category }}</el-tag>
+          <span class="approval-timer" style="margin-left: auto">
+            {{ activeApproval.timeoutSeconds }}s 内未处理将自动拒绝
+          </span>
+        </div>
+        <div v-if="approvalQueue.length > 1" class="approval-timer" style="margin-bottom: 8px">
+          队列中还有 {{ approvalQueue.length - 1 }} 个待审批调用
+        </div>
+        <pre class="approval-args">{{ approvalArgs }}</pre>
+      </template>
+      <template #footer>
+        <el-button :disabled="!can('chat.approve')" @click="decideApproval(false, false)">拒绝</el-button>
+        <el-button :disabled="!can('chat.approve')" @click="decideApproval(false, true)">总是拒绝</el-button>
+        <el-button :disabled="!can('chat.approve')" @click="decideApproval(true, true)">总是允许</el-button>
+        <el-button type="primary" :disabled="!can('chat.approve')" @click="decideApproval(true, false)">允许</el-button>
+      </template>
+    </el-dialog>
+    <el-dialog
+      :model-value="Boolean(backgroundTaskDetail)" width="min(720px, 94vw)" title="后台任务"
+      @close="backgroundTaskDetail = null"
+    >
+      <template v-if="backgroundTaskDetail">
+        <div class="bg-detail-head">
+          <b>{{ backgroundTaskDetail.title }}</b>
+          <el-tag size="small" :type="backgroundStatusType[backgroundTaskDetail.status] || 'info'">
+            {{ backgroundStatusText[backgroundTaskDetail.status] || backgroundTaskDetail.status }}
+          </el-tag>
+          <span class="approval-timer">
+            {{ backgroundTaskDetail.agentId || 'default' }} · 深度 {{ backgroundTaskDetail.depth }}
+            · {{ backgroundTaskDetail.durationMs || 0 }} ms
+          </span>
+        </div>
+        <div class="bg-section-title">任务提示</div>
+        <pre class="approval-args">{{ backgroundTaskDetail.prompt }}</pre>
+        <template v-if="backgroundTaskDetail.error">
+          <div class="bg-section-title">错误</div>
+          <pre class="approval-args">{{ backgroundTaskDetail.error }}</pre>
+        </template>
+        <template v-if="backgroundTaskDetail.result">
+          <div class="bg-section-title">结果</div>
+          <pre class="approval-args">{{ backgroundTaskDetail.result }}</pre>
+        </template>
+      </template>
+      <template #footer>
+        <el-button
+          v-if="backgroundTaskDetail && (backgroundTaskDetail.status === 'queued' || backgroundTaskDetail.status === 'running')"
+          type="danger" plain @click="cancelBackgroundTask(backgroundTaskDetail)"
+        >取消任务</el-button>
+        <el-button type="primary" @click="backgroundTaskDetail = null">关闭</el-button>
+      </template>
+    </el-dialog>
+  </div>
+</template>
+
+<style scoped>
+.bg-panel {
+  margin-top: 10px;
+  border-top: 1px solid rgba(148, 163, 184, 0.18);
+  padding-top: 8px;
+}
+.bg-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 12px;
+  color: var(--muted);
+  margin-bottom: 4px;
+}
+.bg-item {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 6px;
+  border-radius: 6px;
+  cursor: pointer;
+}
+.bg-item:hover { background: rgba(109, 124, 255, 0.12); }
+.bg-empty {
+  font-size: 11px;
+  color: var(--muted);
+  padding: 4px 6px;
+}
+.bg-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 12px;
+}
+.bg-detail-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 10px;
+  flex-wrap: wrap;
+}
+.bg-section-title {
+  font-size: 12px;
+  color: var(--muted);
+  margin: 10px 0 4px;
+}
+</style>

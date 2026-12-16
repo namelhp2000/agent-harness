@@ -1,0 +1,300 @@
+import type {
+  AdminAgent, AdminDatabase, AdminMcp, AdminModel, AdminModelProvider, AdminPlugins, AdminRole, AdminSkill, AdminTool,
+  AdminUser, AgentProfile, AuthAuditEntry, AuthLoginSession, AuthMe, AuthSession, BackgroundTask, MenuCatalogResponse,
+  MenuNode, Meta, MutationResult, PermissionDef, RolePreview, SessionDetail, SessionSummary, SkillFileContent, SkillTreeNode,
+  LogPage, ErrorLogEntry, OperationLogEntry, LogCenterStats,
+} from './types'
+import { clearToken, getRefreshToken, getToken, setRefreshToken, setToken } from './token'
+
+export class ApiError extends Error {
+  status: number
+  fields?: string[]
+  code?: string
+
+  constructor(message: string, status: number, fields?: string[], code?: string) {
+    super(message)
+    this.status = status
+    this.fields = fields
+    this.code = code
+  }
+}
+
+// 访问令牌过期时只允许一个刷新请求在飞，其余请求等待同一个 Promise 后重试。
+let refreshing: Promise<boolean> | null = null
+
+/** 用刷新令牌换新的访问令牌；并发调用共享同一个 Promise。SSE 请求也复用此函数。 */
+export async function refreshAccessToken(): Promise<boolean> {
+  if (refreshing) return refreshing
+  const refreshToken = getRefreshToken()
+  if (!refreshToken) return false
+
+  refreshing = (async () => {
+    try {
+      const response = await fetch('/api/auth/refresh', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ refreshToken }),
+      })
+      if (!response.ok) return false
+      const data = await response.json()
+      if (!data?.token) return false
+      setToken(data.token)
+      if (data.refreshToken) setRefreshToken(data.refreshToken)
+      window.dispatchEvent(new CustomEvent('harness:token', { detail: data }))
+      return true
+    } catch {
+      return false
+    } finally {
+      refreshing = null
+    }
+  })()
+
+  return refreshing
+}
+
+async function request<T>(path: string, init?: RequestInit, allowRefresh = true): Promise<T> {
+  const token = getToken()
+  const response = await fetch(path, {
+    ...init,
+    headers: {
+      ...(typeof init?.body === 'string' ? { 'Content-Type': 'application/json' } : {}),
+      ...(token ? { Authorization: `Bearer ${token}` } : {}),
+      ...(init?.headers || {}),
+    },
+  })
+
+  if (!response.ok) {
+    let message = `请求失败（HTTP ${response.status}）`
+    let fields: string[] | undefined
+    let code: string | undefined
+    try {
+      const data = await response.json()
+      message = data.error || data.message || message
+      fields = data.fields
+      code = data.code
+    } catch {
+      // 非 JSON 错误体保持默认消息。
+    }
+
+    const refreshable = response.status === 401 &&
+      allowRefresh &&
+      !path.startsWith('/api/auth/login') &&
+      !path.startsWith('/api/auth/refresh')
+    if (refreshable && (await refreshAccessToken())) {
+      // 刷新成功：用新令牌重放一次原请求；再次失败则按未授权处理。
+      return request<T>(path, init, false)
+    }
+
+    if (response.status === 401 && !path.startsWith('/api/auth/login') && !path.startsWith('/api/auth/refresh')) {
+      clearToken()
+      window.dispatchEvent(new CustomEvent('harness:unauthorized'))
+    }
+    throw new ApiError(message, response.status, fields, code)
+  }
+
+  if (response.status === 204) return undefined as T
+  const text = await response.text()
+  return (text ? JSON.parse(text) : undefined) as T
+}
+
+const json = (body: unknown): RequestInit => ({ method: 'POST', body: JSON.stringify(body) })
+const put = (body: unknown): RequestInit => ({ method: 'PUT', body: JSON.stringify(body) })
+
+export interface LogQueryParams {
+  from?: string
+  to?: string
+  level?: string
+  userId?: string
+  module?: string
+  action?: string
+  result?: string
+  traceId?: string
+  keyword?: string
+  page?: number
+  pageSize?: number
+}
+
+function logQuery(params?: LogQueryParams & { kind?: string }): string {
+  if (!params) return ''
+  const query = new URLSearchParams()
+  Object.entries(params).forEach(([key, value]) => {
+    if (value !== undefined && value !== null && `${value}` !== '') query.set(key, String(value))
+  })
+  return query.toString() ? `?${query.toString()}` : ''
+}
+
+/** 导出走二进制下载：沿用令牌与刷新逻辑，避免把 CSV 拼进 JSON 响应。 */
+async function requestBlob(path: string, allowRefresh = true): Promise<Blob> {
+  const token = getToken()
+  const response = await fetch(path, {
+    headers: token ? { Authorization: `Bearer ${token}` } : {},
+  })
+  if (response.status === 401 && allowRefresh && (await refreshAccessToken())) {
+    return requestBlob(path, false)
+  }
+  if (!response.ok) {
+    throw new ApiError(`导出失败（HTTP ${response.status}）`, response.status)
+  }
+  return response.blob()
+}
+
+export const api = {
+  login: (username: string, password: string) =>
+    request<AuthSession>('/api/auth/login', json({ username, password })),
+  refresh: (refreshToken: string) =>
+    request<AuthSession>('/api/auth/refresh', json({ refreshToken }), false),
+  me: () => request<AuthMe>('/api/auth/me'),
+  logout: () => request<{ ok: boolean }>('/api/auth/logout', { method: 'POST' }),
+  authSessions: () => request<{ sessions: AuthLoginSession[] }>('/api/auth/sessions'),
+  logoutAll: () => request<{ revoked: number }>('/api/auth/sessions', { method: 'DELETE' }),
+  revokeAuthSession: (id: string) =>
+    request<{ revoked: boolean }>(`/api/auth/sessions/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  changePassword: (currentPassword: string, newPassword: string) =>
+    request<AuthSession>('/api/auth/change-password', json({ currentPassword, newPassword })),
+  adminUsers: () => request<{ users: AdminUser[] }>('/api/admin/users'),
+  createUser: (body: unknown) => request<{ user: AdminUser; temporaryPassword?: string }>('/api/admin/users', json(body)),
+  updateUser: (id: string, body: unknown) =>
+    request<{ user: AdminUser }>(`/api/admin/users/${encodeURIComponent(id)}`, put(body)),
+  resetUserPassword: (id: string, newPassword?: string) =>
+    request<{ user: AdminUser; temporaryPassword?: string }>(
+      `/api/admin/users/${encodeURIComponent(id)}/reset-password`, json({ newPassword: newPassword || null })),
+  toggleUser: (id: string, enabled: boolean) =>
+    request<{ user: AdminUser }>(`/api/admin/users/${encodeURIComponent(id)}/toggle`, json({ enabled })),
+  adminRoles: () => request<{ roles: AdminRole[]; builtin: string[] }>('/api/admin/roles'),
+  adminPermissions: () => request<{ permissions: PermissionDef[] }>('/api/admin/permissions'),
+  adminMenus: () => request<MenuCatalogResponse>('/api/admin/menus'),
+  createRole: (body: unknown) => request<{ id: string }>('/api/admin/roles', json(body)),
+  updateRole: (id: string, body: unknown) => request<{ id: string }>(`/api/admin/roles/${encodeURIComponent(id)}`, put(body)),
+  deleteRole: (id: string) => request<{ deleted: boolean }>(`/api/admin/roles/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  copyRole: (id: string, body: { name: string; displayName?: string }) =>
+    request<{ id: string }>(`/api/admin/roles/${encodeURIComponent(id)}/copy`, json(body)),
+  previewRole: (id: string) =>
+    request<{ role: RolePreview }>(`/api/admin/roles/${encodeURIComponent(id)}/preview`),
+  toggleRole: (id: string, enabled: boolean) =>
+    request<{ enabled: boolean }>(`/api/admin/roles/${encodeURIComponent(id)}/toggle`, json({ enabled })),
+
+  createMenu: (body: unknown) => request<{ menu: PermissionDef }>('/api/admin/menus', json(body)),
+  updateMenu: (code: string, body: unknown) =>
+    request<{ menu: PermissionDef }>(`/api/admin/menus/${encodeURIComponent(code)}`, put(body)),
+  deleteMenu: (code: string) =>
+    request<{ deleted: boolean }>(`/api/admin/menus/${encodeURIComponent(code)}`, { method: 'DELETE' }),
+
+  userEffective: (id: string) =>
+    request<{ user: AdminUser; permissions: string[]; menus: string[]; menuTree: MenuNode[] }>(
+      `/api/admin/users/${encodeURIComponent(id)}/effective`),
+  userGrants: (id: string) =>
+    request<{ allow: string[]; deny: string[] }>(`/api/admin/users/${encodeURIComponent(id)}/grants`),
+  updateUserGrants: (id: string, allow: string[], deny: string[]) =>
+    request<{ allow: string[]; deny: string[] }>(
+      `/api/admin/users/${encodeURIComponent(id)}/grants`, put({ allow, deny })),
+
+  health: () => request<Record<string, unknown>>('/api/health'),
+  agents: () => request<{ defaultAgent: string; agents: AgentProfile[] }>('/api/agents'),
+  meta: (agent?: string) => request<Meta>(`/api/meta${agent ? `?agent=${encodeURIComponent(agent)}` : ''}`),
+  config: (agent?: string) => request<Record<string, unknown>>(`/api/config${agent ? `?agent=${encodeURIComponent(agent)}` : ''}`),
+  approvalMode: (mode: string) => request<{ mode: string }>('/api/approval-mode', json({ mode })),
+  approvals: () => request<unknown[]>('/api/approvals'),
+  decideApproval: (callId: string, approved: boolean, scope: 'once' | 'always') =>
+    request(`/api/approvals/${encodeURIComponent(callId)}`, json({ approved, scope })),
+
+  sessions: () => request<SessionSummary[]>('/api/sessions'),
+  createSession: () => request<SessionDetail>('/api/sessions', { method: 'POST' }),
+  session: (id: string) => request<SessionDetail>(`/api/sessions/${encodeURIComponent(id)}`),
+  renameSession: (id: string, title: string) =>
+    request<SessionDetail>(`/api/sessions/${encodeURIComponent(id)}`, { method: 'PATCH', body: JSON.stringify({ title }) }),
+  deleteSession: (id: string) => request<{ deleted: boolean }>(`/api/sessions/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  inject: (id: string, message: string) =>
+    request<{ queued: boolean }>(`/api/sessions/${encodeURIComponent(id)}/inject`, json({ message })),
+
+  backgroundTasks: (sessionId?: string) =>
+    request<{ enabled: boolean; tasks: BackgroundTask[]; maxConcurrent?: number; timeoutSeconds?: number }>(
+      `/api/background-tasks${sessionId ? `?session=${encodeURIComponent(sessionId)}` : ''}`),
+  backgroundTask: (id: string) =>
+    request<BackgroundTask>(`/api/background-tasks/${encodeURIComponent(id)}`),
+  cancelBackgroundTask: (id: string) =>
+    request<{ cancelled: boolean; task?: BackgroundTask | null }>(
+      `/api/background-tasks/${encodeURIComponent(id)}/cancel`, { method: 'POST' }),
+
+  adminAgents: () => request<{ enabled: boolean; defaultAgent: string; agents: AdminAgent[] }>('/api/admin/agents'),
+  createAgent: (body: unknown) => request<MutationResult>('/api/admin/agents', json(body)),
+  updateAgent: (id: string, body: unknown) => request<MutationResult>(`/api/admin/agents/${encodeURIComponent(id)}`, put(body)),
+  deleteAgent: (id: string) => request<MutationResult>(`/api/admin/agents/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  setDefaultAgent: (id: string) => request<MutationResult>(`/api/admin/agents/${encodeURIComponent(id)}/default`, { method: 'POST' }),
+  toggleAgent: (id: string, enabled: boolean) =>
+    request<MutationResult>(`/api/admin/agents/${encodeURIComponent(id)}/toggle`, json({ enabled })),
+
+  adminTools: () => request<{ enabled: boolean; modules: string[]; tools: AdminTool[] }>('/api/admin/tools'),  createTool: (body: unknown) => request<MutationResult>('/api/admin/tools', json(body)),
+  updateTool: (name: string, body: unknown) => request<MutationResult>(`/api/admin/tools/${encodeURIComponent(name)}`, put(body)),
+  deleteTool: (name: string) => request<MutationResult>(`/api/admin/tools/${encodeURIComponent(name)}`, { method: 'DELETE' }),
+  toggleTool: (name: string, enabled: boolean) =>
+    request<MutationResult>(`/api/admin/tools/${encodeURIComponent(name)}/toggle`, json({ enabled })),
+
+  adminMcps: () => request<{ enabled: boolean; running: string[]; servers: AdminMcp[] }>('/api/admin/mcp-servers'),
+  createMcp: (body: unknown) => request<MutationResult>('/api/admin/mcp-servers', json(body)),
+  updateMcp: (name: string, body: unknown) => request<MutationResult>(`/api/admin/mcp-servers/${encodeURIComponent(name)}`, put(body)),
+  deleteMcp: (name: string) => request<MutationResult>(`/api/admin/mcp-servers/${encodeURIComponent(name)}`, { method: 'DELETE' }),
+  toggleMcp: (name: string, enabled: boolean) =>
+    request<MutationResult>(`/api/admin/mcp-servers/${encodeURIComponent(name)}/toggle`, json({ enabled })),
+
+  adminSkills: () => request<{ enabled: boolean; skills: AdminSkill[] }>('/api/admin/skills'),
+  createSkill: (body: unknown) => request<MutationResult>('/api/admin/skills', json(body)),
+  updateSkill: (name: string, body: unknown) => request<MutationResult>(`/api/admin/skills/${encodeURIComponent(name)}`, put(body)),
+  deleteSkill: (name: string) => request<MutationResult>(`/api/admin/skills/${encodeURIComponent(name)}`, { method: 'DELETE' }),
+  toggleSkill: (name: string, enabled: boolean) =>
+    request<MutationResult>(`/api/admin/skills/toggle/${encodeURIComponent(name)}`, json({ enabled })),
+
+  importSkillZip: (file: File) => {
+    const form = new FormData()
+    form.append('file', file)
+    return request<MutationResult>('/api/admin/skills/import/zip', { method: 'POST', body: form })
+  },
+  importSkillGit: (url: string, path?: string) =>
+    request<MutationResult>('/api/admin/skills/import/git', json({ url, path: path || null })),
+
+  adminModels: () => request<{ enabled: boolean; providers: AdminModelProvider[]; models: AdminModel[] }>('/api/admin/models'),
+  createModel: (body: unknown) => request<MutationResult>('/api/admin/models', json(body)),
+  updateModel: (name: string, body: unknown) => request<MutationResult>(`/api/admin/models/${encodeURIComponent(name)}`, put(body)),
+  deleteModel: (name: string) => request<MutationResult>(`/api/admin/models/${encodeURIComponent(name)}`, { method: 'DELETE' }),
+  setDefaultModel: (name: string) => request<MutationResult>(`/api/admin/models/${encodeURIComponent(name)}/default`, { method: 'POST' }),
+  toggleModel: (name: string, enabled: boolean) =>
+    request<MutationResult>(`/api/admin/models/${encodeURIComponent(name)}/toggle`, json({ enabled })),
+  adminPlugins: () => request<AdminPlugins>('/api/admin/plugins'),
+
+  skillTree: (name: string, agent?: string) =>
+    request<SkillTreeNode>(`/api/skills/${encodeURIComponent(name)}/tree${agent ? `?agent=${encodeURIComponent(agent)}` : ''}`),
+  skillFile: (name: string, path: string, agent?: string) =>
+    request<SkillFileContent>(
+      `/api/skills/${encodeURIComponent(name)}/file?path=${encodeURIComponent(path)}${agent ? `&agent=${encodeURIComponent(agent)}` : ''}`,
+    ),
+
+  adminDatabase: () => request<AdminDatabase>('/api/admin/database'),
+  adminAudit: (params?: { category?: string; userId?: string; action?: string; limit?: number }) => {
+    const query = new URLSearchParams()
+    if (params?.category) query.set('category', params.category)
+    if (params?.userId) query.set('userId', params.userId)
+    if (params?.action) query.set('action', params.action)
+    if (params?.limit) query.set('limit', String(params.limit))
+    const suffix = query.toString() ? `?${query.toString()}` : ''
+    return request<{ entries: AuthAuditEntry[] }>(`/api/admin/audit${suffix}`)
+  },
+  probeTransaction: () =>
+    request<{ rolledBack: boolean; committed: boolean }>('/api/admin/database/transaction-probe', { method: 'POST' }),
+  seedStatus: () => request<any>('/api/admin/seed'),
+  reseed: (mode: 'missing-only' | 'force' = 'missing-only', confirm = true, confirmText?: string) =>
+    request<any>('/api/admin/seed/run', json({ mode, confirm, confirmText })),
+  reload: () => request<MutationResult>('/api/admin/reload', json({})),
+
+  logErrors: (params?: LogQueryParams) =>
+    request<LogPage<ErrorLogEntry>>(`/api/admin/logs/errors${logQuery(params)}`),
+  logOperations: (params?: LogQueryParams) =>
+    request<LogPage<OperationLogEntry>>(`/api/admin/logs/operations${logQuery(params)}`),
+  logLogin: (params?: LogQueryParams) =>
+    request<LogPage<AuthAuditEntry>>(`/api/admin/logs/login${logQuery(params)}`),
+  logStats: () => request<LogCenterStats>('/api/admin/logs/stats'),
+  exportLogs: (kind: 'error' | 'operation' | 'login', params?: LogQueryParams) =>
+    requestBlob(`/api/admin/logs/export${logQuery({ ...params, kind })}`),
+  cleanupLogs: (body: { kind?: string; days?: number; before?: string; confirm: boolean; confirmText: string }) =>
+    request<{ deleted: number; detail: Record<string, number>; before: string; kind: string }>(
+      '/api/admin/logs/cleanup', json(body)),
+  probeLog: () => request<unknown>('/api/admin/logs/probe', { method: 'POST' }),
+}

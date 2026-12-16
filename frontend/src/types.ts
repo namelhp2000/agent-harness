@@ -1,0 +1,502 @@
+export interface AgentProfile {
+  id: string
+  name: string
+  description?: string | null
+  model: string
+  mode: string
+  isDefault: boolean
+}
+
+export interface ToolInfo {
+  name: string
+  description: string
+  category: string
+  requiresApproval: boolean
+  parameters?: unknown
+}
+
+export interface SkillInfo {
+  name: string
+  description: string
+  directory: string
+  resources: string[]
+  scripts: string[]
+  sourceType: string
+}
+
+export interface BackgroundTask {
+  id: string
+  title: string
+  prompt: string
+  agentId?: string | null
+  ownerSessionId?: string | null
+  status: 'queued' | 'running' | 'completed' | 'failed' | 'cancelled' | 'timedOut' | string
+  createdAt: string
+  startedAt?: string | null
+  completedAt?: string | null
+  childSessionId?: string | null
+  result?: string | null
+  error?: string | null
+  depth: number
+  durationMs: number
+}
+
+export interface McpToolInfo {
+  name: string
+  description: string
+  category: string
+  requiresApproval: boolean
+}
+
+export interface McpServerInfo {
+  name: string
+  serverName?: string | null
+  version?: string | null
+  protocol?: string | null
+  tools: McpToolInfo[]
+  resources: { uri: string; name?: string | null; description?: string | null }[]
+  prompts: { name: string; description?: string | null }[]
+}
+
+export interface Meta {
+  title: string
+  provider: string
+  model: string
+  isMock: boolean
+  workspace: string
+  approvalMode: string
+  approvalModes: string[]
+  approvalTimeoutSeconds: number
+  sessionsEnabled: boolean
+  tools: ToolInfo[]
+  skills: SkillInfo[]
+  mcp: McpServerInfo[]
+  agentId: string
+  agentName: string
+  agents: AgentProfile[]
+  approvalRules: { tool?: string | null; category?: string | null; decision: string }[]
+  messageInjectionEnabled: boolean
+}
+
+export interface SessionSummary {
+  sessionId: string
+  title: string
+  messageCount: number
+  tokenEstimate: number
+  updatedAt: string
+}
+
+export interface TimelineItem {
+  id: string
+  type: 'user' | 'assistant' | 'tool' | 'system'
+  text?: string
+  callId?: string
+  name?: string
+  category?: string
+  arguments?: string
+  result?: string
+  isError?: boolean
+  durationMs?: number
+  status?: 'running' | 'done' | 'error'
+  noteKind?: 'info' | 'warning' | 'error' | 'success'
+}
+
+export interface SessionDetail {
+  sessionId: string
+  title: string
+  createdAt: string
+  updatedAt: string
+  messageCount: number
+  tokenEstimate: number
+  items: {
+    type: string
+    text?: string | null
+    callId?: string | null
+    name?: string | null
+    arguments?: string | null
+    result?: string | null
+    isError?: boolean | null
+  }[]
+}
+
+export interface ApprovalRequest {
+  callId: string
+  name: string
+  category: string
+  argumentsJson: string
+  timeoutSeconds: number
+  receivedAt: number
+}
+
+export interface AdminAgent {
+  id: string
+  name: string
+  description?: string | null
+  model: string
+  instructions?: string | null
+  mode: string
+  maxIterations: number
+  maxToolCalls: number
+  maxToolResultChars: number
+  toolTimeoutSeconds: number
+  temperature?: number | null
+  maxOutputTokens?: number | null
+  compactionTokenBudget: number
+  enableAgentMode: boolean
+  enableTodo: boolean
+  enableMemory: boolean
+  enableSkills: boolean
+  enableCompaction: boolean
+  tools: { include: string[]; exclude: string[]; excludeCategories: string[] }
+  skills: {
+    include: string[]
+    exclude: string[]
+    additionalPaths: string[]
+    enableScripts?: boolean | null
+    mcpSources?: string[] | null
+  }
+  mcpServers: string[]
+  enabled: boolean
+  isDefault: boolean
+  updatedAt: string
+}
+
+export interface AdminTool {
+  name: string
+  kind: string
+  category: string
+  enabled: boolean
+  description?: string | null
+  settings: Record<string, unknown>
+  builtInModule: boolean
+  updatedAt: string
+}
+
+export interface AdminMcp {
+  name: string
+  transport: string
+  command?: string | null
+  args: string[]
+  env: Record<string, string>
+  url?: string | null
+  headers: Record<string, string>
+  enabled: boolean
+  requireApproval: boolean
+  required: boolean
+  timeoutSeconds: number
+  toolAllow: string[]
+  toolDeny: string[]
+  exposeResourcesAsTools: boolean
+  exposePromptsAsTools: boolean
+  updatedAt: string
+}
+
+export interface AdminSkill {
+  name: string
+  kind: string
+  path?: string | null
+  description?: string | null
+  body?: string | null
+  enabled: boolean
+  resolvedSkills: string[]
+  updatedAt: string
+}
+
+export interface AdminModelProvider {
+  name: string
+  description: string
+  requiresApiKey: boolean
+  isOffline: boolean
+  aliases: string[]
+}
+
+export interface AdminModel {
+  name: string
+  provider: string
+  model: string
+  baseUrl?: string | null
+  apiVersion?: string | null
+  timeoutSeconds: number
+  maxRetries: number
+  apiKeyEnv?: string | null
+  extraHeaders: Record<string, string>
+  description?: string | null
+  enabled: boolean
+  isDefault: boolean
+  hasCredentials: boolean
+  keySource?: string | null
+  updatedAt: string
+}
+
+export interface SkillTreeNode {
+  name: string
+  path: string
+  type: 'directory' | 'file'
+  size: number
+  truncated?: boolean
+  children: SkillTreeNode[]
+}
+
+export interface SkillFileContent {
+  path: string
+  content: string
+  size: number
+  truncated: boolean
+  isBinary: boolean
+  language: string
+}
+
+export interface AdminPlugins {
+  pluginLoadingEnabled: boolean
+  plugins: { name: string; description: string; version?: string | null; assembly: string; type: string; error?: string | null }[]
+  modelProviders: AdminModelProvider[]
+  toolPlugins: string[]
+  mcpTransports: string[]
+  skillSources: string[]
+}
+
+export interface AdminDatabase {
+  enabled: boolean
+  provider: string
+  connection: string
+  isSqlite: boolean
+  path?: string | null
+  schemaVersion: number
+  tables: { table: string; entity: string; count: number }[]
+}
+
+export interface MutationResult {
+  ok: boolean
+  saved: boolean
+  applied: boolean
+  message?: string | null
+  entity?: unknown
+}
+
+export interface AuthUser {
+  id: string
+  username: string
+  displayName: string
+  enabled: boolean
+  mustChangePassword: boolean
+  roleIds: string[]
+  roles: string[]
+  permissions: string[]
+  menus: string[]
+  menuTree: MenuNode[]
+  lastLoginAt?: string | null
+  dataScope?: 'all' | 'self'
+  lockedOut?: boolean
+  lockoutUntil?: string | null
+  failedCount?: number
+}
+
+/** 后端下发的菜单节点：目录 / 页面 / 按钮三级。页面节点带 route/component，用于生成前端路由。 */
+export interface MenuNode {
+  code: string
+  name: string
+  type: 'directory' | 'page' | 'button'
+  route?: string | null
+  component?: string | null
+  icon?: string | null
+  sort: number
+  parentCode?: string | null
+  description: string
+  children: MenuNode[]
+  visible?: boolean
+  enabled?: boolean
+  isSystem?: boolean
+}
+
+export interface AuthSession {
+  token: string
+  refreshToken?: string
+  expiresAt: string
+  user: AuthUser
+  permissions: string[]
+  menus: string[]
+  menuTree: MenuNode[]
+  dataScope?: 'all' | 'self'
+  mustChangePassword: boolean
+}
+
+export interface AuthMe {
+  user: AuthUser
+  permissions: string[]
+  menus: string[]
+  menuTree: MenuNode[]
+  dataScope?: 'all' | 'self'
+  sessionId?: string | null
+  expiresAt?: string | null
+  automation: boolean
+}
+
+export interface AdminUser extends AuthUser {}
+
+export interface AdminRole {
+  id: string
+  name: string
+  displayName: string
+  description?: string | null
+  isBuiltin: boolean
+  enabled: boolean
+  userCount: number
+  menuCodes: string[]
+  permissions: string[]
+  dataScope?: 'all' | 'self'
+  parentRoleIds?: string[]
+  inheritedCodes?: string[]
+}
+
+export interface AuthLoginSession {
+  id: string
+  ip: string
+  userAgent: string
+  createdAt: string
+  lastSeenAt: string
+  expiresAt: string
+  current: boolean
+}
+
+export interface AuthAuditEntry {
+  id: number
+  at: string
+  category: string
+  action: string
+  success: boolean
+  userId?: string | null
+  username?: string | null
+  actorId?: string | null
+  actorName?: string | null
+  targetType?: string | null
+  targetId?: string | null
+  detail?: string | null
+  reason?: string | null
+  ip?: string | null
+  userAgent?: string | null
+  traceId?: string | null
+}
+
+export interface LogPage<T> {
+  items: T[]
+  total: number
+  page: number
+  pageSize: number
+  totalPages: number
+}
+
+export interface ErrorLogEntry {
+  id: number
+  at: string
+  level: string
+  traceId?: string | null
+  exceptionType: string
+  message: string
+  stackTrace?: string | null
+  method: string
+  path: string
+  queryString?: string | null
+  parameters?: string | null
+  statusCode: number
+  durationMs: number
+  userId?: string | null
+  username?: string | null
+  ip?: string | null
+  userAgent?: string | null
+}
+
+export interface OperationLogEntry {
+  id: number
+  at: string
+  level: string
+  traceId?: string | null
+  module: string
+  action: string
+  target?: string | null
+  method: string
+  path: string
+  queryString?: string | null
+  parameters?: string | null
+  statusCode: number
+  success: boolean
+  durationMs: number
+  userId?: string | null
+  username?: string | null
+  ip?: string | null
+  userAgent?: string | null
+  errorMessage?: string | null
+}
+
+export interface LogRuntimeStats {
+  enabled: boolean
+  minimumLevel: string
+  queueCapacity: number
+  batchSize: number
+  retentionDays: number
+  accepted: number
+  written: number
+  dropped: number
+  failed: number
+  queued: number
+}
+
+export interface LogStoreStats {
+  errorCount: number
+  operationCount: number
+  loginCount: number
+  errorOldest?: string | null
+  operationOldest?: string | null
+  loginOldest?: string | null
+}
+
+export interface LogCenterStats {
+  enabled: boolean
+  runtime: LogRuntimeStats
+  store?: LogStoreStats | null
+  config: {
+    minimumLevel: string
+    operationEnabled: boolean
+    errorEnabled: boolean
+    retentionDays: number
+    queueCapacity: number
+    batchSize: number
+    exportMaxRows: number
+    captureRequestBody: boolean
+  }
+}
+
+export interface PermissionDef {
+  code: string
+  name: string
+  type: 'directory' | 'page' | 'button'
+  parentCode?: string | null
+  route?: string | null
+  component?: string | null
+  icon?: string | null
+  sort: number
+  description: string
+  visible: boolean
+  enabled: boolean
+  isSystem: boolean
+  updatedAt?: string
+}
+
+export interface MenuCatalogResponse {
+  tree: MenuNode[]
+  flat: PermissionDef[]
+  counts: { directory: number; page: number; button: number }
+}
+
+export interface RolePreview {
+  id: string
+  name: string
+  displayName: string
+  enabled: boolean
+  codes: string[]
+  pageCount: number
+  buttonCount: number
+  tree: MenuNode[]
+  directCodes?: string[]
+  parentRoleIds?: string[]
+  dataScope?: 'all' | 'self'
+}
