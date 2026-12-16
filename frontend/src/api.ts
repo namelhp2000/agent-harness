@@ -216,6 +216,7 @@ export const api = {
       `/api/background-tasks/${encodeURIComponent(id)}/cancel`, { method: 'POST' }),
 
   adminAgents: () => request<{ enabled: boolean; defaultAgent: string; agents: AdminAgent[] }>('/api/admin/agents'),
+  agentEffective: (id: string) => request<any>(`/api/admin/agents/${encodeURIComponent(id)}/effective`),
   createAgent: (body: unknown) => request<MutationResult>('/api/admin/agents', json(body)),
   updateAgent: (id: string, body: unknown) => request<MutationResult>(`/api/admin/agents/${encodeURIComponent(id)}`, put(body)),
   deleteAgent: (id: string) => request<MutationResult>(`/api/admin/agents/${encodeURIComponent(id)}`, { method: 'DELETE' }),

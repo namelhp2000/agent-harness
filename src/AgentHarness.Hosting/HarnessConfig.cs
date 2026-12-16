@@ -245,6 +245,12 @@ public sealed class AgentSettings
 
     public int ToolTimeoutSeconds { get; set; } = 120;
 
+    /// <summary>同一批工具调用的最大并行度；1 表示保持串行（默认）。仅对标记为并行安全的只读工具生效。</summary>
+    public int MaxParallelToolCalls { get; set; } = 1;
+
+    /// <summary>只读且并行安全工具的重试次数；0 表示不重试。有副作用工具永不自动重试。</summary>
+    public int ToolMaxRetries { get; set; }
+
     public double? Temperature { get; set; } = 0.3;
 
     public int? MaxOutputTokens { get; set; }
@@ -1853,6 +1859,16 @@ public static class ConfigValidator
         if (agent.ToolTimeoutSeconds is < 1 or > 3600)
         {
             result.Errors.Add($"{path}.toolTimeoutSeconds 必须在 1-3600 之间。");
+        }
+
+        if (agent.MaxParallelToolCalls is < 1 or > 16)
+        {
+            result.Errors.Add($"{path}.maxParallelToolCalls 必须在 1-16 之间。");
+        }
+
+        if (agent.ToolMaxRetries is < 0 or > 3)
+        {
+            result.Errors.Add($"{path}.toolMaxRetries 必须在 0-3 之间。");
         }
 
         if (agent.Temperature is < 0 or > 2)

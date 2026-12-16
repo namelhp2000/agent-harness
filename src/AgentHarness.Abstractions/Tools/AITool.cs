@@ -18,6 +18,12 @@ public abstract class AITool
     /// <summary>工具分类，用于审批策略与展示（如 mcp / file / shell / skill）。</summary>
     public virtual string Category => "general";
 
+    /// <summary>
+    /// 是否允许与其他工具并行执行。只有明确无共享状态、无副作用的只读工具才应返回 true；
+    /// 默认 false，避免写文件、命令执行、会话状态类工具在并行批次中互相干扰。
+    /// </summary>
+    public virtual bool IsParallelSafe => false;
+
     public override string ToString() => this.Name;
 }
 
@@ -52,13 +58,15 @@ public sealed class AIFunction : AITool
         JsonElement jsonSchema,
         Func<AIFunctionArguments, CancellationToken, ValueTask<object?>> invoker,
         bool requiresApproval = false,
-        string category = "general")
+        string category = "general",
+        bool parallelSafe = false)
     {
         this.Name = name;
         this.Description = description;
         this.JsonSchemaValue = jsonSchema;
         this.RequiresApproval = requiresApproval;
         this.Category = category;
+        this.IsParallelSafe = parallelSafe;
         this._invoker = invoker;
     }
 
@@ -69,6 +77,8 @@ public sealed class AIFunction : AITool
     public override bool RequiresApproval { get; }
 
     public override string Category { get; }
+
+    public override bool IsParallelSafe { get; }
 
     public JsonElement JsonSchemaValue { get; }
 

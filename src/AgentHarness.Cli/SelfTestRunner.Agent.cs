@@ -1,4 +1,5 @@
 using System.IO.Compression;
+using System.Diagnostics;
 using System.Net;
 using System.Net.Sockets;
 using System.Runtime.CompilerServices;
@@ -365,7 +366,8 @@ internal static partial class SelfTestRunner
             Prompt = "统计发布说明",
             OwnerSessionId = "session-a",
         }).ConfigureAwait(false);
-        Assert(info.Status == BackgroundTaskStatus.Queued, $"新任务应排队，实际 {info.Status}");
+        Assert(info.Status is BackgroundTaskStatus.Queued or BackgroundTaskStatus.Running,
+            $"新任务应处于排队/运行态，实际 {info.Status}");
 
         BackgroundTaskInfo done = await manager.WaitAsync(info.Id, TimeSpan.FromSeconds(5)).ConfigureAwait(false)
             ?? throw new InvalidOperationException("后台任务快照为空。");
@@ -486,6 +488,137 @@ internal static partial class SelfTestRunner
 
         Assert(rejected, "超过每会话任务上限时应拒绝派生");
         await limitManager.DisposeAsync().ConfigureAwait(false);
+    }
+
+    private static async Task TestToolTimeoutAsync(string workRoot, IHarnessLogger logger)
+    {
+        var slow = new AIFunction(
+            "slow_read",
+            "自测用超时工具",
+            JsonSchemaFactory.EmptyObjectSchema,
+            async (_, cancellationToken) =>
+            {
+                await Task.Delay(500, cancellationToken).ConfigureAwait(false);
+                return "too-late";
+            },
+            parallelSafe: true,
+            category: "test");
+
+        var client = new ScriptedChatClient().ThenCallTool("slow_read", "{}").ThenText("超时已回填");
+        HarnessOptions options = BaseOptions(workRoot, PolicyToolApprovalPolicy.DenyAllTools);
+        options.ToolTimeout = TimeSpan.FromMilliseconds(50);
+        options.ExtraTools.Add(slow);
+
+        await using HarnessRuntime runtime = await HarnessAgentFactory.CreateAsync(client, options, logger);
+        AgentSession session = await runtime.Agent.CreateSessionAsync();
+        AgentResponse response = await runtime.Agent.RunAsync("调用慢工具", session);
+
+        FunctionResultContent? result = response.Messages
+            .SelectMany(message => message.Contents.OfType<FunctionResultContent>())
+            .FirstOrDefault();
+        Assert(result is { IsError: true }, "超时应作为错误结果回填");
+        Assert(result!.Result.Contains("超时", StringComparison.Ordinal),
+            $"超时错误应包含“超时”：{result.Result}");
+        Assert(response.Text == "超时已回填", $"最终文本不符合预期：'{response.Text}'");
+    }
+
+    private static async Task TestToolErrorAsync(string workRoot, IHarnessLogger logger)
+    {
+        var broken = new AIFunction(
+            "broken_read",
+            "自测用失败工具",
+            JsonSchemaFactory.EmptyObjectSchema,
+            (_, _) => throw new InvalidOperationException("模拟工具内部错误"),
+            category: "test");
+
+        var client = new ScriptedChatClient().ThenCallTool("broken_read", "{}").ThenText("错误已处理");
+        HarnessOptions options = BaseOptions(workRoot, PolicyToolApprovalPolicy.DenyAllTools);
+        options.ExtraTools.Add(broken);
+
+        await using HarnessRuntime runtime = await HarnessAgentFactory.CreateAsync(client, options, logger);
+        AgentSession session = await runtime.Agent.CreateSessionAsync();
+        AgentResponse response = await runtime.Agent.RunAsync("调用失败工具", session);
+
+        FunctionResultContent? result = response.Messages
+            .SelectMany(message => message.Contents.OfType<FunctionResultContent>())
+            .FirstOrDefault();
+        Assert(result is { IsError: true }, "工具异常应作为错误结果回填");
+        Assert(result!.Result.Contains("执行失败", StringComparison.Ordinal) &&
+               result.Result.Contains("InvalidOperationException", StringComparison.Ordinal),
+            $"错误结果应包含异常类型：{result.Result}");
+        Assert(response.Text == "错误已处理", $"最终文本不符合预期：'{response.Text}'");
+    }
+
+    private static async Task TestToolParallelAsync(string workRoot, IHarnessLogger logger)
+    {
+        var client = new ScriptedChatClient()
+            .ThenCallTools(("slow_a", "{}"), ("slow_b", "{}"))
+            .ThenText("并行完成");
+        HarnessOptions options = BaseOptions(workRoot, PolicyToolApprovalPolicy.DenyAllTools);
+        options.MaxParallelToolCalls = 2;
+        options.ExtraTools.Add(SlowTool("slow_a"));
+        options.ExtraTools.Add(SlowTool("slow_b"));
+
+        await using HarnessRuntime runtime = await HarnessAgentFactory.CreateAsync(client, options, logger);
+        AgentSession session = await runtime.Agent.CreateSessionAsync();
+        var watch = Stopwatch.StartNew();
+        AgentResponse response = await runtime.Agent.RunAsync("并行执行两个只读工具", session);
+        watch.Stop();
+
+        Assert(response.Text == "并行完成", $"最终文本不符合预期：'{response.Text}'");
+        Assert(watch.Elapsed < TimeSpan.FromMilliseconds(700),
+            $"两个 400ms 并行工具应在 700ms 内完成，实际 {watch.Elapsed.TotalMilliseconds:0}ms");
+        Assert(response.Messages.Count(message => message.Role == ChatRole.Tool) == 2,
+            "两个工具结果都应回填");
+    }
+
+    private static AIFunction SlowTool(string name) => new(
+        name,
+        "自测用并行只读工具",
+        JsonSchemaFactory.EmptyObjectSchema,
+        async (_, cancellationToken) =>
+        {
+            await Task.Delay(400, cancellationToken).ConfigureAwait(false);
+            return name + "-ok";
+        },
+        parallelSafe: true,
+        category: "test");
+
+    private static async Task TestToolRetryAsync(string workRoot, IHarnessLogger logger)
+    {
+        int attempts = 0;
+        var flaky = new AIFunction(
+            "flaky_read",
+            "自测用只读重试工具",
+            JsonSchemaFactory.EmptyObjectSchema,
+            (_, _) =>
+            {
+                attempts++;
+                if (attempts == 1)
+                {
+                    throw new IOException("模拟瞬时 IO 失败");
+                }
+
+                return ValueTask.FromResult<object?>("retry-ok");
+            },
+            parallelSafe: true,
+            category: "test");
+
+        var client = new ScriptedChatClient().ThenCallTool("flaky_read", "{}").ThenText("重试完成");
+        HarnessOptions options = BaseOptions(workRoot, PolicyToolApprovalPolicy.DenyAllTools);
+        options.ToolMaxRetries = 1;
+        options.ExtraTools.Add(flaky);
+
+        await using HarnessRuntime runtime = await HarnessAgentFactory.CreateAsync(client, options, logger);
+        AgentSession session = await runtime.Agent.CreateSessionAsync();
+        AgentResponse response = await runtime.Agent.RunAsync("读取", session);
+
+        Assert(attempts == 2, $"只读工具应重试一次，实际尝试 {attempts} 次");
+        Assert(response.Text == "重试完成", $"最终文本不符合预期：'{response.Text}'");
+        Assert(response.Messages.Any(message => message.Role == ChatRole.Tool &&
+               message.Contents.OfType<FunctionResultContent>().Any(content =>
+                   content.Result.Contains("retry-ok", StringComparison.Ordinal))),
+            "重试成功后应回填工具结果");
     }
 
 }

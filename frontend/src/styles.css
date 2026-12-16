@@ -248,6 +248,18 @@ button, input, textarea { font-family: inherit; }
 .config-table .el-table__body tr:hover > td.el-table__cell { background: rgba(109, 124, 255, 0.08); }
 .config-table .el-button.is-text { padding: 4px 5px; font-size: 12px; }
 .config-table .el-button + .el-button { margin-left: 4px; }
+
+.effective-meta { margin-bottom: 10px; }
+.effective-hint { margin: 10px 0; }
+.effective-table { border: 1px solid var(--line); border-radius: 10px; overflow: hidden; margin-bottom: 10px; }
+.effective-section-title { margin: 14px 0 8px; font-weight: 600; font-size: 13px; color: var(--text); }
+.effective-json-wrap { margin-top: 12px; }
+.effective-json-wrap summary { cursor: pointer; font-size: 13px; color: var(--muted); margin-bottom: 8px; }
+.effective-json {
+  max-height: 280px; overflow: auto; padding: 12px; border-radius: 10px;
+  background: rgba(10, 14, 30, 0.55); border: 1px solid var(--line);
+  font-size: 12px; line-height: 1.5; white-space: pre-wrap; word-break: break-word;
+}
 .config-table .el-table__empty-block { min-height: 210px; background: transparent; }
 
 .cell-main { font-size: 13px; font-weight: 600; color: var(--text); display: flex; align-items: center; gap: 6px; }

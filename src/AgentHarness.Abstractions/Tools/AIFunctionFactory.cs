@@ -23,7 +23,8 @@ public static class AIFunctionFactory
         string? name = null,
         string? description = null,
         bool requiresApproval = false,
-        string category = "general")
+        string category = "general",
+        bool parallelSafe = false)
     {
         ArgumentNullException.ThrowIfNull(method);
         MethodInfo methodInfo = method.Method;
@@ -39,7 +40,8 @@ public static class AIFunctionFactory
             schema,
             (arguments, cancellationToken) => new ValueTask<object?>(InvokeCore(target, methodInfo, parameters, arguments, cancellationToken)),
             requiresApproval,
-            category);
+            category,
+            parallelSafe);
     }
 
     private static object? InvokeCore(

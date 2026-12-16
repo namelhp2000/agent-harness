@@ -3,7 +3,7 @@ import { computed, onMounted, reactive, ref, watch } from 'vue'
 import { ElDialog, ElMessage, ElMessageBox } from 'element-plus'
 import {
   Close, Cpu, Coin, Connection, Delete, Document, Edit, Files, FolderOpened, MagicStick,
-  Plus, Refresh, Search, Setting, Star, Tools, Upload,
+  Plus, Refresh, Search, Setting, Star, Tools, Upload, View,
 } from '@element-plus/icons-vue'
 import { api, ApiError } from '../api'
 import { can } from '../auth'
@@ -111,6 +111,27 @@ const browserTreeLoading = ref(false)
 const browserFilePath = ref('')
 const browserFile = ref<SkillFileContent | null>(null)
 const browserFileLoading = ref(false)
+
+/* ---------------- effective config preview ---------------- */
+const effectiveVisible = ref(false)
+const effectiveLoading = ref(false)
+const effectiveAgent = ref('')
+const effectiveData = ref<any>(null)
+
+async function openEffective(row: AdminAgent) {
+  effectiveAgent.value = row.id
+  effectiveData.value = null
+  effectiveVisible.value = true
+  effectiveLoading.value = true
+  try {
+    effectiveData.value = await api.agentEffective(row.id)
+  } catch (error) {
+    ElMessage.error(error instanceof ApiError ? error.message : '读取生效配置失败')
+    effectiveVisible.value = false
+  } finally {
+    effectiveLoading.value = false
+  }
+}
 
 const modelOptions = computed(() => Array.from(new Set([
   'default',
@@ -1087,8 +1108,9 @@ function emptyDescription(kind: TabName) {
               />
             </template>
           </el-table-column>
-          <el-table-column label="操作" width="200" fixed="right" align="right">
+          <el-table-column label="操作" width="280" fixed="right" align="right">
             <template #default="{ row }">
+              <PermissionButton code="agents.view" text :icon="View" @click="openEffective(row)">生效配置</PermissionButton>
               <PermissionButton code="agents.edit" text type="primary" :icon="Edit" @click="openAgent(row)">编辑</PermissionButton>
               <PermissionButton v-if="!row.isDefault" code="agents.default" text :icon="Star" @click="makeDefault(row)">默认</PermissionButton>
               <PermissionButton v-if="!row.isDefault" code="agents.delete" text type="danger" :icon="Delete" @click="remove('agents', row.id)">删除</PermissionButton>
@@ -1340,6 +1362,11 @@ function emptyDescription(kind: TabName) {
         <div class="drawer-body">
           <el-form label-position="top" class="config-form" @submit.prevent>
             <template v-if="editorType === 'agents'">
+              <el-alert
+                type="info" :closable="false" show-icon
+                title="继承规则"
+                description="工具/技能列表留空表示继承全局；工具白名单非空时覆盖全局，黑名单与全局合并。数值项保存后成为档案覆盖值，可在“生效配置”中查看最终结果。"
+              />
               <section class="config-section">
                 <div class="section-head">
                   <span class="section-index">01</span>
@@ -1787,6 +1814,73 @@ function emptyDescription(kind: TabName) {
       <template #footer>
         <span class="foot-hint">文件读取限制在技能目录内，单文件预览上限 512 KB。</span>
         <el-button @click="browserVisible = false">关闭</el-button>
+      </template>
+    </el-dialog>
+
+    <el-dialog
+      v-model="effectiveVisible" class="effective-dialog" width="min(960px, 96vw)"
+      :title="`最终生效配置 · ${effectiveAgent}`" destroy-on-close
+    >
+      <div v-loading="effectiveLoading" element-loading-text="正在解析继承链…">
+        <template v-if="effectiveData">
+          <el-descriptions :column="2" border size="small" class="effective-meta">
+            <el-descriptions-item label="模型">
+              {{ effectiveData.model.provider }} / {{ effectiveData.model.model }}
+              <el-tag v-if="effectiveData.model.isMock" size="small" type="info">mock</el-tag>
+            </el-descriptions-item>
+            <el-descriptions-item label="模型档案">{{ effectiveData.model.profile }}</el-descriptions-item>
+            <el-descriptions-item label="指令来源">{{ effectiveData.instructions.source }} · {{ effectiveData.instructions.length }} 字符</el-descriptions-item>
+            <el-descriptions-item label="模式">{{ effectiveData.agent.mode }}</el-descriptions-item>
+            <el-descriptions-item label="工具上限">{{ effectiveData.limits.maxToolCalls }}</el-descriptions-item>
+            <el-descriptions-item label="工具超时">{{ effectiveData.limits.toolTimeoutSeconds }}s</el-descriptions-item>
+            <el-descriptions-item label="并行度">{{ effectiveData.limits.maxParallelToolCalls }}</el-descriptions-item>
+            <el-descriptions-item label="工具重试">{{ effectiveData.limits.toolMaxRetries }}</el-descriptions-item>
+          </el-descriptions>
+
+          <el-alert
+            type="info" :closable="false" show-icon class="effective-hint"
+            title="继承来源"
+            description="profile 表示档案显式覆盖；global 表示继承全局；global+profile 表示两者合并。"
+          />
+
+          <el-table :data="effectiveData.sources" size="small" max-height="180" class="effective-table">
+            <el-table-column prop="field" label="字段" min-width="180" />
+            <el-table-column prop="source" label="来源" width="150" />
+            <el-table-column label="继承" width="90">
+              <template #default="{ row }">
+                <el-tag size="small" :type="row.inherited ? 'info' : 'success'">{{ row.inherited ? '是' : '否' }}</el-tag>
+              </template>
+            </el-table-column>
+          </el-table>
+
+          <div class="effective-section-title">工具（{{ effectiveData.tools.count }}）</div>
+          <el-table :data="effectiveData.tools.exposed" size="small" max-height="220" class="effective-table">
+            <el-table-column prop="name" label="名称" min-width="150" />
+            <el-table-column prop="category" label="类别" width="100" />
+            <el-table-column label="审批" width="80">
+              <template #default="{ row }">{{ row.requiresApproval ? '是' : '否' }}</template>
+            </el-table-column>
+            <el-table-column label="并行安全" width="90">
+              <template #default="{ row }">{{ row.parallelSafe ? '是' : '否' }}</template>
+            </el-table-column>
+            <el-table-column prop="description" label="说明" min-width="240" show-overflow-tooltip />
+          </el-table>
+
+          <div class="effective-section-title">技能（{{ effectiveData.skills.count }}）</div>
+          <el-table :data="effectiveData.skills.items" size="small" max-height="180" class="effective-table">
+            <el-table-column prop="name" label="名称" min-width="150" />
+            <el-table-column prop="source" label="来源" width="100" />
+            <el-table-column prop="description" label="说明" min-width="300" show-overflow-tooltip />
+          </el-table>
+
+          <details class="effective-json-wrap">
+            <summary>查看完整 JSON</summary>
+            <pre class="effective-json">{{ JSON.stringify(effectiveData, null, 2) }}</pre>
+          </details>
+        </template>
+      </div>
+      <template #footer>
+        <el-button @click="effectiveVisible = false">关闭</el-button>
       </template>
     </el-dialog>
 

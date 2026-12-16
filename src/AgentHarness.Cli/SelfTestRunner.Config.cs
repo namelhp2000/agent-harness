@@ -367,4 +367,58 @@ internal static partial class SelfTestRunner
         return Task.CompletedTask;
     }
 
+    private static Task TestConfigInheritanceAsync(string workRoot)
+    {
+        var config = new HarnessConfig { DefaultAgent = "default" };
+        config.Agent.Instructions = "全局指令";
+        config.Agent.Tools = new ToolSelectionSettings
+        {
+            Include = ["read_file"],
+            Exclude = ["run_command"],
+            ExcludeCategories = ["shell"],
+        };
+        config.Agent.Skills = new SkillSelectionSettings { Exclude = ["legacy-skill"] };
+        config.Agents["reader"] = new AgentProfileSettings
+        {
+            Model = "default",
+            Tools = new ToolSelectionSettings(),
+            Skills = new SkillSelectionSettings(),
+        };
+
+        ResolvedProfile inherited = AgentProfileResolver.Resolve(config, "reader");
+        Assert(inherited.Agent.Tools.Include.SequenceEqual(["read_file"]),
+            "档案工具列表为空时应继承全局白名单");
+        Assert(inherited.Agent.Tools.Exclude.Contains("run_command"),
+            "档案工具列表为空时应继承全局黑名单");
+        Assert(inherited.Agent.Tools.ExcludeCategories.Contains("shell"),
+            "档案工具列表为空时应继承全局类别黑名单");
+        Assert(inherited.Agent.Skills.Exclude.Contains("legacy-skill"),
+            "技能黑名单应继承全局");
+
+        config.Agents["reader"].Tools = new ToolSelectionSettings
+        {
+            Include = ["grep"],
+            Exclude = ["write_file"],
+        };
+        ResolvedProfile overridden = AgentProfileResolver.Resolve(config, "reader");
+        Assert(overridden.Agent.Tools.Include.SequenceEqual(["grep"]),
+            "档案显式白名单应覆盖全局白名单");
+        Assert(overridden.Agent.Tools.Exclude.Contains("write_file") &&
+               overridden.Agent.Tools.Exclude.Contains("run_command"),
+            "档案黑名单应与全局黑名单合并");
+
+        string instructionFile = Path.Combine(workRoot, "agent-instructions.md");
+        File.WriteAllText(instructionFile, "档案文件指令");
+        config.Agents["reader"].InstructionsFile = instructionFile;
+        ResolvedProfile fileProfile = AgentProfileResolver.Resolve(config, "reader");
+        Assert(fileProfile.Agent.Instructions == "档案文件指令",
+            "档案指令文件应优先于全局内联指令");
+
+        config.Agents["reader"].Instructions = "档案内联指令";
+        ResolvedProfile inlineProfile = AgentProfileResolver.Resolve(config, "reader");
+        Assert(inlineProfile.Agent.Instructions == "档案内联指令",
+            "档案内联指令应优先于档案文件");
+        return Task.CompletedTask;
+    }
+
 }

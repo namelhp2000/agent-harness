@@ -1899,3 +1899,72 @@ BASE=http://localhost:5170 ./scripts/audit/security-audit.sh
 ### 32.6 SQL Server
 
 本轮未重装 SQL Server，安全改动不涉及 provider 分支；上一轮真实实例 458/458 仍有效。
+
+## 33. 智能体配置继承与工具/技能调用验证（2026-12-17，最新）
+
+### 33.1 修复与优化
+
+| 类型 | 内容 |
+| --- | --- |
+| 缺陷 | 档案工具列表为空时覆盖全局白名单，导致全局限制失效 |
+| 缺陷 | 技能选择合并结果未写回 `AgentSettings`，档案技能继承丢失 |
+| 缺陷 | 全局内联指令压住档案指令文件 |
+| 缺陷 | 运行时重复追加全局技能 include，档案无法收窄白名单 |
+| 缺陷 | MCP 技能源未校验档案选中的 MCP 服务器，可能跨档案暴露 |
+| 优化 | 新增 `GET /api/admin/agents/{id}/effective` 与配置页「生效配置」预览 |
+| 优化 | 工具只读并行（`maxParallelToolCalls`）与只读重试（`toolMaxRetries`） |
+| 优化 | 工具 Activity 增加尝试次数/错误类型/结果长度，超时与异常统一回填 |
+
+继承矩阵见 [agent-config-inheritance.md](agent-config-inheritance.md)。
+
+### 33.2 离线自测（3 轮）
+
+新增 5 个用例：配置继承、工具并行、只读重试、工具超时、工具异常。
+
+| 轮次 | 结果 |
+| --- | --- |
+| 1 | 64/64 |
+| 2 | 64/64 |
+| 3 | 64/64 |
+
+### 33.3 在线回归（3 轮）
+
+每轮：
+
+```bash
+BASE=http://localhost:5170 ./scripts/audit/effective-config-test.sh
+BASE=http://localhost:5170 ./scripts/audit/auth-flow.sh
+# permission / config / rbac / menu / hardening / security / new-features / log-center
+BASE=http://localhost:5181 ./scripts/audit/legacy-regression.sh
+BASE=http://localhost:5170 ./scripts/audit/health-ha-test.sh
+```
+
+| 轮次 | 全量功能 | 生效配置 | 健康 | 登录准备 | 单轮合计 |
+| --- | --- | --- | --- | --- | --- |
+| 1 | 456/456 | 10/10 | 14/14 | 29/29 | 509 |
+| 2 | 456/456 | 10/10 | 14/14 | 29/29 | 509 |
+| 3 | 456/456 | 10/10 | 14/14 | 29/29 | 509 |
+
+三轮在线合计 1527 项，0 失败；加离线 192 项，共 1719 项。
+
+生效配置专项覆盖：
+
+1. 默认档案结构、继承来源、无 `apiKey` 明文；
+2. 新建临时档案排除 `now` → `/api/meta` 与生效配置均不可见；
+3. 改为仅暴露 `now` → 生效配置只包含 `now`；
+4. 删除临时档案，运行时恢复。
+
+### 33.4 浏览器验证
+
+配置中心 → 智能体 → 默认档案「生效配置」：
+
+- 对话框标题「最终生效配置 · default」；
+- 工具 15 行（file 7 / mcp 6 / network 1 / system 1）；
+- 技能 4 行（answer-format、demo-mcp-skill、release-notes、workspace-inspector）；
+- 无错误提示。
+
+### 33.5 备注
+
+- 首次构建后后台并发用例出现过一次“新任务应排队，实际 Running”的时序抖动；已放宽为“排队/运行态”，三轮正式回归均通过。
+- `legacy-regression.sh` 的审计日志断言改为“日志包含本次 SID”，避免此前测试清理日志导致总数下降的误报；调整后复跑 31/31。
+- `maxParallelToolCalls` / `toolMaxRetries` 为全局 `agent` 字段，档案级覆盖需要数据库 schema 扩展，本轮未改 schema。

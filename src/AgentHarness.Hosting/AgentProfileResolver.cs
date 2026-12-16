@@ -72,8 +72,8 @@ public static class AgentProfileResolver
         string? instructions = ResolveInstructions(agent);
         agent.Instructions = instructions;
 
-        ToolSelectionSettings toolSelection = profile?.Tools ?? config.Agent.Tools;
         SkillSelectionSettings skillSelection = CombineSkillSelection(config.Agent.Skills, profile?.Skills);
+        agent.Skills = skillSelection;
 
         List<string> skillPaths = [.. config.Skills.Paths];
         foreach (string extra in skillSelection.AdditionalPaths)
@@ -138,6 +138,8 @@ public static class AgentProfileResolver
             MaxToolCalls = baseline.MaxToolCalls,
             MaxToolResultChars = baseline.MaxToolResultChars,
             ToolTimeoutSeconds = baseline.ToolTimeoutSeconds,
+            MaxParallelToolCalls = baseline.MaxParallelToolCalls,
+            ToolMaxRetries = baseline.ToolMaxRetries,
             Temperature = baseline.Temperature,
             MaxOutputTokens = baseline.MaxOutputTokens,
             CompactionTokenBudget = baseline.CompactionTokenBudget,
@@ -162,6 +164,12 @@ public static class AgentProfileResolver
         merged.Model = profile.Model ?? merged.Model;
         merged.Instructions = profile.Instructions ?? merged.Instructions;
         merged.InstructionsFile = profile.InstructionsFile ?? merged.InstructionsFile;
+
+        // 档案显式提供指令文件时，文件优先于全局的内联指令，避免“全局 Instructions 永远压住档案文件”。
+        if (!string.IsNullOrWhiteSpace(profile.InstructionsFile) && string.IsNullOrWhiteSpace(profile.Instructions))
+        {
+            merged.Instructions = null;
+        }
         merged.Mode = profile.Mode ?? merged.Mode;
         merged.MaxIterations = profile.MaxIterations ?? merged.MaxIterations;
         merged.MaxToolCalls = profile.MaxToolCalls ?? merged.MaxToolCalls;
@@ -176,7 +184,7 @@ public static class AgentProfileResolver
         merged.EnableSkills = profile.EnableSkills ?? merged.EnableSkills;
         merged.EnableCompaction = profile.EnableCompaction ?? merged.EnableCompaction;
         merged.EnableBackgroundAgents = profile.EnableBackgroundAgents ?? merged.EnableBackgroundAgents;
-        merged.Tools = profile.Tools is null ? merged.Tools : Clone(profile.Tools);
+        merged.Tools = MergeTools(baseline.Tools, profile.Tools);
         merged.Skills = profile.Skills is null ? merged.Skills : Clone(profile.Skills);
         merged.McpServers = profile.McpServers is null ? merged.McpServers : [.. profile.McpServers];
 
@@ -219,11 +227,45 @@ public static class AgentProfileResolver
         return new SkillSelectionSettings
         {
             Include = profile.Include.Count > 0 ? [.. profile.Include] : [.. baseline.Include],
-            Exclude = [.. baseline.Exclude, .. profile.Exclude],
-            AdditionalPaths = [.. baseline.AdditionalPaths, .. profile.AdditionalPaths],
+            Exclude = Union(baseline.Exclude, profile.Exclude),
+            AdditionalPaths = Union(baseline.AdditionalPaths, profile.AdditionalPaths),
             McpSources = profile.McpSources.Count > 0 ? [.. profile.McpSources] : [.. baseline.McpSources],
             EnableScripts = profile.EnableScripts ?? baseline.EnableScripts,
         };
+    }
+
+    /// <summary>
+    /// 工具选择继承：档案白名单非空时覆盖全局白名单；黑名单与类别黑名单始终与全局合并，
+    /// 防止档案通过“空列表”意外放开全局安全限制。
+    /// </summary>
+    private static ToolSelectionSettings MergeTools(ToolSelectionSettings baseline, ToolSelectionSettings? profile)
+    {
+        if (profile is null)
+        {
+            return Clone(baseline);
+        }
+
+        return new ToolSelectionSettings
+        {
+            Include = profile.Include.Count > 0 ? [.. profile.Include] : [.. baseline.Include],
+            Exclude = Union(baseline.Exclude, profile.Exclude),
+            ExcludeCategories = Union(baseline.ExcludeCategories, profile.ExcludeCategories),
+        };
+    }
+
+    private static List<string> Union(IEnumerable<string> first, IEnumerable<string> second)
+    {
+        var result = new List<string>();
+        foreach (string item in first.Concat(second))
+        {
+            if (!string.IsNullOrWhiteSpace(item) &&
+                !result.Contains(item, StringComparer.OrdinalIgnoreCase))
+            {
+                result.Add(item);
+            }
+        }
+
+        return result;
     }
 
     private static ToolSelectionSettings Clone(ToolSelectionSettings source) => new()

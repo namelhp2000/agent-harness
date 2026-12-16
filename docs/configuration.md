@@ -176,6 +176,8 @@ dotnet run --project src/AgentHarness.Cli -- --prompt "你好"
 | `maxToolCalls` | int | `40` | 单轮最多工具调用 |
 | `maxToolResultChars` | int | `32000` | 单条工具结果截断 |
 | `toolTimeoutSeconds` | int | `120` | 单次工具执行超时 |
+| `maxParallelToolCalls` | int | `1` | 只读工具同批最大并行度（1-16）；1 保持串行 |
+| `toolMaxRetries` | int | `0` | 只读且并行安全工具的瞬时失败重试次数（0-3） |
 | `temperature` | double? | `0.3` | 模型温度 |
 | `maxOutputTokens` | int? | null | 最大输出 token |
 | `compactionTokenBudget` | int | `48000` | 历史压缩预算 |
@@ -192,9 +194,9 @@ dotnet run --project src/AgentHarness.Cli -- --prompt "你好"
 
 | 字段 | 说明 |
 | --- | --- |
-| `include` | 允许的工具名模式（`*` 通配）；为空不限制 |
-| `exclude` | 排除的工具名模式（优先级高于 include） |
-| `excludeCategories` | 排除类别：`file` / `shell` / `network` / `mcp` / `skill` / `todo` / `memory` / `system` |
+| `include` | 允许的工具名模式（`*` 通配）；档案为空继承全局，非空覆盖全局 |
+| `exclude` | 排除的工具名模式（优先级高于 include）；始终与全局黑名单合并 |
+| `excludeCategories` | 排除类别：`file` / `shell` / `network` / `mcp` / `skill` / `todo` / `memory` / `system`；始终与全局合并 |
 
 过滤器作用于静态工具、技能工具与 MCP 工具合并后的结果。
 

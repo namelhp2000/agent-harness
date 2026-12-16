@@ -864,3 +864,46 @@ http_get
 | 插件/技能脚本 | 部署方信任 | 仅从可信目录加载；无签名校验（低危，后续哈希白名单） |
 
 完整问题清单、修复与剩余风险见 [security-audit.md](./security-audit.md)。
+
+## 20. 智能体配置继承与工具/技能运行时（2026-12-17）
+
+### 20.1 继承链路
+
+```text
+全局默认 config.agent + 模块配置
+  → 模型档案（按名称选择，不做字段合并）
+  → 智能体档案（标量 null 继承、列表按语义合并）
+  → ResolvedProfile
+  → HarnessRuntimeBuilder（过滤/能力门/来源装配）
+  → ChatClientAgent + ToolInvoker
+```
+
+关键语义：
+
+- 工具白名单：档案为空继承全局，非空覆盖；黑名单与类别黑名单始终合并。
+- 技能白名单：档案为空继承，非空覆盖；黑名单/追加目录合并，MCP 技能源非空覆盖。
+- MCP 服务器：空继承、非空覆盖、`none` 禁用；MCP 技能源还必须属于该档案实际选中的服务器。
+- 指令：档案内联 > 档案文件 > 全局内联 > 全局文件。
+- 审批、LoopAgent、消息注入、检查点、后台限制为全局；档案只控制自身能力开关与初始模式。
+
+完整矩阵见 [agent-config-inheritance.md](./agent-config-inheritance.md)。
+
+### 20.2 生效配置预览
+
+`GET /api/admin/agents/{id}/effective` 返回解析后的模型、限制、工具、技能、MCP、压缩、审批与后台参数，并标注 `profile` / `global` / `global+profile` 来源。配置中心「生效配置」对话框直接消费该接口；保存档案后运行时重建，下一次请求即生效。
+
+### 20.3 工具运行时增强
+
+| 能力 | 设计 |
+| --- | --- |
+| 并行 | `agent.maxParallelToolCalls`（默认 1）；仅 `IsParallelSafe` 且无需审批的只读工具并行，结果按调用顺序回填 |
+| 重试 | `agent.toolMaxRetries`（默认 0）；只读工具对超时/IO/HTTP 瞬时错误重试，写操作不重试 |
+| 超时/取消 | 链接请求令牌与工具超时；超时按错误回填 |
+| 错误回填 | 未知工具、异常、超时统一 `FunctionResultContent(isError=true)` |
+| 截断 | `maxToolResultChars` 单条结果上限 |
+| 审批/plan | plan 模式拒绝副作用工具；审批拒绝不中断循环 |
+| 可观测 | `tool.call` Activity 记录尝试次数、结果长度、错误类型；事件流记录开始/完成/审批 |
+
+### 20.4 技能运行时
+
+技能采用渐进披露：清单 → `load_skill` → `read_skill_resource` → `run_skill_script`。目录、MCP、类、内联来源统一注册；技能源、脚本开关、include/exclude 均按档案隔离。MCP 技能源额外校验档案选中的 MCP 服务器，避免跨档案泄露。

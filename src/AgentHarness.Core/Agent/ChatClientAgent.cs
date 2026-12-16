@@ -34,6 +34,12 @@ public sealed class ChatClientAgentOptions
 
     public TimeSpan ToolTimeout { get; set; } = TimeSpan.FromSeconds(120);
 
+    /// <summary>同一批工具调用的最大并行度；仅对 IsParallelSafe 且无需审批的只读工具生效。</summary>
+    public int MaxParallelToolCalls { get; set; } = 1;
+
+    /// <summary>只读工具的重试次数。</summary>
+    public int ToolMaxRetries { get; set; }
+
     /// <summary>是否启用历史压缩。</summary>
     public bool EnableCompaction { get; set; } = true;
 
@@ -96,6 +102,7 @@ public sealed class ChatClientAgent : AIAgent
         {
             Timeout = this._options.ToolTimeout,
             MaxResultChars = this._options.MaxToolResultChars,
+            MaxRetries = this._options.ToolMaxRetries,
             ApprovalPolicy = this._options.ApprovalPolicy,
         });
         ValidateProviderStateKeys(this._options.ContextProviders);
@@ -482,13 +489,48 @@ public sealed class ChatClientAgent : AIAgent
             return false;
         }
 
-        foreach (FunctionCallContent call in calls)
-        {
-            state.ToolCallCount++;
-            FunctionResultContent result = await this._toolInvoker
-                .InvokeAsync(call, state.Tools, state.Session, state.Sink, state.ApprovalPolicy, cancellationToken)
-                .ConfigureAwait(false);
+        state.ToolCallCount += calls.Count;
+        var results = new FunctionResultContent[calls.Count];
+        int parallel = Math.Clamp(this._options.MaxParallelToolCalls, 1, 16);
 
+        bool canParallel = parallel > 1 && calls.Count > 1 && calls.All(call =>
+        {
+            AITool? tool = state.Tools.FirstOrDefault(item =>
+                string.Equals(item.Name, call.Name, StringComparison.OrdinalIgnoreCase));
+            return tool is { IsParallelSafe: true, RequiresApproval: false };
+        });
+
+        if (canParallel)
+        {
+            using var gate = new SemaphoreSlim(parallel, parallel);
+            await Task.WhenAll(calls.Select(async (call, index) =>
+            {
+                await gate.WaitAsync(cancellationToken).ConfigureAwait(false);
+                try
+                {
+                    results[index] = await this._toolInvoker
+                        .InvokeAsync(call, state.Tools, state.Session, state.Sink, state.ApprovalPolicy, cancellationToken)
+                        .ConfigureAwait(false);
+                }
+                finally
+                {
+                    gate.Release();
+                }
+            })).ConfigureAwait(false);
+        }
+        else
+        {
+            for (int index = 0; index < calls.Count; index++)
+            {
+                results[index] = await this._toolInvoker
+                    .InvokeAsync(calls[index], state.Tools, state.Session, state.Sink, state.ApprovalPolicy, cancellationToken)
+                    .ConfigureAwait(false);
+            }
+        }
+
+        // 结果始终按模型调用顺序回填，保证工具消息与 FunctionCall 的 CallId 一一对应。
+        foreach (FunctionResultContent result in results)
+        {
             var toolMessage = new ChatMessage(ChatRole.Tool);
             toolMessage.Contents.Add(result);
             this.Append(state, toolMessage);

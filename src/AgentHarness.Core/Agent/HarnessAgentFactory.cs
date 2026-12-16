@@ -40,6 +40,12 @@ public sealed class HarnessOptions
 
     public TimeSpan ToolTimeout { get; set; } = TimeSpan.FromSeconds(120);
 
+    /// <summary>同一批只读工具调用的最大并行度；1 表示串行。</summary>
+    public int MaxParallelToolCalls { get; set; } = 1;
+
+    /// <summary>只读且并行安全工具的最大重试次数。</summary>
+    public int ToolMaxRetries { get; set; }
+
     public float? Temperature { get; set; } = 0.3f;
 
     public int? MaxOutputTokens { get; set; }
@@ -411,6 +417,8 @@ public static class HarnessAgentFactory
             CompactionReserveTokens = options.CompactionReserveTokens,
             ApprovalPolicy = options.ApprovalPolicy,
             ToolFilter = options.ToolFilter,
+            MaxParallelToolCalls = options.MaxParallelToolCalls,
+            ToolMaxRetries = options.ToolMaxRetries,
             EnableMessageInjection = options.EnableMessageInjection,
             InitialMode = options.InitialMode,
         };

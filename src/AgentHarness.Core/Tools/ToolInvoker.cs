@@ -14,6 +14,9 @@ public sealed class ToolInvokerOptions
 
     public int MaxResultChars { get; set; } = 32000;
 
+    /// <summary>只读且并行安全工具的最大重试次数；有副作用工具不会自动重试。</summary>
+    public int MaxRetries { get; set; }
+
     public IToolApprovalPolicy? ApprovalPolicy { get; set; }
 }
 
@@ -114,50 +117,84 @@ public sealed class ToolInvoker
             }
         }
 
-        // 3. 执行（带超时）
+        // 3. 执行（带超时；只读工具可按配置重试）
         sink.Emit(new ToolCallStartedEvent(call.CallId, tool.Name, call.RawArguments));
         long start = Stopwatch.GetTimestamp();
+        int maxAttempts = tool.IsParallelSafe && !tool.RequiresApproval
+            ? Math.Max(1, this._options.MaxRetries + 1)
+            : 1;
 
-        using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        timeoutCts.CancelAfter(this._options.Timeout);
-
-        try
+        for (int attempt = 1; ; attempt++)
         {
-            object? raw = await function.InvokeAsync(arguments, timeoutCts.Token).ConfigureAwait(false);
-            object? unwrapped = await UnwrapAsync(raw).ConfigureAwait(false);
-            string text = Format(unwrapped);
+            using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            timeoutCts.CancelAfter(this._options.Timeout);
 
-            bool truncated = false;
-            if (text.Length > this._options.MaxResultChars)
+            try
             {
-                text = text[..this._options.MaxResultChars] +
-                       $"\n\n...[结果被截断，原始长度 {text.Length} 字符；如需完整内容请缩小查询范围]";
-                truncated = true;
-            }
+                object? raw = await function.InvokeAsync(arguments, timeoutCts.Token).ConfigureAwait(false);
+                object? unwrapped = await UnwrapAsync(raw).ConfigureAwait(false);
+                string text = Format(unwrapped);
 
-            TimeSpan elapsed = Stopwatch.GetElapsedTime(start);
-            activity?.SetTag("harness.tool.result_chars", text.Length);
-            sink.Emit(new ToolCallCompletedEvent(call.CallId, tool.Name, false, Preview(text), elapsed) { ResultText = text });
-            this._logger.Debug("tool", $"工具 {tool.Name} 成功，耗时 {elapsed.TotalMilliseconds:0}ms，输出 {text.Length} 字符{(truncated ? "（已截断）" : string.Empty)}");
-            return new FunctionResultContent(call.CallId, call.Name, text);
-        }
-        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
-        {
-            TimeSpan elapsed = Stopwatch.GetElapsedTime(start);
-            string message = $"错误：工具 '{tool.Name}' 执行超时（{this._options.Timeout.TotalSeconds:0}s）。";
-            sink.Emit(new ToolCallCompletedEvent(call.CallId, tool.Name, true, message, elapsed) { ResultText = message });
-            return new FunctionResultContent(call.CallId, call.Name, message, isError: true);
-        }
-        catch (Exception ex)
-        {
-            TimeSpan elapsed = Stopwatch.GetElapsedTime(start);
-            Exception actual = ex is System.Reflection.TargetInvocationException { InnerException: not null } tie ? tie.InnerException! : ex;
-            string message = $"错误：工具 '{tool.Name}' 执行失败（{actual.GetType().Name}）：{actual.Message}";
-            sink.Emit(new ToolCallCompletedEvent(call.CallId, tool.Name, true, message, elapsed) { ResultText = message });
-            this._logger.Warn("tool", message, actual);
-            return new FunctionResultContent(call.CallId, call.Name, message, isError: true);
+                bool truncated = false;
+                if (text.Length > this._options.MaxResultChars)
+                {
+                    text = text[..this._options.MaxResultChars] +
+                           $"\n\n...[结果被截断，原始长度 {text.Length} 字符；如需完整内容请缩小查询范围]";
+                    truncated = true;
+                }
+
+                TimeSpan elapsed = Stopwatch.GetElapsedTime(start);
+                activity?.SetTag("harness.tool.result_chars", text.Length);
+                activity?.SetTag("harness.tool.attempts", attempt);
+                sink.Emit(new ToolCallCompletedEvent(call.CallId, tool.Name, false, Preview(text), elapsed) { ResultText = text });
+                this._logger.Debug("tool", $"工具 {tool.Name} 成功，耗时 {elapsed.TotalMilliseconds:0}ms，输出 {text.Length} 字符{(truncated ? "（已截断）" : string.Empty)}");
+                return new FunctionResultContent(call.CallId, call.Name, text);
+            }
+            catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+            {
+                if (attempt < maxAttempts)
+                {
+                    this._logger.Warn("tool", $"工具 {tool.Name} 第 {attempt} 次执行超时，准备重试。");
+                    await Task.Delay(TimeSpan.FromMilliseconds(100 * attempt), cancellationToken).ConfigureAwait(false);
+                    continue;
+                }
+
+                TimeSpan elapsed = Stopwatch.GetElapsedTime(start);
+                string message = $"错误：工具 '{tool.Name}' 执行超时（{this._options.Timeout.TotalSeconds:0}s）。";
+                activity?.SetTag("harness.tool.attempts", attempt);
+                activity?.SetStatus(ActivityStatusCode.Error, "timeout");
+                sink.Emit(new ToolCallCompletedEvent(call.CallId, tool.Name, true, message, elapsed) { ResultText = message });
+                return new FunctionResultContent(call.CallId, call.Name, message, isError: true);
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                // 调用方取消（客户端断开/停机）必须向上传播，不能伪装成工具错误继续对话。
+                throw;
+            }
+            catch (Exception ex)
+            {
+                Exception actual = ex is System.Reflection.TargetInvocationException { InnerException: not null } tie ? tie.InnerException! : ex;
+                if (attempt < maxAttempts && IsRetryable(actual))
+                {
+                    this._logger.Warn("tool", $"工具 {tool.Name} 第 {attempt} 次执行失败（{actual.GetType().Name}），准备重试：{actual.Message}");
+                    await Task.Delay(TimeSpan.FromMilliseconds(100 * attempt), cancellationToken).ConfigureAwait(false);
+                    continue;
+                }
+
+                TimeSpan elapsed = Stopwatch.GetElapsedTime(start);
+                string message = $"错误：工具 '{tool.Name}' 执行失败（{actual.GetType().Name}）：{actual.Message}";
+                activity?.SetTag("harness.tool.attempts", attempt);
+                activity?.SetTag("harness.tool.error", actual.GetType().Name);
+                activity?.SetStatus(ActivityStatusCode.Error, actual.Message);
+                sink.Emit(new ToolCallCompletedEvent(call.CallId, tool.Name, true, message, elapsed) { ResultText = message });
+                this._logger.Warn("tool", message, actual);
+                return new FunctionResultContent(call.CallId, call.Name, message, isError: true);
+            }
         }
     }
+
+    private static bool IsRetryable(Exception exception)
+        => exception is TimeoutException or IOException or HttpRequestException;
 
     private static async Task<object?> UnwrapAsync(object? result)
     {

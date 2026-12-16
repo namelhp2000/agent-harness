@@ -383,6 +383,25 @@ public sealed class ScriptedChatClient : IChatClient
         });
     }
 
+    /// <summary>在同一轮助手消息中返回多个工具调用，用于验证并行批次。</summary>
+    public ScriptedChatClient ThenCallTools(params (string ToolName, string ArgumentsJson)[] calls)
+    {
+        return this.Then((_, _) =>
+        {
+            var message = new ChatMessage(ChatRole.Assistant);
+            foreach ((string toolName, string argumentsJson) in calls)
+            {
+                message.Contents.Add(new FunctionCallContent(
+                    "call_" + Guid.NewGuid().ToString("N")[..8],
+                    toolName,
+                    JsonUtils.ParseSafe(argumentsJson),
+                    argumentsJson));
+            }
+
+            return new ChatResponse(message, ChatFinishReason.ToolCalls);
+        });
+    }
+
     public Task<ChatResponse> GetResponseAsync(
         IReadOnlyList<ChatMessage> messages,
         ChatOptions? options = null,

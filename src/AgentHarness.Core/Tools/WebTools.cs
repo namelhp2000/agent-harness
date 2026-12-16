@@ -62,7 +62,8 @@ public sealed class HttpTools
             "http_get",
             "抓取一个 http/https 页面或接口，返回文本内容（自动截断）。仅用于读取公开资料。",
             requiresApproval: true,
-            category: "network"),
+            category: "network",
+            parallelSafe: true),
     ];
 
     public async Task<string> HttpGet(string url, int maxChars = 0)
@@ -302,7 +303,8 @@ public sealed class TimeTools
             this.Now,
             "now",
             "获取当前日期时间（可指定 IANA 时区，默认本地时区）。",
-            category: "system"),
+            category: "system",
+            parallelSafe: true),
     ];
 
     public string Now(string timezone = "")

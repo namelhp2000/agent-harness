@@ -36,6 +36,8 @@ public static class HarnessRuntimeBuilder
             MaxToolCalls = agent.MaxToolCalls,
             MaxToolResultChars = agent.MaxToolResultChars,
             ToolTimeout = TimeSpan.FromSeconds(agent.ToolTimeoutSeconds),
+            MaxParallelToolCalls = agent.MaxParallelToolCalls,
+            ToolMaxRetries = agent.ToolMaxRetries,
             Temperature = agent.Temperature is double temperature ? (float)temperature : null,
             MaxOutputTokens = agent.MaxOutputTokens,
             EnableCompaction = profile.EnableCompaction && agent.EnableCompaction,
@@ -130,15 +132,19 @@ public static class HarnessRuntimeBuilder
                 {
                     continue;
                 }
+
+                // 技能源必须服从该档案实际选中的 MCP 服务器，避免“档案禁用 MCP 仍暴露其技能”。
+                if (!profile.McpServers.Any(item => string.Equals(item.Name, server, StringComparison.OrdinalIgnoreCase)))
+                {
+                    continue;
+                }
             }
 
             options.SkillSources.Add(request);
         }
 
-        options.SkillInclude.AddRange(config.Skills.Include);
-        options.SkillInclude.AddRange(agent.Skills.Include);
-        options.SkillExclude.AddRange(config.Skills.Exclude);
-        options.SkillExclude.AddRange(agent.Skills.Exclude);
+        options.SkillInclude.AddRange(profile.Agent.Skills.Include);
+        options.SkillExclude.AddRange(profile.Agent.Skills.Exclude);
         options.InlineSkills.AddRange(config.Skills.Inline
             .Where(s => s.Enabled)
             .Select(s => new InlineSkillDefinition

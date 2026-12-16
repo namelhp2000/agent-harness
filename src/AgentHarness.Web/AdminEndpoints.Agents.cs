@@ -28,6 +28,19 @@ public static partial class AdminApi
             });
         });
 
+        app.MapGet("/api/admin/agents/{id}/effective", (string id) =>
+        {
+            bool exists = string.Equals(id, AgentProfileResolver.DefaultId, StringComparison.OrdinalIgnoreCase) ||
+                          state.Config.Agents.ContainsKey(id) ||
+                          string.Equals(id, state.Config.DefaultAgent, StringComparison.OrdinalIgnoreCase);
+            if (!exists)
+            {
+                return Results.NotFound(new { error = $"智能体 '{id}' 不存在。" });
+            }
+
+            return Results.Ok(state.GetEffectiveConfig(id));
+        });
+
         app.MapPost("/api/admin/agents", async (AgentUpsertRequest request, CancellationToken cancellationToken) =>
         {
             if (state.Database is null)

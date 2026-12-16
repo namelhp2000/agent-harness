@@ -44,7 +44,11 @@ check 200 GET "/api/sessions/$SID" "会话详情"
 check 200 PATCH "/api/sessions/$SID" '{"title":"回归会话"}' "重命名会话"
 check 200 GET /api/sessions "会话列表"
 AFTER=$(wc -l < /workspace/.harness/journal.jsonl 2>/dev/null || echo 0)
-[ "$AFTER" -gt "$BEFORE" ] && ok "审计日志增长" || bad "审计日志" "$BEFORE->$AFTER"
+if [ -n "$SID" ] && grep -q "$SID" /workspace/.harness/journal.jsonl 2>/dev/null; then
+  ok "审计日志包含本次会话（$BEFORE->$AFTER）"
+else
+  bad "审计日志包含本次会话" "$BEFORE->$AFTER sid=$SID"
+fi
 
 check 200 GET /api/admin/skills "技能配置"
 check 200 GET /api/skills/workspace-inspector/tree "技能文件树"

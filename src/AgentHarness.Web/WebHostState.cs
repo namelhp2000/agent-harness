@@ -600,6 +600,10 @@ public sealed class WebHostState : IAsyncDisposable
         return relative.StartsWith("..", StringComparison.Ordinal) ? path : relative;
     }
 
+    /// <summary>最终生效配置预览：标注各字段来源层级，供配置页只读查看。</summary>
+    public object GetEffectiveConfig(string? agentId)
+        => EffectiveConfigPreview.Build(this.GetEntry(agentId), this.Config);
+
     /// <summary>生效配置 + 运行时诊断（不含密钥，只报告是否已从环境变量注入）。</summary>
     public object GetConfigSnapshot(string? agentId)
     {

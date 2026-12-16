@@ -42,6 +42,10 @@ internal static partial class SelfTestRunner
         try
         {
             await RunTestAsync("工具循环：模型 -> 工具 -> 结果回填 -> 最终回答", () => TestToolLoopAsync(workRoot, logger));
+            await RunTestAsync("工具并行：只读调用并发执行并按序回填", () => TestToolParallelAsync(workRoot, logger));
+            await RunTestAsync("工具重试：只读瞬时失败后成功", () => TestToolRetryAsync(workRoot, logger));
+            await RunTestAsync("工具超时：取消并按错误回填", () => TestToolTimeoutAsync(workRoot, logger));
+            await RunTestAsync("工具异常：类型与信息按错误回填", () => TestToolErrorAsync(workRoot, logger));
             await RunTestAsync("审批拒绝：写文件被策略拦截", () => TestApprovalDenyAsync(workRoot, logger));
             await RunTestAsync("审批允许：写文件成功落盘", () => TestApprovalApproveAsync(workRoot, logger));
             await RunTestAsync("路径安全：阻止逃逸工作区", () => TestPathEscapeAsync(workRoot, logger));
@@ -57,6 +61,7 @@ internal static partial class SelfTestRunner
             await RunTestAsync("运行中插话：末轮响应后到达仍追加一轮", () => TestInjectionAfterRoundAsync(workRoot, logger));
             await RunTestAsync("流式取消：已输出的部分回复写回历史", () => TestPartialStreamAsync(workRoot, logger));
             await RunTestAsync("配置 v2：多模型 / 多档案 / 工具过滤解析", () => TestConfigV2Async(workRoot, logger));
+            await RunTestAsync("配置继承：全局工具/技能/指令 → 档案覆盖", () => TestConfigInheritanceAsync(workRoot));
             await RunTestAsync("配置校验：非法 provider / 未知模型被拦截", () => TestConfigValidationAsync());
             await RunTestAsync("工具开关与过滤：写/删/时间/HTTP 可配置", () => TestToolTogglesAsync(workRoot, logger));
             await RunTestAsync("内联技能与技能白名单", () => TestInlineSkillsAsync(workRoot, logger));

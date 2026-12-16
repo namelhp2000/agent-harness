@@ -57,22 +57,26 @@ public sealed class FileSystemTools
                 this.ListDirectory,
                 "list_directory",
                 "列出工作区某个目录下的文件与子目录（相对路径，默认当前目录）。",
-                category: "file"),
+                category: "file",
+                parallelSafe: true),
             AIFunctionFactory.Create(
                 this.ReadFile,
                 "read_file",
                 "读取工作区内某个文本文件的内容，可指定起始行 offset 与最大行数 limit。",
-                category: "file"),
+                category: "file",
+                parallelSafe: true),
             AIFunctionFactory.Create(
                 this.SearchFiles,
                 "search_files",
                 "按通配符（如 *.md、**/*.cs 的简单形式 *.cs）递归查找工作区中的文件。",
-                category: "file"),
+                category: "file",
+                parallelSafe: true),
             AIFunctionFactory.Create(
                 this.Grep,
                 "grep",
                 "在工作区文本文件中按正则搜索，返回 file:line: 内容 形式的匹配行。",
-                category: "file"),
+                category: "file",
+                parallelSafe: true),
         };
 
         if (this._options.EnableWrite)
