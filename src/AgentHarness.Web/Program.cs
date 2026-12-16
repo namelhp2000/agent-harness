@@ -59,6 +59,7 @@ var builder = WebApplication.CreateBuilder(new WebApplicationOptions
 });
 
 builder.WebHost.UseUrls($"http://{config.Web.Host}:{config.Web.Port}");
+builder.WebHost.ConfigureKestrel(options => options.AddServerHeader = false);
 builder.Logging.ClearProviders();
 builder.Logging.AddSimpleConsole(options =>
 {
@@ -90,6 +91,33 @@ catch (Exception ex)
 
 builder.Services.AddSingleton(state);
 WebApplication app = builder.Build();
+
+// 安全响应头：所有响应（含 API、静态资源与错误页）统一添加。
+app.Use(async (context, next) =>
+{
+    IHeaderDictionary headers = context.Response.Headers;
+    headers["X-Content-Type-Options"] = "nosniff";
+    headers["X-Frame-Options"] = "DENY";
+    headers["Referrer-Policy"] = "no-referrer";
+    headers["Permissions-Policy"] = "camera=(), microphone=(), geolocation=()";
+    headers["X-Permitted-Cross-Domain-Policies"] = "none";
+    headers["Content-Security-Policy"] =
+        "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; " +
+        "img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self'; " +
+        "object-src 'none'; base-uri 'self'; frame-ancestors 'none'; form-action 'self'";
+    if (context.Request.IsHttps)
+    {
+        headers["Strict-Transport-Security"] = "max-age=31536000; includeSubDomains";
+    }
+
+    if (context.Request.Path.StartsWithSegments("/api/auth"))
+    {
+        headers["Cache-Control"] = "no-store";
+        headers["Pragma"] = "no-cache";
+    }
+
+    await next().ConfigureAwait(false);
+});
 
 int stopping = 0;
 long startupMs = 0;

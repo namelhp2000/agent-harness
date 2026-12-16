@@ -30,7 +30,25 @@ public sealed class FileMemoryProvider : AIContextProvider
     }
 
     public string GetSessionDirectory(AgentSession session)
-        => Path.GetFullPath(Path.Combine(this._options.RootDirectory, session.SessionId));
+    {
+        string id = session.SessionId;
+        if (string.IsNullOrWhiteSpace(id) || id is "." or ".." ||
+            id.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0 ||
+            id.Contains('/') || id.Contains('\\') || id.Contains(':'))
+        {
+            throw new ArgumentException("会话 ID 非法，无法定位记忆目录。", nameof(session));
+        }
+
+        string root = Path.GetFullPath(this._options.RootDirectory);
+        string directory = Path.GetFullPath(Path.Combine(root, id));
+        string prefix = root.EndsWith(Path.DirectorySeparatorChar) ? root : root + Path.DirectorySeparatorChar;
+        if (!directory.StartsWith(prefix, StringComparison.Ordinal))
+        {
+            throw new ArgumentException("会话 ID 非法，记忆目录越界。", nameof(session));
+        }
+
+        return directory;
+    }
 
     protected override ValueTask<AIContext> InvokingCoreAsync(InvokingContext context, CancellationToken cancellationToken = default)
     {

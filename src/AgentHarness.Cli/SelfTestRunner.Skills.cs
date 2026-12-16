@@ -152,6 +152,30 @@ internal static partial class SelfTestRunner
         }
 
         Assert(rejected, "包含 ../ 的 zip 应被拒绝");
+
+        // zip 内的符号链接条目必须被忽略，不能把宿主机文件带入技能目录。
+        string symlinkZip = Path.Combine(workRoot, "symlink.zip");
+        using (var archive = ZipFile.Open(symlinkZip, ZipArchiveMode.Create))
+        {
+            using (StreamWriter writer = new(archive.CreateEntry("sym-skill/SKILL.md").Open()))
+            {
+                writer.Write("---\nname: sym-skill\ndescription: 符号链接测试\n---\n# Sym\n");
+            }
+
+            ZipArchiveEntry link = archive.CreateEntry("sym-skill/leak.txt");
+            link.ExternalAttributes = unchecked((int)0xA1FF0000);
+            using StreamWriter linkWriter = new(link.Open());
+            linkWriter.Write("/etc/passwd");
+        }
+
+        using (FileStream stream = File.OpenRead(symlinkZip))
+        {
+            SkillImportResult result = SkillImporter.ImportZip(stream, workRoot, config);
+            Assert(result.Imported.Contains("sym-skill"), "含符号链接条目的 zip 仍应导入正常技能");
+        }
+
+        string symlinkRoot = Path.Combine(SkillImporter.ResolveImportRoot(config, workRoot), "sym-skill");
+        Assert(!File.Exists(Path.Combine(symlinkRoot, "leak.txt")), "zip 内的符号链接条目不应被解压");
         return Task.CompletedTask;
     }
 
@@ -233,6 +257,19 @@ internal static partial class SelfTestRunner
             }
 
             Assert(linkReadRejected, "读取符号链接文件应被拒绝。");
+
+            // 中间目录是符号链接时，fs 层面叶子文件不是链接，也必须被拒绝。
+            bool linkedDirReadRejected = false;
+            try
+            {
+                SkillBrowser.ReadFile(skill, "linked-outside/secret.txt");
+            }
+            catch (ArgumentException)
+            {
+                linkedDirReadRejected = true;
+            }
+
+            Assert(linkedDirReadRejected, "通过符号链接目录读取外部文件应被拒绝。");
         }
 
         _ = logger;

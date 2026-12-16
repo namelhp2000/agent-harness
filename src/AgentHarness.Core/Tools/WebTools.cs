@@ -1,4 +1,6 @@
 using System.Globalization;
+using System.Net;
+using System.Net.Sockets;
 using AgentHarness.Abstractions.Tools;
 
 namespace AgentHarness.Core.Tools;
@@ -7,15 +9,27 @@ public sealed class HttpToolsOptions
 {
     public int MaxChars { get; set; } = 12000;
 
+    /// <summary>响应体读取上限，避免大文件占满内存。</summary>
+    public long MaxResponseBytes { get; set; } = 2_000_000;
+
     public int TimeoutSeconds { get; set; } = 25;
 
-    /// <summary>允许访问的主机（含子域匹配）；为空表示不限制。</summary>
+    /// <summary>允许访问的主机（含子域匹配）；为空表示按 SSRF 规则限制为公网地址。</summary>
     public List<string> AllowedHosts { get; set; } = [];
 }
 
-/// <summary>网络抓取工具：让智能体能读取在线文档（需要审批，限制大小与耗时）。</summary>
+/// <summary>
+/// 网络抓取工具：让智能体能读取在线文档（需要审批，限制大小与耗时）。
+/// 安全边界：
+/// - 只允许 http/https，拒绝 URL 内嵌用户名/密码；
+/// - 未显式配置 AllowedHosts 时，拒绝回环、私网、链路本地、保留地址与解析到这些地址的主机，降低 SSRF；
+/// - 关闭自动重定向，逐跳校验目标主机，最多 5 次；
+/// - 响应体按字节上限读取，避免内存放大。
+/// </summary>
 public sealed class HttpTools
 {
+    private const int MaxRedirects = 5;
+
     private readonly int _maxChars;
     private readonly HttpToolsOptions _options;
     private readonly HttpClient _httpClient;
@@ -29,9 +43,15 @@ public sealed class HttpTools
     {
         this._options = options ?? new HttpToolsOptions();
         this._maxChars = this._options.MaxChars;
-        this._httpClient = new HttpClient
+        TimeSpan timeout = TimeSpan.FromSeconds(Math.Clamp(this._options.TimeoutSeconds, 1, 300));
+        this._httpClient = new HttpClient(new SocketsHttpHandler
         {
-            Timeout = TimeSpan.FromSeconds(Math.Clamp(this._options.TimeoutSeconds, 1, 300)),
+            AllowAutoRedirect = false,
+            ConnectTimeout = timeout,
+            PooledConnectionLifetime = TimeSpan.FromMinutes(5),
+        })
+        {
+            Timeout = timeout,
         };
     }
 
@@ -47,33 +67,199 @@ public sealed class HttpTools
 
     public async Task<string> HttpGet(string url, int maxChars = 0)
     {
-        if (!Uri.TryCreate(url, UriKind.Absolute, out Uri? uri) ||
-            (uri.Scheme != Uri.UriSchemeHttp && uri.Scheme != Uri.UriSchemeHttps))
+        if (!Uri.TryCreate(url, UriKind.Absolute, out Uri? uri) || !IsHttp(uri))
         {
             return "错误：只支持 http/https 绝对地址。";
         }
 
-        if (this._options.AllowedHosts.Count > 0 &&
-            !this._options.AllowedHosts.Any(host => HostMatches(uri.Host, host)))
+        int limit = maxChars > 0 ? maxChars : this._maxChars;
+        TimeSpan timeout = TimeSpan.FromSeconds(Math.Clamp(this._options.TimeoutSeconds, 1, 300));
+        using var timeoutCts = new CancellationTokenSource(timeout);
+        try
         {
-            return $"错误：主机 '{uri.Host}' 不在允许列表中（{string.Join(", ", this._options.AllowedHosts)}）。";
+            Uri current = uri;
+            for (int redirect = 0; redirect <= MaxRedirects; redirect++)
+            {
+                string? error = await this.ValidateTargetAsync(current, timeoutCts.Token).ConfigureAwait(false);
+                if (error is not null)
+                {
+                    return error;
+                }
+
+                using var request = new HttpRequestMessage(HttpMethod.Get, current);
+                request.Headers.TryAddWithoutValidation("User-Agent", "AgentHarness/1.0");
+                using HttpResponseMessage response = await this._httpClient
+                    .SendAsync(request, HttpCompletionOption.ResponseHeadersRead, timeoutCts.Token)
+                    .ConfigureAwait(false);
+
+                if (IsRedirect(response.StatusCode) && response.Headers.Location is Uri location)
+                {
+                    if (redirect == MaxRedirects)
+                    {
+                        return "错误：重定向次数过多。";
+                    }
+
+                    current = location.IsAbsoluteUri ? location : new Uri(current, location);
+                    if (!IsHttp(current))
+                    {
+                        return "错误：重定向目标只支持 http/https。";
+                    }
+
+                    continue;
+                }
+
+                return await this.FormatResponseAsync(response, limit, timeoutCts.Token).ConfigureAwait(false);
+            }
+
+            return "错误：重定向次数过多。";
+        }
+        catch (OperationCanceledException)
+        {
+            return $"错误：抓取超时（{timeout.TotalSeconds:0}s）。";
+        }
+        catch (HttpRequestException ex)
+        {
+            return $"错误：抓取失败：{ex.Message}";
+        }
+    }
+
+    private async Task<string> FormatResponseAsync(
+        HttpResponseMessage response,
+        int maxChars,
+        CancellationToken cancellationToken)
+    {
+        long limit = Math.Max(1, this._options.MaxResponseBytes);
+        using Stream stream = await response.Content.ReadAsStreamAsync(cancellationToken).ConfigureAwait(false);
+        using var buffer = new MemoryStream();
+        byte[] chunk = new byte[81920];
+        long total = 0;
+        bool truncated = false;
+        while (true)
+        {
+            int read = await stream.ReadAsync(chunk, cancellationToken).ConfigureAwait(false);
+            if (read <= 0)
+            {
+                break;
+            }
+
+            total += read;
+            if (total > limit)
+            {
+                int keep = (int)Math.Max(0, limit - buffer.Length);
+                if (keep > 0)
+                {
+                    buffer.Write(chunk, 0, Math.Min(keep, read));
+                }
+
+                truncated = true;
+                break;
+            }
+
+            buffer.Write(chunk, 0, read);
+        }
+
+        string body = System.Text.Encoding.UTF8.GetString(buffer.ToArray());
+        string text = body.Length <= maxChars ? body : body[..maxChars] + "\n...[内容已截断]";
+        if (truncated)
+        {
+            text += "\n...[响应体超过读取上限]";
+        }
+
+        return $"HTTP {(int)response.StatusCode} {response.ReasonPhrase}\n" +
+               $"Content-Type: {response.Content.Headers.ContentType}\n\n{text}";
+    }
+
+    /// <summary>校验目标地址；返回 null 表示允许，否则返回给模型的错误文本。</summary>
+    private async Task<string?> ValidateTargetAsync(Uri uri, CancellationToken cancellationToken)
+    {
+        if (!IsHttp(uri))
+        {
+            return "错误：只支持 http/https 绝对地址。";
+        }
+
+        if (!string.IsNullOrEmpty(uri.UserInfo))
+        {
+            return "错误：URL 不能包含用户名或密码。";
+        }
+
+        if (this._options.AllowedHosts.Count > 0)
+        {
+            return this._options.AllowedHosts.Any(host => HostMatches(uri.Host, host))
+                ? null
+                : $"错误：主机 '{uri.Host}' 不在允许列表中（{string.Join(", ", this._options.AllowedHosts)}）。";
+        }
+
+        string host = uri.Host.Trim('[', ']').TrimEnd('.');
+        if (host.Equals("localhost", StringComparison.OrdinalIgnoreCase) ||
+            host.EndsWith(".localhost", StringComparison.OrdinalIgnoreCase) ||
+            host.EndsWith(".local", StringComparison.OrdinalIgnoreCase) ||
+            host.EndsWith(".internal", StringComparison.OrdinalIgnoreCase))
+        {
+            return $"错误：出于 SSRF 防护，拒绝访问本地地址 '{uri.Host}'。如需访问内网，请显式配置 tools.http.allowedHosts。";
         }
 
         try
         {
-            using var request = new HttpRequestMessage(HttpMethod.Get, uri);
-            request.Headers.TryAddWithoutValidation("User-Agent", "AgentHarness/1.0");
-            using HttpResponseMessage response = await this._httpClient.SendAsync(request).ConfigureAwait(false);
-            string body = await response.Content.ReadAsStringAsync().ConfigureAwait(false);
-
-            int limit = maxChars > 0 ? maxChars : this._maxChars;
-            string truncated = body.Length <= limit ? body : body[..limit] + "\n...[内容已截断]";
-            return $"HTTP {(int)response.StatusCode} {response.ReasonPhrase}\nContent-Type: {response.Content.Headers.ContentType}\n\n{truncated}";
+            IPAddress[] addresses = IPAddress.TryParse(host, out IPAddress? literal)
+                ? [literal]
+                : await Dns.GetHostAddressesAsync(host, cancellationToken).ConfigureAwait(false);
+            if (addresses.Length == 0 || addresses.Any(IsBlockedAddress))
+            {
+                return $"错误：出于 SSRF 防护，拒绝访问内网或保留地址 '{uri.Host}'。如需访问，请显式配置 tools.http.allowedHosts。";
+            }
         }
-        catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException)
+        catch (Exception ex) when (ex is SocketException or ArgumentException)
         {
-            return $"错误：抓取失败：{ex.Message}";
+            return $"错误：无法解析主机 '{uri.Host}'：{ex.Message}";
         }
+
+        return null;
+    }
+
+    private static bool IsHttp(Uri uri)
+        => uri.Scheme == Uri.UriSchemeHttp || uri.Scheme == Uri.UriSchemeHttps;
+
+    private static bool IsRedirect(HttpStatusCode status)
+        => status is HttpStatusCode.MovedPermanently or HttpStatusCode.Found or HttpStatusCode.SeeOther
+            or HttpStatusCode.TemporaryRedirect or HttpStatusCode.PermanentRedirect;
+
+    /// <summary>回环、私网、链路本地、CGNAT、文档/基准测试段与组播地址。</summary>
+    private static bool IsBlockedAddress(IPAddress address)
+    {
+        if (IPAddress.IsLoopback(address))
+        {
+            return true;
+        }
+
+        if (address.AddressFamily == AddressFamily.InterNetworkV6)
+        {
+            if (address.IsIPv6LinkLocal || address.IsIPv6SiteLocal || address.IsIPv6Multicast ||
+                address.IsIPv6UniqueLocal || address.Equals(IPAddress.IPv6Any))
+            {
+                return true;
+            }
+
+            if (address.IsIPv4MappedToIPv6)
+            {
+                return IsBlockedAddress(address.MapToIPv4());
+            }
+
+            byte[] v6 = address.GetAddressBytes();
+            return v6[0] == 0x20 && v6[1] == 0x01 && v6[2] == 0x0d && v6[3] == 0xb8; // 2001:db8::/32
+        }
+
+        byte[] b = address.GetAddressBytes();
+        return b[0] == 0 ||
+               b[0] == 10 ||
+               (b[0] == 100 && b[1] >= 64 && b[1] <= 127) ||
+               (b[0] == 169 && b[1] == 254) ||
+               (b[0] == 172 && b[1] >= 16 && b[1] <= 31) ||
+               (b[0] == 192 && b[1] == 168) ||
+               (b[0] == 192 && b[1] == 0 && b[2] is 0 or 2) ||
+               (b[0] == 198 && (b[1] == 18 || b[1] == 19)) ||
+               (b[0] == 198 && b[1] == 51 && b[2] == 100) ||
+               (b[0] == 203 && b[1] == 0 && b[2] == 113) ||
+               b[0] >= 224;
     }
 
     private static bool HostMatches(string host, string pattern)

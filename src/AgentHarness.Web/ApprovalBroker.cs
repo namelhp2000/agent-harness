@@ -278,14 +278,15 @@ public sealed class ApprovalBroker : IToolApprovalPolicy
 /// <summary>SSE 事件载荷。</summary>
 public sealed record SseMessage(string Event, object Data);
 
-/// <summary>把 AgentEvent 翻译成浏览器可消费的 SSE 事件，写入无界通道（Emit 不能阻塞 Agent 循环）。</summary>
+/// <summary>把 AgentEvent 翻译成浏览器可消费的 SSE 事件，写入有界通道（慢客户端不会无限占用内存）。</summary>
 public sealed class SseEventSink : IAgentEventSink
 {
     private readonly System.Threading.Channels.Channel<SseMessage> _channel =
-        System.Threading.Channels.Channel.CreateUnbounded<SseMessage>(new System.Threading.Channels.UnboundedChannelOptions
+        System.Threading.Channels.Channel.CreateBounded<SseMessage>(new System.Threading.Channels.BoundedChannelOptions(8192)
         {
             SingleReader = true,
             SingleWriter = false,
+            FullMode = System.Threading.Channels.BoundedChannelFullMode.DropOldest,
         });
 
     private readonly Func<string, string> _categoryResolver;

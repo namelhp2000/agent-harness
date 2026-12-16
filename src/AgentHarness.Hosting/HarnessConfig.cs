@@ -1161,14 +1161,29 @@ public static class ConfigLoader
         Description = source.Description,
     };
 
-    /// <summary>把生效配置序列化为诊断 JSON（不含密钥，密钥本就不在配置里）。</summary>
-    public static string ToJson(HarnessConfig config) => JsonSerializer.Serialize(config, new JsonSerializerOptions
+    /// <summary>把生效配置序列化为诊断 JSON（不含密钥，连接串密码会脱敏）。</summary>
+    public static string ToJson(HarnessConfig config)
     {
-        WriteIndented = true,
-        PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
-        DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull,
-        Converters = { new JsonStringEnumConverter(JsonNamingPolicy.CamelCase) },
-    });
+        var options = new JsonSerializerOptions
+        {
+            WriteIndented = true,
+            PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
+            DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull,
+            Converters = { new JsonStringEnumConverter(JsonNamingPolicy.CamelCase) },
+        };
+
+        string json = JsonSerializer.Serialize(config, options);
+        JsonNode? root = JsonNode.Parse(json);
+        if (root?["database"] is JsonObject database &&
+            database["connectionString"] is JsonValue connection &&
+            connection.TryGetValue(out string? value) &&
+            !string.IsNullOrEmpty(value))
+        {
+            database["connectionString"] = AgentHarness.Data.HarnessDatabase.MaskConnectionString(value);
+        }
+
+        return root is null ? json : root.ToJsonString(options);
+    }
 
     private static void ApplyEnvironmentOverrides(HarnessConfig config)
     {
@@ -1604,6 +1619,20 @@ public static class ConfigValidator
         if (config.Web.Port is < 1 or > 65535)
         {
             result.Errors.Add($"web.port 非法：{config.Web.Port}。");
+        }
+
+        foreach (string origin in config.Web.AllowedOrigins)
+        {
+            if (origin.Contains('*') ||
+                !Uri.TryCreate(origin, UriKind.Absolute, out Uri? parsed) ||
+                (parsed.Scheme != Uri.UriSchemeHttp && parsed.Scheme != Uri.UriSchemeHttps) ||
+                parsed.AbsolutePath != "/" ||
+                !string.IsNullOrEmpty(parsed.Query) ||
+                !string.IsNullOrEmpty(parsed.Fragment))
+            {
+                result.Errors.Add(
+                    $"web.allowedOrigins 含非法来源：'{origin}'（需为 http/https 绝对来源，不能使用 *、路径或查询串）。");
+            }
         }
 
         if (config.Web.ApprovalTimeoutSeconds is < 5 or > 3600)

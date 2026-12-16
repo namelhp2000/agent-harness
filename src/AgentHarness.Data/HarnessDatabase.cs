@@ -62,7 +62,7 @@ public sealed class HarnessDatabase : IDisposable
     public bool IsSqlite => string.Equals(this.Provider, "sqlite", StringComparison.OrdinalIgnoreCase);
 
     /// <summary>脱敏后的连接串（密钥显示为 ***）。</summary>
-    public string ConnectionDisplay => Mask(this.ConnectionString);
+    public string ConnectionDisplay => MaskConnectionString(this.ConnectionString);
 
     public Action<string>? Log { get; }
 
@@ -768,6 +768,7 @@ public sealed class HarnessDatabase : IDisposable
         return string.Join(';', rebuilt) + ";";
     }
 
-    private static string Mask(string connectionString)
+    /// <summary>脱敏连接串中的密码，供日志与诊断配置使用。</summary>
+    public static string MaskConnectionString(string connectionString)
         => PasswordPattern.Replace(connectionString, m => m.Groups[1].Value + "=***");
 }

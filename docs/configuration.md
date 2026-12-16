@@ -275,7 +275,7 @@ dotnet run --project src/AgentHarness.Cli -- --prompt "你好"
 | `enabled` | `true` | HTTP 工具开关 |
 | `maxChars` | `12000` | 响应截断 |
 | `timeoutSeconds` | `25` | 超时 |
-| `allowedHosts` | `[]` | 允许主机（支持 `*.example.com`）；为空不限制 |
+| `allowedHosts` | `[]` | 允许主机（支持 `*.example.com`）。为空时只允许公网地址，回环/私网/链路本地/云元数据地址会被拒绝；需要访问内网时显式列出主机 |
 
 ### `tools.time`
 

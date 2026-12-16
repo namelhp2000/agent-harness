@@ -26,6 +26,12 @@ public static class SkillImporter
 {
     public const long MaxArchiveBytes = 200L * 1024 * 1024;
 
+    /// <summary>zip 条目上限，避免大量小文件耗尽 inode。</summary>
+    public const int MaxArchiveEntries = 10_000;
+
+    /// <summary>单个技能复制文件数与总字节上限。</summary>
+    private const int MaxCopiedFiles = 10_000;
+
     public const int GitCloneTimeoutSeconds = 180;
 
     /// <summary>导入目录固定为第一个技能扫描路径下的 imported 子目录。</summary>
@@ -141,6 +147,11 @@ public static class SkillImporter
         {
             throw new InvalidOperationException("Git 地址必须是 http/https 绝对地址。");
         }
+
+        if (!string.IsNullOrEmpty(uri.UserInfo))
+        {
+            throw new InvalidOperationException("Git 地址不能内嵌用户名或密码，请使用凭据助手。");
+        }
     }
 
     private static void ExtractArchive(string archivePath, string destination)
@@ -148,30 +159,77 @@ public static class SkillImporter
         Directory.CreateDirectory(destination);
         using ZipArchive archive = ZipFile.OpenRead(archivePath);
         long total = 0;
+        int count = 0;
         string root = Path.GetFullPath(destination) + Path.DirectorySeparatorChar;
 
         foreach (ZipArchiveEntry entry in archive.Entries)
         {
+            if (++count > MaxArchiveEntries)
+            {
+                throw new InvalidOperationException($"zip 条目数超过限制（{MaxArchiveEntries}）。");
+            }
+
             if (string.IsNullOrEmpty(entry.Name))
             {
                 continue;
             }
 
-            total += entry.Length;
-            if (total > MaxArchiveBytes)
+            if (IsSymbolicLink(entry))
             {
-                throw new InvalidOperationException("zip 解压后体积超过限制。");
+                // zip 中的符号链接一律忽略，避免指向宿主机文件。
+                continue;
             }
 
-            string target = Path.GetFullPath(Path.Combine(destination, entry.FullName));
+            string target;
+            try
+            {
+                target = Path.GetFullPath(Path.Combine(destination, entry.FullName));
+            }
+            catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException)
+            {
+                throw new InvalidOperationException($"zip 包含非法路径：{entry.FullName}");
+            }
+
             if (!target.StartsWith(root, StringComparison.Ordinal))
             {
                 throw new InvalidOperationException($"zip 包含非法路径：{entry.FullName}");
             }
 
             Directory.CreateDirectory(Path.GetDirectoryName(target)!);
-            entry.ExtractToFile(target, overwrite: true);
+            using Stream input = entry.Open();
+            using FileStream output = new(target, FileMode.Create, FileAccess.Write, FileShare.None);
+            total += CopyWithLimit(input, output, MaxArchiveBytes - total);
         }
+    }
+
+    private static long CopyWithLimit(Stream input, Stream output, long remaining)
+    {
+        if (remaining <= 0)
+        {
+            throw new InvalidOperationException("zip 解压后体积超过限制。");
+        }
+
+        byte[] buffer = new byte[81920];
+        long written = 0;
+        int read;
+        while ((read = input.Read(buffer, 0, buffer.Length)) > 0)
+        {
+            written += read;
+            if (written > remaining)
+            {
+                throw new InvalidOperationException("zip 解压后体积超过限制。");
+            }
+
+            output.Write(buffer, 0, read);
+        }
+
+        return written;
+    }
+
+    private static bool IsSymbolicLink(ZipArchiveEntry entry)
+    {
+        int mode = (entry.ExternalAttributes >> 16) & 0xFFFF;
+        return (mode & 0xF000) == 0xA000;
     }
 
     private static SkillImportResult CopySkills(string searchRoot, string importRoot, string repoRoot)
@@ -185,9 +243,7 @@ public static class SkillImporter
         List<string> skillFiles;
         try
         {
-            skillFiles = Directory.EnumerateFiles(searchRoot, "SKILL.md", SearchOption.AllDirectories)
-                .Where(file => !file.Replace('\\', '/').Contains("/.git/", StringComparison.Ordinal))
-                .ToList();
+            skillFiles = FindSkillFiles(searchRoot);
         }
         catch (IOException ex)
         {
@@ -231,20 +287,84 @@ public static class SkillImporter
         return result;
     }
 
+    /// <summary>安全扫描 SKILL.md：跳过符号链接目录与 .git，避免遍历到宿主机其他位置。</summary>
+    private static List<string> FindSkillFiles(string searchRoot)
+    {
+        var results = new List<string>();
+        var pending = new Stack<string>();
+        pending.Push(searchRoot);
+        int visited = 0;
+
+        while (pending.Count > 0)
+        {
+            if (++visited > MaxArchiveEntries)
+            {
+                throw new InvalidOperationException($"技能目录数量超过限制（{MaxArchiveEntries}）。");
+            }
+
+            string directory = pending.Pop();
+            results.AddRange(Directory.EnumerateFiles(directory, "SKILL.md"));
+            foreach (string child in Directory.EnumerateDirectories(directory))
+            {
+                if (string.Equals(Path.GetFileName(child), ".git", StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+
+                if ((File.GetAttributes(child) & FileAttributes.ReparsePoint) != 0)
+                {
+                    continue;
+                }
+
+                pending.Push(child);
+            }
+        }
+
+        return results;
+    }
+
     private static void CopyDirectory(string source, string target)
     {
         Directory.CreateDirectory(target);
-        foreach (string file in Directory.EnumerateFiles(source, "*", SearchOption.AllDirectories))
+        var pending = new Stack<(string Source, string Target)>();
+        pending.Push((Path.GetFullPath(source), Path.GetFullPath(target)));
+        int files = 0;
+        long bytes = 0;
+
+        while (pending.Count > 0)
         {
-            string relative = Path.GetRelativePath(source, file);
-            if (relative.Split(Path.DirectorySeparatorChar).Any(part => part.Equals(".git", StringComparison.OrdinalIgnoreCase)))
+            (string sourceDir, string targetDir) = pending.Pop();
+            Directory.CreateDirectory(targetDir);
+
+            foreach (string file in Directory.EnumerateFiles(sourceDir))
             {
-                continue;
+                var info = new FileInfo(file);
+                if ((info.Attributes & FileAttributes.ReparsePoint) != 0)
+                {
+                    // 不复制符号链接，避免把宿主机文件带入技能目录。
+                    continue;
+                }
+
+                files++;
+                bytes += info.Length;
+                if (files > MaxCopiedFiles || bytes > MaxArchiveBytes)
+                {
+                    throw new InvalidOperationException("技能文件数量或体积超过限制。");
+                }
+
+                File.Copy(file, Path.Combine(targetDir, info.Name), overwrite: true);
             }
 
-            string destination = Path.Combine(target, relative);
-            Directory.CreateDirectory(Path.GetDirectoryName(destination)!);
-            File.Copy(file, destination, overwrite: true);
+            foreach (string child in Directory.EnumerateDirectories(sourceDir))
+            {
+                if (string.Equals(Path.GetFileName(child), ".git", StringComparison.OrdinalIgnoreCase) ||
+                    (File.GetAttributes(child) & FileAttributes.ReparsePoint) != 0)
+                {
+                    continue;
+                }
+
+                pending.Push((child, Path.Combine(targetDir, Path.GetFileName(child))));
+            }
         }
     }
 

@@ -230,6 +230,12 @@ internal static partial class SelfTestRunner
         string blocked = await http.HttpGet("http://127.0.0.1:9/");
         Assert(blocked.Contains("不在允许列表", StringComparison.Ordinal), $"未授权主机应被拒绝：{blocked}");
 
+        var openHttp = new HttpTools(new HttpToolsOptions());
+        string privateBlocked = await openHttp.HttpGet("http://127.0.0.1:9/");
+        Assert(privateBlocked.Contains("SSRF", StringComparison.Ordinal), $"未配置允许列表时应拦截回环地址：{privateBlocked}");
+        string metadataBlocked = await openHttp.HttpGet("http://169.254.169.254/latest/meta-data/");
+        Assert(metadataBlocked.Contains("SSRF", StringComparison.Ordinal), $"应拦截云元数据地址：{metadataBlocked}");
+
         var time = new TimeTools(new TimeToolsOptions { DefaultTimezone = "America/New_York" });
         string now = time.Now();
         Assert(now.Contains("America/New_York", StringComparison.Ordinal), $"默认时区应生效：{now}");

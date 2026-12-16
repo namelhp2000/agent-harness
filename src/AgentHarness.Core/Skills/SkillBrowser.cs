@@ -112,7 +112,7 @@ public static class SkillBrowser
             return await ReadVirtualFileAsync(skill, relative, maxBytes, cancellationToken).ConfigureAwait(false);
         }
 
-        string fullPath = ResolveInside(skill.DirectoryPath, relative);
+        string fullPath = ResolveRealPath(skill.DirectoryPath, relative);
         var info = new FileInfo(fullPath);
         if (!info.Exists)
         {
@@ -287,8 +287,70 @@ public static class SkillBrowser
         return full;
     }
 
-    public static string NormalizeRelativePath(string relativePath)
+    /// <summary>
+    /// 解析路径中的每一段符号链接，确保最终真实路径仍在技能根目录内。
+    /// 仅检查叶子节点不够：中间目录也可能是指向技能目录外部的链接。
+    /// </summary>
+    private static string ResolveRealPath(string rootDirectory, string relativePath)
     {
+        string root = Path.GetFullPath(rootDirectory);
+        string rootReal = ResolveLink(root);
+        string current = rootReal;
+
+        foreach (string segment in relativePath.Split('/', StringSplitOptions.RemoveEmptyEntries))
+        {
+            current = Path.Combine(current, segment);
+            FileSystemInfo info = Directory.Exists(current) ? new DirectoryInfo(current) : new FileInfo(current);
+            if (!info.Exists)
+            {
+                break;
+            }
+
+            FileSystemInfo? target = info.ResolveLinkTarget(returnFinalTarget: true);
+            if (target is not null)
+            {
+                current = Path.GetFullPath(target.FullName);
+                if (!IsInside(current, rootReal))
+                {
+                    throw new ArgumentException("非法路径：符号链接指向技能目录之外。");
+                }
+            }
+        }
+
+        if (!IsInside(current, rootReal))
+        {
+            throw new ArgumentException("非法路径：不允许访问技能目录之外的文件。");
+        }
+
+        return current;
+    }
+
+    private static string ResolveLink(string path)
+    {
+        try
+        {
+            FileSystemInfo info = Directory.Exists(path) ? new DirectoryInfo(path) : new FileInfo(path);
+            FileSystemInfo? target = info.Exists ? info.ResolveLinkTarget(returnFinalTarget: true) : null;
+            return target is null ? Path.GetFullPath(path) : Path.GetFullPath(target.FullName);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return Path.GetFullPath(path);
+        }
+    }
+
+    private static bool IsInside(string path, string root)
+    {
+        StringComparison comparison = OperatingSystem.IsWindows()
+            ? StringComparison.OrdinalIgnoreCase
+            : StringComparison.Ordinal;
+        string prefix = root.EndsWith(Path.DirectorySeparatorChar)
+            ? root
+            : root + Path.DirectorySeparatorChar;
+        return string.Equals(path, root, comparison) || path.StartsWith(prefix, comparison);
+    }
+
+    public static string NormalizeRelativePath(string relativePath)    {
         string original = (relativePath ?? string.Empty).Trim().Replace('\\', '/');
         if (original.Length == 0)
         {

@@ -121,11 +121,14 @@ internal static partial class SelfTestRunner
         var config = new HarnessConfig();
         config.Agents["demo"] = new AgentProfileSettings { Name = "Demo" };
         config.Model.Provider = "mock";
+        config.Database.ConnectionString = "Server=db;User Id=sa;Password=S3cret!;Database=harness";
 
         string json = ConfigLoader.ToJson(config);
         Assert(json.Contains("\"agents\"", StringComparison.Ordinal), "诊断 JSON 应包含 agents");
         Assert(json.Contains("\"provider\"", StringComparison.Ordinal), "诊断 JSON 应包含模型 provider");
         Assert(!json.Contains("apiKey", StringComparison.OrdinalIgnoreCase), "诊断 JSON 不应包含密钥字段");
+        Assert(json.Contains("Password=***", StringComparison.Ordinal), "诊断 JSON 应脱敏连接串密码");
+        Assert(!json.Contains("S3cret", StringComparison.Ordinal), "诊断 JSON 不应泄露连接串密码");
         return Task.CompletedTask;
     }
 

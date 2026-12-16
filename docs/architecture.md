@@ -807,3 +807,60 @@ WebHostState（运行时资产）
 | `SelfTestRunner.TestDoubles.cs` | 模拟客户端、后台智能体、类技能/插件、流式替身 |
 
 新增用例时在对应领域文件内添加 `TestXxxAsync`，并在 `SelfTestRunner.RunAsync` 注册；断言使用共享 `Assert`，不要复制 `RunTestAsync` 逻辑。
+
+## 19. 安全基线与信任边界（2026-12-16）
+
+### 19.1 请求链路安全控制
+
+| 层 | 控制 |
+| --- | --- |
+| 传输 | 生产由反向代理终止 TLS；HSTS 在应用看到 HTTPS 时下发 |
+| 响应头 | `X-Content-Type-Options`、`X-Frame-Options: DENY`、`Referrer-Policy`、`Permissions-Policy`、CSP、`X-Permitted-Cross-Domain-Policies`；关闭 Kestrel `Server` 头 |
+| 认证 | JWT + 服务端会话校验；刷新令牌轮换；停用/改密/登出使旧令牌失效 |
+| 授权 | 权限码 + 菜单；管理端点逐项校验；会话与后台任务按 owner 隔离 |
+| CORS | 默认不启用；来源必须是 http/https 绝对来源，禁止 `*` 与路径/查询串 |
+| 缓存 | `/api/auth/*` 统一 `Cache-Control: no-store` |
+| 审计 | 操作/错误/登录日志统一脱敏；CSV 导出防公式注入 |
+
+### 19.2 出站访问（SSRF）
+
+```text
+http_get
+  ├── 仅 http/https、禁止 userinfo
+  ├── allowedHosts 非空 → 仅允许匹配主机（可含内网）
+  ├── allowedHosts 为空 → 拒绝 localhost/.local/.internal
+  │     └── DNS 解析后拒绝回环/私网/链路本地/CGNAT/保留/组播
+  ├── 关闭自动重定向，逐跳校验，最多 5 次
+  └── 响应体按字节上限读取（默认 2 MB）
+```
+
+- 这是**收紧**的默认行为：需要访问内网时必须显式配置 `tools.http.allowedHosts`。
+- MCP HTTP 与技能 git 导入由管理员配置，属于受控信任边界，未做私网封锁；生产建议配合出口代理与允许列表。
+
+### 19.3 文件、压缩包与技能
+
+| 场景 | 控制 |
+| --- | --- |
+| 技能文件读取 | 路径规范化 + 逐段符号链接解析，最终真实路径必须在技能根目录内 |
+| zip 导入 | 非法路径拒绝、实际解压字节上限、条目数上限、忽略符号链接条目 |
+| git/目录导入 | 跳过符号链接文件与目录、跳过 `.git`、复制文件数/字节上限 |
+| 文件工具 | 工作区根目录约束；写入/删除仍需审批 |
+| 记忆文件 | 会话 ID 白名单字符，目录必须位于记忆根目录内 |
+
+### 19.4 配置与日志
+
+- `/api/config` 与 `ConfigLoader.ToJson` 对 `database.connectionString` 统一脱敏，输出 `Password=***`。
+- 健康端点只返回脱敏后的连接摘要。
+- 日志默认敏感键：password/passwd/pwd/secret/token/authorization/cookie/apiKey 等；请求体按 JSON/文本规则掩码。
+- 初始管理员密码与 JWT 密钥文件权限为 600。
+
+### 19.5 信任边界
+
+| 边界 | 信任假设 | 风险与措施 |
+| --- | --- | --- |
+| 浏览器 → API | 令牌持有者已通过登录 | RBAC、会话 owner、CSP、CORS |
+| 管理员配置 | 管理员可信 | MCP 命令/URL、插件目录、git 地址可执行代码或访问内网；生产需限制配置权限与出口 |
+| 模型输出 | 不可信 | 工具调用需审批；HTTP/文件/命令工具有独立边界 |
+| 插件/技能脚本 | 部署方信任 | 仅从可信目录加载；无签名校验（低危，后续哈希白名单） |
+
+完整问题清单、修复与剩余风险见 [security-audit.md](./security-audit.md)。
