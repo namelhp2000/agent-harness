@@ -389,8 +389,10 @@ SQL Server 专项处理：
 9. 静态 DDL 快照见 [sqlserver-schema.sql](sqlserver-schema.sql)：21 张表、主键、默认值、描述与索引；
    生成过程不连接数据库，实体变更后需同步更新。
 
-> 验证状态：当前环境没有 SQL Server 实例，也没有 Docker/Podman，无法做真实连通性验证。
-> 已做 provider 差异静态审计与自测（`SQL Server 映射静态审计` + `SQL Server DDL 静态审计`，59/59 通过），
+> 验证状态：已在 Debian 13 上安装 SQL Server 2022 Developer Edition（16.0.4315.2）并完成真实实例验证：
+> CodeFirst 建 21 张表、种子执行、登录、配置读写、会话/日志写入、重启恢复均通过；
+> 启动步骤、连接串与注意事项见 [sqlserver-runbook.md](sqlserver-runbook.md)。
+> 静态审计仍保留（`SQL Server 映射静态审计` + `SQL Server DDL 静态审计`，离线自测 59/59 通过），
 > 覆盖 TEXT 默认值、TEXT 索引、唯一索引宽度、默认值引号、表名复数/约束名与保留字引用；
 > SQLite 已完整实测 456/456。
 

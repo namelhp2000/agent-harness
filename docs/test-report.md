@@ -1575,6 +1575,93 @@ alter table [ah_agents] ADD DEFAULT '' FOR [Name];
 
 ### 28.6 仍有限制
 
-- 环境无 SQL Server 实例与容器运行时，未做真实建表执行；以上为 SqlSugar DDL 生成逻辑的静态复现与静态校验。
+- 静态脚本验证时环境无 SQL Server 实例；后续已在真实 SQL Server 2022 Developer Edition 上完成全链路验证，见 §29。
 - `sp_addextendedproperty` 仍使用 SqlSugar 模板中的 `N'user', N'dbo'`；若登录默认 schema 不是 `dbo`，需要改用 dbo 或调整模板。
 - 已存在的旧库若曾因失败留下半成品表，建议先备份并清理同名 `ah_*` 表后重启；CodeFirst 只增列不删除列。
+
+## 29. 真实 SQL Server 2022 实例验证（2026-12-16，最新）
+
+### 29.1 环境与安装
+
+| 项 | 值 |
+| --- | --- |
+| 系统 | Debian 13 (trixie)，x86_64，无 systemd、无 Docker/Podman |
+| 实例 | SQL Server 2022 Developer Edition 16.0.4315.2 |
+| 包 | `mssql-server_16.0.4315.2-1_amd64.deb`（Ubuntu 22.04 仓库） |
+| 依赖 | 解包 `libc++1`、`libc++abi1`、`libldap-2.5-0`、`libsss-nss-idmap0` 到 `/opt/mssql/lib-ubuntu` |
+| 数据目录 | `/var/opt/mssql`，运行用户 `mssql` |
+| 启动方式 | 直接运行 `/opt/mssql/bin/sqlservr`，`taskset -c 0` 绑定单 CPU |
+
+启动命令：
+
+```bash
+sudo taskset -c 0 sudo -u mssql env \
+  ACCEPT_EULA=Y MSSQL_SA_PASSWORD='***' MSSQL_PID=Developer \
+  MSSQL_TCP_PORT=1433 MSSQL_MEMORY_LIMIT_MB=3072 \
+  LD_LIBRARY_PATH=/opt/mssql/lib-ubuntu:/opt/mssql/lib \
+  /opt/mssql/bin/sqlservr
+```
+
+连接串：
+
+```text
+Server=localhost,1433;Database=AgentHarness;User Id=sa;Password=***;TrustServerCertificate=True;Encrypt=False;Connect Timeout=30
+```
+
+**环境限制**：沙箱只暴露 `0,236-239` 非连续 CPU，SQL Server PAL 启动断言
+`remainingProcessors == 0`（退出码 1）。用 `taskset -c 0` 绑定单 CPU 后可稳定运行；
+这是虚拟化 CPU 拓扑问题，与 AgentHarness 代码无关。普通连续 CPU 的机器/容器不受影响。
+
+### 29.2 CodeFirst 与种子
+
+| 检查项 | 结果 |
+| --- | --- |
+| 表数量 | 21 张 `ah_*` |
+| schema 版本 | v10 |
+| 主键 | 21 |
+| 默认值 | 88 |
+| 自定义索引 | 49（`sys.indexes` 含主键索引共 70） |
+| 大文本升级 | 15 个 `TEXT` → `nvarchar(max)` |
+| 字符串列 | `nvarchar(n)`，如 `Id nvarchar(64)`、`Name nvarchar(128)` |
+| 种子（standard） | agents 4 / models 6 / tools 28 / mcp 1 / skills 2 / menus 72 / roles 3 / rules 7 / users 1 |
+
+启动日志仅有一条 v8 旧迁移提示（`SchemaVersion` 常量复用导致的历史文案），无 SQL 异常。
+
+### 29.3 功能链路
+
+| 链路 | 验证 |
+| --- | --- |
+| 登录 | 初始密码登录成功；强制改密后旧令牌失效、新令牌可用 |
+| 配置读写 | `POST/PUT /api/admin/models` 创建并修改 `sqlserver-persist-model`，`GET` 立即返回新描述 |
+| 会话 | `/api/chat` SSE 生成 `sessionId`，`ah_sessions.PayloadJson` 写入 6543 字符 |
+| 日志 | `ah_operation_logs` 253 行；控制台异常探针写入 `ah_error_logs` 并带 TraceId/脱敏 |
+| 重启恢复 | 重启后会话标题、模型描述 `persist-after`、操作日志均保留 |
+| 种子幂等 | 重启后未重复插入，菜单/模型/智能体数量不变 |
+
+### 29.4 在线回归（SQL Server）
+
+| 脚本 | 结果 |
+| --- | --- |
+| `auth-flow.sh` | 29/29 |
+| `permission-consistency.sh` | 6/6 |
+| `config-matrix-test.sh` | 177/177 |
+| `rbac-menu-matrix.sh` | 30/30 |
+| `menu-admin-test.sh` | 45/45 |
+| `module-hardening-test.sh` | 20/20 |
+| `security-gap-test.sh` | 55/55 |
+| `new-features-test.sh` | 39/39 |
+| `log-center-test.sh` | 26/26 |
+| `legacy-regression.sh`（SQL Server + 静态令牌） | 31/31 |
+| **合计** | **458/458** |
+
+### 29.5 SQLite 回归
+
+| 验证 | 结果 |
+| --- | --- |
+| 离线自测 | 59/59 |
+| 在线回归（SQLite，5170） | 456/456（同构建，§27.5） |
+| 空库 demo 种子 | 133（JSON 128 + 代码 5） |
+
+### 29.6 复现文档
+
+完整安装、启动、连接串、验收命令与常见问题见 [sqlserver-runbook.md](sqlserver-runbook.md)。
