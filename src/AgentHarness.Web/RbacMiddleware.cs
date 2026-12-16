@@ -41,7 +41,7 @@ public static class RbacMiddleware
         {
             PathString path = context.Request.Path;
             if (!path.StartsWithSegments("/api") ||
-                path.Equals("/api/health", StringComparison.OrdinalIgnoreCase) ||
+                path.StartsWithSegments("/api/health") ||
                 path.StartsWithSegments("/api/auth/login") ||
                 path.StartsWithSegments("/api/auth/refresh"))
             {

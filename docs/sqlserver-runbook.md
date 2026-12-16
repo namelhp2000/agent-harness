@@ -152,8 +152,35 @@ curl -s -H 'Content-Type: application/json' \
   $BASE/api/auth/login
 ```
 
-完整在线回归（本环境实测）：
+> 首次登录返回 `mustChangePassword=true` 属预期；改密后旧令牌失效。
 
+健康与就绪探针（无需登录，可直接配给负载均衡/编排系统）：
+
+```bash
+# 详细诊断：保留原有字段，新增 instance/startedAt/startupMs/uptimeSeconds
+curl -s $BASE/api/health | jq '{status, instance, startupMs, uptimeSeconds, database}'
+
+# 存活探针：只表示进程在运行，不做依赖检查；停机中返回 status=stopping 但仍为 200
+curl -s -o /dev/null -w '%{http_code}\n' $BASE/api/health/live
+
+# 就绪探针：SQL Server 探活（SELECT 1，2 秒超时）
+curl -s -i $BASE/api/health/ready | head -n 1
+curl -s $BASE/api/health/ready | jq '{status, checks}'
+```
+
+| 场景 | live | ready | 处理 |
+| --- | --- | --- | --- |
+| 正常 | 200 `alive` | 200 `ready`，`checks.database=ok` | 正常接流量 |
+| SQL Server 重启/网络中断 | 200 `alive` | 503 `unready`，`checks.database=failed` | 从负载均衡摘流，恢复后自动回切 |
+| 进程收到 SIGTERM | 200 `stopping` | 503 `stopping` | 停止转发，等待 drain 完成 |
+| 未启用数据库 | 200 `alive` | 200 `ready`，`checks.database=skipped` | 正常接流量 |
+
+> 编排配置建议：`live` 用于重启判定，`ready` 用于摘流；`failureThreshold` 设为 2-3，
+> 避免 SQL Server 瞬时抖动导致全部实例同时摘流。多实例需显式设置 `HARNESS_INSTANCE_ID`。
+
+专项脚本：`BASE=http://localhost:5172 ./scripts/audit/health-ha-test.sh`（14 项检查）。
+
+完整在线回归（本环境实测）：
 ```bash
 BASE=http://localhost:5172 ./scripts/audit/auth-flow.sh
 BASE=http://localhost:5172 ./scripts/audit/permission-consistency.sh
@@ -196,6 +223,7 @@ sqlcmd ... -Q "SELECT COUNT(*) FROM ah_operation_logs; SELECT COUNT(*) FROM ah_e
 | legacy | 31/31 |
 | 重启持久化 | 会话标题、模型描述修改、操作日志数量均保留 |
 | SQLite 回归 | 离线自测 59/59；在线 456/456 |
+| 健康探针 | `/api/health` 200；`/live` 200 `alive`；`/ready` 200 `ready` + `checks.database=ok`（SQLite 实例实测 14/14 × 9） |
 
 ## 6. 常见问题
 
@@ -205,5 +233,6 @@ sqlcmd ... -Q "SELECT COUNT(*) FROM ah_operation_logs; SELECT COUNT(*) FROM ah_e
 | `对象名 'ah_meta' 无效` | 已修复：`ReadSchemaVersion` 先判断表是否存在；确认使用最新构建 |
 | `约束 'TABLE' 的定义中有语法错误` | 已修复：SQL Server 建表前归一化默认值引号；确认使用最新构建 |
 | 登录 401 | 首次密码来自 `HARNESS_ADMIN_PASSWORD` 或 `.harness/initial-admin-password.txt` |
+| `/api/health/ready` 返回 503 | `live` 仍 200 说明进程正常：检查 SQL Server 是否在运行、连接串/防火墙/登录权限；`status=stopping` 表示进程正在停机 |
 | `ALTER TABLE` 权限不足 | 给应用登录授予目标库 `ALTER` 权限，或由 DBA 预建表 |
 | 扩展属性失败 | SqlSugar 默认使用 `dbo` schema；确保登录默认 schema 为 `dbo` |

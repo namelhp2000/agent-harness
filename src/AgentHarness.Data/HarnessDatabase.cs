@@ -519,6 +519,23 @@ public sealed class HarnessDatabase : IDisposable
         }
     }
 
+    /// <summary>轻量探活：只执行 SELECT 1，失败/超时返回 false，供 readiness 与运维脚本使用。</summary>
+    public async Task<bool> PingAsync(CancellationToken cancellationToken = default)
+    {
+        try
+        {
+            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            timeout.CancelAfter(TimeSpan.FromSeconds(2));
+            object? value = await this._db.Ado.GetScalarAsync("SELECT 1", new { }, timeout.Token)
+                .ConfigureAwait(false);
+            return value is not null and not DBNull;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
     public async Task<DatabaseStatus> GetStatusAsync()
     {
         var tables = new List<DatabaseTableStatus>

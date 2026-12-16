@@ -1665,3 +1665,90 @@ Server=localhost,1433;Database=AgentHarness;User Id=sa;Password=***;TrustServerC
 ### 29.6 复现文档
 
 完整安装、启动、连接串、验收命令与常见问题见 [sqlserver-runbook.md](sqlserver-runbook.md)。
+
+## 30. 架构评审与高可用补齐（2026-12-16，最新）
+
+### 30.1 范围与改动
+
+本轮从全局架构视角评审 11 个模块，先修 P0（健康探针、停机摘流、启动失败释放、可观测字段），P1/P2 只记录方案不改代码。改动清单：
+
+| 文件 | 改动 |
+| --- | --- |
+| `src/AgentHarness.Web/HealthEndpoints.cs`（新增） | `/api/health`、`/live`、`/ready`；`EvaluateReadinessAsync` 可独立测试 |
+| `src/AgentHarness.Data/HarnessDatabase.cs` | `PingAsync`：`SELECT 1` + 2 秒 linked-CTS 取消 |
+| `src/AgentHarness.Web/Program.cs` | `startedAt`、停机标记、`ShutdownTimeout=30s`、启动失败 `database?.Dispose()`、banner 打印 `startupMs` |
+| `src/AgentHarness.Web/RbacMiddleware.cs` | `/api/health` 改为前缀白名单，覆盖 live/ready |
+| `scripts/audit/health-ha-test.sh`（新增） | 健康/存活/就绪/公开性 14 项检查 |
+
+兼容性：`/api/health` 原有字段全部保留，只新增字段；业务接口、配置键、数据库 schema（v10）均未变化。
+
+### 30.2 离线自测（3 次）
+
+```bash
+HOME=/workspace DOTNET_CLI_HOME=/workspace/.dotnet-home DOTNET_ROOT=/workspace/.dotnet11 \
+PATH=/workspace/.dotnet11:$PATH dotnet build AgentHarness.sln -c Debug
+HARNESS_MODEL_PROVIDER=mock HARNESS_DB_CONNECTION='Data Source=/tmp/ah-30-<n>.db' \
+  dotnet run --project src/AgentHarness.Cli --no-build -- --self-test
+```
+
+| 轮次 | 构建警告 | 构建错误 | 自测 |
+| --- | --- | --- | --- |
+| 1 | 0 | 0 | 59/59 |
+| 2 | 0 | 0 | 59/59 |
+| 3 | 0 | 0 | 59/59 |
+
+### 30.3 健康探针专项（9 次）
+
+`BASE=http://localhost:5170 ./scripts/audit/health-ha-test.sh`，14 项覆盖：health 200/status/instance/startupMs/uptimeSeconds/schemaVersion；live 200/status=alive；ready 200/status=ready/checks.database；三个探针携带无效令牌仍返回 200。
+
+| 轮次 | 第 1 次 | 第 2 次 | 第 3 次 |
+| --- | --- | --- | --- |
+| 1 | 14/14 | 14/14 | 14/14 |
+| 2 | 14/14 | 14/14 | 14/14 |
+| 3 | 14/14 | 14/14 | 14/14 |
+
+### 30.4 SQLite 全量在线回归（3 轮）
+
+每轮：auth 29、权限 6、配置 175、RBAC 30、菜单 45、加固 20、安全 55、新功能 39、日志 26、legacy 31 = **456/456**，另加健康专项 42 项，单轮 **498** 项。
+
+| 轮次 | 功能回归 | 健康专项 | 单轮合计 |
+| --- | --- | --- | --- |
+| 1 | 456/456 | 14×3 | 498/498 |
+| 2 | 456/456 | 14×3 | 498/498 |
+| 3 | 456/456 | 14×3 | 498/498 |
+
+三轮共 1494 项 + 自测 177 项 = **1671 项，0 失败**。
+
+### 30.5 优雅停机（3 次）
+
+向进程发送 SIGTERM，测量从信号到端口关闭的耗时，并检查日志队列 drain 告警与端口状态。
+
+| 轮次 | 退出耗时 | drain 告警 | 端口关闭 | 结论 |
+| --- | --- | --- | --- | --- |
+| 1 | 37 ms | 0 | 是 | 通过 |
+| 2 | 34 ms | 0 | 是 | 通过 |
+| 3 | 27 ms | 0 | 是 | 通过 |
+
+### 30.6 指标前后对比
+
+| 指标 | 优化前 | 优化后 |
+| --- | --- | --- |
+| 构建警告 / 错误 | 0 / 0 | 0 / 0 |
+| 离线自测 | 59/59 | 59/59 × 3 |
+| SQLite 在线回归 | 456/456 | 456/456 × 3 |
+| 健康探针检查 | 无独立探针 | 14/14 × 9 |
+| 单轮总检查数 | 456 | 498（3 轮 1494） |
+| 模块依赖环 / 最大深度 | 0 / 3 | 0 / 3 |
+| 冷启动（均值） | 2902 ms | 2836 ms |
+| 优雅停机 | 无量化 | 27/34/37 ms，0 drain 告警 |
+| 最大源文件 | `SelfTestRunner.cs` 3338 行 | 未变（P1 待拆） |
+
+冷启动测量：空库 + standard 种子，基线来自 `76532bb` 独立 worktree，优化后为当前分支，各 3 次取均值；差值约 2.3%，在噪声范围内，说明探针未引入启动开销。
+
+### 30.7 SQL Server
+
+本轮沙箱重置后 `/opt/mssql` 与临时工具被清理，未重新安装实例；上一轮真实 SQL Server 2022 的 **458/458** 与重启持久化结果仍有效（§29）。本轮改动为通用 `SELECT 1` 探活与 Web 端点，未触碰 provider 分支，部署验证步骤见 [sqlserver-runbook.md](sqlserver-runbook.md)。
+
+### 30.8 仍存在的限制
+
+审批 Broker、会话运行锁、后台智能体与登录限速均为进程内状态；`/api/chat` 无请求级总超时；日志查询按实例；无前端 E2E；详细健康端点仍公开模型与数据库摘要。完整问题清单与优先级见 [architecture-review.md](architecture-review.md)。

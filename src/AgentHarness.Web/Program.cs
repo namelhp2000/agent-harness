@@ -15,6 +15,7 @@ using AgentHarness.Web.Logging;
 using Microsoft.AspNetCore.Http.Features;
 
 string repoRoot = RepoLayout.FindRepoRoot();
+DateTimeOffset startedAt = DateTimeOffset.UtcNow;
 IHarnessLogger logger = new ConsoleHarnessLogger(
     verbose: Environment.GetEnvironmentVariable("HARNESS_VERBOSE") is "1" or "true");
 
@@ -45,6 +46,7 @@ try
 }
 catch (Exception ex)
 {
+    database?.Dispose();
     Console.Error.WriteLine($"启动失败：{ex.Message}");
     return 1;
 }
@@ -64,6 +66,7 @@ builder.Logging.AddSimpleConsole(options =>
     options.TimestampFormat = "HH:mm:ss ";
 });
 builder.Logging.SetMinimumLevel(LogLevel.Warning);
+builder.Services.Configure<HostOptions>(options => options.ShutdownTimeout = TimeSpan.FromSeconds(30));
 
 if (config.Web.AllowedOrigins.Count > 0)
 {
@@ -80,12 +83,21 @@ try
 }
 catch (Exception ex)
 {
+    database?.Dispose();
     Console.Error.WriteLine($"启动失败：{ex.Message}");
     return 1;
 }
 
 builder.Services.AddSingleton(state);
 WebApplication app = builder.Build();
+
+int stopping = 0;
+long startupMs = 0;
+app.Lifetime.ApplicationStopping.Register(() =>
+{
+    Interlocked.Exchange(ref stopping, 1);
+    logger.Info("web", "收到停机信号：停止接收新请求，准备 drain 日志队列。");
+});
 
 if (config.Web.AllowedOrigins.Count > 0)
 {
@@ -124,23 +136,12 @@ app.MapAdminApi(state);
 LogEndpoints.Map(app, state, logCenter);
 AuthApi.Map(app, auth);
 
-app.MapGet("/api/health", () => Results.Ok(new
-{
-    status = "ok",
-    time = DateTimeOffset.UtcNow,
-    provider = state.DefaultProfile.Model.Provider,
-    model = state.DefaultProfile.Model.Model,
-    mock = state.DefaultProfile.Model.IsMock,
-    approvalMode = state.Approvals.ModeName,
-    profiles = state.Entries.Select(e => e.Profile.Id).ToList(),
-    database = database is null ? null : new
-    {
-        provider = database.Provider,
-        connection = database.ConnectionDisplay,
-        sqlitePath = database.SqlitePath,
-        schemaVersion = HarnessDatabase.SchemaVersion,
-    },
-}));
+app.MapHealthEndpoints(
+    state,
+    database,
+    startedAt,
+    () => Volatile.Read(ref stopping) == 1,
+    () => Volatile.Read(ref startupMs));
 
 app.MapGet("/api/agents", () => Results.Ok(new
 {
@@ -702,6 +703,9 @@ app.MapPost("/api/mcp/{server}/prompt", async (string server, McpPromptRequest r
 
 app.Lifetime.ApplicationStarted.Register(() =>
 {
+    long elapsedMs = (long)(DateTimeOffset.UtcNow - startedAt).TotalMilliseconds;
+    Interlocked.Exchange(ref startupMs, elapsedMs);
+    logger.Info("web", $"启动完成：{elapsedMs} ms（数据库 {(database is null ? "未启用" : database.Provider)}）。");
     string host = config.Web.Host is "0.0.0.0" or "::" ? "localhost" : config.Web.Host;
     Console.WriteLine();
     Console.WriteLine("  Agent Harness · Web");
@@ -712,7 +716,7 @@ app.Lifetime.ApplicationStarted.Register(() =>
     Console.WriteLine($"  审批    : {state.Approvals.ModeName}（超时 {config.Web.ApprovalTimeoutSeconds}s，规则 {state.Approvals.Rules.Rules.Count} 条）");
     Console.WriteLine($"  鉴权    : {(auth.Enabled ? "登录 + RBAC" : "未启用（数据库关闭）")}{(string.IsNullOrWhiteSpace(webToken) ? "" : " · 自动化令牌已启用")}");
     Console.WriteLine($"  日志    : {(logCenter.Enabled ? $"{logCenter.MinimumLevel} · 保留 {config.Logs.RetentionDays} 天 · 队列 {config.Logs.QueueCapacity}" : "未落库（数据库关闭）")}");
-    Console.WriteLine($"  地址    : http://{host}:{config.Web.Port}/");
+    Console.WriteLine($"  地址    : http://{host}:{config.Web.Port}/   启动: {elapsedMs} ms");
     Console.WriteLine();
 });
 

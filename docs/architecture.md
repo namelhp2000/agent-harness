@@ -670,3 +670,65 @@ SeedCatalog.Load(repoRoot, profile)      SeedClassCatalog.Load(...)   ← 扫描
 | 需要迁移/补算而非固定字面量 | 代码 | `HasData()` 可读取配置或生成数据 |
 
 详细接口、属性、示例与 force 语义见 `docs/configuration.md` 第 21 节。
+
+## 17. 健康检查、优雅停机与高可用边界（2026-12-16）
+
+### 17.1 端点与语义
+
+| 端点 | 用途 | 成功 | 失败 | 是否鉴权 |
+| --- | --- | --- | --- | --- |
+| `GET /api/health` | 详细诊断，兼容旧脚本与人工排查 | 200 `status=ok` | — | 否 |
+| `GET /api/health/live` | 存活探针，只判断进程是否在运行 | 200 `status=alive`（停机中为 `stopping`，仍 200） | 进程不存在 | 否 |
+| `GET /api/health/ready` | 就绪探针，判断是否可接业务流量 | 200 `status=ready` | 停机中 `stopping` 503；数据库探活失败 `unready` 503 | 否 |
+
+- `/api/health` 保留原有字段（`status/time/provider/model/mock/approvalMode/profiles/database`），新增 `instance/startedAt/startupMs/uptimeSeconds`。
+- `/api/health/ready` 的 `checks.database` 取值：`ok` / `failed` / `skipped`（未启用数据库）。
+- 三个端点均在 `RbacMiddleware` 白名单内（按 `/api/health` 前缀匹配），便于负载均衡与编排系统直接探活。
+- 实例标识优先取 `HARNESS_INSTANCE_ID`，否则为 `{MachineName}-{ProcessId}`；多实例部署时应显式注入，便于区分日志与探针响应。
+
+### 17.2 就绪判定流程
+
+```text
+/api/health/ready
+      │
+      ├── 停机标记已置位 ──────────────► 503 stopping（提前摘流）
+      ├── database == null ───────────► 200 ready（checks.database=skipped）
+      └── HarnessDatabase.PingAsync ──► SELECT 1（2 秒取消）
+                ├── 成功 ─────────────► 200 ready
+                └── 失败/超时 ────────► 503 unready
+```
+
+`PingAsync` 使用 linked `CancellationTokenSource` + `CancelAfter(2s)`，超时随查询一起取消，避免探针悬挂。
+
+### 17.3 启动与停机生命周期
+
+| 阶段 | 行为 |
+| --- | --- |
+| 启动 | 记录 `startedAt`；`ApplicationStarted` 计算 `startupMs` 并打印到 banner；健康端点立即可用 |
+| 启动失败 | 两个启动异常分支均 `database?.Dispose()`，避免连接/文件句柄泄漏 |
+| 收到 SIGTERM | `ApplicationStopping` 置停机标记并记日志 → ready 立即返回 503，负载均衡停止转发 |
+| 停机等待 | `HostOptions.ShutdownTimeout = 30s`；日志队列 drain，后台任务与数据库连接释放 |
+| 停机完成 | 进程退出，端口关闭 |
+
+### 17.4 高可用能力矩阵
+
+| 能力 | 现状 | 说明 |
+| --- | --- | --- |
+| 存活探针 | 具备 | `/api/health/live` |
+| 就绪探针 | 具备 | `/api/health/ready`，含数据库 2 秒探活 |
+| 优雅停机 | 具备 | 30 秒宿主超时 + 停机摘流 + 日志 drain |
+| 请求超时 | 部分 | 模型、工具、HTTP 均有超时；`/api/chat` 无请求级总超时 |
+| 重试 | 部分 | 模型按 `maxRetries` 重试；数据库无自动重连重试 |
+| 无状态化 | 部分 | 配置、会话、日志在数据库；审批、运行锁、后台任务在进程内 |
+| 多实例 | 受限 | 共享数据库可读；审批/取消/登录限速不跨实例 |
+| 日志 | 单实例具备 | 有界队列 + 停机 drain + 保留期清理；集中式采集未接入 |
+
+### 17.5 多实例部署限制
+
+1. **审批与取消**：`ApprovalBroker`、会话运行锁、后台智能体任务都是进程内状态。请求落到另一个实例时，审批决定与取消信号无法送达，必须使用粘性会话或引入数据库/Redis 协调层。
+2. **登录限速**：按实例内存计数，多实例下阈值等价于放大 N 倍。
+3. **日志查询**：`/api/admin/logs` 读当前实例的内存队列 + 数据库记录，跨实例需集中式日志存储。
+4. **推荐的当前形态**：单实例 + 反向代理；需要水平扩展时先完成上述协调层改造，再进行多副本部署。
+5. **探针配置建议**：`live` 用于重启判定（不做依赖检查），`ready` 用于摘流；就绪失败阈值建议连续 2-3 次，避免数据库瞬时抖动导致全部实例同时摘流。
+
+完整评审问题清单、指标对比与测试记录见 [architecture-review.md](./architecture-review.md)。
