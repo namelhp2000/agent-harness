@@ -1,0 +1,29 @@
+{
+  "cases": [
+    {
+      "name": "本地时间工具",
+      "input": "现在几点了？",
+      "expectTools": ["demo__get_current_time"]
+    },
+    {
+      "name": "目录读取",
+      "input": "列出工作目录的文件",
+      "expectTools": ["list_directory"]
+    },
+    {
+      "name": "写文件触发审批工具",
+      "input": "帮我写个文件",
+      "expectTools": ["write_file"]
+    },
+    {
+      "name": "待办工具",
+      "input": "帮我列一个待办",
+      "expectTools": ["todos_add"]
+    },
+    {
+      "name": "MCP 词数工具",
+      "input": "统计这段文字的单词数：hello harness world",
+      "expectTools": ["demo__word_count"]
+    }
+  ]
+}

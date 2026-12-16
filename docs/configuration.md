@@ -1,0 +1,701 @@
+# 配置参考
+
+配置文件默认是 **Web 项目内** 的 `src/AgentHarness.Web/appsettings.json`（环境覆盖文件同目录），可用 `--config <path>` 或 `HARNESS_CONFIG` 覆盖。CLI 通过仓库根自动定位到该文件；发布时 Web 项目会把 appsettings 复制到输出目录，运行时从 `AppContext.BaseDirectory` 回退读取。旧的仓库根 `appsettings.json` 仍作为兼容候选。
+配置中的密钥字段不存在：**密钥只能来自环境变量**。
+
+配置按 appsettings 方式分层加载：
+
+1. `appsettings.json`；
+2. `appsettings.{HARNESS_ENVIRONMENT 或 ASPNETCORE_ENVIRONMENT}.json`（可选，深度合并，数组整体覆盖）；
+3. `HARNESS_CFG__<Section>__<Key>` 通用环境变量（如 `HARNESS_CFG__Web__Port=5180`、`HARNESS_CFG__Tools__Shell__Enabled=true`），值按 JSON 字面量解析；
+4. `HARNESS_*` 兼容环境变量；
+5. 数据库中的智能体/工具/MCP/技能配置（首次由 appsettings seed，之后以数据库为准）。
+
+优先级：代码默认值 < `appsettings.json` < `appsettings.{环境}.json` < 环境变量 < 数据库配置。
+
+## 1. 顶层结构
+
+```json
+{
+  "version": 2,
+  "model": { },
+  "models": { "fast": { } },
+  "agent": { },
+  "defaultAgent": "default",
+  "agents": { "researcher": { } },
+  "tools": { },
+  "skills": { },
+  "memory": { },
+  "database": { },
+  "sessions": { },
+  "approval": { },
+  "compaction": { },
+  "telemetry": { },
+  "web": { },
+  "messageInjection": { },
+  "loopAgent": { },
+  "backgroundAgents": { },
+  "logs": { },
+  "mcpServers": [ ],
+  "plugins": { }
+}
+```
+
+## 2. 模型
+
+### `model`（默认模型）
+
+| 字段 | 类型 | 默认值 | 说明 |
+| --- | --- | --- | --- |
+| `provider` | string | `openai` | `openai` / `azure-openai` / `azure` / `deepseek` / `ollama` / `openai-compatible` / `mock`；插件可注册更多 |
+| `model` | string | `gpt-4o-mini` | 模型名；Ollama 留空或仍为 `gpt-4o-mini` 时归一化为 `llama3.2` |
+| `baseUrl` | string | `https://api.openai.com/v1` | OpenAI 兼容端点；Azure 可留空并使用 `AZURE_OPENAI_ENDPOINT`；Ollama 默认 `http://localhost:11434/v1` |
+| `apiVersion` | string | `2024-10-21` | Azure OpenAI 使用 |
+| `timeoutSeconds` | int | `180` | 单次 HTTP 超时 |
+| `maxRetries` | int | `2` | 429/5xx/超时重试次数 |
+| `extraHeaders` | object | `{}` | 附加请求头（非敏感） |
+| `apiKeyEnv` | string | null | 密钥所在环境变量名；留空使用 provider 内置回退链 |
+| `description` | string | null | 说明 |
+
+### `models`（具名模型档案）
+
+键是档案名，值同上。智能体通过 `agent.model` / `agents.<id>.model` 引用，因此同一实例内不同智能体可以使用不同 provider、model、endpoint 与密钥引用。`default` 始终指向根 `model`（环境变量覆盖只作用于它）。
+
+模型档案同时持久化到数据库表 `ah_models`，可在配置中心「模型」页或 `/api/admin/models` 增删改；密钥本身永不入库，只保存 `apiKeyEnv`。数据库存在模型档案时以数据库为准，`appsettings` 负责首次 seed 与兜底。
+
+### 密钥引用与解析顺序
+
+1. `model.apiKeyEnv` / `models.<name>.apiKeyEnv` 指定的环境变量；
+2. `HARNESS_API_KEY`；
+3. provider 专属变量（`OPENAI_API_KEY` / `DEEPSEEK_API_KEY` / `AZURE_OPENAI_API_KEY` / `OLLAMA_API_KEY`）；
+4. 常见 OpenAI 兼容变量回退。
+
+`GET /api/config` 与 `/api/admin/models` 会返回 `hasCredentials` 与 `apiKeySource`（变量名），不会返回密钥值。
+
+### 模型环境变量
+
+| 变量 | 说明 |
+| --- | --- |
+| `HARNESS_MODEL_PROVIDER` | 覆盖默认模型 provider |
+| `HARNESS_MODEL` | 覆盖默认模型名 |
+| `HARNESS_BASE_URL` | 覆盖默认端点 |
+| `HARNESS_API_VERSION` | Azure api-version |
+| `HARNESS_API_KEY` | 通用密钥，优先级仅次于 `apiKeyEnv` |
+| `OPENAI_API_KEY` / `DEEPSEEK_API_KEY` / `AZURE_OPENAI_API_KEY` | 按 provider 回退 |
+| `AZURE_OPENAI_ENDPOINT` | Azure 端点（当 `baseUrl` 为空时） |
+| `HARNESS_OLLAMA_MODEL` / `OLLAMA_MODEL` | Ollama 模型名，优先于 appsettings |
+| `HARNESS_OLLAMA_BASE_URL` / `OLLAMA_BASE_URL` / `OLLAMA_HOST` | Ollama 地址，优先于 appsettings；`OLLAMA_HOST` 可只写 `主机:端口` |
+| `OLLAMA_API_KEY` | 可选的远程 Ollama 网关鉴权；本地 Ollama 不需要 |
+
+> 未检测到密钥时自动回退到离线 `MockChatClient`，并在日志中告警。**Ollama 例外**：默认不要求密钥，会直接连接；若远程网关需要鉴权，可设置 `HARNESS_API_KEY` 或 `OLLAMA_API_KEY`（作为 Bearer）。
+
+### Ollama（本地或远程）
+
+最小配置（`appsettings.json`）：
+
+```json
+{
+  "model": {
+    "provider": "ollama",
+    "model": "llama3.2",
+    "baseUrl": "http://localhost:11434/v1",
+    "timeoutSeconds": 300
+  }
+}
+```
+
+也可以声明具名档案，再用 `agent.model` 引用：
+
+```json
+{
+  "models": {
+    "ollama": {
+      "provider": "ollama",
+      "model": "qwen2.5:7b",
+      "baseUrl": "http://192.168.1.20:11434/v1"
+    }
+  },
+  "agent": { "model": "ollama" }
+}
+```
+
+环境变量方式（不需要改配置文件）：
+
+```bash
+# 本地
+export HARNESS_MODEL_PROVIDER=ollama
+export HARNESS_MODEL=llama3.2
+export HARNESS_BASE_URL=http://localhost:11434/v1
+
+# 远程（二选一；HARNESS_OLLAMA_BASE_URL 对所有 Ollama 模型档案生效）
+export HARNESS_OLLAMA_BASE_URL=http://192.168.1.20:11434
+# 或 export OLLAMA_HOST=192.168.1.20:11434
+
+# 可选：远程网关鉴权
+# export OLLAMA_API_KEY=***
+
+dotnet run --project src/AgentHarness.Cli -- --prompt "你好"
+```
+
+地址与模型名归一化规则：
+
+| 输入 | 结果 |
+| --- | --- |
+| `baseUrl` 为空、仍是 `https://api.openai.com/v1`，或使用 `ollama` provider 未写地址 | `http://localhost:11434/v1` |
+| `OLLAMA_HOST=192.168.1.20:11434` | `http://192.168.1.20:11434/v1` |
+| `http://host:11434` / `http://host:11434/` | 补成 `http://host:11434/v1` |
+| `http://host:11434/v1/chat/completions` | 去掉 `/chat/completions`，保留 `/v1` |
+| 显式路径 `http://host/ollama`（反向代理前缀） | 原样保留 |
+| `model` 为空或仍为通用默认 `gpt-4o-mini` | `llama3.2` |
+
+优先级：`HARNESS_OLLAMA_BASE_URL` > `OLLAMA_BASE_URL` > `OLLAMA_HOST` > appsettings；模型名同理 `HARNESS_OLLAMA_MODEL` > `OLLAMA_MODEL` > appsettings > `llama3.2`。具名档案的环境覆盖也可用通用写法：`HARNESS_CFG__Models__ollama__Model`、`HARNESS_CFG__Models__ollama__BaseUrl`。
+
+连接失败时错误信息会包含实际请求地址、provider/模型名和 Ollama 排查提示（`ollama serve`、`ollama pull <model>`、默认端口 11434），并保留重试日志。
+
+### 接入真实 Ollama 的条件
+
+1. 安装 Ollama（Linux/macOS/Windows），确保 `ollama --version` 可执行。
+2. 启动服务：`ollama serve`，默认监听 `127.0.0.1:11434`。
+3. 拉取模型：`ollama pull llama3.2`（或 `qwen2.5:7b` 等），`ollama list` 能看到对应 tag。
+4. 验证 OpenAI 兼容端点：`curl http://localhost:11434/v1/models` 返回模型列表；对话端点为 `/v1/chat/completions`。
+5. 远程访问：在 Ollama 服务端设置 `OLLAMA_HOST=0.0.0.0:11434`（或使用反向代理），放通防火墙；Docker 部署需映射 `-p 11434:11434`。
+6. 如通过带鉴权的网关暴露，设置 `HARNESS_API_KEY` 或 `OLLAMA_API_KEY`；Ollama 本身默认不校验密钥。
+7. 模型需支持工具调用时，Agent 的工具循环才能生效；纯文本模型仍可对话，但不会发起工具调用。
+
+## 3. 默认智能体 `agent`
+
+| 字段 | 类型 | 默认值 | 说明 |
+| --- | --- | --- | --- |
+| `name` | string | `HarnessAgent` | 智能体名称 |
+| `description` | string | null | 说明（Web/CLI 展示） |
+| `model` | string | `default` | 引用的模型档案 |
+| `instructions` | string | null | 系统指令；为空使用内置 `DefaultInstructions` |
+| `instructionsFile` | string | null | 指令文件（相对仓库根）；`instructions` 优先 |
+| `mode` | string | `execute` | 初始模式：`execute` / `plan`（plan 下拦截副作用工具） |
+| `maxIterations` | int | `12` | 单轮最多模型往返 |
+| `maxToolCalls` | int | `40` | 单轮最多工具调用 |
+| `maxToolResultChars` | int | `32000` | 单条工具结果截断 |
+| `toolTimeoutSeconds` | int | `120` | 单次工具执行超时 |
+| `temperature` | double? | `0.3` | 模型温度 |
+| `maxOutputTokens` | int? | null | 最大输出 token |
+| `compactionTokenBudget` | int | `48000` | 历史压缩预算 |
+| `enableAgentMode` | bool | `true` | 启用 plan/execute 模式跟踪 |
+| `enableTodo` | bool | `true` | 启用 Todo 提供器 |
+| `enableMemory` | bool | `true` | 启用文件记忆 |
+| `enableSkills` | bool | `true` | 启用技能 |
+| `enableCompaction` | bool | `true` | 启用历史压缩 |
+| `tools` | object | `{}` | 工具选择，见下 |
+| `skills` | object | `{}` | 技能选择，见下 |
+| `mcpServers` | string[] | `[]` | 可用 MCP 服务器；空表示全部启用项；`["none"]` 表示完全不加载 MCP |
+
+### 工具选择 `agent.tools` / `agents.<id>.tools`
+
+| 字段 | 说明 |
+| --- | --- |
+| `include` | 允许的工具名模式（`*` 通配）；为空不限制 |
+| `exclude` | 排除的工具名模式（优先级高于 include） |
+| `excludeCategories` | 排除类别：`file` / `shell` / `network` / `mcp` / `skill` / `todo` / `memory` / `system` |
+
+过滤器作用于静态工具、技能工具与 MCP 工具合并后的结果。
+
+### 技能选择 `agent.skills` / `agents.<id>.skills`
+
+| 字段 | 说明 |
+| --- | --- |
+| `include` | 技能名白名单（`*` 通配） |
+| `exclude` | 技能名黑名单 |
+| `additionalPaths` | 档案额外追加的技能目录（相对仓库根） |
+| `enableScripts` | 覆盖全局脚本开关（可空） |
+
+## 4. 智能体档案 `agents`
+
+```json
+"agents": {
+  "researcher": {
+    "name": "只读研究员",
+    "description": "只做调查与总结",
+    "model": "default",
+    "instructions": "……",
+    "mode": "execute",
+    "maxIterations": 8,
+    "maxToolCalls": 20,
+    "maxToolResultChars": 16000,
+    "toolTimeoutSeconds": 60,
+    "temperature": 0.2,
+    "maxOutputTokens": 2000,
+    "compactionTokenBudget": 32000,
+    "enableAgentMode": true,
+    "enableTodo": true,
+    "enableMemory": false,
+    "enableSkills": true,
+    "enableCompaction": true,
+    "tools": { "include": [], "exclude": [], "excludeCategories": ["shell"] },
+    "skills": { "include": ["workspace-*"], "exclude": [], "additionalPaths": [] },
+    "mcpServers": ["demo"]
+  }
+}
+```
+
+所有字段可空：未设置时继承默认 `agent` 与全局配置。`defaultAgent` 指定默认档案；不存在时回退到 `default`。
+
+## 5. 工具 `tools`
+
+| 字段 | 默认值 | 说明 |
+| --- | --- | --- |
+| `workspaceRoot` | `workspace` | 文件工具沙箱根目录 |
+| `enableFileTools` | `true` | 文件工具总开关 |
+| `enableShellTool` | `false` | 命令执行开关（`shell.enabled` 也可开启） |
+| `enableHttpTool` | `true` | HTTP 抓取开关 |
+| `enableTodo` | `true` | Todo 提供器开关 |
+
+### `tools.file`
+
+| 字段 | 默认值 | 说明 |
+| --- | --- | --- |
+| `enabled` | `true` | 文件工具开关 |
+| `enableWrite` | `true` | 暴露 `write_file` / `create_directory`（需审批） |
+| `enableDelete` | `true` | 暴露 `delete_file`（需审批） |
+| `maxReadBytes` | `2000000` | 单文件读取上限 |
+| `maxSearchResults` | `300` | 搜索结果上限 |
+
+### `tools.shell`
+
+| 字段 | 默认值 | 说明 |
+| --- | --- | --- |
+| `enabled` | `false` | 命令执行开关 |
+| `timeoutSeconds` | `60` | 超时 |
+| `maxOutputChars` | `20000` | 输出截断 |
+| `deniedPatterns` | `[]` | 禁止的命令片段；为空使用内置黑名单 |
+| `allowedCommands` | `[]` | 允许的命令前缀；为空表示除黑名单外都允许 |
+
+### `tools.http`
+
+| 字段 | 默认值 | 说明 |
+| --- | --- | --- |
+| `enabled` | `true` | HTTP 工具开关 |
+| `maxChars` | `12000` | 响应截断 |
+| `timeoutSeconds` | `25` | 超时 |
+| `allowedHosts` | `[]` | 允许主机（支持 `*.example.com`）；为空不限制 |
+
+### `tools.time`
+
+| 字段 | 默认值 | 说明 |
+| --- | --- | --- |
+| `enabled` | `true` | 时间工具开关 |
+| `defaultTimezone` | `""` | IANA 时区，如 `Asia/Shanghai` |
+
+## 6. 技能 `skills`
+
+| 字段 | 默认值 | 说明 |
+| --- | --- | --- |
+| `enabled` | `true` | 总开关 |
+| `paths` | `[]` | 兼容旧配置的目录列表 |
+| `sources` | `[]` | `[{ "type": "directory", "path": "skills", "enabled": true }]`；`type` 可来自插件注册的技能来源，`options` 传入自定义参数 |
+| `inline` | `[]` | 内联技能：`{ name, description, body, enabled }` |
+| `include` / `exclude` | `[]` | 全局技能名白/黑名单 |
+| `enableScripts` | `true` | 是否允许执行 `scripts/` |
+| `requireApprovalForScripts` | `true` | 脚本执行是否需要审批 |
+| `maxBodyChars` | `24000` | 单技能正文上限 |
+| `scriptTimeoutSeconds` | `60` | 脚本超时 |
+
+### 开源技能导入（SKILL.md / zip / Git）
+
+- **目录格式**：与 Anthropic Agent Skills / agentskills.io 一致——技能目录内含 `SKILL.md`（YAML frontmatter 至少包含 `name`、`description`），可选 `scripts/`（可执行脚本）与任意资源文件（如 `references/`、`REFERENCE.md`）。
+- **目录扫描**：`skills.paths` / `skills.sources` 指向的目录会被递归扫描 `**/SKILL.md`；把开源技能目录直接放到 `skills/` 下即可被发现，无需改代码。
+- **zip 导入**：`POST /api/admin/skills/import/zip`（multipart，字段名 `file`），或配置中心“技能 → 导入技能 → 上传 zip 包”。压缩包内可包含一个或多个技能目录。
+- **Git 导入**：`POST /api/admin/skills/import/git`，请求体 `{ "url": "https://github.com/anthropics/skills", "path": "skills/pdf" }`；`path` 可省略（导入仓库内全部技能）。仅支持 http/https，浅克隆 `depth=1`，超时 180 秒。
+- **落地位置**：统一导入到第一个技能扫描路径下的 `imported/<技能名>`（默认 `skills/imported/pdf`），导入后立即重建运行时，无需重启。
+- **安全限制**：zip 解压拒绝 `..` 路径逃逸，压缩包与解压体积上限 200 MB；技能名会规范化为 `[A-Za-z0-9_.-]`。
+- **脚本执行**：`.sh/.bash/.py/.js/.mjs/.ps1/.cmd/.bat` 分别使用 bash / python3 / node / pwsh / cmd 执行，受 `enableScripts`、`requireApprovalForScripts`、`scriptTimeoutSeconds` 约束。
+
+## 7. 记忆、会话与数据库
+
+### `memory`
+
+| 字段 | 默认值 | 说明 |
+| --- | --- | --- |
+| `enabled` | `true` | 文件记忆开关 |
+| `directory` | `.harness/memory` | 记忆目录 |
+| `maxFilesPerSession` | `200` | 每会话最多注入的文件数 |
+
+### `sessions`
+
+| 字段 | 默认值 | 说明 |
+| --- | --- | --- |
+| `enabled` | `true` | 会话开关 |
+| `store` | `database` | `database`（SqlSugar）/ `file` / `memory`；数据库关闭时 `database` 自动回退 `file` |
+| `directory` | `.harness/sessions` | 文件存储目录（仅 `store=file` 使用） |
+| `autoSave` | `true` | 运行结束后保存 |
+| `checkpointEachStep` | `true` | 每个模型/工具步骤后落盘（数据库或文件均支持，崩溃恢复） |
+
+### `database`
+
+| 字段 | 默认值 | 说明 |
+| --- | --- | --- |
+| `enabled` | `true` | 总开关；关闭后配置管理 API 只读，会话/审批回退文件 |
+| `provider` | `sqlite` | `sqlite` / `mysql` / `postgresql` / `sqlserver` / `oracle` |
+| `connectionString` | `Data Source=.harness/harness.db` | SQLite 相对路径以仓库根为基准；其它数据库填标准连接串 |
+| `autoMigrate` | `true` | 启动时 CodeFirst 建库建表 |
+| `seedFromConfig` | `true` | 首次启动把 appsettings 中的智能体/工具/MCP/技能/审批规则写入数据库 |
+
+数据库表：`ah_agents`、`ah_tools`、`ah_mcp_servers`、`ah_skills`、`ah_sessions`、`ah_approval_rules`、`ah_meta`。
+seed 只执行一次（由 `ah_meta` 中的 `seed.*` 标记保证）；之后通过 Web 配置中心或管理 API 修改，重启后保留。
+
+切换到 MySQL / PostgreSQL 示例：
+
+```bash
+HARNESS_DB_PROVIDER=postgresql \
+HARNESS_DB_CONNECTION="Host=127.0.0.1;Port=5432;Database=agentharness;Username=harness;Password=***" \
+dotnet run --project src/AgentHarness.Web
+```
+
+> 说明：当前环境没有 MySQL/PostgreSQL 服务，切换能力已实现但未做真实连通性验证；SQLite 已完整实测。
+
+## 8. 审批 `approval`
+
+| 字段 | 默认值 | 说明 |
+| --- | --- | --- |
+| `mode` | `readonly` | `readonly` 逐个询问 / `all` 全部放行 / `deny` 全部拒绝 |
+| `rules` | `[]` | 静态规则：`{ "tool": "write_*", "category": "file", "decision": "allow" }` |
+| `rulesPath` | `.harness/approval-rules.json` | 持久化规则文件（数据库关闭时使用） |
+| `persistRules` | `true` | 是否持久化“总是允许/拒绝” |
+
+规则优先级高于模式；拒绝规则优先于允许规则。`tool` 与 `category` 至少填一个。
+数据库启用时，运行时记住的规则写入 `ah_approval_rules`，静态 `approval.rules` 会在首次 seed 时导入。
+
+## 9. 压缩 `compaction`
+
+| 字段 | 默认值 | 说明 |
+| --- | --- | --- |
+| `enabled` | `true` | 总开关 |
+| `strategy` | `sliding` | `sliding` / `summarize` / `toolResults` / `pipeline` |
+| `tokenBudget` | `48000` | 触发压缩的估算 token |
+| `minRetainedMessages` | `6` | 至少保留消息数 |
+| `maxSummaryChars` | `2000` | 摘要最大长度 |
+| `summaryPrompt` | null | 自定义摘要提示词（`summarize` 策略） |
+| `contextWindowTokens` | `128000` | 模型上下文窗口；`>0` 时预算额外钳制到“窗口 − 输出 − 预留” |
+| `reserveTokens` | `2048` | 窗口内为输出与系统开销预留的 token |
+| `pipeline` | `["toolResults","sliding"]` | `strategy=pipeline` 时的子策略顺序，不能嵌套 `pipeline` |
+
+`contextWindowTokens` 与 `tokenBudget` 同时生效时取较小值；窗口过小（`<= reserveTokens + 1000`）会被启动校验拒绝。
+
+## 10. 遥测 `telemetry`
+
+| 字段 | 默认值 | 说明 |
+| --- | --- | --- |
+| `enabled` | `true` | 是否写 JSONL 事件日志并启用 ActivitySource |
+| `journalPath` | `.harness/journal.jsonl` | 日志路径 |
+| `otlpEndpoint` | null | OTLP/HTTP 收集端点（如 `http://localhost:4318`）；留空不导出 |
+| `serviceName` | `agent-harness` | OTLP `service.name` 资源属性 |
+| `exportTimeoutSeconds` | `10` | 单次 OTLP 导出超时 |
+
+OTLP 导出为批量的 `POST {endpoint}/v1/traces`（JSON），span 来源为 `ActivitySource("AgentHarness")`，包含 `agent.run`、`chat.completion`、`tool.call`。导出失败只记录告警，不影响对话。环境变量覆盖：`HARNESS_OTLP_ENDPOINT`、`HARNESS_SERVICE_NAME`、`HARNESS_JOURNAL_PATH`。
+
+## 11. Web `web`
+
+| 字段 | 默认值 | 说明 |
+| --- | --- | --- |
+| `port` | `5170` | 监听端口 |
+| `host` | `0.0.0.0` | 监听地址；仅本机用 `127.0.0.1` |
+| `approvalTimeoutSeconds` | `300` | 审批等待超时，超时拒绝 |
+| `title` | `Agent Harness` | 页面标题 |
+| `enableMcpDebugApi` | `true` | 是否开放 MCP 调试调用（绕过审批） |
+| `enableConfigApi` | `true` | 是否开放 `/api/config` |
+| `allowedOrigins` | `[]` | CORS 白名单 |
+
+鉴权：默认启用本地账号登录 + RBAC，所有 `/api/*`（除 `/api/health`、`/api/auth/login`、`/api/auth/refresh`）需要登录令牌；未登录返回 401，无权限返回 403，**未登记权限码的接口默认拒绝**（403 `unmapped_endpoint`）。首次启动创建 `admin`，初始密码由 `HARNESS_ADMIN_PASSWORD` 指定或见 `.harness/initial-admin-password.txt`，首次登录强制改密。令牌为 HS256 JWT，可用 `HARNESS_JWT_SECRET` 固定签名密钥、`HARNESS_JWT_HOURS` 调整访问令牌有效期；登录同时签发 14 天刷新令牌（服务端只存摘要、每次刷新轮换），支持会话列表、单会话撤销与登出全部。连续 5 次密码错误锁定 15 分钟；改密/重置禁止复用最近 3 次密码。设置 `HARNESS_WEB_TOKEN` 后仍可使用 `Authorization: Bearer <token>` 或 `X-Harness-Token` 作为拥有全部权限的自动化令牌。菜单/页面/按钮权限由 `ah_menus` + `ah_role_menus` 下发（schema v6，新增角色继承 `ah_role_parents`、登录会话 `ah_auth_sessions`、安全审计 `ah_auth_audit`、密码历史 `ah_password_history`、角色数据范围 `DataScope`），读接口用 `*.view`、写接口用独立按钮码；完整设计见 [rbac.md](rbac.md)。
+
+## 12. 运行中消息注入 `messageInjection`
+
+| 字段 | 默认值 | 说明 |
+| --- | --- | --- |
+| `enabled` | `true` | 是否接受运行中插话 |
+| `maxQueuedMessages` | `8` | 单轮最多排队消息数 |
+
+## 13. 评测循环 `loopAgent`
+
+| 字段 | 默认值 | 说明 |
+| --- | --- | --- |
+| `enabled` | `false` | 是否启用 |
+| `maxAttempts` | `2` | 最多尝试次数 |
+| `successContains` | null | 最终回答必须包含的文本；为空表示无异常即成功 |
+| `retryPrompt` | `上一次回答未满足要求…` | 重试反馈前缀 |
+
+## 14. MCP `mcpServers`
+
+| 字段 | 默认值 | 说明 |
+| --- | --- | --- |
+| `name` | `mcp` | 唯一名称，工具前缀 |
+| `transport` | `stdio` | `stdio` / `http` |
+| `command` | `dotnet` | stdio 命令 |
+| `args` | `[]` | stdio 参数；相对 `.dll` 会解析到最新构建 |
+| `env` | `{}` | 子进程环境变量，支持 `${VAR}` |
+| `url` | `""` | HTTP 端点（Streamable HTTP） |
+| `headers` | `{}` | HTTP 请求头 |
+| `enabled` | `true` | 是否连接 |
+| `requireApproval` | `false` | 该服务器工具是否需审批 |
+| `timeoutSeconds` | `60` | 请求超时 |
+| `required` | `false` | 连接失败是否让启动失败 |
+| `toolAllow` | `[]` | 远端工具白名单（`*` 通配） |
+| `toolDeny` | `[]` | 远端工具黑名单 |
+| `exposeResourcesAsTools` | `false` | 把资源适配为 `{server}__resource__*` 工具 |
+| `exposePromptsAsTools` | `false` | 把提示词适配为 `{server}__prompt__*` 工具 |
+
+## 15. 其它环境变量
+
+| 变量 | 说明 |
+| --- | --- |
+| `HARNESS_CONFIG` | 配置文件路径 |
+| `HARNESS_AGENT` | 默认智能体档案 |
+| `HARNESS_APPROVAL_MODE` | `readonly` / `all` / `deny` |
+| `HARNESS_APPROVAL_RULES` | 审批规则文件路径 |
+| `HARNESS_APPROVAL_TIMEOUT` | 审批超时秒数 |
+| `HARNESS_MAX_ITERATIONS` / `HARNESS_MAX_TOOL_CALLS` | 循环上限 |
+| `HARNESS_MAX_OUTPUT_TOKENS` / `HARNESS_TEMPERATURE` | 模型参数 |
+| `HARNESS_COMPACTION_BUDGET` / `HARNESS_COMPACTION_STRATEGY` / `HARNESS_ENABLE_COMPACTION` | 压缩 |
+| `HARNESS_WORKSPACE` / `HARNESS_MEMORY_DIR` / `HARNESS_SESSIONS_DIR` / `HARNESS_JOURNAL_PATH` | 路径 |
+| `HARNESS_SKILLS_PATHS` | 技能目录（路径分隔符分隔） |
+| `HARNESS_ENABLE_SHELL` / `HARNESS_ENABLE_HTTP` / `HARNESS_ENABLE_TODO` / `HARNESS_ENABLE_AGENT_MODE` | 开关 |
+| `HARNESS_CHECKPOINT` / `HARNESS_ENABLE_MESSAGE_INJECTION` | 持久化 / 插话 |
+| `HARNESS_WEB_PORT` / `HARNESS_WEB_HOST` / `HARNESS_WEB_TITLE` / `HARNESS_WEB_TOKEN` | Web |
+| `HARNESS_ADMIN_PASSWORD` / `HARNESS_JWT_SECRET` / `HARNESS_JWT_HOURS` | 登录与 RBAC |
+| `HARNESS_DB_ENABLED` / `HARNESS_DB_PROVIDER` / `HARNESS_DB_CONNECTION` / `HARNESS_DB_AUTO_MIGRATE` | 数据库 |
+| `HARNESS_SESSIONS_STORE` | `database` / `file` / `memory` |
+| `HARNESS_ENVIRONMENT` | 选择 `appsettings.{环境}.json` |
+| `HARNESS_CFG__<Section>__<Key>` | 任意配置项覆盖（最高优先级环境变量） |
+| `HARNESS_VERBOSE` | 详细日志 |
+
+## 17. 插件 `plugins`
+
+| 字段 | 默认值 | 说明 |
+| --- | --- | --- |
+| `enabled` | `true` | 插件加载总开关 |
+| `assemblies` | `[]` | `[{ "path": "plugins/X.dll", "types": ["X.Plugin"], "enabled": true, "required": false }]` |
+| `directories` | `[]` | 扫描目录下所有 `*.dll` 并发现 `IHarnessPlugin`；默认配置为 `["plugins"]` |
+
+- 插件在数据库覆盖之后、配置校验之前加载，因此自定义 provider / 传输 / 技能来源可以立即参与校验。
+- 单个插件失败只告警，不阻断宿主；`required=true` 的程序集缺失才会导致启动失败。
+- `GET /api/admin/plugins` 返回已加载插件与四类注册项，可用于排查“插件是否被发现”。
+- 扩展契约与示例见 [plugin-architecture.md](plugin-architecture.md)。
+
+## 18. 校验与诊断
+
+- 启动时执行 `ConfigValidator`；错误会阻止启动并列出原因。
+- `dotnet run --project src/AgentHarness.Cli -- --print-config`：打印生效配置与解析后的档案（密钥只显示是否注入）。
+- `--list-agents`：列出所有智能体档案。
+- Web `GET /api/config?agent=`：返回生效配置、能力矩阵、模型连接状态、审批规则（无密钥）。
+- Web `GET /api/admin/database`：查看数据库类型、脱敏连接串、schema 版本与各表行数。
+- 配置校验同时覆盖数据库覆盖后的最终配置；数据库中的非法引用会阻止启动并列出原因。
+
+## 19. 后台智能体（backgroundAgents）
+
+对应 agent-framework 的 `BackgroundAgentsProvider`：父智能体把独立任务交给后台子智能体，随后继续对话，稍后再回读结果。
+
+```json
+{
+  "backgroundAgents": {
+    "enabled": true,
+    "maxConcurrent": 2,
+    "timeoutSeconds": 300,
+    "maxTasksPerSession": 8,
+    "maxRetainedTasks": 100,
+    "maxResultChars": 8000,
+    "maxDepth": 1,
+    "requireApproval": false,
+    "approvalMode": "inherit",
+    "allowedAgents": []
+  }
+}
+```
+
+| 字段 | 默认值 | 说明与校验 |
+| --- | --- | --- |
+| `enabled` | `true` | 总开关；关闭后不注入 `background_*` 工具，API 返回 `enabled=false` |
+| `maxConcurrent` | `2` | 同时运行的后台任务数，1-32 |
+| `timeoutSeconds` | `300` | 单个任务总超时（含排队），5-3600 |
+| `maxTasksPerSession` | `8` | 同一父会话累计未完成任务上限，1-100 |
+| `maxRetainedTasks` | `100` | 进程内保留的已完成任务数，超出清理最旧 |
+| `maxResultChars` | `8000` | 回读结果截断长度，500-200000 |
+| `maxDepth` | `1` | 派生深度；`1` 表示子任务不能再派生孙任务，0-4 |
+| `requireApproval` | `false` | `background_spawn` 工具是否需要人工审批 |
+| `approvalMode` | `inherit` | 子任务审批策略：`inherit`（继承父运行）/`deny`/`all` |
+| `allowedAgents` | `[]` | 允许派生的智能体档案；为空不限制，引用必须存在 |
+
+- 档案级开关：`agents.<id>.enableBackgroundAgents`（默认 `true`），只有全局与档案同时开启才注入工具。
+- 环境变量：`HARNESS_ENABLE_BACKGROUND_AGENTS=true|false`。
+- 后台任务使用**独立会话**（`childSessionId`），不会写入父会话历史；子任务只能看到 spawn 时传入的 `prompt`。
+- 工具：`background_spawn`、`background_status`、`background_result`（可等待 0-60s）、`background_cancel`、`background_list`。
+- Web API：`GET /api/background-tasks?session=`、`GET /api/background-tasks/{id}`、`POST /api/background-tasks/{id}/cancel`，沿用 `chat.use` 权限并按会话数据范围隔离。
+
+## 20. 技能来源：MCP 与类技能
+
+`skills.sources[]` 现有四种内置类型：`directory`（默认）、`inline`、`mcp`、`class`；插件仍可通过 `ISkillSource` 注册新类型。
+
+```json
+{
+  "skills": {
+    "enabled": true,
+    "sources": [
+      { "type": "directory", "path": "skills", "enabled": true },
+      { "type": "mcp", "path": "", "enabled": true, "options": { "server": "demo" } },
+      { "type": "class", "path": "", "enabled": true, "options": { "names": "*" } }
+    ]
+  }
+}
+```
+
+### 20.1 MCP 技能源（type=mcp）
+
+| options | 默认值 | 说明 |
+| --- | --- | --- |
+| `server` | 空 | 引用的 `mcpServers[].name`；也可用 `path` 填写服务器名 |
+| `listTool` | `skills_list` | 返回技能数组：`[{name, description?, body?, resources[], scripts[]}]` |
+| `loadTool` | `skills_load` | 入参 `{name}`，返回 Markdown 正文 |
+| `resourceTool` | `skills_resource` | 入参 `{name, path}`，返回资源内容 |
+| `scriptTool` | `skills_script` | 入参 `{name, script, arguments}`，返回脚本输出 |
+
+- 若服务器没有 `skills_list`，回退到 MCP 资源约定：`skill://<name>/SKILL.md`、`skill://<name>/references/...`、`skill://<name>/scripts/...`。
+- 引用的服务器未在档案 `mcpServers` 中时，会为技能内容额外建立连接，但**不把它的工具暴露给模型**；连接失败只告警并跳过。
+- 档案级范围：`agents.<id>.skills.mcpSources`，为空继承全局，`none` 表示该档案禁用全部 MCP 技能源。
+- 校验：`type=mcp` 必须有 `server`/`path`；服务器未定义时给出告警。
+
+### 20.2 类技能（type=class）
+
+- 类实现 `IAgentClassSkill`（Name/Description/Body/Resources/Scripts/ReadResourceAsync/RunScriptAsync），可用 `[AgentSkill(Name=..., Description=...)]` 覆盖元数据。
+- 插件程序集放入 `plugins.assemblies` 后会自动发现所有可实例化的 `IAgentClassSkill`；也可在 `IHarnessPlugin.Configure` 中调用 `context.RegisterClassSkill(skill, overwrite)`。
+- `options.names` 为逗号/分号分隔的通配符（如 `release-notes,review-*`），为空表示全部。
+- 资源读取与脚本执行通过统一的 `ISkillContentProvider`；`run_skill_script` 仍受 `skills.enableScripts`、`skills.requireApprovalForScripts`、审批规则与 plan 模式约束。
+- 示例项目：`plugins/AgentHarness.SamplePlugin`（`release-notes` 类技能 + `SampleHarnessPlugin`）。
+- 前端：`/api/meta` 的技能项新增 `sourceType`；聊天侧栏技能标签会带 `[mcp]` / `[class]` 后缀。
+
+## 21. 种子数据（seed）
+
+启动时自动生成一套可用的基础数据，幂等执行；系统内置项与用户新增项通过数据库 `IsSystem` 列区分。
+
+```json
+{
+  "seed": {
+    "enabled": true,
+    "mode": "missing-only"
+  },
+  "database": {
+    "enabled": true,
+    "seedFromConfig": true
+  }
+}
+```
+
+| 字段 | 默认值 | 说明 |
+| --- | --- | --- |
+| `seed.enabled` | `true` | 是否自动种子；关闭后不会自动创建管理员/菜单/角色/基线配置 |
+| `seed.mode` | `missing-only` | `missing-only` 只补缺失；`force` 启动时重置系统内置项 |
+
+- 环境变量：`HARNESS_SEED_ENABLED=true|false`、`HARNESS_SEED_MODE=missing-only|force`。
+- 兼容：`database.seedFromConfig=false` 等价于关闭种子（旧配置仍有效）。
+- 覆盖范围：菜单/权限（`MenuCatalog`，72 个码）、内置角色（admin/operator/viewer）、初始管理员、模型档案（default + openai/azure-openai/deepseek/ollama/mock）、智能体档案（default/researcher/coder/planner）、内置工具（模块 + 23 个工具）、demo MCP 服务器、示例技能（目录 + 内联）、默认审批规则（appsettings 中的 `approval.rules`）。
+- `IsSystem`：种子插入或匹配到基线的行标记为系统项；用户在管理端新增的行保持 `false`。`force` 只更新/删除系统项，**用户新增项永不删除**。
+- 服务器内置项在 `force` 下会恢复基线，包括菜单改名/排序/显隐、内置角色权限、模型/智能体/工具/MCP/技能配置；**不会重置已有 admin 密码**（避免把管理员锁在门外），仅保证账号启用且具备 admin 角色。
+
+### 21.1 CLI
+
+```bash
+# 只补缺失，打印 JSON 报告后退出
+dotnet run --project src/AgentHarness.Cli -- --seed
+
+# 重置系统内置项（保留用户新增项），打印 JSON 报告后退出
+dotnet run --project src/AgentHarness.Cli -- --seed-force
+```
+
+报告结构：`mode / executed / inserted / updated / skipped / deleted / markedSystem / categories[] / durationMs`。
+
+### 21.2 API
+
+| 方法 | 路径 | 权限 | 说明 |
+| --- | --- | --- | --- |
+| GET | `/api/admin/seed` | `system.reseed` | 返回 `enabled / mode / lastRun`（最近一次执行统计） |
+| POST | `/api/admin/seed/run` | `system.reseed` | Body `{ "mode": "missing-only"\|"force", "confirm": true, "confirmText": "RESEED" }` |
+| POST | `/api/admin/database/reseed` | `system.reseed` | 兼容别名，语义同 missing-only |
+| POST | `/api/admin/database/reseed-force` | `system.reseed` | 兼容别名，强制 force |
+
+二次确认规则：
+
+- 所有重新种子请求必须 `confirm=true`，否则 400 `confirm_required`；
+- `mode=force` 必须同时传 `confirmText="RESEED"`，否则 400 `force_confirm_required`；
+- 执行后会重建运行时并返回同一份统计报告；前端“系统维护 → 补齐种子 / 强制重置种子”已接入。
+
+### 21.3 风险与限制
+
+- `seed.mode=force` 每次启动都会把系统内置项重置为基线，适合演示/测试环境；生产环境建议保持 `missing-only`。
+- 菜单/角色/配置的系统项被用户修改后，`force` 会覆盖这些修改；用户新增项与用户数据不受影响。
+- 初始管理员只在不存在 `admin` 用户时创建；`force` 不会改密码。忘记密码应通过 `HARNESS_ADMIN_PASSWORD` 重建账号或使用管理端重置流程。
+- `seed.enabled=false` 时若库为空，系统不会创建管理员/菜单/角色，Web 登录不可用；需要先手动导入基线或临时开启种子。
+- 种子不清理会话、审计、用户、角色授权中的用户数据；只处理 `IsSystem` 的系统内置配置项。
+- 多实例同时启动时各自执行种子；建议只在单实例执行，或由部署流程指定一个实例负责初始化。
+
+## 22. 日志中心 `logs`
+
+日志中心负责异常日志、操作日志与登录日志的采集策略、异步队列、保留期与导出上限。
+所有值都有默认值，未写 `logs` 段也能启动。
+
+### 22.1 配置项
+
+| 键 | 默认值 | 说明 |
+| --- | --- | --- |
+| `logs.enabled` | `true` | 关闭后异常/操作日志只写控制台，不落库 |
+| `logs.minimumLevel` | `info` | 最低落库级别：`debug` / `info` / `warn` / `error`；不影响控制台日志 |
+| `logs.operationEnabled` | `true` | 是否采集操作日志 |
+| `logs.errorEnabled` | `true` | 是否采集异常日志 |
+| `logs.retentionDays` | `30` | 保留天数（1-3650），启动与每 6 小时清理一次 |
+| `logs.queueCapacity` | `2048` | 异步队列容量（16-200000）；满队列丢弃并累计 `dropped` |
+| `logs.batchSize` | `64` | 单批落库条数，需 ≤ 队列容量 |
+| `logs.captureRequestBody` | `true` | 是否采集请求体作为参数摘要（JSON/表单；multipart 只记录大小） |
+| `logs.maxParameterChars` | `2000` | 参数摘要最大字符数（128-32000） |
+| `logs.maxStackChars` | `8000` | 异常堆栈最大字符数（512-64000） |
+| `logs.exportMaxRows` | `5000` | 单次 CSV 导出最大行数（1-100000） |
+| `logs.ignoredPaths` | `["/api/chat","/api/auth"]` | 不记录操作日志的路径前缀 |
+| `logs.sensitiveKeys` | `[]` | 额外敏感字段名（包含匹配），叠加内置名单 |
+
+### 22.2 环境变量
+
+| 变量 | 等价配置 |
+| --- | --- |
+| `HARNESS_LOG_ENABLED` | `logs.enabled` |
+| `HARNESS_LOG_LEVEL` | `logs.minimumLevel` |
+| `HARNESS_LOG_OPERATION` | `logs.operationEnabled` |
+| `HARNESS_LOG_ERROR` | `logs.errorEnabled` |
+| `HARNESS_LOG_RETENTION_DAYS` | `logs.retentionDays` |
+| `HARNESS_LOG_QUEUE_CAPACITY` | `logs.queueCapacity` |
+| `HARNESS_LOG_BATCH_SIZE` | `logs.batchSize` |
+| `HARNESS_LOG_EXPORT_MAX_ROWS` | `logs.exportMaxRows` |
+
+通用覆盖同样可用：`HARNESS_CFG__Logs__MinimumLevel=warn`。
+
+### 22.3 字段说明（落库）
+
+| 表 | 关键字段 |
+| --- | --- |
+| `ah_error_logs` | At / Level / TraceId / ExceptionType / Message / StackTrace / Method / Path / QueryString / Parameters(脱敏) / StatusCode / DurationMs / UserId / Username / Ip / UserAgent |
+| `ah_operation_logs` | At / Level / TraceId / Module / Action / Target / Method / Path / QueryString / Parameters(脱敏) / StatusCode / Success / DurationMs / UserId / Username / Ip / UserAgent / ErrorMessage |
+| `ah_auth_audit` | 既有认证审计 + 新增 Reason（失败原因）/ UserAgent / TraceId；`Category=auth` 即登录日志 |
+
+### 22.4 校验与限制
+
+- 启动校验会拒绝：非法级别、保留天数 0、队列 <16、批量 >队列、导出上限超范围等。
+- `logs.enabled=false` 或数据库关闭时，查询/导出/清理接口返回 400 `database_disabled`。
+- 清理必须同时满足 `confirm=true` 与 `confirmText="CLEAN"`，且截止时间早于当前 1 天；清理动作本身会写入操作日志。
+- 队列满时丢弃策略优先保证业务延迟；`GET /api/admin/logs/stats` 的 `runtime.dropped` 可观测。
+
+## 23. 数据库映射与数据字典
+
+- 实体映射规范、索引策略与升级兼容说明见 `docs/architecture.md` 第 15 节。
+- 完整数据字典（21 张表、210 个字段、49 个索引）见 [data-dictionary.md](data-dictionary.md)。
+- 数据字典由实体注解生成，字段/索引变更后执行：
+
+```bash
+python3 scripts/tools/gen-data-dictionary.py
+```
+
+- `Database.AutoMigrate=true` 时启动会执行 CodeFirst：新增表/列/索引，不重建、不删数据；
+  `schema.version` 当前为 **v9**。
+- 已有库中历史 `ALTER TABLE` 增加的列仍为可空、无 DDL 默认值，应用写入时始终赋非空值；
+  新库与实体映射完全一致。若旧库存在重复用户名/角色名，唯一索引会创建失败，需先人工去重。

@@ -1,0 +1,281 @@
+# 前后端分层与接口说明
+
+本文说明 AgentHarness 的职责边界、数据流与接口契约。实现以 `.NET 11` 为运行时，后端 ASP.NET Core（Minimal API + SSE + 静态托管），前端为独立的 **Vue 3 + TypeScript + Vite + Element Plus** 工程。
+
+## 1. 职责边界
+
+| 层 | 代码位置 | 负责 | 不负责 |
+| --- | --- | --- | --- |
+| 前端工程 | `frontend/`（构建到 `src/AgentHarness.Web/wwwroot`） | 会话列表、流式对话渲染、工具/MCP/技能过程展示、审批弹窗、配置中心表单与客户端校验 | 不直接访问数据库；不拼装 Agent；不保存业务配置（只缓存选中的会话/智能体 ID） |
+| Web 宿主 | `src/AgentHarness.Web/*.cs` | HTTP 契约、SSE 编码、请求校验、鉴权、错误映射、配置 CRUD 路由、静态文件与 SPA 回退 | 不实现 Agent 循环、不直接写 SQL（通过仓储）；不内嵌前端源码 |
+| 配置与装配 | `src/AgentHarness.Hosting` | appsettings 加载/合并、配置校验、档案合并、数据库配置 seed/覆盖、运行时装配 | 不处理 HTTP，不做页面渲染 |
+| 数据访问 | `src/AgentHarness.Data` | SqlSugar 实体、CodeFirst 建表、仓储、事务、会话/审批规则/配置实体持久化 | 不引用 ASP.NET Core，不包含业务规则 |
+| 运行时核心 | `src/AgentHarness.Core` | 模型客户端、Agent 循环、工具、技能、MCP、压缩、提供器、会话序列化 | 不读 appsettings，不感知 Web |
+| 抽象契约 | `src/AgentHarness.Abstractions` | `AIAgent`、`AgentSession`、`AITool`、审批策略、事件、存储接口 | 不依赖上层 |
+| CLI 宿主 | `src/AgentHarness.Cli` | REPL/单轮、离线自测、评测、配置诊断 | 不提供 Web API |
+
+依赖方向固定为：
+
+```
+Abstractions ← Core ← Data ← Hosting ← Web / Cli
+```
+
+`Data` 只依赖 `Core`（复用 `AgentSessionSerializer` 与 `IAgentSessionStore`）；`Hosting` 依赖 `Core + Data`，是唯一同时理解 appsettings 与数据库配置的层。
+
+## 2. 配置加载与生效链路
+
+```
+src/AgentHarness.Web/appsettings.json
+  → appsettings.{HARNESS_ENVIRONMENT|ASPNETCORE_ENVIRONMENT}.json（同目录，可选，深度合并）
+  → HARNESS_CFG__* 通用环境变量（如 HARNESS_CFG__Web__Port=5180）
+  → HARNESS_* 兼容环境变量（模型、端口、开关等）
+  → 相对路径解析（仓库根为基准）
+  → SqlSugar 建库建表
+  → 首次 seed：把 appsettings 中的智能体/工具/MCP/技能/审批规则写入数据库
+  → 数据库覆盖：之后以数据库中的可编辑配置为准
+  → ConfigValidator 最终校验
+  → AgentProfileResolver → HarnessRuntimeBuilder → HarnessRuntime
+```
+
+优先级从低到高：
+
+1. 代码内默认值；
+2. `appsettings.json`；
+3. `appsettings.{环境}.json`；
+4. 环境变量（`HARNESS_CFG__*` 最高，兼容变量次之）；
+5. 数据库中的配置实体（智能体/工具/MCP/技能；首次由 appsettings seed）。
+
+说明：
+
+- 密钥不进入 appsettings，也不进入数据库；只从环境变量读取（`HARNESS_API_KEY` 等）。
+- `database.enabled=false` 时跳过数据库，会话回退文件存储，审批规则回退规则文件。
+- 配置写入数据库后，管理 API 会尝试**热重载**运行时；若存在运行中的会话则返回 `applied=false`，配置已保存，重启或空闲后生效。
+
+## 3. 数据库结构
+
+默认 SQLite：`.harness/harness.db`（相对仓库根）。连接串可切换 MySQL / PostgreSQL / SQL Server / Oracle。
+
+| 表 | 实体 | 关键列 | 用途 |
+| --- | --- | --- | --- |
+| `ah_agents` | `AgentConfigEntity` | `Id` PK、`Name`、`Model`、`Instructions`、`Mode`、上限字段、`ToolsJson`、`SkillsJson`、`McpServersJson`、`Enabled`、`IsDefault` | 智能体档案 |
+| `ah_models` | `ModelConfigEntity` | `Name` PK、`Provider`、`Model`、`BaseUrl`、`ApiVersion`、`ApiKeyEnv`、`ExtraHeadersJson`、`Enabled`、`IsDefault` | 模型档案（仅保存密钥环境变量名） |
+| `ah_tools` | `ToolConfigEntity` | `Name` PK、`Kind(module/tool)`、`Category`、`Enabled`、`SettingsJson` | 工具模块参数 / 按工具名开关 |
+| `ah_mcp_servers` | `McpServerConfigEntity` | `Name` PK、`Transport`、`Command/ArgsJson/Url/HeadersJson`、`Enabled`、`ToolAllowJson/ToolDenyJson` | MCP 服务器 |
+| `ah_skills` | `SkillConfigEntity` | `Name` PK、`Kind(directory/inline)`、`Path`、`Body`、`Enabled` | 技能目录来源 / 内联技能 |
+| `ah_sessions` | `SessionEntity` | `SessionId` PK、`Title`、`MessageCount`、`TokenEstimate`、`PayloadJson` | 会话（完整历史 + 状态） |
+| `ah_approval_rules` | `ApprovalRuleEntity` | `Id` 自增、`ToolPattern`、`Category`、`Decision` | “总是允许/拒绝”规则 |
+| `ah_meta` | `MetaEntity` | `Key` PK、`Value` | schema 版本、seed 标记 |
+
+seed 标记（`seed.agents` / `seed.models` / `seed.tools` / `seed.mcp` / `seed.skills` / `seed.approvalRules`）保证：首次启动导入 appsettings；之后即使表被清空也不会被 appsettings 意外覆盖回去。
+
+## 4. 后端 API
+
+统一约定：
+
+- 除 `/api/health` 外，设置 `HARNESS_WEB_TOKEN` 后所有 `/api/*` 需要 `Authorization: Bearer <token>` 或 `X-Harness-Token`。
+- 请求/响应均为 JSON（UTF-8）；SSE 接口返回 `text/event-stream`。
+- 错误响应：`{ "error": "中文说明" }`；管理 API 校验失败附带 `fields: string[]`。
+- `400` 参数/校验错误，`401` 未授权，`404` 不存在，`409` 冲突（重复/运行中），`500` 服务器错误。
+
+### 4.1 运行期接口
+
+| 方法 | 路径 | 请求 | 响应 | 说明 |
+| --- | --- | --- | --- | --- |
+| GET | `/api/health` | — | `{status,time,provider,model,mock,approvalMode,profiles,database}` | 健康检查，不需要鉴权 |
+| GET | `/api/agents` | — | `{defaultAgent,agents[]}` | 智能体档案列表 |
+| GET | `/api/meta?agent=` | — | `MetaDto` | 工具/技能/MCP/审批/档案元数据 |
+| GET | `/api/config?agent=` | — | 生效配置 + 能力诊断 | 可由 `web.enableConfigApi=false` 关闭 |
+| GET | `/api/sessions` | — | `SessionListItemDto[]` | 会话列表（数据库或文件） |
+| POST | `/api/sessions` | — | `SessionDetailDto` | 新建会话 |
+| GET | `/api/sessions/{id}` | — | `SessionDetailDto` | 会话详情（时间线） |
+| PATCH | `/api/sessions/{id}` | `{title}` | `SessionDetailDto` | 重命名（1-80 字符） |
+| DELETE | `/api/sessions/{id}` | — | `{deleted}` | 运行中拒绝删除（409） |
+| POST | `/api/sessions/{id}/inject` | `{message}` | `{queued}` | 运行中插话；未运行返回 409 |
+| POST | `/api/chat` | `{sessionId?,message,agent?}` | SSE | 流式对话；事件见 4.4 |
+| GET | `/api/approvals` | — | `PendingApprovalDto[]` | 待审批调用 |
+| POST | `/api/approvals/{callId}` | `{approved,scope}` | `{accepted,remembered}` | `scope=once/session/always` |
+| POST | `/api/approval-mode` | `{mode}` | `{mode}` | `readonly/all/deny` |
+| GET | `/api/approval-rules` | — | `{rules,storage,path}` | 规则列表；`storage=database/file` |
+| POST | `/api/approval-rules` | `{tool?,category?,decision}` | `{added,storage}` | 至少提供 tool 或 category |
+| DELETE | `/api/approval-rules?tool=&category=&decision=` | — | `{removed}` | 未命中返回 404 |
+| GET | `/api/skills/{name}?agent=` | — | `SkillDetailDto` | 技能正文/资源/脚本 |
+| GET | `/api/skills/{name}/tree?agent=` | — | `SkillFileNode` | 技能目录文件树（目录/文件、大小、截断标记） |
+| GET | `/api/skills/{name}/file?path=&agent=` | — | `SkillFileContent` | 单文件预览（语言、二进制、截断）；路径越界返回 400 |
+| POST | `/api/mcp/{server}/call` | `{tool,arguments}` | `{ok,text}` | 需 `web.enableMcpDebugApi=true` |
+| POST | `/api/mcp/{server}/resource` | `{uri}` | `{ok,text}` | 同上 |
+| POST | `/api/mcp/{server}/prompt` | `{name,arguments}` | `{ok,text}` | 同上 |
+
+### 4.2 配置管理接口
+
+所有管理接口在 `database.enabled=false` 时返回 400（只读），GET 返回 `{enabled:false}`。
+
+| 方法 | 路径 | 说明 |
+| --- | --- | --- |
+| GET | `/api/admin/agents` | `{enabled,defaultAgent,profiles,agents[]}` |
+| POST | `/api/admin/agents` | 创建智能体（`id` 必填，1-64，字母/数字/`_`/`-`） |
+| PUT | `/api/admin/agents/{id}` | 更新（ID 不可改） |
+| DELETE | `/api/admin/agents/{id}` | 删除；默认智能体不可删，至少保留一个启用档案 |
+| POST | `/api/admin/agents/{id}/default` | 切换默认档案 |
+| GET | `/api/admin/models` | `{enabled,providers[],models[]}`；含 `hasCredentials` / `keySource`（变量名） |
+| POST | `/api/admin/models` | 创建模型档案；校验 provider 注册、endpoint、密钥环境变量名 |
+| PUT | `/api/admin/models/{name}` | 更新；默认档案不可禁用或取消默认 |
+| DELETE | `/api/admin/models/{name}` | 被智能体引用或最后一个启用档案时拒绝 |
+| POST | `/api/admin/models/{name}/default` | 切换默认模型 |
+| GET | `/api/admin/plugins` | 插件、模型 Provider、工具插件、MCP 传输、技能来源的注册与发现结果 |
+| GET | `/api/admin/tools` | `{enabled,modules,tools[]}` |
+| POST | `/api/admin/tools` | `kind=module` 仅允许 file/shell/http/time/todo；`kind=tool` 支持 `*` 通配 |
+| PUT | `/api/admin/tools/{name}` | 更新开关/参数 |
+| DELETE | `/api/admin/tools/{name}` | 内置模块不可删，只能禁用 |
+| GET | `/api/admin/mcp-servers` | `{enabled,running,servers[]}` |
+| POST | `/api/admin/mcp-servers` | stdio 需要 command；http 需要合法 URL |
+| PUT | `/api/admin/mcp-servers/{name}` | 更新 |
+| DELETE | `/api/admin/mcp-servers/{name}` | 被智能体引用时拒绝（400） |
+| GET | `/api/admin/skills` | `{enabled,skills[]}`；目录来源附带 `resolvedSkills` |
+| POST | `/api/admin/skills` | `kind=directory` 需要存在的目录；`inline` 需要 body |
+| PUT | `/api/admin/skills/{**name}` | 更新 |
+| DELETE | `/api/admin/skills/{**name}` | 删除 |
+| POST | `/api/admin/skills/import/zip` | multipart 上传 zip（字段 `file`），解压到 `skills/imported/<name>` 并热重载；返回 `{imported,skipped,directory}` |
+| POST | `/api/admin/skills/import/git` | 请求体 `{url,path?}`，浅克隆 http/https 仓库并导入其中含 `SKILL.md` 的技能 |
+| GET | `/api/admin/database` | `{enabled,provider,connection(脱敏),isSqlite,path,schemaVersion,tables[],warning}` |
+| POST | `/api/admin/database/transaction-probe` | `{rolledBack,committed,rowsAfterRollback,rowsAfterCommit}` |
+| POST | `/api/admin/database/reseed` | 兼容别名：补齐缺失种子（需 confirm=true） |
+| POST | `/api/admin/reload` | 重新读取 appsettings + 数据库并热重载运行时 |
+
+写操作统一返回：
+
+```json
+{
+  "ok": true,
+  "saved": true,
+  "applied": true,
+  "message": "智能体已更新",
+  "entity": { }
+}
+```
+
+`applied=false` 表示已落库但运行期未应用（通常是有会话正在运行，或 MCP 连接失败）；`message` 会给出原因。
+
+### 4.3 智能体请求字段
+
+```json
+{
+  "id": "researcher",
+  "name": "只读研究员",
+  "description": "只做调查与总结",
+  "model": "default",
+  "instructions": "你是只读研究员……",
+  "mode": "execute",
+  "maxIterations": 12,
+  "maxToolCalls": 40,
+  "maxToolResultChars": 32000,
+  "toolTimeoutSeconds": 120,
+  "temperature": 0.3,
+  "maxOutputTokens": null,
+  "compactionTokenBudget": 48000,
+  "enableAgentMode": true,
+  "enableTodo": true,
+  "enableMemory": true,
+  "enableSkills": true,
+  "enableCompaction": true,
+  "tools": { "include": ["read_file"], "exclude": ["write_file"], "excludeCategories": ["shell"] },
+  "skills": { "include": [], "exclude": [], "additionalPaths": [], "enableScripts": true },
+  "mcpServers": ["demo"],
+  "enabled": true,
+  "isDefault": false
+}
+```
+
+校验规则（服务端，客户端同步提示）：ID 模式、名称非空 ≤128、model 必须存在于 `models` 或 `default`、mode ∈ `execute/plan`、迭代 1-100、工具调用 1-1000、工具结果 1000-10000000、温度 0-2、压缩预算 ≥1000、MCP 引用必须存在。
+
+### 4.4 SSE 事件
+
+`run_start`、`model_request`、`delta`、`tool_start`、`tool_end`、`approval_required`、`approval_decided`、`message_injected`、`compaction`、`warning`、`done`、`error`、`cancelled`。
+
+前端用 `fetch` + `ReadableStream` 解析（`EventSource` 不支持 POST），逐帧按空行切分，按 `event:` 分发。
+
+## 5. 前端工程
+
+### 5.1 技术栈与目录
+
+- Vue 3（`<script setup lang="ts">`）+ TypeScript + Vite 6 + Element Plus。
+- 独立工程目录 `frontend/`，不参与 .NET 编译；生产构建输出到 `src/AgentHarness.Web/wwwroot`，由 ASP.NET Core 静态托管。
+
+| 路径 | 职责 |
+| --- | --- |
+| `frontend/src/App.vue` | 控制台主界面：智能体/审批模式切换、会话侧栏、时间线、SSE 消费、运行中插话、审批弹窗 |
+| `frontend/src/components/ToolCard.vue` | 工具调用卡片（参数/结果折叠、类别、耗时、错误态） |
+| `frontend/src/components/ConfigCenter.vue` | 配置中心：列表弹窗（搜索/刷新/新增/启停/删除）+ 分区表单抽屉（智能体、模型、工具、MCP、技能 CRUD 与字段级校验）+ 技能文件浏览弹窗 |
+| `frontend/src/api.ts` | 类型化 API 封装与错误映射（`ApiError`、`fields`） |
+| `frontend/src/types.ts` | 与后端 DTO 对齐的 TypeScript 类型 |
+| `frontend/src/styles.css` | 暗色主题、响应式布局 |
+| `frontend/vite.config.ts` | 开发端口 5173、`/api` 代理到 5170、构建输出目录 |
+
+状态集中在 `App.vue` 的 Composition API refs 中；组件通过 props/emits 通信，不引入额外状态库。所有服务端文本通过 Vue 插值渲染，默认转义，避免 XSS。
+
+### 5.2 开发态与生产态
+
+```bash
+# 开发态：两个进程
+dotnet run --project src/AgentHarness.Web      # http://localhost:5170
+cd frontend && npm run dev                     # http://localhost:5173，/api 代理到 5170
+
+# 生产态：构建一次，之后只需 dotnet run
+cd frontend && npm install && npm run build    # 输出到 src/AgentHarness.Web/wwwroot
+dotnet run --project src/AgentHarness.Web      # 直接访问 http://localhost:5170
+```
+
+`vite.config.ts` 的代理目标默认 `http://localhost:5170`，可用 `HARNESS_API_TARGET` 覆盖。后端只提供 `/api/*` 与静态文件；非 API 的未知路径回退到 `index.html`，未命中的 `/api/*` 返回 JSON 404。
+
+### 5.3 配置中心交互
+
+界面分两层：**列表弹窗**（`el-dialog`）与**表单抽屉**（`el-drawer`，右侧 760px，窄屏铺满）。整体使用 Element Plus 深色变量与既定暗色主题，间距统一为 8/12/14/16/24 的节奏。
+
+1. 顶栏“配置中心” → 弹窗头部显示数据库版本与总行数（`GET /api/admin/database`），并提供关闭按钮；
+2. 标签页 `智能体/模型/工具/MCP/技能` 带数量角标 → 对应 `GET /api/admin/*`，每个标签有标题与一句话说明；
+3. 工具栏：关键词搜索（名称、模型、说明、已加载技能等）、刷新、新增；窄屏下自动换行，搜索框占满一行；
+4. 列表：`el-table` + `v-loading`，加载中显示“正在加载…”，无数据时显示图标、标题、说明与“新增”快捷按钮（搜索无结果时仅提示换关键词）；
+5. 行操作：编辑、启用/禁用（开关带 loading）、设为默认（智能体/模型）、删除（二次确认）；内置工具模块隐藏删除，默认智能体/默认模型不可删除或停用；
+6. 表单抽屉：头部显示“新增/编辑 + 实体类型”与说明，表单按 `01/02/03/04` 分区（基本信息、连接与鉴权、指令与能力范围、模块开关），双列 / 三列网格，字段下方 `field-hint` 说明取值来源；底部固定“取消 / 保存配置”与落库提示；智能体表单的模型下拉会实时显示所选档案的 provider / model / endpoint；
+7. 校验反馈：字段级 `error` 直接显示在对应控件下方（ID 模式、必填、数字范围、JSON 对象、stdio 命令、http URL、provider 注册、密钥环境变量名、内联技能正文等），提交前拦截并提示“请检查表单中标记的字段”；服务端校验仍为最终依据，`ApiError.fields` 会以消息形式展示；
+8. 技能导入：技能标签页“导入技能”弹窗支持上传 zip 与填写 Git 地址（可选子目录）；导入后展示 `imported / skipped / directory`，并刷新列表与运行时；
+9. 技能浏览：技能行“浏览”打开文件弹窗，左侧 `el-tree` 展示 `SKILL.md`、`references/`、`scripts/` 等真实目录结构，右侧等宽字体预览文件内容；支持多技能来源切换、大小/语言/截断/二进制标记；后端对路径做目录内约束与 512 KB 预览上限；
+10. 保存成功 → 提示 `message`，刷新列表并触发父组件重新加载 `/api/agents`、`/api/meta` 与配置快照，实现运行时热更新；
+11. 响应式：≤900px 工具栏换行、表头信息精简；≤820px 抽屉占满宽度、技能浏览改为上下布局；≤720px 表单改为单列、页脚按钮纵向排列。
+
+智能体的 MCP 选择：`mcpServers` 留空表示继承全局启用的服务器，选择 `none` 表示该档案完全不加载 MCP（必须单独使用）；服务端校验与运行时解析均支持。
+
+### 5.4 API 契约兼容与迁移说明
+
+本次重构 **未修改任何 `/api/*` 路径、请求体或响应字段**，SSE 事件名与载荷也保持不变，因此外部调用方无需迁移。变化仅限：
+
+| 变化 | 旧 | 新 | 影响 |
+| --- | --- | --- | --- |
+| 配置文件位置 | 仓库根 `appsettings.json` | `src/AgentHarness.Web/appsettings.json` | CLI 自动定位，无需改命令；显式 `--config`/`HARNESS_CONFIG` 继续可用 |
+| 前端源码 | `src/AgentHarness.Web/wwwroot` 内嵌 `app.js`/`styles.css` | `frontend/` 独立工程，构建产物写入 `wwwroot` | 页面 URL 与 API 不变；静态资源文件名带 hash |
+| 前端路由 | 无 | 保留根路径单页，非 API 路径回退 `index.html` | 直接访问 `/` 即可 |
+| 开发方式 | 修改后刷新 | Vite 5173 + `/api` 代理，或构建后用 5170 | 生产仍只需 `dotnet run` |
+
+## 6. 扩展方式
+
+| 需求 | 步骤 |
+| --- | --- |
+| 新增可配置实体 | `Data/Entities.cs` 加实体 → `HarnessDatabase.Initialize` 注册 → 仓储 → `AdminEndpoints` CRUD → `frontend/src/components/ConfigCenter.vue` 表单 |
+| 新增运行时能力 | 在 `Core` 实现工具/提供器/客户端 → `HarnessRuntimeBuilder` 装配 → 配置字段 → 前端展示 |
+| 新增模型厂商 | 实现 `IModelProviderFactory` 并注册（插件或内置）→ 模型档案 `provider` 即可引用 → 前端厂商下拉自动出现 |
+| 新增工具插件 | 实现 `IToolPlugin` 并注册 → 工具自动参与档案过滤/审批 → `tools.disabledPlugins` 可控 |
+| 新增 MCP 传输 | 实现 `IMcpTransportFactory` + `IMcpTransport` 并注册 → `mcpServers[].transport` 直接可用 |
+| 新增技能来源 | 实现 `ISkillSource` 并注册 → `skills.sources[].type` 引用 → 技能仍走统一过滤与渐进披露 |
+| 新增插件 | 实现 `IHarnessPlugin` → 放入 `plugins/` 或配置 `plugins.assemblies`；详见 [plugin-architecture.md](plugin-architecture.md) |
+| 新增前端页面能力 | 在 `frontend/src/components` 建组件，经 `api.ts` 调用现有 API；`npm run build` 后由 Web 静态托管 |
+| 切换数据库 | 只改 `database.provider` 与 `connectionString`，或设置 `HARNESS_DB_PROVIDER` / `HARNESS_DB_CONNECTION` |
+| 新增环境覆盖 | 优先使用 `HARNESS_CFG__<Section>__<Key>`；常用项可在 `ConfigLoader.ApplyEnvironmentOverrides` 增加兼容变量 |
+
+## 7. 实测记录
+
+接口、数据库与前端页面的逐项测试结果见 [test-report.md](test-report.md)。其中：
+
+- 建表、CRUD、事务回滚/提交、重启恢复均已实测；
+- MySQL/PostgreSQL 已实现连接串切换与类型映射，但本环境没有对应服务器，未做真实连通性验证；
+- 真实模型调用需要 `HARNESS_API_KEY`，本地未提供凭据，因此使用 Mock 模型完成端到端链路验证；
+- Vue 控制台与配置中心已通过浏览器实测：加载、SSE 对话、工具卡片、配置中心标签页、模型档案、技能文件浏览、无控制台错误；
+- Vite 开发态 `5173` 的 `/api` 代理已实测；生产态由 `dotnet run` 托管 `wwwroot` 构建产物。

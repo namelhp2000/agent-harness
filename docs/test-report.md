@@ -1,0 +1,1308 @@
+# 测试记录与结论
+
+测试日期：2026-12-15（首轮） / 2026-12-16（.NET 11 迁移复测）
+环境：Linux（Asia/Shanghai），**.NET SDK 11.0.101**（迁移前为 9.0.306），核心运行时无第三方依赖；数据层新增 `SqlSugarCore 5.1.4.222`（含 SQLite 驱动）。常规回归使用 `HARNESS_MODEL_PROVIDER=mock`（本机未提供模型凭据）；Ollama 链路使用本地 OpenAI 兼容模拟服务（本机未安装真实 Ollama）。
+Web 服务：`http://localhost:5170/`。
+
+> 所有测试均在本仓库当前代码上重新构建后执行。真实模型调用未验证（无凭据），已在第 4 节单列。
+
+## 1. 第一轮：构建 + 离线自测（29 项）
+
+### 命令
+
+```bash
+dotnet build AgentHarness.sln                 # Debug
+dotnet build AgentHarness.sln -c Release      # Release
+HARNESS_MODEL_PROVIDER=mock \
+  dotnet run --project src/AgentHarness.Cli -- --self-test
+```
+
+### 结果
+
+- Debug 构建：**0 警告，0 错误**
+- Release 构建：**0 警告，0 错误**
+- 自测：**29/29 通过**
+
+| # | 用例 | 覆盖能力 | 结果 |
+| --- | --- | --- | --- |
+| 1 | 文件工具读写 | 工作区沙箱、路径校验 | 通过 |
+| 2 | 路径逃逸防护 | 安全边界 | 通过 |
+| 3 | 待办工具 | TodoProvider 工具 | 通过 |
+| 4 | AgentMode 切换 | plan/execute | 通过 |
+| 5 | 技能发现与加载 | SKILL.md、渐进披露 | 通过 |
+| 6 | 技能资源与脚本 | references / scripts | 通过 |
+| 7 | 审批拒绝 | 只读模式 | 通过 |
+| 8 | 审批允许 | 审批回调 | 通过 |
+| 9 | 工具循环 | 多次工具调用 | 通过 |
+| 10 | 最大迭代限制 | 循环上限 | 通过 |
+| 11 | MCP 工具调用 | stdio JSON-RPC | 通过 |
+| 12 | 文件记忆 | FileMemoryProvider | 通过 |
+| 13 | 会话序列化 | AgentSession / StateBag | 通过 |
+| 14 | 历史压缩（滑窗） | sliding | 通过 |
+| 15 | 流式输出 | SSE 增量聚合 | 通过 |
+| 16 | 配置 v2 多模型/多档案 | ConfigLoader / Resolver | 通过 |
+| 17 | 配置校验 | 非法 provider / 未知模型 | 通过 |
+| 18 | 工具开关与过滤 | 读写删/时间/HTTP/自定义过滤器 | 通过 |
+| 19 | 内联技能与技能白名单 | skills.inline | 通过 |
+| 20 | MCP 白/黑名单 + 资源/提示词工具 | McpToolLoader | 通过 |
+| 21 | MCP Streamable HTTP | 本地 HttpListener 模拟服务器 | 通过 |
+| 22 | 摘要压缩 | summarize 策略 | 通过 |
+| 23 | 工具结果压缩 | toolResults 策略 | 通过 |
+| 24 | 运行中消息注入 | MessageProvider + 事件 | 通过 |
+| 25 | 逐步检查点 | CheckpointAsync | 通过 |
+| 26 | 审批规则与持久化 | allow/deny + JSON 文件 | 通过 |
+| 27 | LoopAgent 重试 | 失败反馈 + 事件缓冲 | 通过 |
+| 28 | 初始 plan 模式 | 写操作拦截 | 通过 |
+| 29 | Shell/HTTP 限制 + 会话存储选择 + 配置 JSON | 安全限制、store=file/memory、诊断 | 通过 |
+
+## 2. 第二轮：Web API / SSE / 审批 / 会话 / MCP（34 项）
+
+### 命令
+
+服务已以 Mock 模式运行在 5170，执行接口脚本（临时文件 `/tmp/test_api.py`，不进入仓库）。
+脚本共 34 个断言，覆盖健康检查、档案、元数据、SSE 对话、工具调用、审批、插话、规则、会话、MCP 资源/提示词/工具、配置诊断与错误处理。
+
+### 结果：**34/34 通过**
+
+关键断言：
+
+| 分类 | 断言 | 结果 |
+| --- | --- | --- |
+| 健康/档案 | `/api/health` 正常，返回 4 个档案 | 通过 |
+| 档案过滤 | `coder` 无 `http_get`、有 `write_file`；`researcher` 无 `write_file` | 通过 |
+| 技能过滤 | `researcher` 仅保留 `workspace-*` 技能（1 个） | 通过 |
+| MCP 工具化 | 元数据包含 `demo__resource__*` 资源工具 | 通过 |
+| 对话 | 默认档案调用 MCP 时间工具并完成 | 通过 |
+| 对话 | `researcher` 请求写文件时没有调用 `write_file` | 通过 |
+| 审批 | `coder` 写文件触发 `approval_required`，API 批准后工具成功 | 通过 |
+| 插话 | 审批挂起期间 `POST /api/sessions/{id}/inject` 返回 200，产生 `message_injected` 事件，会话历史包含插话 | 通过 |
+| 审批规则 | 添加 `allow write_file` 后不再弹审批且执行成功；删除规则成功 | 通过 |
+| 会话 | 列表、重命名生效 | 通过 |
+| MCP | 资源 `demo://handbook`、提示词 `code_review`、工具 `word_count` 均返回正确内容 | 通过 |
+| 配置 | `/api/config` 返回档案、能力矩阵、完整配置且无密钥字段 | 通过 |
+| 错误处理 | 空消息 400、非法会话 404、未运行时插话 409 | 通过 |
+
+### 页面验证
+
+- 无头 Chrome 渲染首页：顶部“智能体”选择器、审批选择器、工具/技能/MCP 卡片、会话列表均正常。
+- 无头 Chrome 渲染 `http://localhost:5170/?tab=config`：能力矩阵、审批规则、生效配置 JSON 均正常显示（截图 `ui-main.png` / `ui-config.png`）。
+- 桌面 Chrome 已打开 `http://localhost:5170/` 与 `http://localhost:5170/?tab=config` 两个标签页。
+
+## 3. 第三轮：配置矩阵 / 评测 / 鉴权（独立实例）
+
+### 3.1 最小配置（模块全关）
+
+临时配置：文件/HTTP/时间/技能/记忆/Todo/AgentMode/压缩/遥测全部关闭，`sessions.store=memory`，`approval.mode=all`，`messageInjection.enabled=false`，无 MCP，端口 5180。
+
+```bash
+HARNESS_CONFIG=/tmp/cfg-min/appsettings.json HARNESS_WEB_PORT=5180 \
+HARNESS_MODEL_PROVIDER=mock dotnet run --project src/AgentHarness.Web --no-build
+```
+
+结果：
+
+- `/api/meta`：`tools=0, skills=0, mcp=0, approvalMode=all, messageInjectionEnabled=false`
+- `/api/config` 能力：`compaction=false, messageInjection=false, checkpointEachStep=false, sessionsStore=memory`
+- 与默认配置（28 个工具、2 个技能、1 个 MCP）形成对照，证明模块开关真实生效。
+
+### 3.2 非法配置
+
+```bash
+HARNESS_CONFIG=/tmp/cfg-bad/appsettings.json \
+dotnet run --project src/AgentHarness.Cli -- --print-config
+```
+
+退出码 **2**，输出：
+
+```
+配置校验失败（/tmp/cfg-bad/appsettings.json）：
+  - model.provider 非法：'bogus'。
+  - model.baseUrl 必须是 http/https 绝对地址：'not-a-url'。
+  - agents.a.model 引用了不存在的模型档案 'missing'。
+```
+
+### 3.3 环境变量覆盖
+
+```bash
+HARNESS_MODEL_PROVIDER=deepseek HARNESS_MODEL=deepseek-chat \
+HARNESS_BASE_URL=https://api.deepseek.com/v1 HARNESS_API_KEY=test-key \
+HARNESS_ENABLE_SHELL=1 HARNESS_APPROVAL_MODE=deny \
+dotnet run --project src/AgentHarness.Cli -- --print-config
+```
+
+结果：解析为 `deepseek / deepseek-chat`、`https://api.deepseek.com/v1`，密钥显示“已从环境变量注入”，未发起真实请求。
+
+### 3.4 智能体档案列表
+
+`--list-agents` 输出 4 个档案：`default`、`researcher`、`coder`、`planner`，默认标记与描述正确。
+
+### 3.5 评测套件
+
+```bash
+HARNESS_MODEL_PROVIDER=mock \
+dotnet run --project src/AgentHarness.Cli -- --eval evals/smoke.json
+```
+
+结果：**5/5 通过**（本地时间、目录读取、写文件审批、待办、MCP 词数）。
+
+### 3.6 Web 鉴权与接口开关
+
+临时实例：`HARNESS_WEB_TOKEN=secret-token`，`web.enableConfigApi=false`，`web.enableMcpDebugApi=false`。
+
+| 请求 | 预期 | 实际 |
+| --- | --- | --- |
+| `GET /api/health`（无 Token） | 200 | 200 |
+| `GET /api/meta`（无 Token） | 401 | 401 |
+| `GET /api/meta`（Bearer 正确） | 200 | 200 |
+| `GET /api/meta`（Bearer 错误） | 401 | 401 |
+| `GET /api/config`（Bearer 正确） | 404 | 404 |
+| `POST /api/mcp/demo/call`（Bearer 正确） | 404 | 404 |
+
+## 4. 未验证项与限制
+
+| 项目 | 原因 | 说明 |
+| --- | --- | --- |
+| 真实模型调用（OpenAI / Azure / DeepSeek） | 本机未提供 API Key | 配置解析、密钥注入、Mock 回退已验证；真实网络请求需在有凭据环境补测 |
+| 真实 Ollama 服务 | 本机未安装 Ollama | 已用 OpenAI 兼容的本地模拟服务验证流式/非流式/免密钥/失败提示；真实接入需安装并 `ollama pull` 模型 |
+| Prompt Cache 保留 | 未实现 | agent-framework 的 `PromptCachePreservingChatClient` 无对应实现 |
+| OpenTelemetry OTLP 导出 | 未接入 Exporter | 现有 `ActivitySource` + JSONL 审计日志 |
+| BackgroundAgentsProvider | 未实现 | 可用多智能体档案 + 宿主并行请求替代 |
+| MCP 服务器发起的 sampling / roots 请求 | 主动返回 JSON-RPC 不支持错误 | 避免挂起，未实现反向调用 |
+| 多实例/分布式会话 | 未实现 | 单机默认 SQLite；切 MySQL/PostgreSQL 可共享库，但未做分布式锁 |
+| MySQL / PostgreSQL 真实连通 | 本环境无对应服务器 | provider 映射、连接串切换、CodeFirst 代码路径已实现；SQLite 已完整实测 |
+| 真实模型下的配置热重载 | 无模型凭据 | 使用 Mock 模型验证了重载链路与会话保护 |
+| 浏览器自动化交互（点击审批按钮） | 无头环境仅做渲染验证 | 审批链路已通过 API 实测；配置中心 CRUD 已通过浏览器实测 |
+
+## 5. .NET 11 迁移复测（2026-12-16）
+
+迁移内容：
+
+- 安装 .NET SDK **11.0.101**（运行时 11.0.1，ASP.NET Core 11.0.1）到 `/workspace/.dotnet11`。
+- 新增 `global.json` 固定 SDK；`Directory.Build.props` 的 `TargetFramework` 从 `net9.0` 改为 `net11.0`。
+- 迁移时全部项目为零 NuGet 包；本次数据库迭代新增 `SqlSugarCore 5.1.4.222`，其余项目仍无第三方包。
+- 修复 .NET 11 新分析器警告 CA2024（`StreamReader.EndOfStream` → 异步 `ReadLineAsync` 判空）。
+- 清理历史 `net9.0` 构建产物，MCP 示例服务器路径更新为 `bin/Debug/net11.0`。
+
+复测结果：
+
+| 项目 | 命令 | 结果 |
+| --- | --- | --- |
+| 还原 | `dotnet restore AgentHarness.sln` | 成功 |
+| Debug 构建 | `dotnet build -c Debug` | 0 警告 / 0 错误 |
+| Release 构建 | `dotnet build -c Release` | 0 警告 / 0 错误 |
+| 离线自测 | `--self-test` | **29/29 通过**（数据库迭代后为 32/32） |
+| 评测套件 | `--eval evals/smoke.json` | **5/5 通过** |
+| Web 健康检查 | `GET /api/health` | 200，4 个档案 |
+| Web 元数据 | `GET /api/meta?agent=default` | 28 工具 / 2 技能 / 1 MCP（6 个 MCP 工具） |
+| Web 对话 | `POST /api/chat` | SSE 工具调用（`demo__get_current_time`）、`done` 正常 |
+| 审批链路 | `POST /api/approvals/{callId}` | 允许后写文件工具成功 |
+| MCP 资源 | `POST /api/mcp/demo/resource` | 正常返回 |
+| 会话持久化 | `GET /api/sessions/{id}` | 正常 |
+
+迁移过程中发现并修复的问题：
+
+1. 历史 `net9.0` 产物残留，导致 MCP 配置指向旧 DLL，在只有 .NET 11 运行时的环境下启动失败（`You must install or update .NET`）。已清理产物、更新配置路径，并在运行环境文档中记录排查方法。
+2. .NET 11 新增 CA2024 分析器警告，已改为异步读取判空，构建恢复 0 警告。
+
+运行环境细节见 [runtime-environment.md](./runtime-environment.md)。
+
+## 6. 数据库、配置中心与分层迭代（2026-12-16 本轮）
+
+本次迭代范围：前后端分层、appsettings 统一加载、SqlSugar 持久化、配置管理 API、前端配置中心。
+
+### 6.1 本轮第一轮：构建 + 离线自测（33 项）
+
+```bash
+dotnet build AgentHarness.sln -c Debug      # 0 警告 0 错误
+dotnet build AgentHarness.sln -c Release    # 0 警告 0 错误
+HARNESS_MODEL_PROVIDER=mock dotnet run --project src/AgentHarness.Cli -- --self-test
+HARNESS_MODEL_PROVIDER=mock dotnet run --project src/AgentHarness.Cli -- --eval evals/smoke.json
+```
+
+- 自测：**33/33 通过**；评测：**5/5 通过**。
+- 新增 3 条数据库用例与 1 条 Ollama 配置用例：
+
+| # | 用例 | 覆盖 | 结果 |
+| --- | --- | --- | --- |
+| 30 | 数据库：建表 / 实体 CRUD / 事务 / 配置覆盖 | CodeFirst、4 类仓储、回滚与提交、DB 覆盖 appsettings | 通过 |
+| 31 | 数据库：会话 store=database 写入与恢复 | `SqlSugarAgentSessionStore` 保存/加载/列表/删除 | 通过 |
+| 32 | 配置：环境变量与 appsettings.{环境}.json 覆盖 | `HARNESS_CFG__*`、`HARNESS_ENVIRONMENT` | 通过 |
+| 33 | 配置：Ollama provider 默认模型 / baseUrl / 环境变量 | 默认 `llama3.2`、`http://localhost:11434/v1`、`OLLAMA_HOST`/`HARNESS_OLLAMA_*`、免密钥、配置对象不被修改、校验放行 | 通过 |
+
+### 6.2 本轮第二轮：API、数据库与重启恢复
+
+服务以 `HARNESS_MODEL_PROVIDER=mock` 运行在 `http://localhost:5170/`，数据库为 SQLite `.harness/harness.db`。
+
+| 测试 | 操作 | 实测结果 |
+| --- | --- | --- |
+| 建表 | 启动服务 | 7 张表：agents 4 / tools 20 / mcp 1 / skills 2 / sessions 0 / rules 0 / meta 6 |
+| 智能体创建 | `POST /api/admin/agents`（id=apitest，mode=plan，工具白名单） | `applied=true`，`/api/agents` 立即出现 apitest，重启后仍存在 |
+| 智能体校验 | 非法 ID、空名称、不存在的 model | HTTP 400，返回中文 `fields` |
+| 智能体删除 | `DELETE /api/admin/agents/apitest` | `applied=true`，运行时档案移除 |
+| 工具禁用 | `PUT /api/admin/tools/now {enabled:false}` | `/api/meta` 工具数 28→27，`now` 消失；改回后恢复 |
+| 工具模块启用 | `PUT /api/admin/tools/shell {enabled:true,...}` | `run_command` 立即出现；再次禁用后消失 |
+| 工具删除保护 | `DELETE /api/admin/tools/file` | HTTP 400（内置模块不可删） |
+| MCP 创建 | `POST /api/admin/mcp-servers`（http，enabled=false） | 写入成功；重启后仍在 |
+| MCP 校验 | `transport=http` 且 `url=not-a-url` | HTTP 400 |
+| MCP 引用保护 | 删除被智能体引用的服务器 | HTTP 400 |
+| 技能创建 | `POST /api/admin/skills`（inline，api-note） | `/api/meta` 技能 2→3；禁用后回到 2 |
+| 技能目录校验 | `kind=directory, path=no-such-dir` | HTTP 400 |
+| 事务 | `POST /api/admin/database/transaction-probe` | `rolledBack=true, committed=true`，回滚行未落库 |
+| 会话入库 | `POST /api/chat`（Mock） | `ah_sessions` 新增 1 行，`/api/sessions` 可见，`PayloadJson` 可反序列化 |
+| 审批规则 | `POST/DELETE /api/approval-rules` | 写库、列表 `storage=database`、删除成功；不存在返回 404 |
+| 重启恢复 | 停止并重启 Web | 智能体、MCP、技能开关、会话、审批规则全部保留 |
+| 环境覆盖 | `HARNESS_CFG__Web__Port=5199`、`HARNESS_CFG__Web__Title=...` | `--print-config` 显示覆盖后的值 |
+| 环境文件 | `HARNESS_ENVIRONMENT=Development` | 标题变为 `Agent Harness · Development`，journal 路径切换 |
+| 兼容变量 | `HARNESS_WEB_PORT=5200` | 生效 |
+
+测试产生的 apitest / apitest-mcp / api-note / ui-test-skill / 测试会话已通过 API 清理，数据库恢复为基线 4/20/1/2/0/0。
+
+### 6.3 本轮第三轮：前端配置中心（浏览器实测）
+
+使用无头浏览器打开 `http://localhost:5170/?v=4`：
+
+| 检查项 | 结果 | 证据 |
+| --- | --- | --- |
+| 配置中心入口 | 通过 | 顶栏“打开配置中心”按钮可点击，弹窗标题“配置中心” |
+| 四个标签页 | 通过 | 智能体 / 工具 / MCP / 技能 |
+| 数据库信息 | 通过 | 显示 `sqlite · Data Source=/workspace/.harness/harness.db · schema v1 · 保存后自动应用` |
+| 工具列表 | 通过 | file / shell / http / time / todo，含“新增”按钮 |
+| 技能列表 | 通过 | 目录来源 `skills`（显示已加载 workspace-inspector）、answer-format、api-note |
+| 新增技能（表单） | 通过 | 创建 `ui-test-skill`（inline），列表从 3 项变 4 项，提示“技能配置已创建” |
+| 错误提示 | 通过 | 无 JS 控制台错误、无错误 toast |
+| 与后端一致性 | 通过 | UI 创建后 `GET /api/admin/skills` 立即返回该技能，数据库同步新增 |
+
+### 6.4 本轮第四轮：Ollama（本地/远程）兼容链路
+
+环境未安装真实 Ollama，使用 `/tmp/ollama_probe_server.py` 在 `127.0.0.1:11435` 提供 OpenAI 兼容的 `/v1/chat/completions`（流式与非流式）和 `/v1/models`，并记录请求路径、模型名、stream 与鉴权头。
+
+| 测试 | 命令/操作 | 实测结果 |
+| --- | --- | --- |
+| 配置归一化（自测） | `--self-test` 第 33 项 | 默认模型 `llama3.2`、默认地址 `http://localhost:11434/v1`、`OLLAMA_HOST=192.168.1.50:11434` → `http://192.168.1.50:11434/v1`，均通过 |
+| 流式对话 | `HARNESS_MODEL_PROVIDER=ollama HARNESS_BASE_URL=http://127.0.0.1:11435` + `--prompt` | 客户端日志显示 `ollama · llama3.2`；收到模拟回复 `OLLAMA-OK`；请求为 `POST /v1/chat/completions`，`stream=true`，`model=llama3.2`，无 Authorization |
+| 非流式对话 | `HARNESS_OLLAMA_MODEL=qwen2.5:7b HARNESS_OLLAMA_BASE_URL=127.0.0.1:11435` + `--eval` | 评测 1/1 通过；请求 `stream=false`、`model=qwen2.5:7b`；地址自动补 `http://` 与 `/v1` |
+| 命名模型档案 | `HARNESS_CFG__Agent__Model=ollama`（关闭数据库覆盖） | `--print-config` 显示 `models.ollama.baseUrl` 被 `HARNESS_OLLAMA_BASE_URL` 覆盖；对话使用 `ollama · llama3.2` |
+| 免密钥 | 清空 `OPENAI_API_KEY` / `HARNESS_API_KEY` / `DEEPSEEK_API_KEY` / `AZURE_OPENAI_API_KEY` / `OLLAMA_API_KEY` | 未回退 Mock，正常连接；请求无 `Authorization` / `api-key` |
+| 连接失败提示（CLI） | `HARNESS_OLLAMA_BASE_URL=127.0.0.1:59999` + `--prompt` | 重试 2 次后输出：`无法连接模型服务 http://127.0.0.1:59999/v1/chat/completions（ollama/llama3.2）：Connection refused...`，并提示 `ollama serve` / `ollama pull llama3.2` / 默认端口 11434 |
+| Web SSE 对话 | 临时 Web（5180，关闭数据库）`POST /api/chat` | `/api/health` 返回 `provider=ollama, mock=false`；SSE 依次收到 `run_start`、`model_request`、2 个 `delta`、`run_complete`（usage 12/10/22）、`done` |
+| Web 连接失败提示 | 临时 Web（5181，地址 59999，maxRetries=0）`POST /api/chat` | 返回 `error` 事件：含实际地址、`ollama/llama3.2`、`ollama serve` / `ollama pull` 提示与 Mock 回退建议 |
+| 工具协议 | 上述请求均携带 28 个工具定义 | 模拟服务正常接收；真实工具调用取决于所选 Ollama 模型是否支持 function calling |
+
+真实 Ollama 接入条件（安装、`ollama serve`、`ollama pull`、远程监听、鉴权网关、工具模型）见 [configuration.md](./configuration.md#ollama本地或远程)。
+
+### 6.5 本次发现并修复的问题
+
+1. SqlSugar 将 `double?` / `int?` 默认建为 NOT NULL，插入默认智能体时报 `NOT NULL constraint failed: ah_agents.MaxOutputTokens`；为可空列补 `IsNullable=true` 后重建通过。
+2. `sessions.store=database` 时 `CheckpointEachStep` 仍按文件存储判断，导致逐步持久化被关闭；改为按 `sessions.enabled` 判断后恢复。
+3. 浏览器首次测试命中旧静态资源缓存；为 `app.js` / `styles.css` 增加版本查询串，并在文档中保留缓存排查方法。
+4. 管理 API 的智能体删除/默认切换存在引用空 `McpServers` 的警告；补空值处理后 Release 构建恢复 0 警告。
+
+## 7. Vue 前端重构与配置迁移（2026-12-16）
+
+范围：appsettings 移入 Web 项目；前端从 `wwwroot` 内嵌原生页面拆为 `frontend/` 独立 Vue 3 + TypeScript + Vite + Element Plus 工程；后端只提供 API 与静态托管；保持 API 契约不变。
+
+### 7.1 构建与依赖
+
+| 项目 | 命令 | 结果 |
+| --- | --- | --- |
+| 前端依赖 | `cd frontend && npm install` | 成功；npm registry 为 `https://registry.npmmirror.com`，安装 Vue / Element Plus / Vite 等共 73 个包 |
+| 类型检查 + 构建 | `npm run build` | `vue-tsc` 通过；Vite 6.4.6 产出 `index.html`、`index-*.css`（373.87 kB）、`index-*.js`（1,094.08 kB，gzip 356.90 kB）到 `src/AgentHarness.Web/wwwroot` |
+| 后端 Debug | `dotnet build AgentHarness.sln -c Debug` | 0 警告 / 0 错误 |
+| 后端 Release | `dotnet build AgentHarness.sln -c Release` | 0 警告 / 0 错误 |
+| 离线自测 | `--self-test` | **33/33 通过** |
+| 评测 | `--eval evals/smoke.json` | **5/5 通过** |
+
+### 7.2 配置路径与静态托管
+
+| 测试 | 操作 | 结果 |
+| --- | --- | --- |
+| 配置迁移 | `appsettings.json` / `appsettings.Development.json` 移至 `src/AgentHarness.Web/` | 文件存在，旧根路径无残留 |
+| CLI 读取 | `dotnet run --project src/AgentHarness.Cli -- --print-config` | 自动找到 Web 项目配置并正常输出 |
+| 环境覆盖 | `HARNESS_ENVIRONMENT=Development --print-config` | 标题为 `Agent Harness · Development`，同目录 overlay 生效 |
+| 生产静态托管 | `GET /` | 返回 Vite `index.html`，引用 `/assets/index-*.js|css` |
+| 静态资源 | `GET /assets/index-*.js` | 200，`text/javascript` |
+| SPA 回退 | `GET /some/route` | 200，`text/html` |
+| API 404 | `GET /api/nope` | 404，`application/json`，未回退到页面 |
+
+### 7.3 浏览器实测（`http://localhost:5170/`）
+
+| 测试 | 结果 | 证据 |
+| --- | --- | --- |
+| 控制台加载 | 通过 | 标题 `Agent Harness · 控制台`；顶栏 Agent 选择、审批模式、配置中心、新会话均可见 |
+| SSE 对话 | 通过 | 发送“你好”后出现用户气泡与 Mock 回复，侧栏新增会话（2 条，554 tok） |
+| 工具卡片 | 通过 | 发送“帮我写个文件”后出现 write_file 卡片（3.4 ms）与执行结果 |
+| 审批弹窗 | 通过 | 弹出“工具调用需要审批”，显示参数与允许/拒绝/总是允许/总是拒绝；点击允许后运行继续 |
+| 配置中心标签页 | 通过 | 智能体 / 工具 / MCP / 技能；显示 `sqlite · schema v1 · 34 行`，智能体表 4 行 |
+| 配置中心 CRUD | 通过 | 新建内联技能 `ui-vue-skill` 成功（行数 34→35），删除后恢复 34 |
+| 浏览器错误 | 通过 | 三次测试 `browser_console_messages` 均为空 |
+| Vite 开发代理 | 通过 | `GET http://127.0.0.1:5173/api/health` 与 `/api/agents` 均返回后端数据 |
+| Vite 开发页面 | 通过 | 浏览器打开 `http://127.0.0.1:5173/`：顶栏/配置中心、4 个智能体档案、新建会话均正常；控制台只有 Vite 连接 debug 日志 |
+| 四类配置 API | 通过 | 按新表单载荷创建/删除 agent/tool/mcp 均 `applied=true`；技能 CRUD 已在浏览器验证 |
+
+测试产生的会话、`workspace/mock-demo.txt`、临时技能/智能体/工具/MCP 已清理，数据库恢复基线 4 智能体 / 20 工具 / 1 MCP / 2 技能 / 0 会话。
+
+### 7.4 兼容与限制
+
+- `/api/*` 路径、请求体、响应字段和 SSE 事件名均未变化，现有调用方无需迁移。
+- 变化：配置文件位置、前端源码位置、静态资源文件名（Vite hash）；页面入口仍是 `/`。
+- 前端为完整引入 Element Plus，单 JS chunk 约 1.07 MB（gzip 357 kB），Vite 给出 chunk 体积提示；未做按需引入/拆包。
+- 本环境通过 npm 镜像安装依赖成功；若目标环境无法访问 npm registry，需预置 `frontend/node_modules` 或使用离线缓存。
+
+## 8. 配置中心新增/编辑页视觉与交互优化（2026-12-16）
+
+范围：重写 `frontend/src/components/ConfigCenter.vue` 并补齐 `frontend/src/styles.css` 中配置中心样式；只改前端呈现与客户端校验，API 契约、后端逻辑与数据结构未变。
+
+### 8.1 改动要点
+
+| 方面 | 调整 |
+| --- | --- |
+| 布局与间距 | 主弹窗 `min(1180px, 96vw)`，自定义头部（图标 + 标题 + 说明 + 数据库标签）；标签页带数量角标；工具栏“标题说明 / 搜索 + 刷新 + 新增”；间距统一 8/12/14/16/24 |
+| 表单分组 | 编辑表单改为右侧抽屉（760px），按 `01 基本信息 / 02 运行参数 / 03 指令与能力范围 / 04 模块开关与状态` 分区卡片；运行参数三列网格，其余双列；MCP、技能、工具各自分区 |
+| 信息层级 | 每区有编号、标题与一句话说明；字段下方 `field-hint` 标注取值来源（models、appsettings、通配符规则等） |
+| 校验反馈 | `errors` 绑定到 `el-form-item :error`，逐字段显示；错误在输入时清除；提交前统一拦截并提示；工具模块参数改为“字段存在才校验”，新建模块不会被默认空 settings 误拦截 |
+| 列表状态 | `v-loading` + 自定义空状态（图标、标题、说明、快捷新增）；搜索无结果时提示更换关键词；开关带独立 loading；底部统计当前列表条数与搜索词 |
+| 按钮与抽屉 | 操作按钮紧凑化，智能体操作列放宽到 200px 保证单行；删除保留二次确认；抽屉头部 eyebrow + 标题 + 说明，底部固定“取消 / 保存配置”与落库提示 |
+| 窄屏 | ≤900px 工具栏换行、隐藏数据库标签、搜索框占满；≤820px 抽屉全宽；≤720px 三列运行参数改单列、页脚按钮纵向、内边距收窄 |
+
+### 8.2 构建与类型检查
+
+| 项目 | 命令 | 结果 |
+| --- | --- | --- |
+| 前端依赖 | `cd frontend && npm install` | 成功（73 个包） |
+| 类型检查 + 构建 | `npm run build`（`vue-tsc -b && vite build`） | 通过；`index-*.css` 380.36 kB、`index-*.js` 1,110.34 kB（gzip 362.07 kB） |
+| 后端 Debug | `dotnet build AgentHarness.sln -c Debug` | 0 警告 / 0 错误 |
+| Web 启动 | `HARNESS_MODEL_PROVIDER=mock dotnet run --project src/AgentHarness.Web --no-build` | 5170 正常，`/api/health` 200，`/` 返回新构建资源 |
+
+### 8.3 浏览器实测（`http://localhost:5170/`）
+
+| 检查项 | 结果 | 证据 |
+| --- | --- | --- |
+| 主弹窗 | 通过 | 头部“配置中心”+ 数据库标签 `sqlite · schema v1 · 33 行`；四个标签角标 4 / 20 / 1 / 2；搜索、刷新、新增排布正常，无遮挡 |
+| 列表加载/空态 | 通过 | 四个标签表格均正常渲染，行高一致；搜索 `zzz-no-match` 后显示“没有匹配的配置 / 换个关键词试试，或清空搜索查看全部配置。”，清空后恢复 4 行；自定义空态含图标、标题、说明与快捷新增按钮 |
+| 新增流程 | 通过 | “新增智能体”抽屉包含 01–04 分区；填写 ID=`ui-check`、名称=界面测试、模型 default、模式 execute 后保存成功，列表出现新行、数据库 33→34 行、提示“智能体已创建” |
+| 编辑流程 | 通过 | 编辑时标题为“编辑智能体”，档案 ID 禁用并回填 `ui-check`；其余字段回填正确 |
+| 校验反馈 | 通过 | 清空“显示名称”后保存，字段下方显示“名称不能为空”，抽屉保持打开；恢复后保存成功并关闭 |
+| 工具表单 | 通过 | 工具标签“新增工具”抽屉分区与 JSON 参数提示正常，无横向溢出 |
+| 窄屏（420×900） | 通过 | 弹窗宽 403px、文档 `scrollWidth=420` 无横向溢出；搜索框换行、抽屉全宽 420px、表单单列、页脚“取消 / 保存配置”可见 |
+| 控制台错误 | 通过 | 各轮 `browser_console_messages` 均为空 |
+| 数据清理 | 通过 | 删除测试智能体 `ui-check`，数据库恢复基线 4 / 20 / 1 / 2 / 0 / 0 |
+
+## 9. 开源技能导入与多智能体隔离（2026-12-16）
+
+### 9.1 技能导入方式确认
+
+| 方式 | 支持情况 | 验证 |
+| --- | --- | --- |
+| SKILL.md 目录（Anthropic / agentskills.io 格式） | 原生支持 | `skills.paths`/`sources` 递归扫描 `**/SKILL.md`；把目录放到 `skills/` 下即可发现，无需改代码 |
+| zip 包 | 本次补齐 | `POST /api/admin/skills/import/zip`（multipart `file`）+ 配置中心“导入技能 → 上传 zip 包”；解压到 `skills/imported/<name>` 并热重载 |
+| Git 仓库地址 | 本次补齐 | `POST /api/admin/skills/import/git` `{url,path?}`；浅克隆 http/https 仓库，按子目录或全仓库导入 |
+| 内联技能 | 原有支持 | `skills.inline` / 配置中心“内联技能” |
+
+安全与边界：zip 拒绝 `..` 路径逃逸、体积上限 200 MB；Git 仅允许 http/https，克隆超时 180 秒，`GIT_TERMINAL_PROMPT=0`；导入目录固定在扫描路径下，名称规范化为 `[A-Za-z0-9_.-]`。
+
+### 9.2 实际导入的开源技能
+
+来源：[`anthropics/skills`](https://github.com/anthropics/skills)（Apache-2.0 许可随技能目录保留）。
+
+| 技能 | 导入方式 | 结果 |
+| --- | --- | --- |
+| `webapp-testing` | zip 上传（`webapp-testing.zip`） | 导入成功，发现于 `/api/meta`，资源 4 个、脚本 1 个 |
+| `pdf` | Git：`{url:"https://github.com/anthropics/skills", path:"skills/pdf"}` | 导入成功，正文 7512 字符，资源 `FORMS.md / LICENSE.txt / REFERENCE.md`，脚本 8 个 |
+| `brand-guidelines` | 配置中心 UI 填写 Git 地址 | 弹窗显示“已导入 1 个技能 · skills/imported”，列表刷新 |
+| `ui-import-demo` | 配置中心 UI 上传 zip | 弹窗显示“已导入 1 个技能 · skills/imported” |
+
+负向用例：
+
+| 用例 | 预期 | 实际 |
+| --- | --- | --- |
+| `url=file:///etc/passwd` | 400 | `Git 地址必须是 http/https 绝对地址。` |
+| `path=nope/none` | 400 | `仓库中不存在路径 'nope/none'。` |
+| 无 SKILL.md 的 zip | 400 | `zip 包中未找到 SKILL.md（需为 Agent Skills 目录格式）。` |
+| 含 `../evil.txt` 的 zip（自测） | 拒绝解压 | 自测通过 |
+
+### 9.3 导入 → 发现 → 加载 → 资源 → 脚本完整链路
+
+专用档案 `skill-scope`（`tools.include=["*skill*"]`、`skills.include=["webapp-testing"]`、`mcpServers=["none"]`）实测 SSE：
+
+| 步骤 | 事件/结果 |
+| --- | --- |
+| 发现 | `/api/meta?agent=skill-scope`：技能仅 `webapp-testing`，工具 4 个（`list_skills/load_skill/read_skill_resource/run_skill_script`），MCP 0 个 |
+| 列出 | `tool_start list_skills` → 返回含 `webapp-testing`、`scripts/["scripts/with_server.py"]`、`resources/[...]` |
+| 加载 | `tool_start load_skill {"name":"webapp-testing"}` → 返回 SKILL.md 正文与资源/脚本清单 |
+| 资源 | `tool_start read_skill_resource {"skill":"webapp-testing","path":"LICENSE.txt"}` → 返回 Apache License 正文 |
+| 脚本 | `tool_start run_skill_script {"skill":"webapp-testing","script":"scripts/with_server.py","arguments":"--help"}` → `exit_code=0`，输出 usage |
+| 结束 | `run_complete`：iterations=5，toolCalls=4；审批模式 `all`，脚本审批通过 |
+
+离线 Mock 增加了确定性的资源/脚本后续步骤（仅在用户消息包含“资源/脚本”时触发），用于无模型凭据时演示完整渐进披露链路；真实模型由系统提示词驱动同样的工具。
+
+### 9.4 多智能体工具 / 技能 / MCP 隔离
+
+运行时实测（同一进程、同一模型，`/api/meta` + SSE 对话双重印证）：
+
+| 档案 | 工具数 | 范围特征 | 技能（list_skills 实际返回） | MCP（对话实际可见） |
+| --- | --- | --- | --- | --- |
+| `default` | 28 | 全部静态工具 + demo MCP + 全部技能 | workspace-inspector / answer-format | demo 6 个工具 |
+| `researcher` | 24 | 无写文件/建目录/删文件/run_command/run_skill_script；有 http_get 与 demo MCP | 仅 workspace-inspector | demo 6 个工具 |
+| `coder` | 27 | 有写文件/删文件/run_skill_script；无 http_get（network 类别排除） | 全部 | demo 6 个工具 |
+| `planner` | 14 | 只读白名单；无 memory、无 MCP（白名单未含 `demo__*`） | 全部 | “当前没有已连接的 MCP 工具。” |
+| `skill-scope`（测试档案） | 4 | 仅技能工具 | 仅 webapp-testing | `mcpServers=["none"]` → 无 MCP |
+
+补充实测：
+
+| 用例 | 结果 |
+| --- | --- |
+| `researcher` 请求“帮我写个文件” | 只调用 `list_directory`，未出现 `write_file`（工具未暴露） |
+| `planner` 请求“帮我写个文件” | 只调用 `list_directory`，无写操作 |
+| `skill-scope` 请求“帮我写个文件 / 现在几点了” | 无任何工具调用，回答列出仅 4 个技能工具 |
+| `default` 请求“现在几点了” | 调用 `demo__get_current_time` 并返回时间 |
+| 各档案“列出技能” | 返回集合与上表一致，未出现跨档案技能 |
+| `/api/config?agent=x` 运行时统计 | tools/skills/mcpServers 与上表一致；`toolFilter=true` |
+
+修复项：`/api/meta` 的 MCP 工具列表原先未套用档案过滤器，`planner` 会显示 demo 的 6 个工具但实际不可调用；现已按 `Runtime.IsToolAllowed` 过滤，`planner` 的 MCP 工具列表为空，与运行时一致。
+
+结论：**未发现“每个智能体都调用全部工具”的问题**。工具过滤在 `ChatClientAgent.PrepareAsync` 对静态工具、提供器工具、MCP 工具合并后统一生效；技能在装配期按档案 include/exclude 构建独立 `AgentSkillsSource`；MCP 按档案选择连接。本次修复的隔离缺口：①“空列表 = 全部启用”导致无法显式关闭 MCP，已增加保留值 `none`；②元数据接口未过滤 MCP 工具。
+
+### 9.5 本轮构建与自测
+
+| 项目 | 命令 | 结果 |
+| --- | --- | --- |
+| 后端 Debug | `dotnet build AgentHarness.sln -c Debug` | 0 警告 / 0 错误 |
+| 前端 | `npm run build`（`vue-tsc` + Vite） | 通过；CSS 380.87 kB、JS 1,114.96 kB（gzip 363.45 kB） |
+| 离线自测 | `--self-test` | **35/35 通过**（新增“技能导入 zip → 发现 → 资源/脚本”“MCP none 与按档案选择”两项） |
+| 基线清理 | 删除测试档案/会话/导入目录并 reload | 数据库恢复 4 / 20 / 1 / 2 / 0 / 0，技能回到 2 个 |
+
+## 10. 结论
+
+1. 前后端职责已落地为 `Abstractions ← Core ← Data ← Hosting ← Web/Cli`，接口契约、校验规则与配置优先级见 [frontend-backend.md](./frontend-backend.md)。
+2. 配置统一为 appsettings 链路（json → 环境文件 → 环境变量），现有配置项全部保持生效；数据库配置实体在其上覆盖并可热重载。
+3. SqlSugar 持久化已完整实测：建表、四类配置 CRUD、会话与审批规则入库、事务回滚/提交、重启恢复；默认 SQLite，MySQL/PostgreSQL 切换代码路径已实现但无服务器可实测。
+4. 前端配置中心已补齐智能体/工具/MCP/技能的列表、表单、启停、删除与客户端校验，并通过浏览器与后端 API 双层实测。
+5. Ollama 已作为正式 provider 支持：本地/远程地址、默认模型与 `/v1` 归一化、专属环境变量、免密钥连接、连接失败排查提示，并通过模拟服务分别验证流式、非流式、命名档案与失败路径。
+6. 前端已重构为独立 Vue 3 + TypeScript + Vite + Element Plus 工程：控制台（SSE 对话、工具卡片、审批、插话、会话管理）与配置中心（四类实体 CRUD/启停/校验）均通过浏览器实测；后端只提供 API 与静态托管，开发态 Vite 代理、生产态 `dotnet run` 均验证通过。
+7. 配置中心新增/编辑页完成视觉与交互优化：列表弹窗 + 分区表单抽屉、字段级校验、加载/空状态、窄屏适配均经浏览器实测（新增、编辑、校验、420px 窄屏），无控制台错误。
+8. 开源技能导入链路已补齐并实测：目录格式原生支持，zip 与 Git 仓库地址可导入到 `skills/imported`；用 `anthropics/skills` 的 `webapp-testing`、`pdf` 等真实技能验证了导入 → 发现 → 加载 → 资源 → 脚本全链路。
+9. 多智能体隔离实测通过：`default/researcher/coder/planner` 的工具数分别为 28/24/27/14，技能与 MCP 均按档案生效；未出现“所有智能体共享全部工具”的问题，并新增 `mcpServers: ["none"]` 支持显式关闭 MCP。
+10. 构建保持 0 警告 0 错误；累计测试为 **35 项自测 + 5 项评测 + 19 项 API/数据库 + 8 项旧版前端 + 9 项 Ollama 链路 + 14 项 Vue 重构/托管 + 9 项配置中心视觉/交互 + 12 项技能导入/隔离**，全部通过。
+11. 剩余缺口（真实模型凭据、真实 Ollama 安装、MySQL/PostgreSQL 连通、Prompt Cache、OTLP、BackgroundAgents、分布式会话、前端按需拆包）已在第 4 节与架构文档中如实标注。
+
+## 11. 模型 Provider 插件化与技能文件浏览（2026-12-16 本轮）
+
+### 11.1 本轮改动范围
+
+| 模块 | 改动 |
+| --- | --- |
+| 模型 Provider | 新增 `IModelProviderFactory` + `ModelProviderRegistry`（openai / azure-openai / deepseek / ollama / mock，含别名与默认 endpoint）；`ModelSettings.ApiKeyEnv` 支持每档案独立密钥引用；运行时统一走注册表，缺密钥仍回退 Mock |
+| 模型档案持久化 | 新增实体 `ModelConfigEntity`（`ah_models`）、仓储、seed/apply、`/api/admin/models` CRUD 与默认切换；schema 版本 1 → 2 |
+| 插件体系 | 新增 `IHarnessPlugin` + `HarnessPluginHost`；工具 `IToolPlugin`、MCP 传输 `IMcpTransportFactory`、技能来源 `ISkillSource` 四类注册表；`plugins.assemblies` / `plugins.directories` 配置与 `/api/admin/plugins` 发现接口 |
+| 技能浏览 | `SkillBrowser`（文件树 + 内容预览 + 路径约束）；`GET /api/skills/{name}/tree`、`GET /api/skills/{name}/file`；配置中心“技能 → 浏览”弹窗 |
+| 前端 | 新增“模型”标签页与表单（provider/model/endpoint/apiKeyEnv/超时/重试）；智能体表单实时显示所选模型的 provider/model/endpoint；技能文件树与等宽字体预览、窄屏上下布局 |
+| 文档 | 新增 [plugin-architecture.md](./plugin-architecture.md)；同步 architecture / configuration / frontend-backend / README |
+
+### 11.2 第一轮：构建 + 离线自测
+
+```bash
+dotnet build AgentHarness.sln -c Debug
+HARNESS_MODEL_PROVIDER=mock dotnet run --project src/AgentHarness.Cli --no-build -- --self-test
+cd frontend && npm run build
+```
+
+| 项目 | 结果 |
+| --- | --- |
+| 后端构建 | **0 警告 / 0 错误** |
+| 前端类型检查 + 构建 | 通过；JS 1,132.71 kB（gzip 367.77 kB）、CSS 382.43 kB（gzip 52.98 kB） |
+| 离线自测 | **40/40 通过**（新增 5 项：模型 Provider 注册表与 apiKeyEnv、四类插件加载、技能文件浏览与路径逃逸、MCP 传输注册表、模型档案入库与默认切换） |
+
+新增用例覆盖点：
+
+1. **模型 Provider 注册表**：内置 5 个 provider 可发现；`openai-compatible` / `azure` 别名解析；`apiKeyEnv` 指向的环境变量优先于全局变量；DeepSeek 误填 OpenAI 地址被纠正；未知 provider 被配置校验拦截。
+2. **插件加载**：通过配置加载 CLI 程序集内的 `SelfTestHarnessPlugin`，四类注册项均被发现；插件工具进入 `HarnessOptions.ExtraTools`；插件注册的自定义 provider / 传输 / 技能来源均可查询。
+3. **技能文件浏览**：文件树包含 `SKILL.md`、`references/checklist.md`、`scripts/`；内容与语言识别正确；`../secret.txt`、`references/../../secret.txt`、`/etc/passwd` 全部拒绝；内联技能返回虚拟 `SKILL.md`。
+4. **MCP 传输注册表**：stdio/http 内置；未知 transport 抛出包含“未知的 MCP 传输”的异常。
+5. **模型档案入库**：default/local 正确 seed；`apiKeyEnv` 入库；更新 provider 后 Apply 覆盖根模型；切换默认后根模型指向新档案。
+
+### 11.3 第二轮：API / 隔离 / 技能浏览（36 项）
+
+启动 `dotnet run --project src/AgentHarness.Web`（无需密钥，自动回退 Mock），执行 `/tmp/api-test.sh`。
+
+| 组 | 断言 | 结果 |
+| --- | --- | --- |
+| 模型 CRUD | 创建 probe-ollama → 200 且 `applied=true`；重复创建 409；未知 provider 400；更新模型名/端点 200 | 9/9 |
+| 每智能体 Provider | 创建 agent `probe-agent` 引用 probe-ollama：`/api/config` 返回 `provider=ollama`、`model=qwen2.5`、`baseUrl=http://127.0.0.1:11434/v1` | 3/3 |
+| 隔离 | `probe-agent` 的 `/api/meta`：工具 **2**（仅 now/read_file）、MCP **0**（none）、技能 **1**（workspace-*） | 3/3 |
+| 引用保护 | 删除被 `probe-agent` 引用的模型 → 400，错误信息包含 `probe-agent` | 2/2 |
+| 技能树/预览 | tree 含 `SKILL.md` 与 `references/checklist.md`；文件返回 `language=markdown` 且正文匹配；`../`、绝对路径 400；缺失文件 404；未知技能 404 | 11/11 |
+| 插件发现 | `/api/admin/plugins` 返回 5 个 provider，stdio 传输与 directory 技能来源可发现 | 4/4 |
+| 清理 | 删除 probe-agent、probe-model 后模型回到 4 个基线 | 3/3 |
+
+结论：**未出现“每个智能体都调用全部工具/技能/MCP”的问题**；模型维度同样按档案隔离，不同智能体可指向不同 provider 与 endpoint。
+
+### 11.4 第三轮：浏览器实测
+
+`http://localhost:5170/?v=3`（构建产物更新后需带查询参数穿透浏览器缓存）。
+
+| 检查项 | 结果 |
+| --- | --- |
+| 配置中心标签页 | 5 个：智能体 4 / 模型 4 / 工具 20 / MCP 1 / 技能 2 |
+| 模型列表 | default（openai/gpt-4o-mini）、deepseek、fast、ollama 四行，均显示 endpoint 与密钥来源状态 |
+| 新增模型抽屉 | 含“模型厂商”“Base URL / Endpoint”“密钥环境变量”“超时/重试”“附加请求头”字段，可正常关闭 |
+| 技能浏览 | workspace-inspector 行“浏览”弹窗：左侧树含 `SKILL.md`、`references/checklist.md`、`scripts/smoke.sh`；右侧显示 SKILL.md 正文 |
+| 控制台错误 | 无 |
+
+### 11.5 本轮发现并修复的问题
+
+| 问题 | 现象 | 修复 |
+| --- | --- | --- |
+| `ah_models` 未注册 CodeFirst | 启动/自测报 `no such table: ah_models` | `HarnessDatabase.Initialize` 注册 `ModelConfigEntity`，schema 版本升至 2，状态接口增加表计数 |
+| 技能文件绝对路径绕过 | `/etc/passwd` 经 `Trim('/')` 变为相对路径后被接受 | `NormalizeRelativePath` 先检查原始输入的前导 `/` 与盘符，再规范化 |
+| 静态资源未更新 | 浏览器仍加载旧 bundle（4 个标签、无浏览按钮） | 前端构建后重新 `dotnet build Web` 以复制 `wwwroot` 到输出目录并重启；复测通过 |
+
+回归结论：原有 35 条离线自测全部继续通过（现共 40 条）；旧配置（`model` / `models` / 四类管理接口 / 技能导入 / MCP `none` / 审批与压缩）行为未变。数据库基线：模型 4、智能体 4、工具 20、MCP 1、技能 2、会话 0、审批规则 0。
+
+## 12. 全系统功能审计（2026-12-16）
+
+本轮按架构分层对 15 个功能域做了三轮验证，完整矩阵与用例见 [functional-audit.md](functional-audit.md)。
+
+| 轮次 | 内容 | 结果 |
+| --- | --- | --- |
+| 第一轮 | 解决方案构建 + 离线自测（含新增符号链接防护、JSONL 审计日志） | 0 警告 / 0 错误；**41/41 通过** |
+| 第二轮 | 在线 HTTP/SSE 审计脚本（发现、隔离、对话、审批、技能、模型、配置、数据库、插件） | **111/111 通过** |
+| 第三轮 | 重启恢复、`HARNESS_WEB_TOKEN` 鉴权矩阵、浏览器配置中心与对话 | **16/16 通过** |
+
+本轮修复：
+
+1. `SkillBrowser` 文件树不再进入符号链接目录，避免枚举技能目录之外的内容（新增自测）。
+2. 模型档案 `PUT` 部分更新按已有 provider/baseUrl 合并校验，不再回退 `openai`（在线回归）。
+3. 智能体 `PUT` 部分更新按已有 name/model/mode/MCP 合并校验，只改模型或 MCP 不再 400（在线回归）。
+4. MCP 服务器 `PUT` 部分更新按已有 transport/command/url 合并校验，只改超时不再 400（在线回归）。
+5. 新增可观测性离线用例：校验 `.harness/journal.jsonl` 的 `agent_event`、`RunStartedEvent`、`RunCompletedEvent`。
+
+审计后基线：智能体 4、模型 4、工具 20、MCP 1、技能 2、会话 0、审批规则 0，schema v2。
+
+## 13. 登录与 RBAC 权限体系（2026-12-16）
+
+设计、权限目录与借鉴点见 [rbac.md](rbac.md)。本轮新增：
+
+- 数据层：`ah_users` / `ah_roles` / `ah_user_roles` / `ah_role_permissions`，schema 升到 v3；内置 admin/operator/viewer 三个角色。
+- 认证：PBKDF2-SHA256 加盐哈希、HS256 JWT、安全戳失效、jti 登出撤销、登录失败限速、首次登录强制改密、`HARNESS_ADMIN_PASSWORD` 初始化。
+- 授权：权限码驱动，`RbacMiddleware` 对全部 API 做 401/403 校验；`HARNESS_WEB_TOKEN` 保留为自动化超级令牌。
+- 前端：登录页、强制改密、Hash 路由守卫、菜单过滤、配置中心/审批按钮级禁用、用户管理、角色管理、个人中心、401 自动退出。
+
+测试记录：
+
+| 轮次 | 内容 | 结果 |
+| --- | --- | --- |
+| 第一轮 | 构建 + 离线自测（新增默认 admin、改密、令牌篡改/撤销、角色与用户、禁用账号） | **42/42 通过** |
+| 第二轮 | RBAC API 矩阵（独立临时库）：登录/限速/改密/登出、角色与用户 CRUD、四角色接口矩阵、菜单数据、自我保护 | **81/81 通过** |
+| 第二轮回归 | 旧 API/SSE 审计脚本使用 `HARNESS_WEB_TOKEN` | **111/111 通过** |
+| 第三轮 | 浏览器：admin 登录/用户/角色、viewer 强制改密/菜单过滤/只读按钮/技能浏览/路由守卫/登出 | **全部通过** |
+
+主库最终状态：用户 1（admin，待首次改密）、角色 3、会话 0、schema v3。
+
+## 14. 配置菜单与权限体系复测（2026-12-16）
+
+针对“配置中心每个页签、每个操作都按权限生效”做逐角色复测，使用独立临时库，详情矩阵见 [rbac.md](rbac.md#81-角色--能力矩阵)。
+
+| 检查 | 结果 |
+| --- | --- |
+| 构建（前端 `vue-tsc + vite build`、后端 solution build） | 0 警告 / 0 错误 |
+| 离线自测 | **42/42** |
+| 认证流程（登录、限速、强制改密、登出撤销、重置失效、自我保护） | **29/29** |
+| 配置操作矩阵（admin/operator/viewer/config_ro/chat_only × 5 页签读写、启停、默认、导入、审批、系统维护） | **165/165** |
+| 旧功能回归（SSE 对话、会话、技能、模型、MCP、配置、插件、数据库、审批、日志） | **31/31** |
+| 浏览器（5 种角色的菜单、路由守卫、按钮/开关禁用、技能浏览、对话） | 全部通过 |
+
+本轮修复：
+
+1. 配置中心所有启停开关按 `*.manage` 权限禁用（智能体/模型/工具/MCP/技能）。
+2. 导航与路由守卫改为“菜单码 + 操作码”双重校验；新增 `#/chat` 守卫，并按首个可用菜单决定登录后的默认页面。
+3. 无 `chat.use` 的角色不再在启动时请求会话/聊天接口。
+4. 损坏 zip 技能导入由 500 改为 400。
+
+主库状态保持：用户 1（admin，待首次改密）、角色 3、会话 0，schema v3。
+
+## 15. 登录流程实机走查（2026-12-16）
+
+浏览器实测主服务 `http://localhost:5170`，截图位于 `screenshots/login-audit/`。
+
+| 步骤 | 实际结果 | URL / 截图 |
+| --- | --- | --- |
+| 打开登录页 | 显示用户名/密码表单 | `http://localhost:5170/?v=loginA` · `login_page.jpg` |
+| admin 错误密码 | 红色提示“用户名或密码错误。” | `wrong_password_error.jpg` |
+| ghost 连续错误 6 次 | 第 6 次返回 429，提示“登录失败次数过多，请在 282 秒后重试。” | `rate_limit_429.jpg` |
+| admin / Admin@12345 登录 | 显示“首次登录请先修改密码”和改密表单 | `step1_forced_change.jpg` |
+| 修改为 Admin@123456 | 提示“密码已修改，正在进入控制台”，进入对话页 | `step2_console_after_change.jpg` |
+| 退出登录 | 提示“已退出登录”，回到登录页 | `step3_login_page.jpg` |
+| 未登录访问 `#/config` | 显示登录页；首次走查发现残留 `hashchange` 监听会弹无权限提示并改写地址 | 修复后：`login_page_no_warning.jpg` |
+| 使用新密码登录 | 提示“登录成功”，进入控制台 | `step5_console_new_password.jpg` |
+
+本轮发现并修复：登出后 `App` 组件卸载，但 `window` 上的 `hashchange` 监听未移除；未登录访问受限 Hash 时，残留监听执行路由守卫，弹出“没有访问该页面的权限”并把 `#/config` 改写为 `#/chat`。修复为 `onUnmounted` 移除监听，且无令牌时 `applyRoute` 直接返回。复测未登录访问 `#/config` 保持登录页、无警告。
+
+走查结束后通过管理员重置接口把 admin 密码恢复为 `Admin@12345` 并重新置为“首次登录需改密”，便于重复演示。
+
+## 16. 菜单下发 + 按钮级权限复测（2026-12-16，最新）
+
+> 本节为权限体系的最新状态，覆盖前文关于权限码、schema 版本与角色矩阵的描述。
+> 模型：`ah_menus`（目录/页面/按钮三级）+ `ah_role_menus`；schema **v4**；权限码 **2 目录 / 10 页面 / 48 按钮**。
+
+### 16.1 第一轮：构建与离线自测
+
+| 项目 | 命令 | 结果 |
+| --- | --- | --- |
+| Debug 构建 | `dotnet build AgentHarness.sln` | 0 警告 / 0 错误 |
+| 前端构建 | `cd frontend && npm run build` | 通过（vue-tsc + vite） |
+| 离线自测 | `HARNESS_MODEL_PROVIDER=mock dotnet run --project src/AgentHarness.Cli --no-build -- --self-test` | **42/42 通过** |
+
+自测新增/更新覆盖：菜单同步进 `ah_menus`、admin 返回完整菜单树、viewer 只读、仅授予 `agents.delete`
+时自动补齐 `config`/`config.agents`/`agents.view`、角色复制与权限预览、强制改密与令牌失效。
+
+### 16.2 第二轮：菜单下发、路由与 API 矩阵
+
+| 脚本 | 范围 | 结果 |
+| --- | --- | --- |
+| `scripts/audit/auth-flow.sh` | 登录、限速 429、强制改密、旧令牌失效、登出撤销、重置失效、自我保护 | **29/29 通过** |
+| `scripts/audit/rbac-menu-matrix.sh` | admin/operator/viewer/自定义角色 × 21 个接口的 ALLOW/DENY 矩阵 | **24/24 通过** |
+| `scripts/audit/config-matrix-test.sh` | 5 类角色 × 菜单页面集合、各页签读取、新增/编辑/删除/启停/默认/导入/审批/重载/复制/预览 | **174/174 通过** |
+
+菜单下发实测（`/api/auth/me` 的 `menuTree` 展开页面集合）：
+
+| 角色 | 页面集合 | 权限码数 |
+| --- | --- | --- |
+| admin | chat, config.agents, config.models, config.tools, config.mcp, config.skills, system.users, system.roles, system.maintenance, profile | 60 |
+| operator | chat, 5 个配置页面, profile | 42 |
+| viewer | chat, 5 个配置页面, profile | 15 |
+| 自定义 config_ro | 5 个配置页面 | 12 |
+| 自定义 chat_only | chat | 2 |
+
+角色 × 能力矩阵（实测）：
+
+| 能力 | admin | operator | viewer | config_ro | chat_only |
+| --- | --- | --- | --- | --- | --- |
+| 侧边栏目录：对话/配置/系统/个人 | ✅ 全部 | 对话+配置+个人 | 对话+配置+个人 | 仅配置 | 仅对话 |
+| 配置页签读取（agents/models/tools/mcp/skills） | ✅ | ✅ | ✅ | ✅ | ❌ 403 |
+| 新增/编辑/删除智能体 | ✅ | ✅ | ❌ 403 | ❌ 403 | ❌ 403 |
+| 启停（独立 `/toggle` 接口） | ✅ | ✅ | ❌ 403 | ❌ 403 | ❌ 403 |
+| 设默认智能体/模型 | ✅ | ✅ | ❌ 403 | ❌ 403 | ❌ 403 |
+| 技能 zip/Git 导入 | ✅ | ✅（坏包 400） | ❌ 403 | ❌ 403 | ❌ 403 |
+| 技能文件浏览 | ✅ | ✅ | ✅ | ✅ | ❌ 403 |
+| 审批模式/规则 | ✅ | ✅ | ❌ 403 | ❌ 403 | ❌ 403 |
+| 用户/角色管理、菜单树 | ✅ | ❌ 403 | ❌ 403 | ❌ 403 | ❌ 403 |
+| 数据库诊断/事务自检/重载/重新导入 | ✅ | ❌ 403 | ❌ 403 | ❌ 403 | ❌ 403 |
+| 对话与会话 | ✅ | ✅ | ✅ | ❌ 403 | ✅ |
+| `/api/config` 快照 | ✅ | ✅ | ✅ | ✅ | ❌ 403 |
+
+修复项：
+
+1. 菜单从“前端硬编码 5 个页面”改为后端 `menuTree` 下发，路由表与侧边栏按树生成，未授权路径不在路由表中。
+2. 配置中心 5 个页签从固定渲染改为按 `config.<tab>` + `<tab>.view` 过滤；页签路由为 `/config/agents` 等。
+3. 所有写操作拆分为独立按钮码（`*.create/edit/delete/toggle/default/import`），并新增 `/toggle` 接口，
+   启停不再复用“编辑”权限。
+4. 读取接口从统一 `config.view` 改为每页 `*.view`；`system.maintenance` 的读码为 `system.database`。
+5. 只授予按钮时自动补齐祖先页面/目录与读取码，避免“有按钮但进不去页面”。
+6. 旧数据库中的自定义角色权限码自动迁移为菜单授权。
+7. 角色编辑器改为 `el-tree` 父子联动 + 半选，新增全选/清空/展开/折叠/过滤、角色复制、权限预览。
+8. 新增 `PermissionButton` 统一封装按钮禁用与 tooltip，配置中心/用户/角色/系统维护全部接入。
+
+### 16.3 第三轮：旧功能回归与浏览器实机
+
+| 项目 | 范围 | 结果 |
+| --- | --- | --- |
+| `scripts/audit/legacy-regression.sh`（`HARNESS_WEB_TOKEN=audit-token-123`，5181 实例） | SSE 对话、会话 CRUD、技能树/文件/路径逃逸、模型 CRUD、MCP 调用、配置快照、插件、数据库、审批、审计日志 | **31/31 通过** |
+| 浏览器 admin | 左侧动态菜单（对话/配置中心 5 页签/系统管理 3 页面/个人中心）；角色页三级权限树 | 通过 |
+| 浏览器 viewer | 无“系统管理”；配置页签可见但新增/编辑/删除/启停全部禁用；直接访问 `#/system/users` 被回退并提示“当前账号没有访问该页面的权限” | 通过 |
+
+截图（`screenshots/rbac-menus/`）：
+
+| 文件 | 内容 |
+| --- | --- |
+| `role_permission_tree.jpg` | admin 新建角色对话框：目录/页面/按钮三级权限树与复选框 |
+| `viewer1_main_page.jpg` | viewer 登录后的导航：仅对话、配置中心 5 页签、个人中心 |
+| `viewer1_agents_page.jpg` | viewer 配置中心：按钮与启停全部禁用，显示“只读权限” |
+| `viewer1_redirect_result.jpg` | viewer 访问 `#/system/users` 后回到 `#/chat` 并出现无权限提示 |
+
+### 16.4 结论与剩余限制
+
+结论：菜单模型、权限码与前后端校验已闭环——页面可见性、路由守卫、按钮禁用、API 401/403 都由同一份
+`ah_menus` 授权推导；admin/operator/viewer 与三个自定义角色的菜单、按钮、接口矩阵均与预期一致；
+旧功能（自动化令牌、SSE、MCP、配置热更新）未回归。
+
+仍有限制：
+
+- 菜单/授权变更在下次请求或刷新后生效，无实时推送。
+- `/api/config` 是全量配置快照，任一 `*.view` 均可读取全部配置段；需要更细粒度时按页面拆分。
+- 权限码为代码内置目录，不支持在界面上新增菜单/按钮节点（与若依的“菜单管理”相比少了可视化编辑）。
+- 登出撤销表与登录限速在进程内，多实例需共享存储；无刷新令牌、MFA、SSO。
+- 自动化令牌等同超级管理员，生产环境应仅注入 CI 并限制网络访问。
+
+当前主库状态：schema v4；用户 admin（首次登录需改密，密码 `Admin@12345`）+ 四个测试账号
+（operator1/viewer1/configro1/chaton1）；角色 admin/operator/viewer/auditor/config_ro/chat_only。
+如需重复演示强制改密，可运行 `bash scripts/audit/reset-admin-initial.sh` 后重启服务。
+
+## 17. 菜单管理 / 角色启停 / 用户级授权（2026-12-16，最新）
+
+### 17.1 本轮改动
+
+1. 新增「菜单管理」页面 `#/system/menus`：树形表格展示目录/页面/按钮，支持新增、编辑、删除、
+   同级上移/下移、图标、路由、组件、权限码、显示/隐藏、启用/禁用；表单按类型联动并校验父节点/路由。
+2. 数据层升级 schema **v5**：`ah_menus` 增加 `Visible/Enabled/IsSystem`，`ah_roles` 增加 `Enabled`，
+   新增 `ah_user_menus`（allow/deny）；旧行自动回填可见/启用/系统节点。
+3. 菜单同步改为“数据库权威 + 代码仅补种缺失系统节点”，菜单管理中的改名/排序/显隐/启停不会被启动覆盖。
+4. 角色管理联动：权限树读取数据库菜单（禁用/隐藏节点带标记），新增角色启用/禁用开关（admin 禁改），保留复制与预览。
+5. 用户权限配置：新增「有效权限」树（角色合并后的菜单+按钮）与「用户级直接授权」双树（allow / deny），
+   优先级 **deny > allow > 角色**；新增权限码 `system.menus`、`menus.*`、`roles.toggle`、`users.grant`。
+6. 删除保护：系统节点、有子节点、被角色或用户级授权引用时返回 409，并给出可操作提示。
+7. 前端菜单树变化后 `refreshMe()` + 路由守卫重跑，侧边栏与路由即时更新；后端每次请求实时计算有效权限。
+
+### 17.2 第一轮：构建、离线自测与菜单 CRUD
+
+| 项目 | 范围 | 结果 |
+| --- | --- | --- |
+| `dotnet build AgentHarness.sln` | 全解决方案（0 警告 0 错误） | 通过 |
+| `AgentHarness.Cli --self-test` | 菜单 CRUD 校验、重复码/按钮错父、删除保护、角色启停、用户 allow/deny、祖先补齐、强制改密、令牌失效 | **42/42 通过** |
+| `scripts/audit/menu-admin-test.sh` | 菜单新增/编辑/排序/显隐/启停、7 类非法输入、删除保护、角色与用户授权联动、动态路由数据、清理 | **45/45 通过** |
+
+关键验证点：
+
+- 新增页面 `route/component` 会出现在角色用户的 `menuTree` 中，前端可据此生成路由与侧边栏。
+- `deny` 同一令牌立即生效（`chat.use` 被排除而角色其他权限保留）；禁用角色/禁用菜单后权限立即失效，恢复后回归。
+- 系统菜单（chat）、有子节点、被角色引用的节点删除均返回 409；解除引用后可正常删除。
+
+### 17.3 第二轮：角色 / 用户授权矩阵与配置中心
+
+| 项目 | 范围 | 结果 |
+| --- | --- | --- |
+| `scripts/audit/auth-flow.sh` | 登录 / 限速 / 强制改密 / 登出撤销 / 重置失效 / 自我保护 | **29/29 通过** |
+| `scripts/audit/rbac-menu-matrix.sh` | admin/operator/viewer/custom × 30 个接口（含菜单 CRUD、角色启停、有效权限、用户级授权） | **30/30 通过** |
+| `scripts/audit/config-matrix-test.sh` | 5 类角色 × 菜单下发 / 页签 / 新增 / 编辑 / 删除 / 启停 / 默认 / 导入 / 审批 / 重载 / 复制 / 预览 | **175/175 通过** |
+
+矩阵结论：
+
+- 菜单管理接口（`menus.view/create/edit/delete`）仅 admin 通过，operator/viewer/custom 全部 403。
+- 角色启停 `roles.toggle`、用户级授权 `users.grant`、有效权限读取 `users.view` 同样只对 admin 开放。
+- 配置中心 5 个页签与 174 个操作断言保持原结论：viewer 只读、operator 可维护配置、custom 仅被授予的页面。
+
+### 17.4 第三轮：旧功能回归与浏览器实机
+
+| 项目 | 范围 | 结果 |
+| --- | --- | --- |
+| `scripts/audit/legacy-regression.sh`（`HARNESS_WEB_TOKEN=audit-token-123`，5181 实例） | SSE 对话、会话 CRUD、技能树/文件/路径逃逸、模型 CRUD、MCP 调用、配置快照、插件、数据库、审批、审计日志、schema≥v5 | **31/31 通过** |
+| 浏览器 · 菜单管理 | `#/system/menus`：67 行树形表格（名称/权限码/类型/路由/排序/显示/启用/操作），新增菜单对话框含权限码/名称/类型等字段 | 通过 |
+| 浏览器 · 用户权限 | `#/system/users`：操作列出现「有效权限」「直接授权」；有效权限对话框显示 admin 的 67 个权限码树；直接授权对话框含 allow/deny 两棵树 | 通过 |
+| 浏览器 · 角色启停 | `#/system/roles`：状态列开关，admin 行禁用、operator/viewer 可用；权限预览显示「角色启用」与页面/按钮计数 | 通过 |
+
+截图：`screenshots/menu_admin.jpg`（菜单管理树形表格 + 新增菜单对话框）、`screenshots/user_effective_grants.jpg`
+（用户级 allow/deny 双树）、`screenshots/role_enable_toggle.jpg`（角色状态开关 + 权限预览）。
+
+### 17.5 结论与仍有限制
+
+结论：菜单管理、角色启停、用户级授权与原有 RBAC 已形成闭环——**同一份 `ah_menus` 同时驱动后端 401/403、
+前端路由/侧边栏与按钮显隐**；菜单变更后无需重启或重新登录即可生效；三轮测试全部通过，旧功能无回归。
+
+仍有限制：
+
+- 新页面只能复用已有组件，界面代码仍需开发；菜单管理不提供组件上传/在线编辑。
+- 删除仅支持自定义且无引用的节点，硬删除不可恢复；系统节点只能禁用/隐藏。
+- `Visible=false` 只隐藏侧边栏，直接输入 URL 仍可访问；需要彻底阻断请用 `Enabled=false` 或撤销授权。
+- 已打开的其他标签页需刷新才能同步新菜单（无 WebSocket 推送）。
+- `/api/config` 仍为全量快照；用户级授权暂无生效时间窗；无 MFA/SSO/多实例共享撤销表。
+
+当前主库状态：schema **v5**；admin 已改为 `Admin@123456`（无强制改密），测试账号 operator1/viewer1/configro1/chaton1/auditor1 与
+`menu-admin-test.sh` 生成的 lab 用户；角色 admin/operator/viewer/auditor/config_ro/chat_only 等。
+如需重复演示强制改密，运行 `bash scripts/audit/reset-admin-initial.sh` 后重启服务。
+
+## 18. 全链路权限差距分析与能力补齐（2026-12-16，最新）
+
+> 本节覆盖前文关于 schema 版本、认证流程与限制的描述。设计细节与对照表见 [rbac.md](rbac.md#8-开源权限系统对照与差距结论)。
+
+### 18.1 对照结论
+
+| 能力 | 参考实现 | 结论 |
+| --- | --- | --- |
+| 刷新令牌 / 自动续期 | ASP.NET Core Identity / OAuth2 | 已实现：14 天刷新令牌、每次轮换、只存摘要；前端 401 自动刷新一次并重放 |
+| 登录会话列表 / 单撤销 / 登出全部 | Identity / 若依在线用户 | 已实现：`ah_auth_sessions` + `/api/auth/sessions` |
+| 密码策略 / 密码历史 | Identity PasswordOptions | 已实现：原策略 + 禁复用最近 3 次 |
+| 失败锁定 | Identity Lockout | 已实现：持久化 5 次 / 15 分钟，成功清零 |
+| 认证审计 | Identity / 若依登录日志 | 已实现：`ah_auth_audit` + `system.audit` 查询 |
+| 角色继承 | Casbin role hierarchy | 已实现：多级继承 + 环检测 + 预览继承来源 |
+| 数据范围 / 行级权限 | 若依 `data_scope` | 已实现（会话域）：`all/self`，越权读写 403 |
+| 字段级权限 | 若依字段权限 / DTO 投影 | **暂不适用**：当前无敏感字段诉求；方案已写入 rbac.md 9.1 |
+| 菜单/按钮一致性 | 若依 `sys_menu` / vue-element-admin | 已补强：静态交叉检查脚本 |
+| 接口鉴权覆盖率 | ASP.NET Core Policy 默认拒绝 | 已实现：未登记路径默认拒绝 + 路由覆盖检查 |
+| 权限变更审计 | 若依操作日志 | 已实现：角色/菜单/用户授权/启停/重置留痕 |
+| 多租户 | 若依 tenant / ABP | **暂不适用**：单租户部署；改造建议见 rbac.md 9.2 |
+
+### 18.2 三轮验证
+
+| 轮次 | 项目 | 结果 |
+| --- | --- | --- |
+| 第一轮 · 新增能力 | `scripts/audit/security-gap-test.sh`：刷新/轮换/重放、会话列表/撤销/登出全部、持久化锁定与解锁、密码历史、角色继承与环、数据范围越权、审计与越权、默认拒绝 | **55/55 通过** |
+| 第一轮 · 一致性 | `scripts/audit/permission-consistency.sh`：代码菜单 ↔ RBAC 映射 ↔ 前端权限码 ↔ 数据库菜单 ↔ 路由覆盖 ↔ 在线默认拒绝 | **6/6 通过** |
+| 第二轮 · 功能回归 | `menu-admin-test.sh` 45/45、`rbac-menu-matrix.sh` 30/30、`config-matrix-test.sh` 175/175 | **250/250 通过** |
+| 第三轮 · 认证与旧功能 | `auth-flow.sh`（独立临时库）29/29、`legacy-regression.sh`（5181 自动化令牌）31/31 | **60/60 通过** |
+| 第三轮 · 浏览器 | 系统维护「安全审计」面板（76 行审计，含 login.success/role.create）；角色管理「继承角色/数据范围/继承列」；预览标签已打开 | **通过** |
+
+关键修复与发现：
+
+1. 首次启动 v6 建表时 `AuthAuditEntity/PasswordHistoryEntity` 的 `long` 主键在 SQLite 上生成 `BIGINT AUTOINCREMENT` 失败；改为 `int` 自增主键后正常建表。
+2. 原登录限速对已知账号也生效，导致“锁定后管理员重置密码”仍需等待 5 分钟；改为已知账号走持久化锁定、未知用户名才走进程内限速，重置后可立即登录。
+3. 会话列表原先没有 owner；v6 在创建会话时写入 `web_owner` 并持久化 `OwnerUserId`，历史无 owner 会话仅 `all` 范围可见。
+4. 未登记 `/api` 路径原先仅需登录；改为默认拒绝并新增路由覆盖检查，避免新接口“忘记加鉴权”。
+
+### 18.3 仍有限制
+
+- 数据范围目前只有 `all/self`，且只作用于会话；没有部门/组织维度。
+- 刷新令牌每次刷新顺延 14 天，没有绝对过期上限；高安全场景需增加固定上限。
+- 未知用户名限速仍在进程内；多实例部署需改为共享存储（已知账号锁定、会话、审计已落库）。
+- 字段级权限与多租户经评估暂不适用于当前单租户、无敏感字段的架构，已给出后续改造方案。
+- 其余限制（菜单只能复用组件、`Visible` 不阻断直链、`/api/config` 全量快照、无 MFA/SSO、自动化令牌等同管理员）见 rbac.md 第 7 节。
+
+当前主库状态：schema **v6**；admin 密码 `Admin@123456`（无强制改密），新增审计表与登录会话表已有数据；
+角色含 admin/operator/viewer 及测试生成的 base/child/self 角色，测试账号含 child/self/lock/hist 前缀。
+`security-gap-test.sh` 保留测试账号与审计记录用于人工复查，测试会话已通过 API 清理。
+
+## 19. 全模块巡检与加固（2026-12-16 增量）
+
+本轮按“登录认证与会话 / 菜单与 RBAC / 对话与流式 / 工具 / 技能 / MCP / 审批 / 会话持久化 / 历史压缩 / 运行中插话 / 检查点 / 模型 Provider / 插件 / 配置中心 / 数据库 / 可观测性 / 前端”逐项做代码巡检、缺陷修复与回归。
+
+### 19.1 本轮发现并修复
+
+| # | 模块 | 问题（触发条件 → 影响） | 修复 | 证据 |
+| --- | --- | --- | --- | --- |
+| 1 | 会话 / RBAC | `/api/chat` 只校验 ID 合法性，未校验 `web_owner`；`dataScope=self` 用户拿到他人 sessionId 即可写入对方历史 | 新增 `CanClaimSession`：已有归属的会话必须可访问，无归属的新会话允许认领；越权返回 403 | `module-hardening-test.sh`：越权发消息 403，且对方消息数不变 |
+| 2 | 审批 | `/api/approvals` 返回所有待审批（含他人工具参数），任意 `chat.approve` 用户可代批 | `PendingApproval` 记录会话 owner；列表按 owner 过滤，回执越权 403（`all`/自动化可见全部） | 专项用例：self 看不到、代批 403、管理员批准后运行正常结束 |
+| 3 | 运行中插话 | 插话在“最后一轮模型调用期间”入队时，循环已结束，消息永不消费（API 却返回 queued=true） | 无工具调用的响应到达后再轮询一次；若拿到新插话则继续一轮模型调用（受 `maxIterations`/`maxInjectedMessages` 约束） | 自测新增：末轮后插话触发第 2 次模型调用并写入历史（44/44） |
+| 4 | 流式对话 | 用户点“停止”或连接中断时，已展示的增量文本不在历史里，刷新后消失 | 流式枚举用 `try/finally` 记录是否正常完成；中断时把已输出文本补写为 assistant 消息 | 自测新增：取消后用 `PartialStreamingChatClient` 断言部分回复在历史中 |
+| 5 | 配置热重载 | 请求处理捕获了启动时的 `config`，`SessionManager`/审批超时也只在构造时读取；保存配置后部分开关需重启才生效 | 请求期改用 `state.Config`；重载时 `SessionManager.UpdateConfig` 与 `Approvals.UpdateTimeout` 同步；消息注入、检查点、MCP 调试、配置快照开关即时生效 | 专项：`/api/admin/reload` applied=true，health/schema/config 正常 |
+| 6 | 文件工具 | `Resolve` 只做字面路径校验，工作区内符号链接可指向外部文件；`SearchFiles`/`Grep` 递归会跟随链接目录（可能成环、也无法跳过 `node_modules`） | `Resolve` 逐段解析链接并再次校验；新增安全遍历：跳过 ReparsePoint 与忽略目录、目录数上限 20000 | 自测路径/技能用例回归；`SearchFiles`/`Grep` 行为不变 |
+| 7 | 前端 · SSE | `/api/chat` 收到 401 时不刷新令牌，长会话直接报“未授权”；审批被拒时后端只发 `tool_end`，前端找不到 `tool_start` 会静默丢弃 | `streamChat` 复用 `refreshAccessToken` 并重放一次；`tool_end` 无匹配卡片时补建结果卡片 | 前端 `vue-tsc + vite` 构建通过；浏览器对话正常 |
+| 8 | 模型 Provider | SSE 分片不是合法 JSON（代理/保活行）时 `JsonDocument.Parse` 抛异常，整轮输出中断 | `TryParseStreamChunk` 跳过无法解析的分片并记录调试日志 | 构建 + 自测流式用例回归 |
+
+### 19.2 三轮回归
+
+| 轮次 | 内容 | 结果 |
+| --- | --- | --- |
+| 第一轮 · 构建与离线 | `dotnet build`（0 警告 / 0 错误）→ `--self-test`（新增插话末轮、流式取消两项） | **44/44 通过** |
+| 第二轮 · 新增专项 | `scripts/audit/module-hardening-test.sh`：会话归属、审批隔离、热重载、健康检查 | **20/20 通过** |
+| 第三轮 · 旧功能回归 | `security-gap-test.sh` 55、`permission-consistency.sh` 6、`menu-admin-test.sh` 45、`rbac-menu-matrix.sh` 30、`config-matrix-test.sh` 175、`auth-flow.sh` 29（独立库 :5182）、`legacy-regression.sh` 31（:5183 + 自动化令牌） | **371/371 通过** |
+| 第三轮 · 浏览器 | 登录 → 对话（Mock 回复）→ 菜单管理（68 行树）→ 角色管理（列表）→ 配置中心 5 页签；控制台无错误 | **通过** |
+
+合计 **435 条断言通过，0 失败**。
+
+### 19.3 逐功能结论
+
+| 功能模块 | 结论 | 说明与证据 |
+| --- | --- | --- |
+| 登录认证与会话 | 已验证通过 | 刷新令牌轮换/重放拒绝、会话列表/撤销/登出全部、5 次锁定与解锁、密码历史、认证审计；`security-gap` 55/55、`auth-flow` 29/29 |
+| 菜单与 RBAC | 已验证通过 | 菜单 CRUD/排序/显隐/启停/删除保护、角色启停/复制/预览/继承、用户级 allow-deny、按钮码与接口映射；`menu-admin` 45/45、`rbac-matrix` 30/30、`config-matrix` 175/175 |
+| 数据范围（行级） | 已修复问题 | `/api/chat` 与审批列表/回执补齐 owner 校验；仍有 `all/self` 两档且仅会话域（限制） |
+| 对话与流式 | 已修复问题 | 取消时保留部分回复；SSE 401 自动刷新；非 JSON 分片容错 |
+| 工具 | 已修复问题 | 符号链接逃逸与遍历环路已封堵；审批/超时/输出截断沿用原实现并通过自测 |
+| 技能导入与文件浏览 | 已验证通过 | 目录/zip/Git/内联、渐进披露、树与预览、`../` 与符号链接拒绝；自测 + `legacy-regression` |
+| MCP | 已验证通过 | stdio/HTTP、工具/资源/提示词、白黑名单、超时与错误文本；自测 + `legacy-regression` |
+| 审批 | 已修复问题 | 跨用户隔离已补齐；审批模式/规则仍是全局设置（限制） |
+| 会话持久化与恢复 | 已验证通过 | file/memory/database 三种 store、重启后标题与消息恢复；`legacy-regression` + 浏览器 |
+| 历史压缩 | 已验证通过 | sliding/summarize/toolResults 三种策略与事件计数；自测 |
+| 运行中插话 | 已修复问题 | 末轮后到达不再丢失；未运行/空内容/队列满的负向校验保留 |
+| 检查点 | 已验证通过 | 每步回调、失败降级为 warning 不中断；自测 |
+| 模型 Provider | 已验证通过 | 厂商注册表/别名/密钥引用/部分更新/默认切换；流式分片容错；真实模型因无凭据未验证（回退 Mock） |
+| 插件体系 | 已验证通过 | 模型/工具/MCP 传输/技能来源四类扩展点加载与发现；自测 |
+| 配置中心 | 已修复问题 | 热重载后消息注入/检查点/MCP 调试/审批超时即时生效；`/api/config` 仍是全量快照（限制） |
+| 数据库 | 已验证通过 | schema v6、建表迁移、CRUD、事务探针、seed/apply；SQLite 默认 30s busy timeout，未启用 WAL（限制） |
+| 可观测性 | 已验证通过 | JSONL 事件日志、认证/权限审计、`system.audit` 查询；无指标导出与日志轮转（限制） |
+| 前端交互与错误提示 | 已修复问题 | SSE 401 刷新、被拒审批卡片；表单/加载/错误提示沿用 `ApiError` 统一处理；控制台无错误 |
+
+### 19.4 仍存在的限制（本轮确认）
+
+- 真实模型链路未验证：本机无 API Key，运行时自动回退离线 Mock；OpenAI 兼容层的超时/错误提示已覆盖，但未对真实供应商做联调。
+- 数据范围仅 `all/self` 且只作用于会话；审批模式与规则是全局设置。
+- 刷新令牌每次顺延 14 天，无绝对上限；未知用户名限速仍在进程内。
+- SQLite 单写者模型，未开启 WAL；高并发写入场景建议切换 PostgreSQL/MySQL 或启用 WAL 并压测。
+- `Visible=false` 不阻断直链；`/api/config` 为全量快照；无 MFA/SSO/用户删除/批量导入。
+- 前端为轻量 Hash 路由，未引入端到端自动化框架；本轮浏览器验证为人工/代理操作。
+
+## 20. 智能体模块与 agent-framework 对照补齐（2026-12-16，最新）
+
+本轮从系统架构出发做全链路复核，重点对照 `microsoft/agent-framework` 的抽象层、Harness 组合、工具、MCP、技能、会话压缩、遥测与托管。逐项矩阵与差距说明见 [agent-framework-analysis.md](./agent-framework-analysis.md) 第 8–9 节。
+
+### 20.1 本轮代码改动
+
+| 改动 | 位置 | 目的 |
+| --- | --- | --- |
+| `AgentRunContext` + `AIAgent.CurrentRunContext` | Abstractions/Agent | 工具/提供器可在运行期读取当前会话，支持嵌套运行 |
+| `ChatClientAgent.GetService<IChatClient>` | Core/Agent | 对齐上游服务定位约定，便于诊断与插件取底层客户端 |
+| 会话 `schemaVersion` + 异步序列化 | Abstractions/Agent | 版本约束与异步落盘接口 |
+| 提供器 `StateKeys` 冲突检测 | Core/Agent | 防止会话状态互相覆盖 |
+| `ContextWindowCompactionStrategy` / `PipelineCompactionStrategy` | Core/Agent | 预算按模型窗口钳制、策略可组合 |
+| `compaction.contextWindowTokens/reserveTokens/pipeline` | Hosting/Web | 配置化与启动校验 |
+| `HarnessDiagnostics` + agent/tool span | Core | 统一 span 来源 |
+| `OtlpTelemetryExporter` + `telemetry.otlpEndpoint` | Core/Web/CLI | 零依赖 OTLP/HTTP JSON 导出 |
+| 重置脚本清理密码历史/会话/锁定 | scripts/audit | 让强制改密回归可重复执行 |
+
+### 20.2 第一轮：离线自测（不依赖模型密钥）
+
+命令：`HARNESS_MODEL_PROVIDER=mock dotnet run --project src/AgentHarness.Cli --no-build -- --self-test`
+
+| 用例 | 结果 |
+| --- | --- |
+| 原有 44 条（工具循环、审批、路径安全、技能、MCP、会话、压缩、流式、插件、数据库、RBAC 等） | 44/44 通过 |
+| 抽象契约：GetService / RunContext / schemaVersion / 异步序列化 / 未来版本拒绝 / 状态键冲突 | 通过 |
+| 压缩策略：窗口预算 3000−500−500=2000 触发裁剪；pipeline 先压缩工具结果 | 通过 |
+| OTLP：本地 HttpListener 收到 `resourceSpans`、`selftest.span`、`test.key`、`service.name` | 通过 |
+| 合计 | **47/47 通过** |
+
+### 20.3 第二轮：在线全量回归
+
+服务：`http://127.0.0.1:5170`（登录 + RBAC）与 `http://127.0.0.1:5181`（`HARNESS_WEB_TOKEN=audit-token-123`）。先执行 `reset-admin-initial.sh` 再跑认证脚本，其余脚本使用 `Admin@123456`。
+
+| 脚本 | 断言 | 结果 |
+| --- | --- | --- |
+| `auth-flow.sh`（登录/限速/强制改密/令牌失效/用户角色保护） | 29 | 29/29 |
+| `module-hardening-test.sh`（会话归属/审批隔离/热重载/健康） | 20 | 20/20 |
+| `security-gap-test.sh`（刷新/会话/锁定/密码历史/继承/数据范围/审计） | 55 | 55/55 |
+| `menu-admin-test.sh`（菜单 CRUD/删除保护/动态路由） | 45 | 45/45 |
+| `rbac-menu-matrix.sh`（角色/用户授权矩阵） | 30 | 30/30 |
+| `permission-consistency.sh`（路由与权限码一致性） | 6 | 6/6 |
+| `config-matrix-test.sh`（配置校验/数据库覆盖/热重载） | 175 | 175/175 |
+| `legacy-regression.sh`（发现/SSE/会话/技能/模型/MCP/审批/日志） | 31 | 31/31 |
+| 合计 | **391** | **391/391** |
+
+### 20.4 第三轮：新增能力专项 + 全量复跑 + 浏览器
+
+1. **能力诊断**：登录后 `GET /api/config?agent=default` 返回 `compactionContextWindowTokens=128000`、`compactionPipeline=["toolResults","sliding"]`、`otlpEnabled=false`，与 `appsettings.json` 一致。
+2. **在线全量复跑**：重置 admin 后重跑 20.3 的 8 个脚本，结果 **391/391**。
+3. **旧功能回归**：单实例（5181）重跑 `legacy-regression.sh`，31/31；审计日志增长断言通过。
+4. **前端构建**：`cd frontend && npm install && npm run build` 成功（vue-tsc + vite，输出到 `src/AgentHarness.Web/wwwroot`）。
+5. **浏览器**：
+   - 登录 admin → 进入 `#/chat`，发送“你好”收到“我收到了你的消息：你好”；
+   - `#/system/menus` 显示“2 个目录 · 11 个页面 · 55 个按钮”三级树，编辑/删除/加页面/加按钮存在；
+   - `#/system/roles` 显示 32 个角色与页面/按钮统计；
+   - `#/profile` 显示 7 条登录会话记录。
+   全部 PASS。
+
+### 20.5 逐功能结论
+
+| 功能 | 结论 | 依据 / 备注 |
+| --- | --- | --- |
+| Agent 抽象（AIAgent/会话/提供器/GetService/RunContext） | 完整 | 自测“抽象契约”；上游同名 API 语义对齐，新增成员只增不改 |
+| Harness 组合与工具调用 | 完整 | 自测工具循环/审批/plan 拦截/超时/截断；在线 SSE 与浏览器 |
+| 中间件管道（重试/日志/遥测） | 完整 | 自测 + OTLP 专项；函数调用循环在 Agent 内，等价上游中间件 |
+| MCP（stdio/HTTP/工具/资源/提示词） | 完整 | 自测 3 条 MCP 用例；在线 legacy MCP 调试 |
+| 技能（文件/内联/渐进披露/脚本） | 完整 | 自测技能、导入、文件浏览；MCP/类技能为扩展点（部分） |
+| 会话与压缩 | 完整 | 三种存储、检查点、恢复；五种压缩策略（含窗口/管道） |
+| 遥测与托管 | 完整（自研 SSE） | JSONL + OTLP/HTTP；AG-UI/A2A 未实现（范围外） |
+| 认证与 RBAC | 已验证通过 | auth 29、security 55、menu 45、rbac 30、permission 6 全通过 |
+| 配置中心 | 已验证通过 | config 175；新增压缩/遥测字段校验生效 |
+| 数据库 | 已验证通过 | schema v6、CRUD、事务、seed/apply；SQLite 单机 |
+| 模型 Provider | 已验证通过 | 注册表/别名/密钥引用；无真实密钥，回退 Mock |
+| 插件体系 | 已验证通过 | 四类扩展点；OTLP 与提供器契约已文档化 |
+| 前端交互 | 已验证通过 | 登录/聊天/菜单/角色/个人中心浏览器走查，控制台无错误 |
+
+### 20.6 仍有限制
+
+- Workflows/Handoff、声明式 Agent、BackgroundAgents、MCP 技能源、类技能未实现，理由与扩展方案见 agent-framework-analysis.md 9.4。
+- Prompt Cache 不适用：请求体不发送 `AuthorName`/缓存键。
+- OTLP 为 HTTP/JSON，无 gRPC、采样策略与持久化重试；高吞吐应替换为 OpenTelemetry SDK。
+- JSONL 审计单进程单写者：同机多实例需独立 `journalPath`；本轮已实际观察到两实例共享日志导致的“审计日志不增长”。
+- 压缩 token 为字符估算（约 3 字符/token），上下文窗口需按模型手工配置。
+- 真实模型供应商未联调；未接入密钥时回退 Mock。
+- 浏览器验证为代理操作，未引入端到端自动化框架。
+
+## 21. BackgroundAgents / MCP 技能源 / 类技能（2026-12-16，最新）
+
+### 21.1 交付范围
+
+| 能力 | 核心实现 | 配置 | 前端/API |
+| --- | --- | --- | --- |
+| BackgroundAgents | `IBackgroundAgentHost`、`BackgroundAgentManager`、`BackgroundAgentsProvider` | `backgroundAgents.*`、`agents.<id>.enableBackgroundAgents`、`HARNESS_ENABLE_BACKGROUND_AGENTS` | 5 个工具；`/api/background-tasks` 列表/详情/取消；聊天侧栏任务面板与详情弹窗 |
+| MCP 技能源 | `McpSkillSource`（type=mcp）、`McpClientProvider`、`ISkillContentProvider` | `skills.sources[]` + `options.server/listTool/loadTool/resourceTool/scriptTool`；档案 `skills.mcpSources` | `/api/meta` 技能 `sourceType`；技能详情/文件树/文件 API |
+| 类技能 | `IAgentClassSkill`、`[AgentSkill]`、`ClassSkillRegistry`、`ClassSkillsSource`（type=class） | `skills.sources[]` type=class；插件 `plugins.assemblies` | 同左；示例插件 `plugins/AgentHarness.SamplePlugin` |
+
+### 21.2 三轮验证记录
+
+#### 第一轮：离线自测（`HARNESS_MODEL_PROVIDER=mock ... --self-test`）
+
+新增 4 条用例：
+
+| 用例 | 覆盖点 | 结果 |
+| --- | --- | --- |
+| 后台智能体：派生 / 并发 / 超时 / 取消 / 深度限制 | 完成回读、并发=1 时最大并发=1、1s 超时、取消、嵌套深度拒绝、每会话配额、provider 工具面与 spawn→result | PASS |
+| MCP 技能源：列表 / 正文 / 资源 / 脚本 / 降级 | Demo MCP 服务器加载 1 个技能、正文/资源/脚本、路径逃逸拒绝、虚拟文件树、未知服务器降级 | PASS |
+| 类技能：注册 / 发现 / 插件程序集 / 审批一致 | 注册发现、资源与脚本、浏览、`run_skill_script` 需审批、拒绝时不执行、批准后执行、`enableScripts=false` 不暴露、插件程序集自动发现 `release-notes` | PASS |
+| 新功能配置校验：后台限制与 MCP 技能源 | `maxDepth/timeoutSeconds/allowedAgents` 错误、未知 MCP 服务器告警、档案 `skills.mcpSources` 引用错误 | PASS |
+
+结果：**51/51 通过**（原 47 条 + 新增 4 条）。
+
+#### 第二轮：在线自动化（Web 实例）
+
+| 套件 | 断言数 | 结果 |
+| --- | --- | --- |
+| 新功能专项 `scripts/audit/new-features-test.sh` | 39 | 39/39 PASS |
+| `auth-flow` | 29 | PASS |
+| `module-hardening-test` | 20 | PASS |
+| `security-gap-test` | 55 | PASS |
+| `menu-admin-test` | 45 | PASS |
+| `rbac-menu-matrix` | 30 | PASS |
+| `permission-consistency` | 6 | PASS |
+| `config-matrix-test` | 175 | PASS |
+| `legacy-regression`（独立 5181 实例 + 自动化令牌） | 31 | PASS |
+
+合计 **430/430**。专项覆盖：`sourceType=mcp/class`、MCP 技能树/资源/路径逃逸、类技能正文/资源/脚本、MCP 技能工具被 `toolDeny` 过滤、chat SSE 内 spawn→result、任务列表/详情/会话隔离/取消/无令牌 401、按智能体 `mcpSources=["none"]` 关闭后再恢复。
+
+本轮发现并修复：
+
+1. `ClassSkillRegistry.ToAgentSkill` 未复制 `Resources/Scripts`，导致类技能文件树缺少目录 → 已补齐并重测。
+2. 后台任务状态序列化为数字（`2`），与前端/脚本约定不符 → 新增 `BackgroundTaskStatusConverter` 输出小写字符串。
+3. `DatabaseConfigStore.ApplySkillsAsync` 用数据库目录覆盖整个 `skills.sources`，会清空 MCP/类技能来源 → 改为保留非 directory 来源。
+4. 前端任务轮询失败时静默 → 面板改为常驻并显示“暂无后台任务/加载失败”，便于定位。
+
+#### 第三轮：浏览器走查（Vue 控制台）
+
+| 场景 | 预期 | 结果 |
+| --- | --- | --- |
+| 登录后进入对话 | 显示系统管理员与会话列表 | PASS |
+| 侧栏后台任务区域 | 初始显示“后台任务 · 0 / 暂无后台任务” | PASS |
+| 发送“请帮我派一个后台任务” | 出现“Mock 后台任务 已完成”，计数变 1 | PASS |
+| 点击任务 | 弹出“后台任务”详情：状态、深度、耗时、提示与结果、关闭按钮 | PASS |
+| 配置中心智能体表单 | 出现“MCP 技能源”输入与说明，保存后按档案过滤 | PASS（截图确认输入框、占位符与说明；API 专项已验证 none 过滤与恢复） |
+| 技能来源标识 | 侧栏标签显示 `[mcp]` / `[class]` / `[inline]` | PASS |
+
+浏览器验收使用代理操作并截图；前端构建 `npm run build` 通过（1638 modules，0 错误）。
+
+### 21.3 配置与复现
+
+```bash
+# 离线自测（51 条）
+HARNESS_MODEL_PROVIDER=mock dotnet run --project src/AgentHarness.Cli --no-build -- --self-test
+
+# 在线专项（默认 5170）
+BASE=http://127.0.0.1:5170 ADMIN_PASS=Admin@123456 ./scripts/audit/new-features-test.sh
+
+# 前端
+cd frontend && npm install && npm run build
+# 注意：Web 以 bin/<Configuration>/net11.0/wwwroot 为 WebRoot，
+# 前端构建后需再 dotnet build Web 项目同步静态文件，否则会继续提供旧 bundle。
+```
+
+关键配置见 [configuration.md](configuration.md) 第 19、20 节；扩展方式见 [plugin-architecture.md](plugin-architecture.md) 第 12 节。
+
+### 21.4 仍有限制
+
+1. 后台任务状态仅保存在进程内，重启/热重载后历史任务丢失（运行中任务会被取消）；跨进程恢复需把任务表落库。
+2. 后台任务结果不会主动推送到父会话，需模型调用 `background_result` 或前端轮询；没有任务完成事件回注/通知。
+3. 子任务使用独立会话，无法读取父会话历史；prompt 必须自包含。子任务触发审批时，审批队列有记录但聊天页不会自动弹出对应对话框。
+4. 并发闸门是进程级；多实例部署时各实例独立计数，不构成全局配额。
+5. MCP 技能为约定式协议（`skills_*` 工具或 `skill://` 资源回退），没有统一标准；不支持分页，超大技能目录会一次性加载。
+6. 类技能来自受信任插件程序集，脚本在进程内执行，没有进程级沙箱；只应加载可信 DLL。
+7. 管理端“技能”页仍只维护数据库中的目录/内联技能，MCP/类技能为运行时只读来源，通过 `/api/meta` 与技能浏览页查看。
+8. 前端展示为轮询（4s），不是 SSE 推送；高频任务场景应改为事件流。
+
+## 22. 种子数据机制（2026-12-16，最新）
+
+### 22.1 覆盖范围
+
+| 类别 | 内容 | 幂等键 |
+| --- | --- | --- |
+| 菜单/权限 | `MenuCatalog` 当前 72 个菜单与权限码（第 18 节记录时为 68，新增日志中心 4 个） | `code` |
+| 内置角色 | admin / operator / viewer（含菜单授权） | `name` |
+| 初始管理员 | `admin`（密码来自 `HARNESS_ADMIN_PASSWORD` 或随机并写入 `.harness/initial-admin-password.txt`） | `username` |
+| 模型档案 | default + openai / azure-openai / deepseek / ollama / mock | `name` |
+| 智能体档案 | default / researcher / coder / planner | `id` |
+| 内置工具 | file / shell / http / time / todo 模块 + 23 个工具 | `name` |
+| MCP | demo（appsettings 配置） | `name` |
+| 技能 | 目录技能 + 内联技能 | `name` |
+| 审批规则 | appsettings `approval.rules` 的 7 条只读放行规则 | `tool|category` |
+
+系统内置项标记为 `IsSystem=true`；用户新增项为 `false`。`force` 只更新/删除系统项，用户新增项与用户/会话/审计数据不参与。
+
+### 22.2 三轮验证
+
+#### 第一轮：离线自测
+
+新增 1 条综合用例（覆盖空库、二次幂等、用户修改保留、force 重置、管理员密码不变、seed.enabled=false）：
+
+```bash
+HARNESS_MODEL_PROVIDER=mock dotnet run --project src/AgentHarness.Cli --no-build -- --self-test
+# 结果：52/52 通过
+```
+
+#### 第二轮：空库 / 二次 / 修改 / force（CLI 与 Web）
+
+```bash
+# 空库首次
+HARNESS_DB_CONNECTION='Data Source=/tmp/seed-empty.db' \
+HARNESS_ADMIN_PASSWORD='SeedDemo@123456' \
+dotnet run --project src/AgentHarness.Cli --no-build -- --seed
+# inserted=121 skipped=0 deleted=0
+# menus 68 / roles 3 / admin 1 / models 6 / agents 4 / tools 28 / mcp 1 / skills 3 / approvalRules 7
+
+# 二次启动
+HARNESS_DB_CONNECTION='Data Source=/tmp/seed-empty.db' \
+dotnet run --project src/AgentHarness.Cli --no-build -- --seed
+# inserted=0 skipped=121 deleted=0
+```
+
+Web 侧（5183 独立库）：
+
+- 空库首次启动：管理员强制改密后 `GET /api/admin/seed` 可查询报告；
+- 二次启动：`inserted=0, skipped=114`（含数据库既有 1 个额外用户技能）；
+- 修改内置 `default` 智能体名称、新增 `user-model`、修改 demo MCP `toolDeny` 后以 `missing-only` 重启：三项修改全部保留；
+- `POST /api/admin/seed/run` 无 `confirm` → 400 `confirm_required`；
+- `mode=force` 无 `confirmText` → 400 `force_confirm_required`；
+- 带 `confirm=true, confirmText=RESEED` → 200，内置智能体恢复基线、`user-model` 保留、管理员密码仍可登录；
+- `HARNESS_SEED_MODE=force` 重启：内置智能体再次恢复基线，用户模型仍在；
+- `--seed-force` 连续执行两次：第二次 `inserted=0, deleted=0`，force 幂等。
+
+#### 第三轮：既有在线回归
+
+| 套件 | 断言数 | 结果 |
+| --- | --- | --- |
+| auth-flow | 29 | PASS |
+| module-hardening-test | 20 | PASS（修正 schema 断言后） |
+| security-gap-test | 55 | PASS |
+| menu-admin-test | 45 | PASS |
+| rbac-menu-matrix | 30 | PASS |
+| permission-consistency | 6 | PASS |
+| config-matrix-test | 175 | PASS |
+| new-features-test | 39 | PASS |
+| legacy-regression（5181 + token） | 31 | PASS |
+
+浏览器走查：系统维护页显示“种子数据 / missing-only / 最近统计表 / 补齐种子 / 强制重置种子”；点击“补齐种子”确认后提示“新增 0，更新 0，跳过 121，删除 0”，统计刷新。**PASS**。
+
+合计 **430/430**。
+
+### 22.3 本轮修复
+
+1. `SeedReport.Categories` 原为只读集合，`System.Text.Json` 反序列化时被丢弃，导致 API 报告统计全为 0 → 改为可写集合。
+2. `RbacMiddleware` 只识别 `/api/admin/database/reseed`，新增 `/api/admin/seed*` 落到“未登记权限码”默认拒绝 → 统一映射到 `system.reseed`。
+3. `AuthService` 每次启动都会把内置角色菜单授权重置为基线，与“不覆盖用户修改”冲突 → 只对新建或零授权角色写基线。
+4. `module-hardening-test.sh` 硬编码 `schemaVersion=6` → 改为 `>=7`。
+5. `SeedReport` 顶层的汇总统计原为 `[JsonIgnore]`，接口只返回分类明细 → 改为可序列化，前端可直接展示。
+
+### 22.4 仍有限制
+
+1. 多实例同时启动会各自执行种子；建议单实例初始化或由部署流程指定主实例。
+2. `force` 会覆盖管理员对内置菜单/角色/模型/智能体/工具/MCP/技能的修改（这是设计目标），生产环境建议保持 `missing-only`。
+3. `force` 不重置已有 admin 密码；忘记密码仍需专用重置流程。
+4. 种子结果只保留最后一次报告，没有历史执行记录；需要审计时应写入 journal 或外部日志。
+5. 新版本新增的内置菜单/权限码不会自动追加到已存在的内置角色（避免覆盖自定义授权）；升级时可用 `force` 或手工勾选。
+6. `seed.enabled=false` 且空库时不会创建管理员/菜单/角色，Web 无法登录；这是显式关闭种子的预期后果。
+
+## 23. 日志模块（异常 / 操作 / 登录）与三轮验证（2026-12-16，最新）
+
+### 23.1 实现范围
+
+| 能力 | 实现 |
+| --- | --- |
+| 异常日志 | `UseHarnessRequestTrace` + `UseHarnessExceptionLogging`；记录 TraceId、用户、路径、方法、脱敏参数、异常类型、完整堆栈、耗时、IP、UA；返回 `{error,code,traceId,path,timestamp}` |
+| 操作日志 | `UseHarnessOperationLogging` + `OperationLogAttribute`；模块/动作/目标/脱敏摘要/结果/耗时/用户/IP；`LogCenter` 有界队列异步落库，满队列丢弃并计数 |
+| 登录日志 | 复用 `ah_auth_audit`，新增 `Reason / UserAgent / TraceId`；补全改密失败原因；覆盖登录成功/失败/锁定/禁用/限速、刷新、登出、撤销会话、改密/重置 |
+| 存储与查询 | schema v8 新增 `ah_error_logs`、`ah_operation_logs`；支持时间/级别/用户/模块/动作/结果/TraceId/关键字过滤与分页；CSV 导出；保留期清理 |
+| 配置 | `logs.*` 与 `HARNESS_LOG_*`：级别、保留天数、队列容量、批量、脱敏长度、导出上限；启动校验非法值 |
+| 权限与前端 | 新增 `system.logs` 页面与 `logs.view/export/clean`（总权限码 68→72）；`LogCenterView.vue` 支持筛选、分页、详情（TraceId/堆栈）、导出与二次确认清理 |
+| 文档 | `architecture.md` §14、`configuration.md` §22、`rbac.md` 菜单/映射与计数 |
+
+### 23.2 第一轮：离线自测（55/55）
+
+命令：
+
+```bash
+HOME=/workspace DOTNET_CLI_HOME=/workspace/.dotnet-home DOTNET_ROOT=/workspace/.dotnet11 \
+PATH=/workspace/.dotnet11:$PATH HARNESS_MODEL_PROVIDER=mock \
+HARNESS_DB_CONNECTION='Data Source=.harness/selftest-logs.db' \
+dotnet run --project src/AgentHarness.Cli --no-build -- --self-test
+```
+
+新增用例与结果：
+
+| 用例 | 断言 | 结果 |
+| --- | --- | --- |
+| 日志脱敏 | JSON 密码/令牌/数组内 secret/Bearer 全部脱敏；状态字段 `mustChangePassword` 不误伤；文本与查询串脱敏；截断标注 | PASS |
+| 日志中心 | 异步写入 4 条后 drain；按 TraceId/级别/模块/动作/结果/关键字过滤；分页 total 正确；登录日志 Reason/UA/TraceId；按时间清理 | PASS |
+| 日志配置 | 非法级别、队列 <16、批量 >队列、保留 0 被校验拦截；`HARNESS_LOG_LEVEL` 覆盖生效 | PASS |
+
+首轮曾暴露两个问题并在本轮修复：`JsonDocument.Parse(Stream)` 同步 IO 触发 500；SQLite 并发语句导致 `sqlite3_stmt` 竞态（日志存储改为串行化）。复测 55/55。
+
+### 23.3 第二轮：在线脚本全量回归（456/456）
+
+实例：5170（SQLite schema v8，admin/Admin@123456）；legacy 使用独立 5181 + `HARNESS_WEB_TOKEN=audit-token-123`，避免共用 journal 文件。
+
+| 脚本 | 结果 |
+| --- | --- |
+| `auth-flow.sh` | 29/29 |
+| `permission-consistency.sh` | 6/6 |
+| `config-matrix-test.sh`（admin 页面集合加入 `system.logs`） | 175/175 |
+| `rbac-menu-matrix.sh` | 30/30 |
+| `menu-admin-test.sh` | 45/45 |
+| `module-hardening-test.sh` | 20/20 |
+| `security-gap-test.sh` | 55/55 |
+| `new-features-test.sh` | 39/39 |
+| `legacy-regression.sh` | 31/31 |
+| `log-center-test.sh`（新增） | 26/26 |
+| **合计** | **456/456** |
+
+`log-center-test.sh` 覆盖：受控异常 500 + TraceId + 堆栈落库、密码脱敏、过滤/分页、登录失败原因/UA/TraceId、CSV 头与内容、清理二次确认与非法参数、operator/viewer 权限矩阵、菜单种子同步。
+
+首轮在线验证发现：既有数据库升级后 admin 角色没有自动获得新增日志权限码（菜单已补种，但角色授权未补）。修复为“missing-only 启动时为 admin 增量补齐新系统菜单码（只增不减）”，复测 26/26；全量回归无失败。
+
+### 23.4 第三轮：浏览器走查
+
+- 使用 admin 登录 → 系统管理 → 日志中心：页面、三个页签、筛选与分页控件正常。
+- 异常日志详情：TraceId 可复制，异常堆栈完整展示（受控自检异常）。
+- 控制台无阻塞性报错；操作日志/登录日志页签可切换并显示数据。
+
+### 23.5 结论与仍有限制
+
+- 三类日志采集、脱敏、异步落库、过滤分页、导出、清理与权限矩阵均通过；旧功能全量回归通过。
+- 限制：
+  1. `/api/chat` 流式接口与 `/api/auth/*` 默认不写操作日志（体积/隐私），认证事件由登录日志覆盖，可在 `logs.ignoredPaths` 调整；
+  2. SQLite 未建额外索引，超大日志表建议切换 MySQL/PostgreSQL 并按 `At/TraceId/Module` 建索引；
+  3. 队列满采用丢弃策略，`runtime.dropped` 可观测但不保证 100% 持久化；
+  4. 登录日志与操作日志分表，跨表排查以 TraceId 关联；`/api/admin/audit` 作为兼容入口保留。
+
+## 24. SqlSugar 实体映射、索引与数据字典（2026-12-16）
+
+### 24.1 变更清单
+
+| 项 | 内容 |
+| --- | --- |
+| 实体注解 | 21 张表、210 个字段全部补齐 `SugarTable` 表注释、`SugarColumn` 显式列名/类型/长度/可空/默认值/字段注释；主键与自增显式声明 |
+| 索引 | 新增 49 个索引：唯一键 8 个（用户名、角色名、用户-角色、角色-权限、角色-菜单、用户-菜单、角色继承、刷新令牌摘要），其余覆盖时间、TraceId、用户、模块/动作、结果、会话、权限反查等 |
+| 升级 | `schema.version` 升到 **v9**；`CodeFirst.InitTables` 只增列/建索引，不重建表；唯一索引前自动清理关联表完全重复行（保留最小 Id） |
+| 文档 | 新增 [data-dictionary.md](data-dictionary.md)（表/字段/类型/可空/默认值/注释/索引），由 `scripts/tools/gen-data-dictionary.py` 从实体注解生成 |
+| 架构/配置 | `architecture.md` 第 15 节（映射规范/索引策略/升级兼容）、`configuration.md` 第 23 节 |
+
+### 24.2 构建与一致性检查
+
+- `dotnet build AgentHarness.sln -c Debug`：**0 警告 / 0 错误**。
+- 全新库（`fresh-schema.db`）与实体注解逐项比对：**表 21/21、字段 210/210、索引 49/49，类型、可空、默认值、索引列顺序全部一致，0 处差异**。
+- 旧库副本（从真实 `harness.db` 备份后启动 v9）：
+  - 数据量保持：agents 8、menus 72、users 73、role_menus 224、auth_audit 818、operation_logs 274；
+  - 字段类型、索引、索引列顺序：0 处差异；
+  - **12 处可空差异**（历史 `ALTER TABLE ADD COLUMN` 列在旧库物理上仍可空）：
+    `ah_agents.IsSystem`、`ah_tools.IsSystem`、`ah_mcp_servers.IsSystem`、`ah_skills.IsSystem`、
+    `ah_models.IsSystem`、`ah_approval_rules.IsSystem`、`ah_users.FailedCount`、`ah_roles.Enabled`、
+    `ah_roles.DataScope`、`ah_menus.Visible`、`ah_menus.Enabled`、`ah_menus.IsSystem`；
+  - **旧库所有列仍无 DDL 默认值**：CodeFirst 不会改写既有列定义，默认值只在新库创建时生效；应用写入始终赋非空值，回填逻辑已保证存量非空。
+- 重复数据兼容：向旧库副本注入 4 条重复关联行后启动，日志输出“唯一索引前清理重复关联行 4 条”，唯一索引创建成功，重复组归零，schema 升到 9。
+
+### 24.3 读写与回归
+
+- 迁移后副本上执行：管理员登录、智能体列表（8 条）、创建/更新智能体、创建用户、操作日志查询，均 HTTP 200；
+  操作日志正确记录 `agents/create`、`agents/update`、`users/create`。
+- 离线自测：**55/55**。
+- 在线全量：auth 29、权限 6、配置矩阵 175、RBAC 30、菜单 45、加固 20、安全 55、新功能 39、日志 26、legacy 31，合计 **456/456**。
+- 无阻塞性问题。
+
+### 24.4 无法完全对齐的字段与原因
+
+| 字段 | 差异 | 原因 / 处理 |
+| --- | --- | --- |
+| 上述 12 个历史 `ALTER TABLE` 列 | 旧库可空，实体/新库非空 | SQLite 无法原地收紧可空；强制重建表风险高（索引/外键/数据）。保留旧列物理可空，应用层写入非空值，新库按实体创建 |
+| 所有既有非空列 | 旧库无 DDL 默认值，新库有 | 旧表创建时未声明默认值；CodeFirst 不改既有列。应用通过实体初始值/仓储写入保证默认语义 |
+| `ah_menus.Route` | 未建唯一索引 | 菜单允许自定义页面复用路由，且按钮节点 Route 为 NULL；唯一索引会限制合法配置 |
+| `ah_users.Username` / `ah_roles.Name` | 唯一索引依赖存量数据 | 系统写入路径已保证唯一；若第三方历史库存在重复值，唯一索引创建会失败，需先人工去重（关联表已自动去重） |
+
+### 24.5 仍有限制
+
+- 索引为通用 B-Tree，未针对具体 provider 做覆盖索引/部分索引优化；超大日志表建议按 `At` 做分区或归档。
+- 数据字典由正则解析实体注解生成，支持当前使用的 `SugarColumn`/`SugarIndex` 写法；新增非常规注解写法时需同步扩展生成脚本。
+- `schema.version` 仅记录版本号，未引入独立的迁移脚本版本表；复杂数据迁移仍依赖 `HarnessDatabase` 内的幂等回填方法。

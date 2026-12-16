@@ -1,0 +1,569 @@
+# AgentHarness 系统架构说明
+
+本文描述当前仓库（v2 配置）的完整架构、装配流程、配置到运行时的映射、扩展点与信任边界。
+对照 `microsoft/agent-framework` 的逐项差异见 [agent-framework-analysis.md](./agent-framework-analysis.md)，
+配置字段逐项说明见 [configuration.md](./configuration.md)，测试记录见 [test-report.md](./test-report.md)。
+
+## 1. 目标与设计原则
+
+1. **配置驱动**：模型、智能体档案、工具、技能、MCP、压缩、会话、审批、Web 全部由 `src/AgentHarness.Web/appsettings.json` + 环境变量决定；代码里不写死业务参数。
+2. **装配与运行分离**：宿主（CLI / Web）只负责读取配置与生命周期；`HarnessAgentFactory` 负责把零件装成可运行 Agent。
+3. **一切皆可插拔**：工具是 `AITool`，上下文能力是 `AIContextProvider`，模型是 `IChatClient`，审批是 `IToolApprovalPolicy`，存储是 `IAgentSessionStore`。
+4. **安全边界运行时强制**：审批、工作区路径校验、命令黑名单、工具白名单、迭代/工具调用上限、输出截断都在运行时执行，不依赖提示词。
+5. **依赖收敛**：核心运行时只使用 BCL + ASP.NET Core 共享框架；数据层引入 `SqlSugarCore`（含 SQLite 驱动）以满足可切换数据库的持久化需求，其余项目无第三方依赖。
+
+## 2. 分层与项目结构
+
+```
+┌─────────────────────────────────────────────────────────────────────┐
+│ 宿主层                                                              │
+│  AgentHarness.Cli（REPL / 单轮 / 自测 / 评测 / 配置诊断）            │
+│  AgentHarness.Web（HTTP API + SSE + 静态托管 + SPA 回退）            │
+│  frontend（Vue 3 + TypeScript + Vite + Element Plus，构建到 wwwroot）│
+├─────────────────────────────────────────────────────────────────────┤
+│ 配置与装配层  AgentHarness.Hosting                                  │
+│  HarnessConfig / ConfigLoader / ConfigValidator / AgentProfileResolver│
+│  HarnessRuntimeBuilder / ApprovalRuleStore / DatabaseConfigStore     │
+│  插件层：ModelProviderRegistry / ToolPluginRegistry / PluginHost      │
+├─────────────────────────────────────────────────────────────────────┤
+│ 数据访问层  AgentHarness.Data（SqlSugar）                           │
+│  CodeFirst 建表 / 仓储 / 事务 / appsettings seed                    │
+│  Agents / Models / Tools / McpServers / Skills / Sessions / Rules    │
+├─────────────────────────────────────────────────────────────────────┤
+│ 运行时核心  AgentHarness.Core                                       │
+│  ChatClientAgent（模型循环 + 工具 + 压缩 + 注入 + 检查点）           │
+│  ChatClients（OpenAI 兼容 / Mock / 重试 / 日志 / 遥测）              │
+│  Providers（Todo / AgentMode / FileMemory / Skills）                │
+│  Tools（文件 / 命令 / HTTP / 时间 / 工具调度与审批）                 │
+│  Skills（SKILL.md 扫描 + 内联技能 + 来源注册表 + 渐进披露）          │
+│  MCP（stdio / Streamable HTTP / 传输注册表 + 工具/资源/提示词适配）  │
+│  Sessions（接口 + 文件 / 内存实现；数据库实现位于 Data）             │
+├─────────────────────────────────────────────────────────────────────┤
+│ 抽象层  AgentHarness.Abstractions                                   │
+│  AIAgent / AgentSession / AIContextProvider / AITool / ChatClient    │
+│  审批策略与规则 / 事件模型 / 会话存储接口                            │
+└─────────────────────────────────────────────────────────────────────┘
+```
+
+| 项目 | 职责 |
+| --- | --- |
+| `src/AgentHarness.Abstractions` | 稳定接口与数据模型，不依赖其他项目 |
+| `src/AgentHarness.Core` | 默认实现：模型客户端、Agent 循环、工具、技能、MCP、提供器、会话接口 |
+| `src/AgentHarness.Data` | SqlSugar 实体、CodeFirst 建表、仓储、事务、会话/审批规则/配置持久化 |
+| `src/AgentHarness.Hosting` | 配置模型、appsettings 加载、校验、档案解析、数据库 seed/覆盖、运行时装配；插件宿主与 Provider/工具注册表 |
+| `src/AgentHarness.Cli` | 命令行宿主、自测、评测运行器、配置诊断 |
+| `src/AgentHarness.Web` | ASP.NET Core 宿主、REST/SSE API、静态托管与 SPA 回退；配置文件也在此项目 |
+| `frontend` | 独立 Vue 3 + TypeScript + Vite + Element Plus 前端工程（控制台 + 配置中心） |
+| `mcp-servers/AgentHarness.DemoMcpServer` | 离线示例 MCP 服务器（工具 + 资源 + 提示词） |
+| `skills/workspace-inspector` | 示例技能（SKILL.md + references + scripts） |
+| `evals/smoke.json` | 离线评测套件 |
+
+## 3. 启动与装配流程
+
+CLI 与 Web 共用同一条装配链：
+
+```
+读取配置（src/AgentHarness.Web/appsettings.json / --config / HARNESS_CONFIG）
+  → appsettings.{环境}.json 合并 + HARNESS_CFG__* / HARNESS_* 环境变量覆盖
+  → 相对路径解析（工作区、会话、记忆、日志、技能、MCP 参数）
+  → SqlSugar 建库建表（CodeFirst；默认 SQLite）
+  → 首次 seed：智能体 / 工具 / MCP / 技能 / 审批规则写入数据库
+  → 数据库覆盖：以可编辑的数据库配置为准
+  → ConfigValidator.Validate（模型、档案引用、工具、技能、MCP、数值边界）
+  → AgentProfileResolver.Resolve(profileId)
+       默认 agent + 档案覆盖 + 全局模块配置 → ResolvedProfile
+  → HarnessRuntimeBuilder.BuildOptions(profile) → HarnessOptions
+  → HarnessRuntimeBuilder.CreateChatClient(profile) → IChatClient
+  → HarnessAgentFactory.CreateAsync(...) → HarnessRuntime
+  → 宿主运行（CLI REPL / Web API）
+```
+
+`HarnessRuntime` 持有 Agent、静态工具、上下文提供器、技能、MCP 连接以及工具过滤器；Web 为每个智能体档案各建一个运行时（`RuntimeCatalog` 语义），共享会话存储、审批规则与事件日志。
+
+### 3.1 模型管道（由内向外）
+
+1. 具体客户端：`OpenAiCompatibleChatClient`（OpenAI / Azure OpenAI / DeepSeek / 任意兼容端点）或 `MockChatClient`。
+2. `RetryingChatClient`：429 / 5xx / 超时重试，次数来自 `model.maxRetries`（或档案）。
+3. `LoggingChatClient`：请求/响应摘要与耗时。
+4. `TelemetryChatClient`：`ActivitySource("AgentHarness")` span；配置 `telemetry.otlpEndpoint` 后由零依赖 OTLP/HTTP 导出器批量上报。
+
+密钥只在 `ConfigLoader.ResolveModel` 中从环境变量读取，不进入配置对象、不写日志、不返回 Web API。
+
+### 3.2 Agent 组装顺序
+
+`HarnessAgentFactory.CreateAsync`：
+
+1. 构建模型管道。
+2. 静态工具：文件（读写删可分别关闭）、时间、HTTP、命令（默认关闭）、`ExtraTools` 扩展。
+3. MCP：按档案选择服务器；连接后把远端工具/资源/提示词适配为 `AITool`；白/黑名单过滤。
+4. 上下文提供器：Todo、AgentMode、FileMemory、Skills（文件 + 内联，白/黑名单过滤）。
+5. 核心 `ChatClientAgent`：合并指令/消息/工具，去重后交给模型。
+6. 装饰器：`LoggingAgent`；可选 `LoopAgent`（评测循环，失败重试）。
+7. 返回 `HarnessRuntime`（含工具表、技能、MCP 连接，供宿主展示与释放）。
+
+## 4. 配置体系
+
+### 4.1 三层配置
+
+| 层 | 位置 | 作用 |
+| --- | --- | --- |
+| 全局能力层 | `models` / `tools` / `skills` / `memory` / `sessions` / `approval` / `compaction` / `telemetry` / `web` / `mcpServers` / `database` | 定义所有可用能力及默认值 |
+| 智能体档案层 | `agents.<id>` | 覆盖模型、指令、模式、上限、工具白/黑名单、技能、MCP、模块开关 |
+| 运行期覆盖 | 环境变量 / CLI 参数 | 模型连接与密钥、端口、审批模式、数据库连接、少量开关；不写入仓库 |
+| 数据库覆盖 | `ah_agents` / `ah_tools` / `ah_mcp_servers` / `ah_skills` | 首次由 appsettings seed，之后以数据库为准；管理 API 可热重载 |
+
+配置来源优先级：代码默认值 < `src/AgentHarness.Web/appsettings.json` < 同目录 `appsettings.{环境}.json` < 环境变量 < 数据库配置实体。密钥只从环境变量读取，不进入任何一层配置文件或数据库。
+
+### 4.2 档案解析
+
+`AgentProfileResolver` 的合并规则：
+
+1. 以 `agent`（默认智能体）为基础。
+2. 档案中非空字段覆盖基础值（数值、指令、模式、模块开关等）。
+3. 工具选择：档案 `tools.include/exclude/excludeCategories` 编译为运行时过滤器，作用于**静态工具 + 技能工具 + MCP 工具**的并集。
+4. 模型：档案 `model` 引用 `models` 下的具名档案；`default` 使用根 `model`（环境变量覆盖只作用于它）。
+5. MCP：档案 `mcpServers` 为空表示使用全部启用服务器；非空则按名称筛选。`["none"]` 是保留值，表示该档案完全不加载 MCP（与其他名称互斥）。
+6. 技能：全局目录 + 档案追加目录；全局与档案的 include/exclude 合并（include 取并集，exclude 取并集）。
+
+### 4.3 配置校验
+
+`ConfigValidator` 在启动期拦截：
+
+- 未知模型 provider、非法 baseUrl、超时/重试越界；
+- 档案引用不存在的模型 / MCP 服务器 / 指令文件；
+- 审批模式、规则决策、压缩策略、会话存储类型非法；
+- 数值边界（迭代、工具调用、端口、审批超时等）；
+- MCP 名称重复、stdio 缺命令、HTTP 缺 URL、传输类型非法；
+- 内联技能缺名称/正文、技能来源类型不支持。
+
+CLI 校验失败退出码 2；Web 启动失败并打印原因，不会带病运行。
+
+## 5. 运行时核心
+
+### 5.1 单轮 Agent 循环
+
+`ChatClientAgent.RunAsync / RunStreamingAsync`：
+
+1. `PrepareAsync`：加载/创建会话；写入初始模式；把输入消息立即写入历史（支持崩溃恢复）；依次执行提供器 `InvokingAsync` 合并指令/消息/工具；应用工具过滤器；去重。
+2. 循环（受 `maxIterations` 限制）：
+   - 运行中消息注入（`AgentRunOptions.MessageProvider`）；
+   - 调用模型（流式/非流式）；
+   - 追加 assistant 消息并触发检查点；
+   - 有工具调用则经 `ToolInvoker` 执行（审批、超时、结果截断、事件），追加 tool 消息并触发检查点；
+   - 无工具调用则结束。
+3. `CompleteRunAsync`：压缩历史；`InvokedAsync` 回调提供器；最终检查点；发出 `RunCompletedEvent`。
+
+### 5.2 工具调度与审批
+
+`ToolInvoker`：
+
+- 按名称查找工具，未知工具返回错误结果；
+- 调用 `IToolApprovalPolicy.EvaluateAsync`：
+  - 不需要审批 → 直接执行；
+  - 规则命中 → 按规则（deny 优先）；
+  - 否则按模式：`readonly` 逐个询问、`all` 放行、`deny` 拒绝；
+  - plan 模式下有副作用的工具直接拒绝；
+- 超时（`agent.toolTimeoutSeconds`）与结果长度截断（`agent.maxToolResultChars`）；
+- 发出 `ApprovalRequested/ApprovalDecided/ToolStarted/ToolCompleted` 事件。
+
+审批规则 `ApprovalRuleSet` 支持工具名通配（`write_*`）与类别（`file` / `shell` / `network` / `mcp` / `skill`），显式拒绝优先。规则可来自配置，也可由 Web 的“总是允许此工具”写入数据库 `ah_approval_rules`（数据库关闭时回退 `.harness/approval-rules.json`）。
+
+### 5.3 历史压缩
+
+`CompactionStrategies`：
+
+| 策略 | 行为 |
+| --- | --- |
+| `sliding` | 从最旧消息开始滑窗裁剪，保持工具调用与结果成对 |
+| `toolResults` | 优先把超长工具结果替换为预览 + 标记，再按需滑窗 |
+| `summarize` | 移除旧消息并调用模型生成摘要，以 system 消息插入历史开头 |
+| `pipeline` | 按 `compaction.pipeline` 顺序串联多个策略（默认 toolResults → sliding） |
+| `contextWindow`（包装层） | `compaction.contextWindowTokens>0` 时，把预算钳制为 min(配置预算, 窗口 − 最大输出 − 预留) |
+
+预算、保留条数、摘要长度、摘要提示词均可配置；压缩后发出 `CompactionEvent`。历史压缩只改变会话历史，不改变运行中的 `ApiMessages` 快照。
+
+### 5.4 运行中消息注入与检查点
+
+- `AgentRunOptions.MessageProvider`：每轮模型调用前轮询；新消息进入模型上下文与会话历史，并发出 `MessageInjectedEvent`。Web 的“插话”按钮即通过会话队列实现。
+- `AgentRunOptions.CheckpointAsync`：assistant / tool 消息落盘后回调；Web 在 `sessions.checkpointEachStep=true` 时保存会话，进程崩溃后仍可恢复已完成步骤。
+- `AIAgent.CurrentRunContext`：运行期间通过 `AsyncLocal` 暴露当前 Agent / 会话 / 选项，工具与提供器无需显式传递会话；运行结束自动恢复外层上下文，支持嵌套运行。
+
+### 5.5 技能（渐进披露）
+
+`AgentSkillsProvider` 分四层：
+
+1. 广告：把 `name: description` 注入系统提示（不占大量 token）；
+2. `load_skill(name)`：加载完整 `SKILL.md`；
+3. `read_skill_resource(name, path)`：读取 `references/` 等资源；
+4. `run_skill_script(name, script, args)`：执行 `scripts/`，可配置为必须审批。
+
+技能来源：目录扫描（`skills.sources` / `skills.paths`）+ 配置内联技能（`skills.inline`）。白/黑名单对所有技能统一过滤。技能内容不做净化，只应加载可信来源。
+
+开源技能导入：`SkillImporter` 支持 zip 包与 Git 仓库（http/https，浅克隆 depth=1），只提取包含 `SKILL.md` 的目录，复制到第一个扫描路径下的 `imported/<name>`；导入完成后由管理 API 触发运行时重建，因此无需改代码或重启即可被 `AgentSkillsSource` 发现。zip 解压拒绝 `..` 路径逃逸，仓库/压缩包体积与脚本执行时间均有上限。
+
+### 5.6 MCP
+
+`McpClient` 是 JSON-RPC 2.0 客户端，传输层可替换：
+
+- **stdio**：子进程 + 换行分隔 JSON；处理服务器请求（不支持的方法返回 JSON-RPC 错误）、超时、stderr 日志、进程树回收。
+- **Streamable HTTP**：POST JSON-RPC，兼容 `application/json` 与 `text/event-stream` 响应，维护 `Mcp-Session-Id`。
+
+`McpToolLoader` 把远端能力适配为本地 `AITool`：
+
+- 工具：名称 `{server}__{tool}`，参数 schema 直接使用服务器 `inputSchema`；
+- 资源：`{server}__resource__{name}`（`exposeResourcesAsTools=true`）；
+- 提示词：`{server}__prompt__{name}`（`exposePromptsAsTools=true`），参数为 JSON 字符串。
+
+支持服务器级工具白/黑名单、是否需审批、超时、是否必需（`required` 失败策略）。
+
+### 5.7 会话
+
+`IAgentSessionStore`：
+
+- `SqlSugarAgentSessionStore`（默认，`sessions.store=database`）：`ah_sessions` 保存完整会话 JSON（`PayloadJson`）与列表列（标题、消息数、token 估算、时间、`OwnerUserId`）；
+- `FileAgentSessionStore`：每会话一个 JSON 文件（原子写），数据库关闭时的回退；
+- `InMemoryAgentSessionStore`：`sessions.store=memory` 或会话功能关闭时使用。
+
+Web 创建会话时把当前登录用户写入状态包 `web_owner`，持久化为 `OwnerUserId`；`GET /api/sessions` 与单会话读写按角色
+`DataScope` 过滤：`all` 可见全部，`self` 仅本人；历史无 owner 的会话仅 `all` 可见，自动化令牌视为 `all`。
+
+会话历史包含用户、助手、工具调用与结果消息；`AgentSessionStateBag` 保存 Todo、模式、标题等提供器状态。审批规则默认写入 `ah_approval_rules`，数据库关闭时回退 `.harness/approval-rules.json`。
+
+### 5.8 评测循环（LoopAgent）
+
+`LoopAgent` 装饰器在最终回答不满足 `successContains` 时，把失败原因作为反馈重新运行，最多 `maxAttempts` 次。失败尝试的事件与流式增量会先缓冲、成功后放行，避免用户看到被丢弃的回答。
+
+### 5.9 CLI 评测
+
+`--eval <file>` 使用 `EvaluationRunner`：每个用例新建会话，运行 Agent，核对期望工具、禁止工具与最终文本，输出通过率并以退出码反映结果。
+
+## 6. Web 宿主
+
+### 6.1 API
+
+| 方法 | 路径 | 说明 |
+| --- | --- | --- |
+| GET | `/api/health` | 健康检查（无需鉴权） |
+| GET | `/api/agents` | 智能体档案列表 |
+| GET | `/api/meta?agent=` | 工具/技能/MCP/审批/档案元数据 |
+| GET | `/api/config?agent=` | 生效配置与能力诊断（可关闭） |
+| GET/POST | `/api/sessions` | 会话列表 / 新建 |
+| GET/PATCH/DELETE | `/api/sessions/{id}` | 详情 / 重命名 / 删除 |
+| POST | `/api/sessions/{id}/inject` | 运行中插话 |
+| POST | `/api/chat` | SSE 流式对话（`agent` 选择档案） |
+| GET | `/api/approvals` | 待审批列表 |
+| POST | `/api/approvals/{callId}` | 同意/拒绝（`scope=once/session/always`） |
+| POST | `/api/approval-mode` | 切换审批模式 |
+| GET/POST/DELETE | `/api/approval-rules` | 审批规则管理 |
+| GET | `/api/skills/{name}?agent=` | 技能详情 |
+| POST | `/api/mcp/{server}/call` | MCP 调试调用（可关闭） |
+| POST | `/api/mcp/{server}/resource` | 读取 MCP 资源（可关闭） |
+| POST | `/api/mcp/{server}/prompt` | 渲染 MCP 提示词（可关闭） |
+| GET/POST/PUT/DELETE | `/api/admin/agents` | 智能体配置 CRUD（数据库） |
+| GET/POST/PUT/DELETE | `/api/admin/tools` | 工具模块 / 工具开关 CRUD |
+| GET/POST/PUT/DELETE | `/api/admin/mcp-servers` | MCP 服务器 CRUD |
+| GET/POST/PUT/DELETE | `/api/admin/skills` | 技能目录 / 内联技能 CRUD |
+| GET | `/api/admin/database` | 数据库状态与各表行数 |
+| POST | `/api/admin/database/transaction-probe` | 事务回滚/提交自检 |
+| POST | `/api/admin/reload` | 重新加载 appsettings + 数据库并热重载 |
+
+完整的请求字段、校验规则与错误约定见 [frontend-backend.md](frontend-backend.md)。
+
+### 6.2 SSE 事件
+
+`run_start` / `iteration` / `delta` / `tool_start` / `tool_end` / `approval_required` / `approval_decided` / `message_injected` / `compaction` / `warning` / `done` / `error` / `cancelled`。
+
+### 6.3 安全开关
+
+- `HARNESS_WEB_TOKEN`：设置后除 `/api/health` 外全部 API 需要 `Authorization: Bearer` 或 `X-Harness-Token`；比较使用定时安全比较。
+- `web.enableConfigApi=false`：关闭配置诊断。
+- `web.enableMcpDebugApi=false`：关闭 MCP 调试接口（该接口绕过审批，默认仅建议可信网络开启）。
+- `web.allowedOrigins`：配置后启用 CORS 白名单。
+- `web.host` 默认 `0.0.0.0`；仅本机使用可设为 `127.0.0.1`。
+
+## 7. 扩展点
+
+| 扩展点 | 方式 |
+| --- | --- |
+| 新工具 | 实现 `IToolPlugin` 并注册到 `ToolPluginRegistry`；或用 `AIFunctionFactory` 包装后加入 `HarnessOptions.ExtraTools` |
+| 新模型提供方 | 实现 `IModelProviderFactory` 并注册到 `ModelProviderRegistry`；OpenAI 兼容端点只需新增模型档案 |
+| 新 MCP 传输 | 实现 `IMcpTransportFactory` + `IMcpTransport` 并注册到 `McpTransportRegistry` |
+| 新技能来源 | 实现 `ISkillSource` 并注册到 `SkillSourceRegistry`，配置 `skills.sources[].type` 即可启用 |
+| 插件打包 | 实现 `IHarnessPlugin`，把程序集放入 `plugins/` 或写入 `plugins.assemblies` |
+| 新上下文能力 | 实现 `AIContextProvider`（`InvokingAsync` / `InvokedAsync`），加入 `CoreAgentOptions.ContextProviders` |
+| 新会话存储 | 实现 `IAgentSessionStore`，替换 `HarnessRuntimeBuilder.CreateSessionStore` |
+| 新审批策略 | 实现 `IToolApprovalPolicy`，或组合 `ApprovalRuleSet` |
+| 新智能体 | 在 `agents` 下新增档案并绑定模型档案，无需改代码 |
+| 新压缩策略 | 实现 `ICompactionStrategy` 并扩展 `CompactionStrategies.Create` |
+| 新遥测导出 | 订阅 `HarnessDiagnostics.Source`，或替换 `OtlpTelemetryExporter`；OTLP 端点由 `telemetry.otlpEndpoint` 配置 |
+
+扩展契约、加载顺序与示例代码见 [plugin-architecture.md](plugin-architecture.md)。
+
+## 8. 信任边界
+
+| 边界 | 风险 | 控制 |
+| --- | --- | --- |
+| 模型输出 | 提示词注入、越权工具调用 | 工具白名单、审批、plan 模式、迭代/调用上限 |
+| 文件系统 | 路径穿越、覆盖重要文件 | 工作区根目录强制校验、读写分离开关、写操作需审批 |
+| 命令执行 | 任意命令 | 默认关闭、黑名单、允许命令前缀、超时、结果截断、审批 |
+| 网络抓取 | SSRF / 数据外泄 | 默认需审批、允许主机列表、大小与超时限制 |
+| MCP 服务器 | 不可信进程/远端 | 仅连接配置内服务器、必需/可选策略、工具白/黑名单、可要求审批 |
+| 技能脚本 | 任意代码执行 | 脚本默认需审批、超时、只加载可信技能目录 |
+| 会话数据 | 本地敏感信息 | 存于 `.harness/`，不进入 Web 响应以外的通道；不提交密钥 |
+| Web API | 未授权/越权访问 | 本地账号 + JWT（含会话 `sid`）+ RBAC；每个接口按“方法 + 路径”映射菜单/按钮权限码（401/403），未登记路径默认拒绝；`HARNESS_WEB_TOKEN` 仅作 CI 自动化令牌 |
+| 账号安全 | 暴力破解、密码复用 | 5 次失败锁定 15 分钟、密码历史禁复用最近 3 次、强制改密、安全戳轮换、登录/刷新/登出审计 |
+| 会话安全 | 令牌泄露、会话残留 | 访问令牌短周期 + 刷新令牌轮换（只存摘要）+ 会话列表/单撤销/登出全部；改密与重置撤销全部旧会话 |
+| 密钥 | 泄漏 | 只从环境变量读取；配置/日志/API 均不包含密钥 |
+
+## 8.1 菜单驱动的权限体系
+
+Web 层采用“后端下发菜单树 + 前端动态路由 + 按钮级权限”的模型（详见 [rbac.md](rbac.md)）：
+
+| 层 | 实现 | 说明 |
+| --- | --- | --- |
+| 菜单目录 | `Hosting/Security/MenuCatalog.cs` → `ah_menus` | 目录/页面/按钮三级；数据库为权威来源，启动时只补种缺失的系统节点（`IsSystem=1`），不覆盖人工调整 |
+| 菜单管理 | `MenuAdmin.vue` + `/api/admin/menus` | 树形表格增删改、同级排序、图标/路由/权限码、显示/隐藏、启用/禁用；系统节点/有子节点/被引用时 409 保护 |
+| 角色授权 | `ah_role_menus`（RoleId + MenuCode） | 角色勾选页面与按钮；授予子节点自动补齐祖先与读取码；角色可启用/禁用 |
+| 用户级授权 | `ah_user_menus`（UserId + MenuCode + Effect） | allow 追加、deny 排除；优先级 **deny > allow > 角色**，deny 对页面/目录向下剪枝 |
+| 角色继承 | `ah_role_parents`（RoleId + ParentRoleId） | v6 多级继承启用父角色的菜单/按钮，带环检测；父角色禁用则整条父链失效 |
+| 数据范围 | `ah_roles.DataScope` + `ah_sessions.OwnerUserId` | `all` 可见全部会话，`self` 仅本人创建；单会话读写越权返回 403 |
+| 认证会话 | `ah_auth_sessions` + JWT `sid` | 一次登录一行；刷新令牌只存 SHA-256 摘要，轮换、撤销、登出全部 |
+| 账号安全 | `ah_users.FailedCount/LockoutUntil` + `ah_password_history` | 5 次失败锁定 15 分钟；禁止复用最近 3 次密码 |
+| 安全审计 | `ah_auth_audit` | 认证事件与权限变更统一落库，`system.audit` 权限可查 |
+| 后端校验 | `RbacMiddleware` | 读接口用页面读取码（`*.view`），写接口用按钮码；**未登记路径默认拒绝**，白名单 `/api/auth/*`、`/api/health` |
+| 前端路由 | `frontend/src/router.ts` | 由 `menuTree` 的页面节点生成 Hash 路由表；未授权路径不在表中，直接回退；菜单树变化后 `refreshMe()` 重建 |
+| 前端按钮 | `PermissionButton.vue` | 同一权限码驱动禁用与 tooltip，前后端校验同源 |
+| 角色编辑 | `RoleAdmin.vue` | `el-tree` 父子联动/半选/批量勾选，角色复制、权限预览、继承角色、数据范围、启用/禁用（admin 禁改） |
+| 会话安全 | `ProfileView.vue` + `token.ts/api.ts` | 登录会话列表、单撤销/登出全部；访问令牌 401 自动刷新一次并重放 |
+
+schema 版本 6（v4→v5：菜单 `Visible/Enabled/IsSystem`、角色 `Enabled`、用户级授权表 `ah_user_menus`；
+v5→v6：角色继承、认证会话、认证审计、密码历史、用户失败锁定、角色数据范围；旧 `ah_role_permissions` 继续写入以兼容脚本）。
+参考实现：若依 `sys_menu`/`sys_role_menu` 的三级菜单与 `data_scope`、Casbin 的角色继承、vue-element-admin 的权限路由与
+`v-permission`、ASP.NET Core Identity 的密码哈希/安全戳/锁定/密码历史、ASP.NET Core Policy 的“接口声明能力 + 默认拒绝”。
+
+## 9. 与 agent-framework 的对应关系
+
+| Agent Framework | 本项目 | 状态 |
+| --- | --- | --- |
+| `AIAgent` / `DelegatingAIAgent` | 同名同构 | 已实现 |
+| `ChatClientAgent` + 函数调用中间件 | `ChatClientAgent` 内置工具循环 | 已实现 |
+| 模型管道（重试/日志/遥测） | 同名中间件 | 已实现 |
+| `AIContextProvider` | 同名同构 | 已实现 |
+| Todo / AgentMode / FileMemory / Skills 提供器 | 同名实现 | 已实现 |
+| `HarnessAgent` + Options | `HarnessAgentFactory` + `HarnessOptions` | 已实现 |
+| 审批模式 + 自动规则 | `IToolApprovalPolicy` + `ApprovalRuleSet` + 持久化 | 已实现 |
+| 压缩策略（滑窗/摘要/工具结果/窗口/管道） | `ICompactionStrategy` 五种实现 | 已实现 |
+| 会话版本与异步序列化 | `schemaVersion` + `SerializeSessionAsync` / `DeserializeSessionAsync` | 已实现 |
+| 运行上下文 | `AIAgent.CurrentRunContext` + `AgentRunContext` | 已实现 |
+| 遥测 | ActivitySource + JSONL + OTLP/HTTP 导出 | 已实现 |
+| 运行中消息注入 | `AgentRunOptions.MessageProvider` + Web 插话 | 已实现 |
+| 逐步历史持久化 | `AgentRunOptions.CheckpointAsync` | 已实现 |
+| MCP 工具/资源/提示词 | stdio + Streamable HTTP 适配 + 可扩展传输注册表 | 已实现 |
+| 技能渐进披露 | 文件 + 内联 + 可扩展技能来源 | 已实现 |
+| 模型 Provider 抽象 | `IModelProviderFactory` 注册表 + 每档案 provider/model/endpoint/密钥引用 | 已实现 |
+| 工具插件 | `IToolPlugin` + 按档案过滤/审批/禁用 | 已实现 |
+| `LoopAgent` | `LoopAgent` 装饰器 | 已实现 |
+| 评测（`LocalEvaluator`） | `EvaluationRunner` + `evals/*.json` | 已实现 |
+| 配置/会话持久化 | SqlSugar CodeFirst + 仓储 + 管理 API + 前端配置中心 | 已实现（超出 agent-framework 的范围） |
+| `BackgroundAgentsProvider` | 未实现（可用多智能体档案 + 宿主并行调用替代） | 缺口（有意） |
+| Prompt cache 保留 | 不适用：请求体不发送 `AuthorName`/缓存键 | 未覆盖（有意） |
+| MCP 技能源 / 类技能 | 未实现；可用 `ISkillSource` / 内联技能替代 | 部分 |
+| 工作流 / 声明式 Agent / A2A / AG-UI | 未实现 | 范围外 |
+
+## 10. 已知限制
+
+1. 内置模型接入覆盖 OpenAI Chat Completions 兼容协议（含 Azure / DeepSeek / Ollama / Mock）；Anthropic、Foundry 等可通过 `IModelProviderFactory` 插件扩展。
+2. 未接入真实模型时使用 `MockChatClient`，其行为是规则驱动的演示，不代表真实推理质量。
+3. `BackgroundAgentsProvider`、Workflows、声明式 Agent、MCP 技能源与类技能未实现；Prompt Cache 因请求体无缓存字段而不适用；扩展方案见 [agent-framework-analysis.md](./agent-framework-analysis.md) 第 9.4 节。
+4. 默认 SQLite 适合单机；多实例部署需要切换到 MySQL/PostgreSQL 并自行处理共享会话并发（本项目未做分布式锁）。
+5. 菜单由数据库 `ah_menus` 权威维护，管理界面支持新增目录/页面/按钮；变更在下次请求或 `refreshMe()` 后生效，无实时推送。
+6. 技能脚本与命令执行属于高危能力，默认关闭/需审批；生产环境应配合容器与最小权限运行。
+7. MySQL/PostgreSQL 的连接串切换与 SqlSugar 类型映射已实现，但当前环境没有对应数据库服务器，未做真实连通性验证。
+8. JSONL 审计日志为单进程单写者（`FileShare.Read`）。同机多实例需为每个实例配置独立 `telemetry.journalPath`；OTLP 导出为 HTTP/JSON，不含 gRPC 与持久化重试队列。
+
+## 11. 故障排查
+
+| 现象 | 排查 |
+| --- | --- |
+| 启动报“配置校验失败” | 按提示修正 `src/AgentHarness.Web/appsettings.json`；`--print-config` 查看生效值 |
+| 页面 404 / 空白 | 在 `frontend` 执行 `npm run build`，确认 `src/AgentHarness.Web/wwwroot/index.html` 存在 |
+| 模型返回 401/404 | 检查 `HARNESS_API_KEY`、`HARNESS_BASE_URL`、`HARNESS_MODEL`、Azure 的 `HARNESS_API_VERSION` |
+| 一直提示“离线 Mock” | 未检测到密钥；设置环境变量后重启 |
+| 工具数量与预期不符 | 检查档案 `tools.include/exclude/excludeCategories` 与模块开关；`/api/config` 查看能力 |
+| 模型厂商不可用 | 确认 `model.provider` 已注册（`GET /api/admin/plugins`）；检查 `apiKeyEnv` 指向的环境变量 |
+| 插件未生效 | 检查 `plugins.enabled`、程序集路径与类型名；查看启动日志 `plugin` 类别与 `/api/admin/plugins` 的错误字段 |
+| MCP 连接失败 | 确认程序集/命令可执行、`args` 路径正确、`required` 是否为 true；查看日志 |
+| Web 401 | 设置了 `HARNESS_WEB_TOKEN`，需带 Bearer Token（`/api/health` 除外） |
+| 审批弹窗不出现 | 审批模式为 `all`，或工具命中 allow 规则，或工具本身不需要审批 |
+| OTLP 无数据 | 确认 `telemetry.otlpEndpoint` 指向收集器基地址（如 `http://localhost:4318`）、`telemetry.enabled=true`；查看日志 `telemetry` 类别；`/api/config` 的 `otlpEnabled` 应为 true |
+
+## 12. 后台智能体与统一技能来源（增量）
+
+### 12.1 调用链
+
+```text
+父 Agent 运行
+  └─ BackgroundAgentsProvider.InvokingAsync
+       └─ background_spawn(prompt, agent?, title?)
+            └─ BackgroundAgentManager.SpawnAsync
+                 ├─ 配额/深度/档案校验
+                 ├─ SemaphoreSlim 并发闸门 + CancelAfter 超时
+                 └─ 子 Agent（独立 AgentSession）RunAsync
+       ├─ background_status / background_list  → 任务快照
+       ├─ background_result(wait_seconds)      → 结果回读
+       └─ background_cancel                    → 取消传播
+Web：GET/DELETE /api/background-tasks* → BackgroundAgentManager（按会话数据范围过滤）
+```
+
+- 任务状态：`queued → running → completed | failed | cancelled | timedOut`，JSON 使用小写字符串。
+- 生命周期：管理器由宿主（Web/CLI）创建并释放；配置热重载会先取消旧任务、再替换运行时。
+- 深度限制用 `AsyncLocal<int>` 沿异步调用链传播，子任务无法无限派生。
+
+### 12.2 技能来源统一模型
+
+```text
+skills.sources[] → SkillSourceRegistry（directory / inline / mcp / class）→ AgentSkillsSource
+AgentSkillsSource → AgentSkillsProvider（list/load/read/run 四层）
+AgentSkill.ContentProvider
+  ├─ null            → 本地文件系统（目录技能）
+  ├─ McpSkillContentProvider → skills_resource / skills_script（MCP）
+  └─ ClassSkillContentProvider → IAgentClassSkill 实例方法
+```
+
+- MCP 连接由 `McpClientProvider` 复用：工具服务器登记共用连接，技能专用服务器标记 owned 并在运行时释放时关闭。
+- 技能浏览 `SkillBrowser` 对虚拟技能（MCP/类/内联）使用正文 + 资源/脚本清单构造文件树，读取时委托 `ContentProvider`。
+- 权限一致性：三种来源的 `run_skill_script` 都经过同一个 `ToolInvoker`，审批、plan 拦截、超时与结果截断完全一致。
+
+## 13. 种子机制（Seed）
+
+```text
+启动
+ └─ database.Initialize()（schema v7：配置实体新增 IsSystem）
+ └─ SeedService.RunAsync(mode)
+      ├─ menus     : MenuCatalog → ah_menus（缺失插入；force 更新系统节点）
+      ├─ roles     : 内置角色 + 菜单授权（缺失创建；force 重置内置角色）
+      ├─ admin     : 无 admin 时创建（HARNESS_ADMIN_PASSWORD 或随机密码文件）
+      ├─ models    : default + openai/azure-openai/deepseek/ollama/mock
+      ├─ agents    : default/researcher/coder/planner
+      ├─ tools     : file/shell/http/time/todo + 23 个内置工具
+      ├─ mcp       : appsettings 中的服务器（demo）
+      ├─ skills    : 目录 + 内联
+      └─ approval  : appsettings approval.rules
+ └─ DatabaseConfigStore.ApplyAsync（数据库覆盖 appsettings）
+ └─ AuthService.InitializeAsync（missing-only，不覆盖已有角色授权）
+```
+
+- 幂等键：菜单 `code`、角色 `name`、模型/智能体/工具/MCP/技能 `name|id`、审批 `tool|category`。
+- `IsSystem` 决定 `force` 的作用域；用户新增行不参与删除/更新。
+- 报告写入 `ah_meta(seed.lastReport)`，`GET /api/admin/seed` 读取；`POST /api/admin/seed/run` 与 CLI `--seed/--seed-force` 共用同一实现。
+- 种子在插件加载与最终校验之前执行，因此插件注册的模型 Provider 不会影响种子基线；插件注册的技能来源仍由 `skills.sources` 在运行时加载。
+
+## 14. 日志模块（异常 / 操作 / 登录）
+
+### 14.1 设计目标与分层
+
+日志模块按“采集 → 脱敏 → 异步队列 → 存储 → 查询/导出”分层，Web 层只做 HTTP 适配，
+Hosting 的 `LogCenter` 负责队列与保留期，`Data.ILogStore` 负责落库与分页查询。
+这样替换存储（ElasticSearch / ClickHouse）或增加新的采集端（Worker/CLI）时，不需要改动中间件与 API。
+
+| 层 | 位置 | 职责 |
+| --- | --- | --- |
+| 请求上下文 | `Web/Logging/LogMiddlewares.cs`、`Hosting/Logging/RequestLogContext.cs` | 生成/透传 TraceId，写响应头 `X-Trace-Id`；AsyncLocal 保存 IP/UA/用户，供三类日志共用 |
+| 异常采集 | `UseHarnessExceptionLogging` | 全局 try/catch，记录异常类型、消息、完整堆栈、脱敏参数、耗时、状态码、IP/UA/用户；返回 `{error,code,traceId,path,timestamp}` |
+| 操作采集 | `UseHarnessOperationLogging` + `OperationLogAttribute` | 拦截 `/api` 写操作与导出；按路径推导模块/动作/目标，也可用特性覆盖；只入队不写库 |
+| 登录采集 | `AuthService.AuditAsync` → `ah_auth_audit` | 登录成功/失败/锁定/禁用/限速、刷新、登出、撤销会话、改密/重置，补 `reason / userAgent / traceId` |
+| 队列与保留期 | `Hosting/Logging/LogCenter.cs` | 有界 Channel（默认 2048），后台批量落库（默认 64/批）；满队列丢弃并计数；启动与每 6 小时按保留天数清理 |
+| 存储 | `Data/LogStore.cs` | `ah_error_logs` / `ah_operation_logs` 写入与统一过滤分页；登录日志复用 `ah_auth_audit`（Category=auth） |
+
+### 14.2 请求链路
+
+```
+Kestrel
+ └─ UseHarnessRequestTrace          生成 TraceId，设置 X-Trace-Id 与 AsyncLocal 上下文
+ └─ UseHarnessExceptionLogging      捕获未处理异常 → ah_error_logs + 标准错误体
+ └─ UseDefaultFiles / UseStaticFiles
+ └─ UseHarnessOperationLogging      写操作/导出 → ah_operation_logs（异步）
+ └─ UseHarnessAuth                  认证 + RBAC（失败也处于操作日志包裹内，401/403 会被记录）
+ └─ MapAdminApi / LogEndpoints / AuthApi
+```
+
+- **TraceId**：优先使用 `Activity.Current.TraceId`（W3C 32 位十六进制），没有诊断监听时生成 GUID(N)；
+  与操作日志、登录日志中的 `TraceId` 一致，前端详情可复制。
+- **异常/操作日志顺序**：操作拦截器在异常向外抛出前写入失败记录，异常中间件随后写异常记录，
+  因此一次 500 会同时留下“操作失败 + 异常堆栈”，且共享同一个 TraceId。
+- **登录日志**：认证审计读取同一 AsyncLocal 上下文，自动带 IP/UA/TraceId；失败事件把失败原因写入 `Reason`。
+
+### 14.3 脱敏与截断
+
+- 结构化 JSON 按字段名“包含匹配”脱敏：password / secret / token / authorization / cookie / apiKey /
+  credential / connectionString 等；状态字段（`mustChangePassword`、`tokenBudget` 等）不误伤。
+- 纯文本与查询串用正则兜底 `password=xxx`、`token: xxx`、`Bearer xxx`。
+- 参数按 `logs.maxParameterChars`（默认 2000）截断，堆栈按 `logs.maxStackChars`（默认 8000）截断；
+  multipart 请求只记录类型与字节数，不落文件内容。
+
+### 14.4 查询、导出与清理 API
+
+| 方法 | 路径 | 权限 | 说明 |
+| --- | --- | --- | --- |
+| GET | `/api/admin/logs/errors` | `logs.view` | 过滤：from/to、level、userId、traceId、keyword；分页 page/pageSize |
+| GET | `/api/admin/logs/operations` | `logs.view` | 额外支持 module、action、result(success/failure) |
+| GET | `/api/admin/logs/login` | `logs.view` | 认证审计；支持 action、result、traceId、keyword |
+| GET | `/api/admin/logs/stats` | `logs.view` | 三类日志总量/最早时间 + 队列积压/丢弃/写入指标 + 生效配置 |
+| GET | `/api/admin/logs/export` | `logs.export` | kind=error/operation/login，CSV（UTF-8 BOM），最多 `exportMaxRows` 行 |
+| POST | `/api/admin/logs/cleanup` | `logs.clean` | `{kind,days|before,confirm:true,confirmText:"CLEAN"}`，截止时间须早于当前 1 天 |
+| POST | `/api/admin/logs/probe` | `logs.clean` | 受控异常自检，验证采集→脱敏→落库→TraceId 返回整条链路 |
+
+### 14.5 扩展方式
+
+- **新增采集点**：在端点加 `.WithMetadata(new OperationLogAttribute("module","action"))`，
+  或在业务服务里调用 `LogCenter.TryWriteOperation`；无需修改中间件。
+- **新增日志类别**：实现 `ILogStore` 的新仓储方法并扩展 `LogKind`，查询 API 增加对应分支。
+- **替换存储**：实现 `ILogStore` 并在 `Program.cs` 注入；`LogCenter` 与前端无感。
+- **调整级别/容量/保留期**：修改 `logs` 配置或 `HARNESS_LOG_*` 环境变量，重启生效（配置校验会拦截非法值）。
+
+### 14.6 已知限制
+
+- 流式对话 `/api/chat` 与 `/api/auth/*` 默认不做操作日志（体积与隐私考虑），认证事件由登录日志覆盖；
+  如需审计对话请求，可在 `logs.ignoredPaths` 中移除并配合参数截断。
+- SQLite 未额外建索引；超大日志表建议切换 MySQL/PostgreSQL 并按 `At/TraceId/Module` 建索引。
+- 队列满时采用丢弃策略（`dropped` 指标可观测），不保证 100% 持久化；审计级合规场景应降低采样或直连存储。
+- 登录日志与操作日志分表存储，跨表关联需按 `TraceId` 查询；`/api/admin/audit` 保留为兼容入口。
+
+## 15. 数据层：实体映射、索引与升级策略
+
+### 15.1 映射规范
+
+所有 SqlSugar 实体集中在 `src/AgentHarness.Data` 的三个文件：
+`Entities.cs`（配置/会话）、`SecurityEntities.cs`（认证与 RBAC）、`LogEntities.cs`（日志）。
+
+- **表**：`[SugarTable("表名", "表注释")]`，表注释与数据字典一致。
+- **字段**：每个属性必须显式声明 `ColumnName`、`Length` 或 `ColumnDataType`、`IsNullable`、
+  `DefaultValue`（可空字段除外）、`ColumnDescription`；主键声明 `IsPrimaryKey`，自增列声明 `IsIdentity`。
+- **类型**：字符串统一 `varchar(n)`/`TEXT`，整数 `integer`，长整数 `bigint`，布尔 `bit`，
+  浮点 `real`，时间 `datetime`；实际 provider 映射由 SqlSugar 完成。
+- **默认值**：新库由 CodeFirst 写入 `DEFAULT`；时间字段由仓储写入 `UtcNow`，不依赖数据库时钟。
+- **命名**：索引前缀 `ux_`（唯一）/`ix_`（普通），格式 `前缀_表名_字段语义`，保证跨库唯一且可读。
+
+### 15.2 索引策略
+
+| 类别 | 示例 | 用途 |
+| --- | --- | --- |
+| 唯一键 | `ux_ah_users_username`、`ux_ah_user_roles_user_role`、`ux_ah_auth_sessions_refresh_hash` | 防重复、保证令牌/授权关系唯一 |
+| 时间 | `ix_ah_auth_audit_at`、`ix_ah_error_logs_at`、`ix_ah_operation_logs_at` | 列表倒序、时间范围过滤、保留期清理 |
+| 关联 | `ix_ah_error_logs_trace`、`ix_ah_operation_logs_trace`、`ix_ah_auth_audit_trace` | 三类日志按 TraceId 串联排查 |
+| 业务过滤 | `ix_ah_operation_logs_module_action_at`、`ix_ah_auth_audit_category_at` | 模块/动作/类别 + 时间组合查询 |
+| 权限 | `ix_ah_user_roles_role`、`ix_ah_role_menus_menu`、`ix_ah_role_permissions_perm` | RBAC 反查 |
+| 会话 | `ix_ah_sessions_owner_updated`、`ix_ah_auth_sessions_expires` | 用户会话列表、过期清理 |
+
+完整清单与字段说明见 [data-dictionary.md](data-dictionary.md)（由
+`scripts/tools/gen-data-dictionary.py` 从实体注解生成）。
+
+### 15.3 升级兼容
+
+- `HarnessDatabase.Initialize` 使用 `CodeFirst.InitTables`：**只新增表/列/索引，不删除、不重建**，
+  历史数据保留；`schema.version` 升到 **v9**。
+- 唯一索引上线前自动清理关联表中的完全重复行（保留最小 Id），避免脏数据导致启动失败；
+  用户/角色主表不做自动删除，若历史库存在重复用户名/角色名，需先人工去重（系统写入路径本身已保证唯一）。
+- 历史上由 `ALTER TABLE ADD COLUMN` 增加的列在旧库中物理上仍可空、无 DDL 默认值，
+  CodeFirst 不会强制修改；应用写入始终赋非空值，新库则与实体完全一致。
+- 索引创建是幂等的（`IF NOT EXISTS` 语义），重复启动不会重复建索引，也不会删除自定义索引。
