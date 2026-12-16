@@ -1,0 +1,75 @@
+using AgentHarness.Hosting;
+
+namespace AgentHarness.Web;
+
+/// <summary>
+/// 配置加载、校验与热重载协调：从 WebHostState 拆出，管理端点只依赖本组件。
+/// - LoadFresh：读取 appsettings 并叠加数据库配置；
+/// - ApplyEffective：加载 + 校验 + 应用，校验失败抛 InvalidOperationException；
+/// - Apply：只负责应用一份已就绪的配置，应用期失败以 applied=false 返回。
+/// </summary>
+public sealed class ConfigReloadService
+{
+    private readonly WebHostState _state;
+
+    public ConfigReloadService(WebHostState state) => this._state = state;
+
+    /// <summary>读取 appsettings 并叠加数据库配置，不做校验。</summary>
+    public HarnessConfig LoadFresh() => ConfigLoader.Load(null, this._state.RepoRoot, validate: false);
+
+    /// <summary>加载并校验生效配置；校验失败抛 InvalidOperationException。</summary>
+    public async Task<HarnessConfig> LoadEffectiveAsync(CancellationToken cancellationToken = default)
+    {
+        HarnessConfig fresh = this.LoadFresh();
+        if (this._state.Database is not null)
+        {
+            await DatabaseConfigStore.ApplyAsync(this._state.Database, fresh, this._state.RepoRoot)
+                .ConfigureAwait(false);
+        }
+
+        ConfigLoader.ValidateOrThrow(fresh, this._state.RepoRoot, "appsettings + database");
+        return fresh;
+    }
+
+    /// <summary>应用配置并重建运行时；应用期失败以 applied=false 返回，不向调用方抛出。</summary>
+    public async Task<AdminMutationResult> ApplyAsync(
+        HarnessConfig config,
+        string message,
+        object? entity,
+        CancellationToken cancellationToken = default)
+    {
+        try
+        {
+            await this._state.ApplyConfigAndReloadAsync(config, cancellationToken).ConfigureAwait(false);
+            return new AdminMutationResult(true, true, true, message, entity ?? this.BuildRuntimeSummary());
+        }
+        catch (Exception ex) when (ex is InvalidOperationException or IOException)
+        {
+            return new AdminMutationResult(
+                true,
+                true,
+                false,
+                message + "；配置已保存，运行期应用失败：" + ex.Message,
+                entity);
+        }
+    }
+
+    /// <summary>加载、校验并应用；校验失败抛 InvalidOperationException。</summary>
+    public async Task<AdminMutationResult> ApplyEffectiveAsync(
+        string message,
+        object? entity,
+        CancellationToken cancellationToken = default)
+    {
+        HarnessConfig fresh = await this.LoadEffectiveAsync(cancellationToken).ConfigureAwait(false);
+        return await this.ApplyAsync(fresh, message, entity, cancellationToken).ConfigureAwait(false);
+    }
+
+    private object BuildRuntimeSummary() => new
+    {
+        agents = this._state.Entries.Select(e => e.Profile.Id).ToList(),
+        tools = this._state.Runtime.Tools.Count(this._state.Runtime.IsToolAllowed),
+        skills = this._state.Runtime.Skills.Count,
+        mcpServers = this._state.Runtime.McpToolsets.Select(t => t.Client.ServerName).ToList(),
+        defaultAgent = this._state.Config.DefaultAgent,
+    };
+}

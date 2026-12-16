@@ -1,0 +1,202 @@
+using System.Text.Json;
+using System.Text.RegularExpressions;
+using AgentHarness.Core.Mcp;
+using AgentHarness.Data;
+using AgentHarness.Hosting;
+using AgentHarness.Hosting.Seed;
+
+namespace AgentHarness.Web;
+
+public static partial class AdminApi
+{
+    private static void MapTools(WebApplication app, WebHostState state)
+    {
+        app.MapGet("/api/admin/tools", async () =>
+        {
+            if (state.Database is null)
+            {
+                return Results.Ok(new { enabled = false, tools = Array.Empty<AdminToolDto>() });
+            }
+
+            List<ToolConfigEntity> rows = await new ToolConfigRepository(state.Database).GetAllAsync();
+            return Results.Ok(new
+            {
+                enabled = true,
+                modules = rows.Where(row => ModuleNames.Contains(row.Name)).Select(row => row.Name).ToList(),
+                tools = rows.Select(ToDto).ToList(),
+            });
+        });
+
+        app.MapPost("/api/admin/tools", async (ToolUpsertRequest request) =>
+        {
+            if (state.Database is null)
+            {
+                return Results.BadRequest(new { error = "数据库未启用，无法管理配置。" });
+            }
+
+            string name = (request.Name ?? string.Empty).Trim();
+            if (!NamePattern.IsMatch(name))
+            {
+                return Invalid("name 只能包含字母、数字、下划线、点、星号与短横线（1-128）。");
+            }
+
+            string kind = string.IsNullOrWhiteSpace(request.Kind)
+                ? (ModuleNames.Contains(name) ? "module" : "tool")
+                : request.Kind.Trim().ToLowerInvariant();
+            if (kind is not ("module" or "tool"))
+            {
+                return Invalid("kind 只能是 module 或 tool。");
+            }
+
+            if (kind == "module" && !ModuleNames.Contains(name))
+            {
+                return Invalid($"内置工具模块只能是：{string.Join(" / ", ModuleNames)}。");
+            }
+
+            var repo = new ToolConfigRepository(state.Database);
+            if (await repo.ExistsAsync(name))
+            {
+                return Results.Conflict(new { error = $"工具配置 '{name}' 已存在。" });
+            }
+
+            List<string> errors = ValidateTool(request, kind, name);
+            if (errors.Count > 0)
+            {
+                return Invalid(errors);
+            }
+
+            ToolConfigEntity entity = BuildToolEntity(request, existing: null, name, kind);
+            await repo.InsertAsync(entity);
+            return await ApplyAndRespondAsync(state, "工具配置已创建", ToDto(entity));
+        });
+
+        app.MapPut("/api/admin/tools/{name}", async (string name, ToolUpsertRequest request) =>
+        {
+            if (state.Database is null)
+            {
+                return Results.BadRequest(new { error = "数据库未启用，无法管理配置。" });
+            }
+
+            var repo = new ToolConfigRepository(state.Database);
+            ToolConfigEntity? existing = await repo.FindAsync(name);
+            if (existing is null)
+            {
+                return Results.NotFound(new { error = $"工具配置 '{name}' 不存在。" });
+            }
+
+            List<string> errors = ValidateTool(request, existing.Kind, name);
+            if (errors.Count > 0)
+            {
+                return Invalid(errors);
+            }
+
+            ToolConfigEntity entity = BuildToolEntity(request, existing, name, existing.Kind);
+            await repo.UpdateAsync(entity);
+            return await ApplyAndRespondAsync(state, "工具配置已更新", ToDto(entity));
+        });
+
+        app.MapDelete("/api/admin/tools/{name}", async (string name) =>
+        {
+            if (state.Database is null)
+            {
+                return Results.BadRequest(new { error = "数据库未启用，无法管理配置。" });
+            }
+
+            var repo = new ToolConfigRepository(state.Database);
+            ToolConfigEntity? existing = await repo.FindAsync(name);
+            if (existing is null)
+            {
+                return Results.NotFound(new { error = $"工具配置 '{name}' 不存在。" });
+            }
+
+            if (string.Equals(existing.Kind, "module", StringComparison.OrdinalIgnoreCase))
+            {
+                return Invalid("内置工具模块不能删除；如需关闭请使用禁用。");
+            }
+
+            await repo.DeleteAsync(name);
+            return await ApplyAndRespondAsync(state, "工具配置已删除", new { name });
+        });
+
+        app.MapPost("/api/admin/tools/{name}/toggle", async (string name, ToggleRequest request) =>
+        {
+            if (state.Database is null)
+            {
+                return Results.BadRequest(new { error = "数据库未启用，无法管理配置。" });
+            }
+
+            var repo = new ToolConfigRepository(state.Database);
+            ToolConfigEntity? existing = await repo.FindAsync(name);
+            if (existing is null)
+            {
+                return Results.NotFound(new { error = $"工具配置 '{name}' 不存在。" });
+            }
+
+            existing.Enabled = request.Enabled ?? !existing.Enabled;
+            existing.UpdatedAt = DateTime.UtcNow;
+            await repo.UpdateAsync(existing);
+            return await ApplyAndRespondAsync(state, existing.Enabled ? "工具已启用" : "工具已禁用", ToDto(existing));
+        });
+    }
+
+    private static List<string> ValidateTool(ToolUpsertRequest request, string kind, string name)
+    {
+        var errors = new List<string>();
+        _ = name;
+        if (kind == "module" && !ModuleNames.Contains(name))
+        {
+            errors.Add("内置模块名只能是 file / shell / http / time / todo。");
+        }
+
+        if (request.Settings is { ValueKind: JsonValueKind.Object } settings)
+        {
+            if (string.Equals(name, "file", StringComparison.OrdinalIgnoreCase) && kind == "module")
+            {
+                CheckSettingsRange(errors, settings, "maxReadBytes", 1024, 1_000_000_000);
+                CheckSettingsRange(errors, settings, "maxSearchResults", 1, 100_000);
+            }
+            else if (string.Equals(name, "shell", StringComparison.OrdinalIgnoreCase) && kind == "module")
+            {
+                CheckSettingsRange(errors, settings, "timeoutSeconds", 1, 3600);
+                CheckSettingsRange(errors, settings, "maxOutputChars", 1000, 10_000_000);
+            }
+            else if (string.Equals(name, "http", StringComparison.OrdinalIgnoreCase) && kind == "module")
+            {
+                CheckSettingsRange(errors, settings, "maxChars", 100, 1_000_000);
+                CheckSettingsRange(errors, settings, "timeoutSeconds", 1, 300);
+            }
+        }
+        else if (request.Settings is { ValueKind: not JsonValueKind.Null and not JsonValueKind.Undefined })
+        {
+            errors.Add("settings 必须是 JSON 对象。");
+        }
+
+        return errors;
+    }
+
+    private static ToolConfigEntity BuildToolEntity(ToolUpsertRequest request, ToolConfigEntity? existing, string name, string kind) => new()
+    {
+        Name = name,
+        Kind = kind,
+        Category = (request.Category ?? existing?.Category ??
+                    (kind == "module" ? name : "general")).Trim().ToLowerInvariant(),
+        Enabled = request.Enabled ?? existing?.Enabled ?? true,
+        Description = request.Description ?? existing?.Description,
+        SettingsJson = request.Settings is { ValueKind: JsonValueKind.Object } settings
+            ? settings.GetRawText()
+            : existing?.SettingsJson ?? "{}",
+        UpdatedAt = DateTime.UtcNow,
+    };
+
+    private static AdminToolDto ToDto(ToolConfigEntity entity) => new(
+        entity.Name,
+        entity.Kind,
+        entity.Category,
+        entity.Enabled,
+        entity.Description,
+        ParseSettings(entity.SettingsJson),
+        ModuleNames.Contains(entity.Name),
+        entity.UpdatedAt,
+        entity.IsSystem);
+
+}

@@ -1752,3 +1752,78 @@ HARNESS_MODEL_PROVIDER=mock HARNESS_DB_CONNECTION='Data Source=/tmp/ah-30-<n>.db
 ### 30.8 仍存在的限制
 
 审批 Broker、会话运行锁、后台智能体与登录限速均为进程内状态；`/api/chat` 无请求级总超时；日志查询按实例；无前端 E2E；详细健康端点仍公开模型与数据库摘要。完整问题清单与优先级见 [architecture-review.md](architecture-review.md)。
+
+## 31. P1 结构拆分验证（2026-12-16 第二轮，最新）
+
+### 31.1 范围与代码状态
+
+本轮只做结构调整，不改路由、配置键与数据库 schema：
+
+- `AdminEndpoints` 拆为智能体/工具/MCP/技能/系统/共享 6 个 partial 文件；
+- `AuthApi` 拆为用户/角色/菜单/角色变更/审计 5 个 partial 文件；
+- `SelfTestRunner` 拆为 11 个领域 partial + 主文件 + helper + 测试替身；
+- 新增 `ConfigReloadService`（加载/校验/热重载）与 `WebRuntimeComposer`（运行时装配），`WebHostState` 只保留状态与生命周期。
+
+路由对比：拆分前后唯一 `Map*` 路由集合均为 **79 条**，无新增、无缺失。
+
+### 31.2 离线自测（3 次）
+
+```bash
+HARNESS_MODEL_PROVIDER=mock HARNESS_DB_CONNECTION='Data Source=/tmp/p1-selftest-<n>.db' \
+  dotnet run --project src/AgentHarness.Cli --no-build -- --self-test
+```
+
+| 轮次 | 结果 | 用例数变化 |
+| --- | --- | --- |
+| 1 | 59/59 | 不变 |
+| 2 | 59/59 | 不变 |
+| 3 | 59/59 | 不变 |
+
+测试方法体按原行范围整体移动，未改写断言；59 个用例全部执行且通过。
+
+### 31.3 配置重载专项（3 次）
+
+```bash
+POST /api/admin/reload   # admin 令牌，body {}
+```
+
+| 次数 | HTTP | ok | applied | 返回运行时摘要 |
+| --- | --- | --- | --- | --- |
+| 1 | 200 | true | true | agents=18 |
+| 2 | 200 | true | true | agents=18 |
+| 3 | 200 | true | true | agents=18 |
+
+### 31.4 全量在线回归（3 轮）
+
+每轮：auth 29、权限 6、配置 175、RBAC 30、菜单 45、加固 20、安全 55、新功能 39、日志 26、legacy 31 = **456/456**，另加健康探针 14 项。
+
+| 轮次 | 功能回归 | 健康探针 | 单轮合计 |
+| --- | --- | --- | --- |
+| 1 | 456/456 | 14/14 | 470/470 |
+| 2 | 456/456 | 14/14 | 470/470 |
+| 3 | 456/456 | 14/14 | 470/470 |
+
+三轮在线共 **1410 项，0 失败**；加离线自测 177 项与配置重载 3 项，本轮共 **1590 项**。
+
+说明：
+
+- `auth-flow.sh` 是“首次登录”场景脚本，每轮前需执行 `scripts/audit/reset-admin-initial.sh` 把 admin 重置为 `Admin@12345`；这是脚本既定前提，不是代码回归。
+- `legacy-regression.sh` 的“审计日志增长”断言读取 `/workspace/.harness/journal.jsonl` 行数。日志达到约 1 MB 后轮转，行数可能不增；本轮清空/轮转日志后复跑均为 31/31。该断言依赖日志文件状态，建议后续改为按唯一标记断言（见剩余 P2）。
+- 第一轮 `legacy` 首次运行出现 401，单独复跑 31/31，未复现；与静态令牌实例启动时序有关，后续轮次按“先 legacy、后改配置”的顺序执行稳定通过。
+
+### 31.5 结构与指标
+
+| 指标 | 拆分前 | 拆分后 |
+| --- | --- | --- |
+| 构建警告 / 错误 | 0 / 0 | 0 / 0 |
+| 路由数 | 79 | 79 |
+| 最大管理端点文件 | 1294 行 | 334 行 |
+| 最大自测文件 | 3338 行 | 485 行 |
+| 最大源文件 | 3338 行 | 2023 行（`HarnessConfig.cs`，未改） |
+| `WebHostState` | 926 行 | 819 行 + `WebRuntimeComposer` 136 行 |
+| 冷启动 3 次 | 均值 2836 ms | 2819/2918/2814 ms，均值 2850 ms |
+| 依赖方向 / 环 | 无环、深度 3 | 无变化 |
+
+### 31.6 SQL Server
+
+本轮未重新安装 SQL Server 实例，改动仅涉及 Web/CLI 的代码组织与配置重载封装，未触碰 provider 分支。上一轮真实实例 458/458 与重启持久化结果继续有效，步骤见 [sqlserver-runbook.md](sqlserver-runbook.md)。

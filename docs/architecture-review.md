@@ -153,10 +153,88 @@
 6. 前端无端到端自动化；本轮为接口与页面可访问性回归。
 7. 详细健康端点仍公开模型与数据库摘要，生产可按 C4 收紧。
 
-## 9. 后续路线
+## 9. P1 落地：结构拆分（2026-12-16 第二轮）
 
-1. P1-B1：拆分 `AdminEndpoints` 与配置热重载服务，降低单文件复杂度。
-2. P1-B2/B3：引入数据库/Redis 协调审批、运行锁与限速，明确多实例部署模式。
-3. P1-B6：增加 `/api/chat` 总超时配置与 SSE 错误收尾。
-4. P2-C5：增加数据库备份/恢复脚本与演练记录。
-5. 将 `SelfTestRunner` 按领域拆分，保持 `--self-test` 入口不变。
+### 9.1 完成项
+
+| 编号 | 原问题 | 本轮结果 | 证据 |
+| --- | --- | --- | --- |
+| B1 | `AdminEndpoints` 1294 行，CRUD 与配置应用混在一起 | 按智能体/工具/MCP/技能/系统拆为 6 个 partial 文件；用户/角色/菜单从 `AuthApi` 拆为 4 个文件 | 最大管理端点文件 1294 → 334 行 |
+| B5 | `SelfTestRunner` 3338 行单文件 | 按 Agent/Session/Compaction/Skills/MCP/Config/Plugins/Database/Security/Observability/Seed 拆为 11 个领域 partial + 主文件 + 测试替身 | 最大自测文件 3338 → 485 行；仍为 59 个用例 |
+| 新增 | 配置解析/热重载散落在端点和 `WebHostState` | 新增 `ConfigReloadService`（加载、校验、应用、失败语义）与 `WebRuntimeComposer`（运行时装配） | 端点不再直接调用 `ConfigLoader/DatabaseConfigStore` 组合逻辑 |
+| B6 前置 | 配置应用失败语义分散 | 统一为 `AdminMutationResult(ok/saved/applied/message/entity)`，行为不变 | 175 项配置矩阵通过 |
+
+### 9.2 文件布局
+
+```text
+Web/
+  AdminEndpoints.cs              入口 + 共享字段 + MapAdminApi
+  AdminEndpoints.Agents.cs       智能体 CRUD / 校验 / DTO
+  AdminEndpoints.Tools.cs        工具 CRUD / 校验 / DTO
+  AdminEndpoints.Mcp.cs          MCP CRUD / 校验 / DTO
+  AdminEndpoints.Skills.cs       技能 CRUD / 导入 / DTO
+  AdminEndpoints.System.cs       数据库状态 / 种子 / reload
+  AdminEndpoints.Shared.cs       种子执行、配置应用、通用校验
+  ModelAdminApi.cs               模型 CRUD（原已独立）
+  AuthApi.cs                     登录/刷新/me/登出/会话/改密 + 共享 helper
+  AuthApi.Users.cs               用户与直接授权
+  AuthApi.Roles.cs               角色列表
+  AuthApi.Menus.cs               菜单与权限列表
+  AuthApi.Roles.Mutations.cs     角色增删改/复制/预览/启停
+  AuthApi.Audit.cs               认证审计查询
+  WebHostState.cs                运行时资产与状态访问
+  WebRuntimeComposer.cs          按配置构建/释放运行时、后台任务、OTLP
+  ConfigReloadService.cs         配置加载、校验、热重载与结果映射
+
+Cli/
+  SelfTestRunner.cs              入口、断言、通用 helper
+  SelfTestRunner.Agent.cs        工具循环/审批/模式/守卫/后台
+  SelfTestRunner.Session.cs      会话/待办/流式/注入/检查点
+  SelfTestRunner.Compaction.cs   压缩策略
+  SelfTestRunner.Skills.cs       技能发现/导入/浏览/类技能
+  SelfTestRunner.Mcp.cs          MCP 连接/选择/HTTP/传输注册表
+  SelfTestRunner.Config.cs       配置解析/覆盖/校验/模型库
+  SelfTestRunner.Plugins.cs      插件加载
+  SelfTestRunner.Database.cs     数据库 CRUD/会话 store/SQL Server 静态审计
+  SelfTestRunner.Security.cs     认证与 RBAC
+  SelfTestRunner.Observability.cs 遥测/日志脱敏/日志中心
+  SelfTestRunner.Seed.cs         种子/分层/代码种子
+  SelfTestRunner.Helpers.cs      跨领域测试辅助
+  SelfTestRunner.TestDoubles.cs  测试替身与模拟客户端
+```
+
+### 9.3 兼容性
+
+- 路由：拆分前后唯一路由集合均为 **79 条**，无新增、无缺失；方法/路径/请求体/响应结构未改。
+- 配置键：`HARNESS_*`、`appsettings.json`、数据库配置覆盖逻辑未改。
+- 数据库 schema：v10 未变，未新增表/列/索引。
+- 依赖方向：`Abstractions → Core → Data/Hosting → Web/Cli` 未变，未新增项目引用。
+
+### 9.4 测试与指标
+
+| 指标 | 拆分前 | 拆分后 |
+| --- | --- | --- |
+| 构建警告 / 错误 | 0 / 0 | 0 / 0 |
+| 离线自测 | 59/59 | 59/59 × 3 |
+| 全量在线回归 | 456/456 | 456/456 × 3 轮 |
+| 健康探针 | 14/14 | 14/14 × 3 |
+| 配置重载专项 | 未单测 | 3/3（reload 200 + applied=true + 18 个档案） |
+| 最大管理端点文件 | 1294 行 | 334 行 |
+| 最大自测文件 | 3338 行 | 485 行 |
+| 最大源文件 | 3338 行（SelfTestRunner） | 2023 行（HarnessConfig，未改动） |
+| 冷启动（3 次均值） | 2836 ms | 2850 ms（噪声范围内） |
+| 路由数 | 79 | 79 |
+
+### 9.5 本轮未闭环的 P1/P2
+
+1. `WebHostState` 仍有 819 行，持有运行时切换与元数据缓存；进一步拆分需要引入运行时生命周期接口，风险高于收益，暂缓。
+2. `AdminEndpoints.Shared.cs` 仍承载种子执行与通用校验，后续可独立为 `SeedAdminService`。
+3. B2/B3/B4/B6 仍为进程内实现：审批、运行锁、登录限速、日志队列、`/api/chat` 总超时。
+4. P2 项（SQL Server 高可用、备份恢复、前端 E2E、详细健康端点收紧）未在本轮处理。
+
+## 10. 后续路线（更新）
+
+1. P1-B2/B3：引入数据库/Redis 协调审批、运行锁与登录限速，明确多实例部署模式。
+2. P1-B4/B6：集中式日志存储；`/api/chat` 总超时与 SSE 错误收尾。
+3. P2-C5：数据库备份/恢复脚本与演练记录；P2-C3 前端 E2E；P2-C4 收紧详细健康端点。
+4. 可选：将 `AdminEndpoints.Shared` 的种子执行拆为独立服务；为 `WebHostState` 引入运行时生命周期接口。

@@ -732,3 +732,78 @@ SeedCatalog.Load(repoRoot, profile)      SeedClassCatalog.Load(...)   ← 扫描
 5. **探针配置建议**：`live` 用于重启判定（不做依赖检查），`ready` 用于摘流；就绪失败阈值建议连续 2-3 次，避免数据库瞬时抖动导致全部实例同时摘流。
 
 完整评审问题清单、指标对比与测试记录见 [architecture-review.md](./architecture-review.md)。
+
+## 18. 端点、自测与配置重载的组织方式（2026-12-16）
+
+### 18.1 管理端点按领域拆分
+
+`AdminApi` 与 `AuthApi` 都是 `partial` 静态类，入口各保留一个 `Map*` 方法，路由注册顺序与响应结构不变：
+
+| 文件 | 职责 |
+| --- | --- |
+| `AdminEndpoints.cs` | 共享字段、`MapAdminApi` 入口（依次注册智能体/工具/MCP/技能/系统/模型） |
+| `AdminEndpoints.Agents.cs` | `/api/admin/agents`、校验、DTO |
+| `AdminEndpoints.Tools.cs` | `/api/admin/tools`、校验、DTO |
+| `AdminEndpoints.Mcp.cs` | `/api/admin/mcp-servers`、校验、DTO |
+| `AdminEndpoints.Skills.cs` | `/api/admin/skills`、zip/git 导入、DTO |
+| `AdminEndpoints.System.cs` | `/api/admin/database`、`/api/admin/seed*`、`/api/admin/reload` |
+| `AdminEndpoints.Shared.cs` | 种子执行、配置应用结果映射、通用范围校验 |
+| `ModelAdminApi.cs` | `/api/admin/models`、`/api/admin/plugins`（原已独立） |
+| `AuthApi.cs` | 登录、刷新、me、登出、会话、改密与共享 helper |
+| `AuthApi.Users.cs` | `/api/admin/users*`、直接授权 |
+| `AuthApi.Roles.cs` | `/api/admin/roles` 列表 |
+| `AuthApi.Menus.cs` | `/api/admin/menus*`、`/api/admin/permissions` |
+| `AuthApi.Roles.Mutations.cs` | 角色增删改/复制/预览/启停 |
+| `AuthApi.Audit.cs` | `/api/admin/audit` |
+
+约束：
+
+1. 新增端点时按领域加到对应文件；跨领域共享的只有校验、DTO 与结果映射，放在 `AdminEndpoints.Shared.cs`。
+2. 不得在领域文件内直接组合“加载配置 + 校验 + 应用”，统一调用 `state.ConfigReload`。
+3. 路由路径、HTTP 方法、请求体与响应结构属于对外契约，调整前先补审计脚本。
+
+### 18.2 配置解析与热重载组件
+
+```text
+AdminEndpoints.* / AuthApi.*
+        │
+        ▼
+ConfigReloadService（Web）
+  ├── LoadFresh()             ConfigLoader.Load + DatabaseConfigStore.ApplyAsync
+  ├── LoadEffectiveAsync()    加载 + 校验，失败抛 InvalidOperationException
+  ├── ApplyAsync()            调用 WebHostState.ApplyConfigAndReloadAsync，失败返回 applied=false
+  └── ApplyEffectiveAsync()   加载 + 校验 + 应用
+        │
+        ▼
+WebHostState（运行时资产）
+  └── ApplyConfigAndReloadAsync
+        ├── 运行中会话检查（有则拒绝）
+        ├── WebRuntimeComposer.BuildEntriesAsync
+        ├── 原子替换 entries/default/background/config
+        └── 释放旧运行时与后台任务
+```
+
+- `WebRuntimeComposer` 负责按配置构建智能体运行时、后台任务管理器与 OTLP 导出器，`WebHostState` 只保留状态与生命周期。
+- 配置校验失败时数据库已写入但运行期不应用，返回 `saved=true, applied=false`；该语义在拆分前后一致。
+
+### 18.3 自测按领域拆分
+
+`SelfTestRunner` 保持 `internal static partial class` 与 `--self-test` 入口不变，用例注册顺序不变；各领域文件只放测试方法：
+
+| 文件 | 覆盖领域 |
+| --- | --- |
+| `SelfTestRunner.Agent.cs` | 工具循环、审批、模式、工具守卫、后台智能体 |
+| `SelfTestRunner.Session.cs` | 会话持久化、待办、流式、插话、检查点、会话存储 |
+| `SelfTestRunner.Compaction.cs` | 滑窗/摘要/工具结果/管线压缩 |
+| `SelfTestRunner.Skills.cs` | 技能发现、内联、导入、浏览、类技能、MCP 技能源 |
+| `SelfTestRunner.Mcp.cs` | MCP 连接、选择、HTTP 传输、传输注册表 |
+| `SelfTestRunner.Config.cs` | 配置解析、覆盖、校验、模型库、新功能配置 |
+| `SelfTestRunner.Plugins.cs` | 插件四类扩展点 |
+| `SelfTestRunner.Database.cs` | 数据库 CRUD、会话 store、SQL Server 静态审计 |
+| `SelfTestRunner.Security.cs` | 认证、强制改密、令牌失效、RBAC |
+| `SelfTestRunner.Observability.cs` | 遥测、日志脱敏、日志中心 |
+| `SelfTestRunner.Seed.cs` | JSON 分层种子、profile、代码种子 |
+| `SelfTestRunner.Helpers.cs` | 跨领域测试辅助（工具调用、JSON 读取、端口/路径） |
+| `SelfTestRunner.TestDoubles.cs` | 模拟客户端、后台智能体、类技能/插件、流式替身 |
+
+新增用例时在对应领域文件内添加 `TestXxxAsync`，并在 `SelfTestRunner.RunAsync` 注册；断言使用共享 `Assert`，不要复制 `RunTestAsync` 逻辑。

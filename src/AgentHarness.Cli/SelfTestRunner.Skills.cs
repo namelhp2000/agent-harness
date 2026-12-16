@@ -1,0 +1,418 @@
+using System.IO.Compression;
+using System.Net;
+using System.Net.Sockets;
+using System.Runtime.CompilerServices;
+using System.Reflection;
+using System.Text;
+using System.Text.Json;
+using System.Text.Json.Nodes;
+using SqlSugar;
+using AgentHarness.Abstractions.Agent;
+using AgentHarness.Abstractions.Chat;
+using AgentHarness.Abstractions.Tools;
+using AgentHarness.Cli.ConsoleUi;
+using AgentHarness.Core.Agent;
+using AgentHarness.Core.ChatClients;
+using AgentHarness.Core.Diagnostics;
+using AgentHarness.Core.Mcp;
+using AgentHarness.Core.Providers;
+using AgentHarness.Core.Sessions;
+using AgentHarness.Core.Skills;
+using AgentHarness.Core.Tools;
+using AgentHarness.Data;
+using AgentHarness.Hosting;
+using AgentHarness.Hosting.Logging;
+using AgentHarness.Hosting.Seed;
+using AgentHarness.Hosting.Security;
+
+namespace AgentHarness.Cli;
+
+internal static partial class SelfTestRunner
+{
+    private static async Task TestSkillsAsync(string repoRoot, IHarnessLogger logger)
+    {
+        string skillsRoot = Path.Combine(repoRoot, "skills");
+        AgentSkillsSource source = AgentSkillsSource.FromDirectories([skillsRoot], logger);
+        Assert(source.Skills.Count > 0, $"未在 {skillsRoot} 发现技能");
+
+        AgentSkill skill = source.Skills[0];
+        var provider = new AgentSkillsProvider(source, new AgentSkillsProviderOptions { EnableScripts = true }, logger);
+        var dummyAgent = new ChatClientAgent(new MockChatClient());
+        var session = new AgentSession();
+
+        AIContext context = await provider.InvokingAsync(new InvokingContext(dummyAgent, session, new AIContext()));
+        List<AITool> tools = context.Tools?.ToList() ?? [];
+        Assert(tools.Any(t => t.Name == "load_skill"), "应暴露 load_skill 工具");
+        Assert(tools.Any(t => t.Name == "run_skill_script"), "应暴露 run_skill_script 工具");
+        Assert(context.Instructions?.Contains(skill.Name, StringComparison.Ordinal) == true, "指令中应广告技能名");
+
+        var invoker = new ToolInvoker(logger, new ToolInvokerOptions());
+        var approval = new PolicyToolApprovalPolicy(ApprovalMode.ApproveAll);
+
+        FunctionResultContent loaded = await invoker.InvokeAsync(
+            Call("load_skill", new { name = skill.Name }), tools, session, NullAgentEventSink.Instance, approval);
+        Assert(!loaded.IsError && loaded.Result.Contains("<skill", StringComparison.Ordinal), $"加载技能失败：{loaded.Result}");
+
+        if (skill.Resources.Count > 0)
+        {
+            FunctionResultContent resource = await invoker.InvokeAsync(
+                Call("read_skill_resource", new { skill = skill.Name, path = skill.Resources[0] }),
+                tools, session, NullAgentEventSink.Instance, approval);
+            Assert(!resource.IsError && resource.Result.Length > 0, "读取技能资源失败");
+        }
+
+        if (skill.Scripts.Count > 0 && (OperatingSystem.IsLinux() || OperatingSystem.IsMacOS()))
+        {
+            FunctionResultContent script = await invoker.InvokeAsync(
+                Call("run_skill_script", new { skill = skill.Name, script = skill.Scripts[0] }),
+                tools, session, NullAgentEventSink.Instance, approval);
+            Assert(!script.IsError, $"技能脚本执行失败：{script.Result}");
+            Assert(script.Result.Contains("exit_code=0", StringComparison.Ordinal), $"脚本应成功退出：{script.Result}");
+        }
+    }
+
+    private static async Task TestInlineSkillsAsync(string workRoot, IHarnessLogger logger)
+    {
+        HarnessOptions options = BaseOptions(workRoot, PolicyToolApprovalPolicy.DenyAllTools, skills: true);
+        options.SkillPaths.Add(Path.Combine(workRoot, "no-skills"));
+        options.InlineSkills.Add(new InlineSkillDefinition
+        {
+            Name = "inline-note",
+            Description = "内联技能测试",
+            Body = "这是来自配置的内联技能正文。",
+        });
+        options.InlineSkills.Add(new InlineSkillDefinition
+        {
+            Name = "other-skill",
+            Description = "应被白名单排除",
+            Body = "不会出现。",
+        });
+        options.SkillInclude.Add("inline-*");
+
+        await using HarnessRuntime runtime = await HarnessAgentFactory.CreateAsync(new MockChatClient(), options, logger);
+        Assert(runtime.Skills.Count == 1, $"白名单后应只有 1 个技能，实际 {runtime.Skills.Count}");
+        Assert(runtime.Skills[0].Name == "inline-note", $"技能名称应为 inline-note，实际 {runtime.Skills[0].Name}");
+        Assert(runtime.Skills[0].Body.Contains("内联技能正文", StringComparison.Ordinal), "内联技能正文应保留");
+    }
+
+    /// <summary>zip 导入开源技能格式：解压到 skills/imported 后可被扫描发现，资源与脚本分类正确。</summary>
+    private static Task TestSkillImportAsync(string workRoot)
+    {
+        string fixtureRoot = Path.Combine(workRoot, "skill-fixture");
+        string skillDir = Path.Combine(fixtureRoot, "demo-skill");
+        Directory.CreateDirectory(Path.Combine(skillDir, "scripts"));
+        Directory.CreateDirectory(Path.Combine(skillDir, "references"));
+        File.WriteAllText(
+            Path.Combine(skillDir, "SKILL.md"),
+            "---\nname: imported-demo\ndescription: 导入链路测试技能\nlicense: MIT\n---\n\n# Imported Demo\n\n正文。\n");
+        File.WriteAllText(Path.Combine(skillDir, "references", "note.md"), "# 参考\n\n资源内容。\n");
+        File.WriteAllText(Path.Combine(skillDir, "scripts", "hello.py"), "print('hello from skill')\n");
+
+        string zipPath = Path.Combine(workRoot, "skill-package.zip");
+        ZipFile.CreateFromDirectory(fixtureRoot, zipPath, CompressionLevel.Fastest, includeBaseDirectory: false);
+
+        var config = new HarnessConfig
+        {
+            Skills = new SkillsSettings { Paths = [Path.Combine(workRoot, "skills-root")] },
+        };
+
+        using (FileStream stream = File.OpenRead(zipPath))
+        {
+            SkillImportResult result = SkillImporter.ImportZip(stream, workRoot, config);
+            Assert(result.Imported.Count == 1 && result.Imported[0] == "imported-demo",
+                $"应导入 imported-demo，实际 [{string.Join(",", result.Imported)}]");
+        }
+
+        string importRoot = SkillImporter.ResolveImportRoot(config, workRoot);
+        Assert(File.Exists(Path.Combine(importRoot, "imported-demo", "SKILL.md")), "导入后应存在 SKILL.md");
+
+        AgentSkillsSource source = AgentSkillsSource.FromDirectories([Path.Combine(workRoot, "skills-root")]);
+        AgentSkill? skill = source.Find("imported-demo");
+        Assert(skill is not null, "导入的技能应被扫描发现");
+        Assert(skill!.Resources.Contains("references/note.md"), $"资源列表不正确：{string.Join(",", skill.Resources)}");
+        Assert(skill.Scripts.Contains("scripts/hello.py"), $"脚本列表不正确：{string.Join(",", skill.Scripts)}");
+
+        // zip 路径逃逸必须被拒绝。
+        string evilZip = Path.Combine(workRoot, "evil.zip");
+        using (var archive = ZipFile.Open(evilZip, ZipArchiveMode.Create))
+        {
+            using StreamWriter writer = new(archive.CreateEntry("../evil.txt").Open());
+            writer.Write("evil");
+        }
+
+        bool rejected = false;
+        try
+        {
+            using FileStream stream = File.OpenRead(evilZip);
+            SkillImporter.ImportZip(stream, workRoot, config);
+        }
+        catch (InvalidOperationException)
+        {
+            rejected = true;
+        }
+
+        Assert(rejected, "包含 ../ 的 zip 应被拒绝");
+        return Task.CompletedTask;
+    }
+
+    private static async Task TestSkillBrowserAsync(string workRoot, IHarnessLogger logger)
+    {
+        string root = Path.Combine(workRoot, "browse-skill");
+        Directory.CreateDirectory(Path.Combine(root, "references"));
+        Directory.CreateDirectory(Path.Combine(root, "scripts"));
+        await File.WriteAllTextAsync(
+            Path.Combine(root, "SKILL.md"),
+            "---\nname: browse-skill\ndescription: 浏览测试\n---\n# 正文\n");
+        await File.WriteAllTextAsync(Path.Combine(root, "references", "checklist.md"), "# 检查清单\n- A\n");
+        await File.WriteAllTextAsync(Path.Combine(root, "scripts", "run.sh"), "echo hi\n");
+        await File.WriteAllTextAsync(Path.Combine(workRoot, "secret.txt"), "TOP SECRET");
+
+        AgentSkill skill = AgentSkillsSource.LoadSkill(Path.Combine(root, "SKILL.md"));
+        SkillFileNode tree = SkillBrowser.BuildTree(skill);
+        Assert(tree.Children.Any(node => node.Name == "SKILL.md" && node.Type == "file"), "文件树应包含 SKILL.md。");
+        SkillFileNode references = tree.Children.Single(node => node.Name == "references");
+        Assert(references.Children.Any(node => node.Path == "references/checklist.md"), "文件树应包含 references/checklist.md。");
+        Assert(tree.Children.Any(node => node.Name == "scripts" && node.Type == "directory"), "文件树应包含 scripts 目录。");
+
+        SkillFileContent content = SkillBrowser.ReadFile(skill, "references/checklist.md");
+        Assert(content.Content.Contains("检查清单"), "文件内容应可读取。");
+        Assert(content.Language == "markdown", $"语言识别错误：{content.Language}。");
+
+        foreach (string invalidPath in new[] { "../secret.txt", "references/../../secret.txt", "/etc/passwd" })
+        {
+            bool rejected = false;
+            try
+            {
+                SkillBrowser.ReadFile(skill, invalidPath);
+            }
+            catch (ArgumentException)
+            {
+                rejected = true;
+            }
+
+            Assert(rejected, $"路径 '{invalidPath}' 应被拒绝。");
+        }
+
+        AgentSkill inline = AgentSkillsSource.CreateInlineSkill(new InlineSkillDefinition
+        {
+            Name = "inline-browse",
+            Description = "内联",
+            Body = "# 内联正文",
+        });
+        SkillFileContent inlineContent = SkillBrowser.ReadFile(inline, "SKILL.md");
+        Assert(inlineContent.Content == "# 内联正文", "内联技能应返回配置正文。");
+        Assert(SkillBrowser.BuildTree(inline).Children.Single().Path == "SKILL.md", "内联技能应只有虚拟 SKILL.md。");
+
+        // 符号链接防护：指向技能目录之外的目录/文件不能出现在文件树中，读取链接文件也必须被拒绝。
+        bool symlinkSupported = true;
+        try
+        {
+            Directory.CreateSymbolicLink(Path.Combine(root, "linked-outside"), workRoot);
+            File.CreateSymbolicLink(Path.Combine(root, "secret-link.txt"), Path.Combine(workRoot, "secret.txt"));
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            symlinkSupported = false;
+        }
+
+        if (symlinkSupported)
+        {
+            SkillFileNode linkedTree = SkillBrowser.BuildTree(skill);
+            Assert(
+                linkedTree.Children.All(node => node.Name != "linked-outside" && node.Name != "secret-link.txt"),
+                "符号链接不应出现在技能文件树中。");
+
+            bool linkReadRejected = false;
+            try
+            {
+                SkillBrowser.ReadFile(skill, "secret-link.txt");
+            }
+            catch (ArgumentException)
+            {
+                linkReadRejected = true;
+            }
+
+            Assert(linkReadRejected, "读取符号链接文件应被拒绝。");
+        }
+
+        _ = logger;
+    }
+
+    /// <summary>MCP 技能源：从 Demo 服务器加载技能列表、正文、资源、脚本，并验证未知服务器降级。</summary>
+    private static async Task TestMcpSkillSourceAsync(string repoRoot, IHarnessLogger logger)
+    {
+        string dll = FindDemoServer(repoRoot) ?? throw new InvalidOperationException("未找到 DemoMcpServer 程序集。");
+        var serverConfig = new McpServerConfig
+        {
+            Name = "skill-server",
+            Command = "dotnet",
+            TimeoutSeconds = 30,
+        };
+        serverConfig.Args.Add(dll);
+
+        await using McpClient client = await McpClient.ConnectAsync(serverConfig, logger).ConfigureAwait(false);
+        var clients = new McpClientProvider();
+        clients.Register("skill-server", client);
+
+        var requests = new List<SkillSourceRequest>
+        {
+            new()
+            {
+                Type = "mcp",
+                Options = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+                {
+                    ["server"] = "skill-server",
+                },
+            },
+        };
+
+        AgentSkillsSource source = await AgentSkillsSource
+            .BuildFromRequestsAsync(requests, logger, default, clients)
+            .ConfigureAwait(false);
+
+        Assert(source.Skills.Count == 1, $"应加载 1 个 MCP 技能，实际 {source.Skills.Count}");
+        AgentSkill skill = source.Skills[0];
+        Assert(skill.Name == "demo-mcp-skill", $"技能名不符：{skill.Name}");
+        Assert(skill.SourceType == "mcp", $"来源类型应为 mcp，实际 {skill.SourceType}");
+        Assert(skill.Body.Contains("MCP 技能源演示", StringComparison.Ordinal), "技能正文应来自 skills_load");
+        Assert(skill.Resources.Contains("references/guide.md"), "应包含 MCP 技能资源");
+        Assert(skill.Scripts.Contains("scripts/check.sh"), "应包含 MCP 技能脚本");
+
+        Assert(skill.ContentProvider is not null, "MCP 技能应带内容提供器");
+        string guide = await skill.ContentProvider!
+            .ReadResourceAsync(skill, "references/guide.md")
+            .ConfigureAwait(false);
+        Assert(guide.Contains("skills_list", StringComparison.Ordinal), "资源内容应来自 skills_resource");
+
+        string scriptOutput = await skill.ContentProvider!
+            .RunScriptAsync(skill, "scripts/check.sh", "--help")
+            .ConfigureAwait(false);
+        Assert(scriptOutput.Contains("MCP 技能脚本已执行", StringComparison.Ordinal), $"脚本输出不符：{scriptOutput}");
+
+        string escape = await skill.ContentProvider!.ReadResourceAsync(skill, "../secret").ConfigureAwait(false);
+        Assert(escape.StartsWith("错误", StringComparison.Ordinal), "MCP 技能路径逃逸应被拒绝");
+
+        SkillFileNode tree = SkillBrowser.BuildTree(skill);
+        Assert(tree.Children.Any(node => node.Name == "SKILL.md"), "虚拟文件树应包含 SKILL.md");
+        Assert(tree.Children.Any(node => node.Name == "references"), "虚拟文件树应包含 resources 目录");
+        SkillFileContent file = await SkillBrowser.ReadFileAsync(skill, "references/guide.md").ConfigureAwait(false);
+        Assert(file.Content.Contains("MCP 技能资源", StringComparison.Ordinal), "技能文件浏览应读取 MCP 资源");
+
+        // 未知服务器：记录告警并返回空集合，不影响启动。
+        AgentSkillsSource missing = await AgentSkillsSource
+            .BuildFromRequestsAsync(
+                [new SkillSourceRequest
+                {
+                    Type = "mcp",
+                    Options = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase) { ["server"] = "missing" },
+                }],
+                logger,
+                default,
+                clients)
+            .ConfigureAwait(false);
+        Assert(missing.Skills.Count == 0, "未知 MCP 服务器应降级为空技能集");
+
+        await clients.DisposeAsync().ConfigureAwait(false);
+    }
+
+    /// <summary>类技能：注册/发现、资源与脚本、插件程序集加载、审批策略一致性。</summary>
+    private static async Task TestClassSkillsAsync(string repoRoot, IHarnessLogger logger)
+    {
+        ClassSkillRegistry.Register(new SelfTestClassSkill(), overwrite: true);
+        Assert(ClassSkillRegistry.TryGet("selftest-class-skill", out _), "类技能应注册成功");
+
+        var requests = new List<SkillSourceRequest>
+        {
+            new()
+            {
+                Type = "class",
+                Options = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+                {
+                    ["names"] = "selftest-class-*",
+                },
+            },
+        };
+
+        AgentSkillsSource source = await AgentSkillsSource
+            .BuildFromRequestsAsync(requests, logger)
+            .ConfigureAwait(false);
+        Assert(source.Skills.Count == 1, $"类技能来源应加载 1 个技能，实际 {source.Skills.Count}");
+
+        AgentSkill skill = source.Skills[0];
+        Assert(skill.SourceType == "class", $"来源类型应为 class，实际 {skill.SourceType}");
+        Assert(skill.ContentProvider is not null, "类技能应带内容提供器");
+
+        string resource = await skill.ContentProvider!
+            .ReadResourceAsync(skill, "references/template.md")
+            .ConfigureAwait(false);
+        Assert(resource.Contains("模板", StringComparison.Ordinal), "类技能资源读取失败");
+
+        SkillFileNode tree = SkillBrowser.BuildTree(skill);
+        Assert(tree.Children.Any(node => node.Name == "scripts"), "类技能文件树应包含 scripts 目录");
+        SkillFileContent file = await SkillBrowser.ReadFileAsync(skill, "scripts/check.sh").ConfigureAwait(false);
+        Assert(file.Content.Contains("echo", StringComparison.Ordinal), "类技能脚本内容浏览失败");
+
+        var provider = new AgentSkillsProvider(
+            source,
+            new AgentSkillsProviderOptions { EnableScripts = true, RequireApprovalForScripts = true },
+            logger);
+        AIContext context = await provider
+            .InvokingAsync(new InvokingContext(new SelfTestBackgroundAgent((_, _, _) => Task.FromResult(
+                new AgentResponse([ChatMessage.Assistant("ok")], ChatFinishReason.Stop))), new AgentSession(), new AIContext()))
+            .ConfigureAwait(false);
+
+        AITool scriptTool = context.Tools!.First(tool => tool.Name == "run_skill_script");
+        Assert(scriptTool.RequiresApproval, "类技能脚本应与文件技能一样需要审批");
+        Assert(context.Tools!.First(tool => tool.Name == "read_skill_resource").RequiresApproval == false,
+            "读取资源不应需要审批");
+
+        var session = new AgentSession();
+        var call = new FunctionCallContent(
+            "call-class-skill",
+            "run_skill_script",
+            JsonDocument.Parse("{\"skill\":\"selftest-class-skill\",\"script\":\"scripts/check.sh\",\"arguments\":\"--ci\"}").RootElement.Clone(),
+            "{\"skill\":\"selftest-class-skill\",\"script\":\"scripts/check.sh\",\"arguments\":\"--ci\"}");
+
+        var deniedInvoker = new ToolInvoker(logger, new ToolInvokerOptions { ApprovalPolicy = PolicyToolApprovalPolicy.DenyAllTools });
+        FunctionResultContent denied = await deniedInvoker
+            .InvokeAsync(call, context.Tools!.ToList(), session, NullAgentEventSink.Instance)
+            .ConfigureAwait(false);
+        Assert(denied.IsError, "拒绝审批时类技能脚本不应执行");
+
+        var approvedInvoker = new ToolInvoker(logger, new ToolInvokerOptions
+        {
+            ApprovalPolicy = new PolicyToolApprovalPolicy(ApprovalMode.ApproveAll),
+        });
+        FunctionResultContent approved = await approvedInvoker
+            .InvokeAsync(call, context.Tools!.ToList(), session, NullAgentEventSink.Instance)
+            .ConfigureAwait(false);
+        Assert(!approved.IsError && approved.Result.Contains("类技能脚本已执行", StringComparison.Ordinal),
+            $"批准后应执行类技能脚本，实际：{approved.Result}");
+
+        var disabledProvider = new AgentSkillsProvider(
+            source,
+            new AgentSkillsProviderOptions { EnableScripts = false },
+            logger);
+        AIContext disabledContext = await disabledProvider
+            .InvokingAsync(new InvokingContext(new SelfTestBackgroundAgent((_, _, _) => Task.FromResult(
+                new AgentResponse([ChatMessage.Assistant("ok")], ChatFinishReason.Stop))), new AgentSession(), new AIContext()))
+            .ConfigureAwait(false);
+        Assert(disabledContext.Tools!.All(tool => tool.Name != "run_skill_script"),
+            "skills.enableScripts=false 时不应暴露脚本工具");
+
+        // 插件程序集：HarnessPluginHost 应自动发现 IAgentClassSkill 实现。
+        string pluginPath = Path.Combine(
+            repoRoot, "plugins", "AgentHarness.SamplePlugin", "bin", "Debug", "net11.0", "AgentHarness.SamplePlugin.dll");
+        Assert(File.Exists(pluginPath), $"示例插件程序集不存在：{pluginPath}");
+
+        var pluginConfig = new HarnessConfig();
+        pluginConfig.Plugins.Assemblies.Add(new PluginAssemblySettings { Path = pluginPath, Enabled = true });
+        HarnessPluginHost host = HarnessPluginHost.Load(pluginConfig, repoRoot, logger);
+        Assert(host.Plugins.Any(plugin => plugin.Name == "sample-plugin" && plugin.Error is null),
+            "示例插件应加载成功");
+        Assert(ClassSkillRegistry.TryGet("release-notes", out IAgentClassSkill releaseNotes),
+            "插件程序集中的类技能应被自动发现");
+        Assert(releaseNotes.Body.Contains("发布说明", StringComparison.Ordinal), "插件类技能正文缺失");
+    }
+
+}

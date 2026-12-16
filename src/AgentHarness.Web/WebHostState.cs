@@ -66,6 +66,7 @@ public sealed class WebHostState : IAsyncDisposable
         this._ruleRepository = database is null ? null : new ApprovalRuleRepository(database);
         this.Approvals = approvals;
         this.Sessions = new SessionManager(store, config);
+        this.ConfigReload = new ConfigReloadService(this);
         this.JournalSink = journal is null
             ? null
             : new DelegateAgentEventSink(agentEvent => journal.Write("agent_event", agentEvent));
@@ -80,6 +81,9 @@ public sealed class WebHostState : IAsyncDisposable
     }
 
     public HarnessConfig Config => this._config;
+
+    /// <summary>配置加载、校验与热重载协调器（管理端点使用）。</summary>
+    public ConfigReloadService ConfigReload { get; }
 
     /// <summary>默认档案的模型连接（兼容旧调用方）。</summary>
     public ModelConnection Model => this._defaultEntry.Profile.Model;
@@ -149,14 +153,14 @@ public sealed class WebHostState : IAsyncDisposable
         if (config.BackgroundAgents.Enabled)
         {
             backgroundAgents = new BackgroundAgentManager(
-                (agentId, _) => Task.FromResult(ResolveBackgroundAgent(entries, config.DefaultAgent, agentId)),
-                BuildBackgroundOptions(config),
+                (agentId, _) => Task.FromResult(WebRuntimeComposer.ResolveBackgroundAgent(entries, config.DefaultAgent, agentId)),
+                WebRuntimeComposer.BuildBackgroundOptions(config),
                 logger,
                 () => approvals);
         }
 
         (Dictionary<string, AgentRuntimeEntry> built, AgentRuntimeEntry defaultEntry) =
-            await BuildEntriesAsync(config, logger, backgroundAgents, cancellationToken).ConfigureAwait(false);
+            await WebRuntimeComposer.BuildEntriesAsync(config, logger, backgroundAgents, cancellationToken).ConfigureAwait(false);
         entries = built;
 
         IAgentSessionStore store = HarnessRuntimeBuilder.CreateSessionStore(config, database);
@@ -169,7 +173,7 @@ public sealed class WebHostState : IAsyncDisposable
             approvals,
             database,
             config.Telemetry.Enabled ? new EventJournal(config.Telemetry.JournalPath) : null,
-            CreateOtlpExporter(config, logger),
+            WebRuntimeComposer.CreateOtlpExporter(config, logger),
             logger,
             plugins,
             backgroundAgents);
@@ -177,87 +181,8 @@ public sealed class WebHostState : IAsyncDisposable
         return state;
     }
 
-    private static BackgroundAgentOptions BuildBackgroundOptions(HarnessConfig config)
-    {
-        var options = new BackgroundAgentOptions
-        {
-            Enabled = config.BackgroundAgents.Enabled,
-            MaxConcurrent = config.BackgroundAgents.MaxConcurrent,
-            TimeoutSeconds = config.BackgroundAgents.TimeoutSeconds,
-            MaxTasksPerSession = config.BackgroundAgents.MaxTasksPerSession,
-            MaxRetainedTasks = config.BackgroundAgents.MaxRetainedTasks,
-            MaxResultChars = config.BackgroundAgents.MaxResultChars,
-            MaxDepth = config.BackgroundAgents.MaxDepth,
-            RequireApproval = config.BackgroundAgents.RequireApproval,
-            ApprovalMode = config.BackgroundAgents.ApprovalMode,
-        };
 
-        options.AllowedAgents.AddRange(config.BackgroundAgents.AllowedAgents);
-        return options;
-    }
 
-    /// <summary>后台任务解析智能体：未知 ID 回退到默认档案，保证任务不会因档案改名而静默失败。</summary>
-    private static AIAgent ResolveBackgroundAgent(
-        Dictionary<string, AgentRuntimeEntry> entries,
-        string defaultId,
-        string? agentId)
-    {
-        if (!string.IsNullOrWhiteSpace(agentId) &&
-            entries.TryGetValue(agentId.Trim(), out AgentRuntimeEntry? entry))
-        {
-            return entry.Runtime.Agent;
-        }
-
-        if (entries.TryGetValue(defaultId, out AgentRuntimeEntry? fallback))
-        {
-            return fallback.Runtime.Agent;
-        }
-
-        return entries.Values.First().Runtime.Agent;
-    }
-
-    private static async Task<(Dictionary<string, AgentRuntimeEntry> Entries, AgentRuntimeEntry Default)> BuildEntriesAsync(
-        HarnessConfig config,
-        IHarnessLogger logger,
-        BackgroundAgentManager? backgroundAgents,
-        CancellationToken cancellationToken)
-    {
-        var entries = new Dictionary<string, AgentRuntimeEntry>(StringComparer.OrdinalIgnoreCase);
-
-        try
-        {
-            foreach (string id in AgentProfileResolver.GetProfileIds(config))
-            {
-                ResolvedProfile profile = AgentProfileResolver.Resolve(config, id);
-                IChatClient chatClient = HarnessRuntimeBuilder.CreateChatClient(profile, logger);
-                HarnessOptions options = HarnessRuntimeBuilder.BuildOptions(profile, null, logger);
-                options.BackgroundAgentHost = backgroundAgents;
-                HarnessRuntime runtime = await HarnessAgentFactory
-                    .CreateAsync(chatClient, options, logger, cancellationToken)
-                    .ConfigureAwait(false);
-
-                entries[profile.Id] = new AgentRuntimeEntry
-                {
-                    Profile = profile,
-                    ChatClient = chatClient,
-                    Runtime = runtime,
-                };
-            }
-        }
-        catch
-        {
-            await DisposeEntriesAsync(entries.Values).ConfigureAwait(false);
-            throw;
-        }
-
-        string defaultId = config.DefaultAgent;
-        if (!entries.TryGetValue(defaultId, out AgentRuntimeEntry? defaultEntry))
-        {
-            defaultEntry = entries.Values.First();
-        }
-
-        return (entries, defaultEntry);
-    }
 
     /// <summary>
     /// 按当前内存配置重建全部智能体运行时（管理 API 保存配置后调用）。
@@ -266,14 +191,6 @@ public sealed class WebHostState : IAsyncDisposable
     public Task ReloadAsync(CancellationToken cancellationToken = default)
         => this.ApplyConfigAndReloadAsync(this._config, cancellationToken);
 
-    private static async Task DisposeEntriesAsync(IEnumerable<AgentRuntimeEntry> entries)
-    {
-        foreach (AgentRuntimeEntry entry in entries)
-        {
-            await entry.Runtime.DisposeAsync().ConfigureAwait(false);
-            entry.ChatClient.Dispose();
-        }
-    }
 
     /// <summary>应用一份新的生效配置并重建运行时；重建失败时保留旧配置与运行时。</summary>
     public async Task ApplyConfigAndReloadAsync(HarnessConfig config, CancellationToken cancellationToken = default)
@@ -296,13 +213,13 @@ public sealed class WebHostState : IAsyncDisposable
                 if (config.BackgroundAgents.Enabled)
                 {
                     newBackground = new BackgroundAgentManager(
-                        (agentId, _) => Task.FromResult(ResolveBackgroundAgent(newEntries, config.DefaultAgent, agentId)),
-                        BuildBackgroundOptions(config),
+                        (agentId, _) => Task.FromResult(WebRuntimeComposer.ResolveBackgroundAgent(newEntries, config.DefaultAgent, agentId)),
+                        WebRuntimeComposer.BuildBackgroundOptions(config),
                         this.Logger,
                         () => this.Approvals);
                 }
 
-                (entries, defaultEntry) = await BuildEntriesAsync(config, this.Logger, newBackground, cancellationToken)
+                (entries, defaultEntry) = await WebRuntimeComposer.BuildEntriesAsync(config, this.Logger, newBackground, cancellationToken)
                     .ConfigureAwait(false);
                 newEntries = entries;
             }
@@ -319,7 +236,7 @@ public sealed class WebHostState : IAsyncDisposable
             // 构建期间可能启动了新会话；重新检查，避免销毁正在使用的运行时。
             if (this.Sessions.AnyRunning)
             {
-                await DisposeEntriesAsync(entries.Values).ConfigureAwait(false);
+                await WebRuntimeComposer.DisposeEntriesAsync(entries.Values).ConfigureAwait(false);
                 if (newBackground is not null)
                 {
                     await newBackground.DisposeAsync().ConfigureAwait(false);
@@ -878,30 +795,6 @@ public sealed class WebHostState : IAsyncDisposable
         }
     }
 
-    /// <summary>按配置创建 OTLP 导出器；端点为空或遥测关闭时返回 null。</summary>
-    private static OtlpTelemetryExporter? CreateOtlpExporter(HarnessConfig config, IHarnessLogger logger)
-    {
-        if (!config.Telemetry.Enabled || string.IsNullOrWhiteSpace(config.Telemetry.OtlpEndpoint))
-        {
-            return null;
-        }
-
-        try
-        {
-            var exporter = new OtlpTelemetryExporter(
-                config.Telemetry.OtlpEndpoint,
-                config.Telemetry.ServiceName,
-                config.Telemetry.ExportTimeoutSeconds,
-                logger);
-            logger.Info("telemetry", $"OTLP 导出已启用：{exporter.Endpoint}");
-            return exporter;
-        }
-        catch (Exception ex) when (ex is UriFormatException or ArgumentException)
-        {
-            logger.Warn("telemetry", $"OTLP 端点非法，已跳过导出：{ex.Message}");
-            return null;
-        }
-    }
 
     public async ValueTask DisposeAsync()
     {
