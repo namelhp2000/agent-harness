@@ -331,4 +331,5 @@ HARNESS_MODEL_PROVIDER=mock dotnet run --project src/AgentHarness.Cli -- --eval 
 
 - 仓库忽略 `bin/`、`obj/`、`node_modules/`、`.harness/`、`*.db`、构建产物与密钥文件。
 - 提交信息采用 Conventional Commits；每次任务结束时提交一条对应改动。
+- 源码包 `AgentHarness-src.zip` 包含 `.git`，解压后可直接查看提交历史、分支与标签。
 - 详细规范见 [docs/git-workflow.md](docs/git-workflow.md)。

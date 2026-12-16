@@ -89,7 +89,15 @@ cd frontend && npm run build
 - 密钥通过环境变量注入：`OPENAI_API_KEY`、`AZURE_OPENAI_API_KEY`、`DEEPSEEK_API_KEY` 等。
 - 本地覆盖配置使用未纳入版本管理的 `appsettings.*.local.json` 或环境变量。
 
-## 6. 常用命令
+## 6. 源码分发包
+
+`AgentHarness-src.zip` 是完整源码包，**包含 `.git` 目录**（提交历史、分支、标签），
+解压后可直接执行 `git log`、`git status`、`git tag` 查看演进记录，无需重新初始化仓库。
+
+打包仍排除 `bin/`、`obj/`、`node_modules/`、`dist/`、`wwwroot/`、`.harness/`、
+`.dotnet11/`、`.dotnet-home/`、`.npm/`、`.uploads/`、数据库、日志和 zip 包本身。
+
+## 7. 常用命令
 
 ```bash
 git status
