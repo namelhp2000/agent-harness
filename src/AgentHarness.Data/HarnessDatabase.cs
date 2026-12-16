@@ -86,14 +86,42 @@ public sealed class HarnessDatabase : IDisposable
             ConnectionString = connectionString,
             IsAutoCloseConnection = true,
             InitKeyType = InitKeyType.Attribute,
+            ConfigureExternalServices = new ConfigureExternalServices
+            {
+                // SQL Server 的 CodeFirst 默认值模板会再包一层单引号，实体里的字符串默认值本身就带引号；
+                // 不剥掉会生成 DEFAULT ''default''，SQL Server 报“约束 'TABLE' 的定义中有语法错误”。
+                EntityService = (_, column) =>
+                {
+                    if (dbType == DbType.SqlServer)
+                    {
+                        NormalizeSqlServerColumnDefault(column);
+                    }
+                },
+            },
             MoreSettings = new ConnMoreSettings
             {
                 IsAutoRemoveDataCache = true,
                 SqliteCodeFirstEnableDefaultValue = true,
+                // SQL Server 默认生成 varchar，中文会受排序规则影响；统一用 nvarchar 与文档/验收一致。
+                SqlServerCodeFirstNvarchar = true,
             },
         });
 
         return new HarnessDatabase(scope, provider, connectionString, sqlitePath, options.AutoMigrate, log);
+    }
+
+    /// <summary>
+    /// SQL Server CodeFirst 默认值兼容：实体注解中的字符串默认值带单引号（如 <c>'default'</c>、<c>''</c>），
+    /// 而 SqlSugar 的 SQL Server 模板会统一再包一层（<c>DEFAULT '{2}'</c>）。
+    /// 这里剥掉一层，让模板生成 <c>DEFAULT 'default'</c> / <c>DEFAULT ''</c>；数字默认值保持不变。
+    /// </summary>
+    public static void NormalizeSqlServerColumnDefault(EntityColumnInfo column)
+    {
+        string? value = column.DefaultValue;
+        if (value is { Length: >= 2 } && value[0] == '\'' && value[^1] == '\'')
+        {
+            column.DefaultValue = value[1..^1];
+        }
     }
 
     /// <summary>建库（尽力而为）+ 建表 + 写入 schema 版本。可重复调用。</summary>
@@ -316,6 +344,11 @@ public sealed class HarnessDatabase : IDisposable
     {
         try
         {
+            if (!this._db.DbMaintenance.IsAnyTable(this._db.EntityMaintenance.GetTableName(typeof(MetaEntity)), false))
+            {
+                return 0;
+            }
+
             string? value = this._db.Queryable<MetaEntity>()
                 .Where(meta => meta.Key == "schema.version")
                 .First()?.Value;

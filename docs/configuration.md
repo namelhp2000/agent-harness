@@ -364,7 +364,7 @@ dotnet run --project src/AgentHarness.Web
 
 | 项 | SQLite | SQL Server | MySQL / PostgreSQL |
 | --- | --- | --- | --- |
-| 字符串 | `varchar(n)` | `nvarchar(n)`（SqlSugar 映射） | `varchar(n)` / `text` |
+| 字符串 | `varchar(n)` | `nvarchar(n)`（`SqlServerCodeFirstNvarchar=true`） | `varchar(n)` / `text` |
 | 长文本 | `TEXT` | 启动时由 `TEXT` **ALTER 为 `nvarchar(max)`** | `TEXT` / `longtext` |
 | 布尔 | `bit` | `bit` | `tinyint(1)` / `boolean` |
 | 自增主键 | `AUTOINCREMENT` | `IDENTITY(1,1)` | `AUTO_INCREMENT` / `serial` |
@@ -378,10 +378,21 @@ SQL Server 专项处理：
 3. 启动时 `HarnessDatabase.ApplySqlServerTextCompatibility()` 将 15 个大文本列原地升级为 `nvarchar(max)`，已是该类型时跳过；需要 `ALTER TABLE` 权限。
 4. 唯一索引最大宽度 128 字符（`nvarchar` 约 256 字节），低于 SQL Server 900 字节限制；大文本列均不在索引中。
 5. CodeFirst 只建表/加列/建索引，不删除已有列；跨 provider 切换请使用新库或手工迁移。
+6. `MoreSettings.SqlServerCodeFirstNvarchar=true`：字符串列统一生成 `nvarchar(n)`，避免中文按 `varchar` 排序规则丢失。
+7. **默认值单引号归一化**：SqlSugar 的 SQL Server 模板会统一包一层引号（`DEFAULT '{2}'`），
+   而实体注解里的字符串默认值本身带引号（`'default'`、`''`）。启动时通过
+   `HarnessDatabase.NormalizeSqlServerColumnDefault()` 剥掉一层，否则会生成
+   `DEFAULT ''default''`，SQL Server 报“约束 'TABLE' 的定义中有语法错误”（错误 142）。
+   SQLite/MySQL/PostgreSQL 不受影响。
+8. 读取 `schema.version` 前先用 `DbMaintenance.IsAnyTable` 判断 `ah_meta` 是否存在，
+   全新 SQL Server 库不再产生“对象名 'ah_meta' 无效”的多余异常。
+9. 静态 DDL 快照见 [sqlserver-schema.sql](sqlserver-schema.sql)：21 张表、主键、默认值、描述与索引；
+   生成过程不连接数据库，实体变更后需同步更新。
 
 > 验证状态：当前环境没有 SQL Server 实例，也没有 Docker/Podman，无法做真实连通性验证。
-> 已做 provider 差异静态审计与自测（`SQL Server 映射静态审计：文本列/默认值/索引宽度`，57/57 通过），
-> 覆盖 TEXT 默认值、TEXT 索引、唯一索引宽度、大文本列与保留字引用；SQLite 已完整实测 456/456。
+> 已做 provider 差异静态审计与自测（`SQL Server 映射静态审计` + `SQL Server DDL 静态审计`，59/59 通过），
+> 覆盖 TEXT 默认值、TEXT 索引、唯一索引宽度、默认值引号、表名复数/约束名与保留字引用；
+> SQLite 已完整实测 456/456。
 
 ## 8. 审批 `approval`
 

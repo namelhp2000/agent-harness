@@ -7,6 +7,8 @@
 - 字段数量：**216**
 - 索引数量：**49**（含唯一约束）
 - 数据库类型以 SQLite / MySQL / PostgreSQL / SQL Server 的公共类型为准；`varchar(n)`、`TEXT`、`integer`、`bigint`、`bit`、`real`、`datetime` 由各 provider 自行映射。
+  SQL Server 下字符串列为 `nvarchar(n)`，`TEXT` 列由启动时的 `ApplySqlServerTextCompatibility()` 升级为 `nvarchar(max)`；
+  默认值在 SQL Server 建表前会剥掉一层单引号，避免生成 `DEFAULT ''default''`。
 - 时间字段统一存 UTC；`默认值`列中的 `—（应用写入）` 表示无 DDL 默认值，由仓储写入当前时间。
 
 ## 表清单

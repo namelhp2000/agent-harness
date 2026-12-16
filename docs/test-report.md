@@ -1500,3 +1500,81 @@ exit=4
 - 环境无 SQL Server 实例，`SeedSource` 的 SQL Server DDL 仅由映射静态审计覆盖，未做真实连通性验证。
 - 代码种子删除类后不会自动清理既有行；需要手工删除或后续增加“种子回收”能力。
 - 代码种子 `HasData()` 在加载阶段一次性求值，数据量大时会影响启动耗时。
+
+## 28. SQL Server 启动失败修复：默认值引号与 ah_meta 查询顺序（2026-12-16，最新）
+
+### 28.1 用户现象
+
+```text
+Microsoft.Data.SqlClient.SqlException (0x80131904): 对象名 'ah_meta' 无效。
+SqlSugarException: 'AgentConfigEntity' 创建失败，请认真检查 1、属性需要 get set 2、特殊类型需要加 Ignore
+具体错误内容：约束 'TABLE' 的定义中有语法错误。
+进程退出码 1
+```
+
+用户描述中提到的 `ah_menu` 与截图实际文本 `ah_meta` 不一致：全仓检索
+（C# / JSON / SQL / SH / Markdown，排除 bin/obj）未发现 `ah_menu` 单数硬编码，
+`MenuEntity` 映射与所有查询均为 `ah_menus`。
+
+### 28.2 根因
+
+| 现象 | 根因 |
+| --- | --- |
+| `ah_meta` 无效 | 全新库启动时 `ReadSchemaVersion()` 在建表前查询 `ah_meta`；异常虽被 catch，仍会产生一条 SqlException 日志 |
+| 约束 'TABLE' 语法错误（SQL Server 错误 142） | SqlSugar 的 SQL Server `AddDefaultValueSql` 模板固定为 `alter table {0} ADD DEFAULT '{2}' FOR {1}`，而实体注解中的字符串默认值本身带引号（`'default'`、`''`），最终生成 `DEFAULT ''default''`，SQL Server 解析失败并把约束名报成 `TABLE` |
+| `'AgentConfigEntity' 创建失败` | 上述默认值 DDL 位于 CodeFirst 建表批次内，首张含字符串默认值的表失败即中断整个 `InitTables` |
+
+对照：SQLite 的默认值模板不会二次加引号，所以 SQLite 一直正常，问题只在 SQL Server 暴露。
+
+### 28.3 修复
+
+| 文件 | 改动 |
+| --- | --- |
+| `HarnessDatabase.cs` | 新增 `NormalizeSqlServerColumnDefault(EntityColumnInfo)`：SQL Server 下把 `'default'`→`default`、`''`→空串，数字默认值不动；通过 `ConfigureExternalServices.EntityService` 在 CodeFirst 前统一执行 |
+| `HarnessDatabase.cs` | `MoreSettings.SqlServerCodeFirstNvarchar = true`，字符串列生成 `nvarchar(n)`，避免中文受 `varchar` 排序规则影响 |
+| `HarnessDatabase.cs` | `ReadSchemaVersion()` 先 `DbMaintenance.IsAnyTable("ah_meta")`，表不存在直接返回 0，不再查询不存在的对象 |
+| `docs/sqlserver-schema.sql` | 新增静态 DDL 快照：21 张表、21 个主键、88 个默认值、49 个索引、15 个大文本列 |
+| `SelfTestRunner.cs` | 新增“SQL Server DDL 静态审计：默认值/对象名/约束名”回归测试 |
+
+默认值修复后的效果：
+
+```sql
+-- 修复前（SQL Server 错误 142）
+alter table [ah_agents] ADD DEFAULT ''default'' FOR [Model];
+
+-- 修复后
+alter table [ah_agents] ADD DEFAULT 'default' FOR [Model];
+alter table [ah_agents] ADD DEFAULT '' FOR [Name];
+```
+
+### 28.4 静态 DDL 验证
+
+- 生成方式：以 `DbType.SqlServer` 构造 SqlSugar 客户端（复用生产 `EntityService` 与 `SqlServerCodeFirstNvarchar`），
+  调用 CodeFirst 的列映射/建表模板，**不连接数据库**，输出 `docs/sqlserver-schema.sql`。
+- 静态检查结果：
+
+| 检查项 | 结果 |
+| --- | --- |
+| `CREATE TABLE` 数量 | 21 |
+| 表名均为 `ah_*` 复数 | 通过；`ah_menus` 存在，`ah_menu` 不存在 |
+| 主键约束 | 21 个，命名 `PK_<table>_<column>` |
+| 默认值 | 88 个；无 `DEFAULT ''非空文本''` 双层引号 |
+| 索引 | 49 个；唯一索引宽度均低于 SQL Server 900 字节限制 |
+| 大文本 | 15 个 `TEXT` 列，启动后由 `ApplySqlServerTextCompatibility()` 升级为 `nvarchar(max)` |
+| 非法约束名 | 未出现 `CONSTRAINT TABLE` |
+| 表/字段描述 | 全部存在，且不含未转义单引号 |
+
+### 28.5 回归结果
+
+| 验证 | 结果 |
+| --- | --- |
+| 离线自测 | **59/59**（新增 DDL 静态审计；后台智能体并发用例首次运行偶发排队时序，复跑通过，与本次改动无关） |
+| SQLite 空库 demo 种子 | 133 新增（JSON 128 + 代码 5），默认值保持 SQLite 单引号形式 |
+| 在线回归 | **456/456**（auth 29、权限 6、配置 175、RBAC 30、菜单 45、加固 20、安全 55、新功能 39、日志 26、legacy 31） |
+| 启动日志 | SQLite 在线库启动无 `ah_meta` / `ah_menu` 相关错误 |
+
+### 28.6 仍有限制
+
+- 环境无 SQL Server 实例与容器运行时，未做真实建表执行；以上为 SqlSugar DDL 生成逻辑的静态复现与静态校验。
+- `sp_addextendedproperty` 仍使用 SqlSugar 模板中的 `N'user', N'dbo'`；若登录默认 schema 不是 `dbo`，需要改用 dbo 或调整模板。
+- 已存在的旧库若曾因失败留下半成品表，建议先备份并清理同名 `ah_*` 表后重启；CodeFirst 只增列不删除列。

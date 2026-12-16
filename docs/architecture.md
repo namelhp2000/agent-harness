@@ -581,10 +581,16 @@ Kestrel
      `ALTER COLUMN ... nvarchar(max)`，已是目标类型时跳过；
   4. 唯一索引宽度控制在 128 字符以内，大文本列不建索引；
   5. 保留字（`Key/Value/Action/Level/Module/Path/Method/Target`）由 SqlSugar 自动加 `[]`，
-     应用查询全部使用表达式，未拼接裸 SQL。
+     应用查询全部使用表达式，未拼接裸 SQL；
+  6. 字符串列启用 `SqlServerCodeFirstNvarchar`，生成 `nvarchar(n)`；
+  7. **默认值去重引号**：SqlSugar SQL Server 模板统一包一层引号，实体注解的字符串默认值
+     已带引号；`NormalizeSqlServerColumnDefault()` 在 CodeFirst 前剥掉一层，避免
+     `DEFAULT ''default''` 触发 SQL Server 错误 142（“约束 'TABLE' 的定义中有语法错误”）；
+  8. `ReadSchemaVersion()` 先判断 `ah_meta` 是否存在，全新库不再查询不存在的表。
 - 兼容边界：CodeFirst 只增表/列/索引，不重建表；SQL Server 首次升级需要 `ALTER TABLE` 权限。
+- 静态 DDL 快照：[sqlserver-schema.sql](sqlserver-schema.sql)（21 张表、主键、默认值、描述、索引）。
 - 验证：环境无 SQL Server 实例与容器运行时，采用静态审计 + SQLite 全量回归；
-  审计用例覆盖 TEXT 默认值、TEXT 索引、唯一索引宽度、Stack 行限制与保留字。
+  审计用例覆盖 TEXT 默认值、TEXT 索引、唯一索引宽度、默认值引号、`ah_*` 表名/约束名与保留字。
 
 ## 16. 种子数据分层
 
