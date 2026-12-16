@@ -567,3 +567,59 @@ Kestrel
 - 历史上由 `ALTER TABLE ADD COLUMN` 增加的列在旧库中物理上仍可空、无 DDL 默认值，
   CodeFirst 不会强制修改；应用写入始终赋非空值，新库则与实体完全一致。
 - 索引创建是幂等的（`IF NOT EXISTS` 语义），重复启动不会重复建索引，也不会删除自定义索引。
+
+## 16. 种子数据分层
+
+### 16.1 设计目标
+
+- **声明式**：菜单、角色、模型、智能体、工具、MCP、技能、审批规则全部从代码移到 `seed/` JSON。
+- **分层**：core（安全基线）→ platform（运行能力）→ content（内容与审批）→ demo（演示）。
+- **可选择**：`seed.profile=minimal|standard|demo` 控制加载边界，层通过 `dependsOn` 声明依赖。
+- **可诊断**：加载前统一校验字段、引用与版本，错误包含文件与条目；报告按层/分类输出增删改跳。
+
+### 16.2 组件
+
+```text
+seed/manifest.json
+        │
+        ▼
+SeedCatalog.Load(repoRoot, profile)   ← 选择层、解析文件、校验
+        │
+        ├── MenuCatalog.InitializeFrom(menus, roles)   ← RBAC 运行时目录
+        └── SeedService.SeedLayerAsync(layer, mode)    ← 按层写入数据库
+                    │
+                    └── SeedReport（categories + layers）
+```
+
+- `SeedCatalog`：唯一文件加载入口，负责 manifest、profile、依赖、DTO 与交叉引用校验。
+- `MenuCatalog`：不再内联 72 个菜单；初始化时从 core 文件加载，保持原有 `All/Expand/BuildTree` API。
+- `SeedService`：逐层执行，复用原有 `SyncAsync` 语义（missing-only / force / IsSystem）。
+- `AuthService.InitializeAsync` 仍执行安全兜底：菜单/角色缺失时补齐；数据同样来自 `MenuCatalog`。
+
+### 16.3 profile 与依赖
+
+| profile | 选择规则 |
+| --- | --- |
+| `minimal` | 只加载 `profile=minimal` 的层（core） |
+| `standard` | 加载 `minimal` + `standard` 层（core/platform/content） |
+| `demo` | 加载全部层（追加 demo） |
+
+- 选择层后递归补齐 `dependsOn`，按 `order` 升序执行。
+- manifest 校验：版本=1、层名唯一、profile 合法、order 唯一且大于依赖层、路径不越界。
+- 文件校验：字段必填/枚举/范围、菜单父子引用、角色权限码、智能体模型/MCP 引用、规则重复。
+
+### 16.4 兼容与幂等
+
+- `IsSystem` 是“系统内置/用户新增”的唯一分界：`force` 只更新或删除系统项。
+- `missing-only` 只插入缺失项；admin 角色额外补齐新增系统菜单码，其他内置角色的自定义授权不覆盖。
+- 已有库升级不会重建表；种子只做行级 upsert/delete。
+- 同一 profile 重复执行不新增；切换 profile 不会误删用户数据。
+- 初始管理员只在不存在时创建，`force` 不重置密码。
+
+### 16.5 扩展方式
+
+- **新增层**：在 `seed/` 建目录与 JSON，在 `manifest.json` 声明 layer；无需改代码即可复用现有类别。
+- **新增数据类别**：扩展 `SeedCatalog` DTO/校验与 `SeedService` 执行分支，并在报告中使用新的 category。
+- **覆盖基线**：改 JSON 后执行 `--seed-force`；建议先在 `minimal`/独立库验证。
+
+详细字段、示例与风险见 `docs/configuration.md` 第 21 节。

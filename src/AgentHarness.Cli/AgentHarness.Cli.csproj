@@ -13,4 +13,8 @@
     <ProjectReference Include="..\AgentHarness.Hosting\AgentHarness.Hosting.csproj" />
   </ItemGroup>
 
+  <ItemGroup>
+    <Content Include="..\..\seed\**\*.json" Link="seed\%(RecursiveDir)%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
+  </ItemGroup>
+
 </Project>

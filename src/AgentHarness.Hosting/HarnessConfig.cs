@@ -114,6 +114,9 @@ public sealed class SeedSettings
     /// <summary>missing-only（默认，只补缺失）| force（重置系统内置项）。</summary>
     public string Mode { get; set; } = "missing-only";
 
+    /// <summary>种子 profile：minimal（核心）/ standard（核心+平台+内容）/ demo（全部含演示数据）。</summary>
+    public string Profile { get; set; } = "standard";
+
     public bool IsForce => string.Equals(this.Mode, "force", StringComparison.OrdinalIgnoreCase);
 
     public AgentHarness.Hosting.Seed.SeedMode ToMode()
@@ -1226,6 +1229,7 @@ public static class ConfigLoader
         }
 
         config.Seed.Mode = Get("HARNESS_SEED_MODE") ?? config.Seed.Mode;
+        config.Seed.Profile = Get("HARNESS_SEED_PROFILE") ?? config.Seed.Profile;
         if (!config.Database.SeedFromConfig)
         {
             // 兼容旧配置：database.seedFromConfig=false 等价于关闭种子。
@@ -1635,6 +1639,12 @@ public static class ConfigValidator
         if (seedMode is not ("missing-only" or "force"))
         {
             result.Errors.Add($"seed.mode 非法：'{config.Seed.Mode}'（可选 missing-only / force）。");
+        }
+
+        string seedProfile = (config.Seed.Profile ?? string.Empty).Trim().ToLowerInvariant();
+        if (seedProfile is not ("minimal" or "standard" or "demo"))
+        {
+            result.Errors.Add($"seed.profile 非法：'{config.Seed.Profile}'（可选 minimal / standard / demo）。");
         }
 
         if (config.Seed.Enabled && !config.Database.Enabled)

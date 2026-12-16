@@ -189,6 +189,11 @@ internal static class Program
             HarnessPluginHost.Load(config, repoRoot, logger);
             ConfigLoader.ValidateOrThrow(config, repoRoot, config.Database.Enabled ? "appsettings + database" : "appsettings");
         }
+        catch (SeedValidationException ex)
+        {
+            Console.Error.WriteLine(ex.Message);
+            return 4;
+        }
         catch (InvalidOperationException ex)
         {
             Console.Error.WriteLine(ex.Message);

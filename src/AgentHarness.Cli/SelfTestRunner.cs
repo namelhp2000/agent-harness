@@ -80,7 +80,7 @@ internal static class SelfTestRunner
             await RunTestAsync("插件加载：模型 / 工具 / MCP 传输 / 技能来源四类扩展点", () => TestPluginLoadingAsync(workRoot, logger));
             await RunTestAsync("技能文件浏览：文件树 / 内容预览 / 路径逃逸防护", () => TestSkillBrowserAsync(workRoot, logger));
             await RunTestAsync("MCP 传输注册表：内置 stdio/http 与未知传输拒绝", TestMcpTransportRegistryAsync);
-            await RunTestAsync("模型档案入库：seed / 更新 / 默认切换 / Apply", () => TestModelDatabaseAsync(workRoot));
+            await RunTestAsync("模型档案入库：seed / 更新 / 默认切换 / Apply", () => TestModelDatabaseAsync(workRoot, repoRoot));
             await RunTestAsync("可观测性：运行事件写入 JSONL 审计日志", () => TestObservabilityAsync(workRoot, logger));
             await RunTestAsync("抽象契约：GetService / RunContext / 会话版本 / 状态键冲突", () => TestAgentContractsAsync(workRoot, logger));
             await RunTestAsync("压缩策略：上下文窗口钳制 + pipeline 组合", TestCompactionPipelineAsync);
@@ -91,6 +91,7 @@ internal static class SelfTestRunner
             await RunTestAsync("类技能：注册 / 发现 / 插件程序集 / 审批一致", () => TestClassSkillsAsync(repoRoot, logger));
             await RunTestAsync("新功能配置校验：后台限制与 MCP 技能源", TestNewFeatureConfigAsync);
             await RunTestAsync("种子数据：空库 / 幂等 / 保留用户修改 / force 重置", () => TestSeedAsync(workRoot, repoRoot, logger));
+            await RunTestAsync("种子分层：minimal / standard / demo / 损坏文件报错", () => TestSeedProfilesAsync(workRoot, repoRoot, logger));
             await RunTestAsync("日志脱敏：JSON / 文本 / 查询串与截断", TestLogMaskingAsync);
             await RunTestAsync("日志中心：异步落库 / 过滤 / 分页 / 清理", () => TestLogStoreAsync(workRoot, logger));
             await RunTestAsync("日志配置：级别 / 队列 / 保留天数校验与覆盖", () => TestLogConfigAsync(repoRoot));
@@ -1546,7 +1547,7 @@ internal static class SelfTestRunner
         Assert(rejected, "未知 MCP 传输应抛出明确错误。");
     }
 
-    private static async Task TestModelDatabaseAsync(string workRoot)
+    private static async Task TestModelDatabaseAsync(string workRoot, string repoRoot)
     {
         string dbPath = Path.Combine(workRoot, "models-" + Guid.NewGuid().ToString("N")[..6] + ".db");
         using var database = HarnessDatabase.Create(
@@ -1578,12 +1579,12 @@ internal static class SelfTestRunner
             BaseUrl = "http://localhost:11434/v1",
         };
 
-        await DatabaseConfigStore.SeedAsync(database, config, workRoot);
+        await DatabaseConfigStore.SeedAsync(database, config, repoRoot);
         var repo = new ModelConfigRepository(database);
         ModelConfigEntity? defaultRow = await repo.FindAsync("default");
         Assert(defaultRow is not null && defaultRow.IsDefault, "default 模型档案应被 seed 并标记默认。");
-        Assert(defaultRow!.ApiKeyEnv == "TEST_OPENAI_KEY", "apiKeyEnv 应随模型档案入库。");
-        Assert(await repo.FindAsync("local") is { Provider: "ollama" }, "扩展模型档案应被 seed。");
+        Assert(defaultRow!.ApiKeyEnv == "OPENAI_API_KEY", "apiKeyEnv 应随声明式种子文件入库。");
+        Assert(await repo.FindAsync("ollama") is { Provider: "ollama" }, "平台层模型档案应被 seed。");
 
         defaultRow.Provider = "deepseek";
         defaultRow.Model = "deepseek-chat";
@@ -1595,12 +1596,12 @@ internal static class SelfTestRunner
         await DatabaseConfigStore.ApplyAsync(database, applied, workRoot);
         Assert(applied.Model.Provider == "deepseek", "数据库应覆盖根模型。");
         Assert(applied.Model.ApiKeyEnv == "TEST_DEEPSEEK_KEY", "数据库应覆盖密钥引用。");
-        Assert(applied.Models.ContainsKey("local") && !applied.Models.ContainsKey("default"), "模型档案映射错误。");
+        Assert(applied.Models.ContainsKey("ollama") && !applied.Models.ContainsKey("default"), "模型档案映射错误。");
 
-        await repo.SetDefaultAsync("local");
+        await repo.SetDefaultAsync("ollama");
         var applied2 = new HarnessConfig();
         await DatabaseConfigStore.ApplyAsync(database, applied2, workRoot);
-        Assert(applied2.Model.Provider == "ollama", "切换默认后根模型应指向 local。");
+        Assert(applied2.Model.Provider == "ollama", "切换默认后根模型应指向 ollama。");
     }
 
     private static async Task TestAgentContractsAsync(string workRoot, IHarnessLogger logger)
@@ -2561,6 +2562,106 @@ internal static class SelfTestRunner
             catch (IOException)
             {
                 // 临时文件清理失败不影响测试结论。
+            }
+        }
+    }
+
+    /// <summary>种子 profile：minimal / standard / demo 的层选择、重复执行与损坏文件定位。</summary>
+    private static async Task TestSeedProfilesAsync(string workRoot, string repoRoot, IHarnessLogger logger)
+    {
+        string previousPassword = Environment.GetEnvironmentVariable("HARNESS_ADMIN_PASSWORD")!;
+        Environment.SetEnvironmentVariable("HARNESS_ADMIN_PASSWORD", "SeedProfile@123456");
+        var created = new List<HarnessDatabase>();
+        try
+        {
+            HarnessConfig config = ConfigLoader.Load(null, repoRoot, validate: false);
+
+            async Task<HarnessDatabase> NewDatabaseAsync(string name)
+            {
+                string path = Path.Combine(workRoot, $"seed-profile-{name}-{Guid.NewGuid():N}.db");
+                HarnessDatabase db = HarnessDatabase.Create(
+                    new DatabaseOptions { Provider = "sqlite", ConnectionString = $"Data Source={path}" },
+                    workRoot,
+                    null);
+                db.Initialize();
+                created.Add(db);
+                return db;
+            }
+
+            HarnessDatabase minimalDb = await NewDatabaseAsync("minimal");
+            config.Seed.Profile = "minimal";
+            SeedReport minimal = await SeedService.RunAsync(minimalDb, config, repoRoot, SeedMode.MissingOnly, logger);
+            Assert(minimal.Layers.Count == 1 && minimal.Layers[0].Name == "core", "minimal 只应加载 core 层");
+            Assert(minimal.Category("menus").Inserted == MenuCatalog.All.Count, "minimal 应补齐全部菜单");
+            Assert(minimal.Category("roles").Inserted == 3, "minimal 应补齐三个内置角色");
+            Assert(minimal.Category("admin").Inserted == 1, "minimal 应创建初始管理员");
+            Assert(minimal.Category("models").Inserted == 0, "minimal 不应加载平台层模型");
+            Assert(minimal.Category("agents").Inserted == 0, "minimal 不应加载平台层智能体");
+
+            HarnessDatabase standardDb = await NewDatabaseAsync("standard");
+            config.Seed.Profile = "standard";
+            SeedReport standard = await SeedService.RunAsync(standardDb, config, repoRoot, SeedMode.MissingOnly, logger);
+            Assert(standard.Category("models").Inserted == 6, "standard 应加载 default+5 个模型档案");
+            Assert(standard.Category("agents").Inserted == 4, "standard 应加载 4 个智能体");
+            Assert(standard.Category("mcp").Inserted == 1, "standard 应加载 demo MCP");
+            Assert(standard.Category("skills").Inserted == 2, "standard 应加载目录与内联技能");
+            Assert(standard.Category("approvalRules").Inserted == 7, "standard 应加载审批规则");
+            Assert(standard.Category("demo").Inserted == 0, "standard 不应加载演示层");
+            Assert(standard.Layers.Select(item => item.Name).Contains("platform") &&
+                   standard.Layers.Select(item => item.Name).Contains("content"), "standard 应包含平台层与内容层");
+
+            HarnessDatabase demoDb = await NewDatabaseAsync("demo");
+            config.Seed.Profile = "demo";
+            SeedReport demo = await SeedService.RunAsync(demoDb, config, repoRoot, SeedMode.MissingOnly, logger);
+            Assert(demo.Category("demo").Inserted == 4, "demo 层应加载 1 模型 / 1 智能体 / 1 技能 / 1 规则");
+            Assert(demo.Layers.Any(item => item.Name == "demo"), "demo 报告应包含 demo 层");
+
+            SeedReport repeated = await SeedService.RunAsync(demoDb, config, repoRoot, SeedMode.MissingOnly, logger);
+            Assert(repeated.Inserted == 0, "同一 profile 重复执行不应新增");
+            Assert(repeated.Category("demo").Skipped == 4, "demo 层重复执行应全部跳过");
+
+            // 损坏文件：把模型 provider 置空，错误必须指出文件与条目。
+            string badRepo = Path.Combine(workRoot, $"badseed-{Guid.NewGuid():N}");
+            CopyDirectory(Path.Combine(repoRoot, "seed"), Path.Combine(badRepo, "seed"));
+            string modelFile = Path.Combine(badRepo, "seed/platform/10-models.json");
+            string json = await File.ReadAllTextAsync(modelFile);
+            int index = json.IndexOf("\"provider\": \"openai\"", StringComparison.Ordinal);
+            Assert(index >= 0, "测试前置：模型文件应包含 provider");
+            json = json[..index] + "\"provider\": \"\"" + json[(index + "\"provider\": \"openai\"".Length)..];
+            await File.WriteAllTextAsync(modelFile, json);
+            try
+            {
+                SeedCatalog.Load(badRepo, "standard");
+                Assert(false, "损坏的种子文件应抛出校验异常");
+            }
+            catch (SeedValidationException ex)
+            {
+                Assert(ex.Message.Contains("seed/platform/10-models.json", StringComparison.Ordinal),
+                    "校验错误应指出文件：" + ex.Message);
+                Assert(ex.Message.Contains("models[0].provider", StringComparison.Ordinal),
+                    "校验错误应指出条目：" + ex.Message);
+            }
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable("HARNESS_ADMIN_PASSWORD", previousPassword);
+            foreach (HarnessDatabase db in created)
+            {
+                db.Dispose();
+            }
+        }
+
+        static void CopyDirectory(string source, string destination)
+        {
+            Directory.CreateDirectory(destination);
+            foreach (string file in Directory.GetFiles(source))
+            {
+                File.Copy(file, Path.Combine(destination, Path.GetFileName(file)), overwrite: true);
+            }
+
+            foreach (string directory in Directory.GetDirectories(source))
+            {
+                CopyDirectory(directory, Path.Combine(destination, Path.GetFileName(directory)));
             }
         }
     }

@@ -247,6 +247,7 @@ src/
   AgentHarness.Web/                  # SSE API + 管理 API + 静态托管
     appsettings.json                 #   非敏感配置（不含密钥，唯一权威来源）
     wwwroot/                         #   前端构建产物（Vite 生成）
+seed/                                # 声明式种子：core / platform / content / demo
 workspace/                           # 文件工具沙箱
 ```
 

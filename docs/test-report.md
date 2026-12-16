@@ -1306,3 +1306,59 @@ dotnet run --project src/AgentHarness.Cli --no-build -- --self-test
 - 索引为通用 B-Tree，未针对具体 provider 做覆盖索引/部分索引优化；超大日志表建议按 `At` 做分区或归档。
 - 数据字典由正则解析实体注解生成，支持当前使用的 `SugarColumn`/`SugarIndex` 写法；新增非常规注解写法时需同步扩展生成脚本。
 - `schema.version` 仅记录版本号，未引入独立的迁移脚本版本表；复杂数据迁移仍依赖 `HarnessDatabase` 内的幂等回填方法。
+
+## 25. 种子数据分层重构（2026-12-16）
+
+### 25.1 变更清单
+
+| 项 | 内容 |
+| --- | --- |
+| 声明式文件 | 新增 `seed/manifest.json` 与 core/platform/content/demo 四层 JSON：菜单 72、角色 3、管理员 1、模型 6、智能体 4、工具 28、MCP 1、技能 2、审批规则 7、演示数据 4 |
+| 加载器 | `SeedCatalog` 负责 profile 选择、依赖补齐、文件解析与交叉引用校验；`MenuCatalog` 改为从 core 文件加载，保持原 API |
+| 执行器 | `SeedService` 按层执行并复用 `SyncAsync`；报告新增 `profile` 与 `layers[]` 分层统计 |
+| profile | 新增 `seed.profile=minimal/standard/demo` 与 `HARNESS_SEED_PROFILE`；配置校验、CLI/启动/API 全链路生效 |
+| 校验 | 字段、版本、菜单父子、角色权限码、智能体模型/MCP 引用、技能目录、规则重复；错误包含文件与条目 |
+| 兼容 | 唯一索引/`IsSystem` 语义不变；`force` 只重置系统项；admin 密码不重置 |
+| 文档 | `architecture.md` 第 16 节、`configuration.md` 第 21 节（目录结构/文件格式/新增层与类别） |
+
+### 25.2 空库 profile 验证（CLI `--seed`）
+
+| profile | 总新增 | 分层统计 | 关键分类 |
+| --- | ---: | --- | --- |
+| minimal | 76 | core 76 | menus 72 / roles 3 / admin 1；模型与智能体为 0 |
+| standard | 124 | core 76 / platform 39 / content 9 | + models 6 / agents 4 / tools 28 / mcp 1 / skills 2 / rules 7 |
+| demo | 128 | core 76 / platform 39 / content 9 / demo 4 | 追加演示模型/智能体/技能/规则各 1 |
+
+### 25.3 幂等、用户修改与 force
+
+- 同一 profile 二次执行：`inserted=0`；demo 层 `skipped=4`。
+- 用户修改内置智能体名称 + 新增用户智能体/模型 + 加入过期系统模型后：
+  - `missing-only`：`inserted=0 / updated=0 / deleted=0`，内置名称保持“用户改名”；
+  - `force`：`updated=116 / deleted=1`，内置名称恢复 `HarnessAgent`，用户新增智能体保留，过期系统模型被删除。
+- `force` 未修改 admin 密码（自测断言通过）。
+
+### 25.4 损坏文件报错
+
+将 `seed/platform/10-models.json` 第一个模型的 `provider` 置空后执行 `--seed`：
+
+```text
+种子文件校验失败：
+  - seed/platform/10-models.json: models[0].provider 不能为空
+exit=4
+```
+
+错误同时包含**文件路径**与**条目索引/字段**；Web 端重新种子接口返回 400 `seed_validation_failed` 与 `errors[]`。
+
+### 25.5 回归
+
+- 离线自测：**56/56**（新增“种子分层：minimal / standard / demo / 损坏文件报错”）。
+- 在线全量：auth 29、权限 6、配置矩阵 175、RBAC 30、菜单 45、加固 20、安全 55、新功能 39、日志 26、legacy 31，合计 **456/456**。
+- `permission-consistency.sh` 改为从 `seed/core/10-menus.json` 读取权限码，避免菜单目录迁移后静态检查失效。
+- 无阻塞性问题。
+
+### 25.6 仍有限制
+
+- 菜单/角色文件只支持单文件父子引用；若未来把菜单拆成多个文件，需要把父子校验提升到层级。
+- 技能目录校验要求目录存在；仅拷贝种子文件、未同步技能目录的部署会报错，需要同时部署 `skills/`。
+- profile 切换时，`force` 会删除“当前 profile 之外的系统项”（如从 demo 切到 standard），这是基线语义；用户新增项不受影响。
+- 自定义新数据类别仍需扩展 `SeedCatalog`/`SeedService` 代码；仅新增层或调整现有类别无需改代码。

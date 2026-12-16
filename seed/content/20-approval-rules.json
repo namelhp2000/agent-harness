@@ -1,0 +1,33 @@
+{
+  "version": 1,
+  "rules": [
+    {
+      "tool": "read_file",
+      "decision": "allow"
+    },
+    {
+      "tool": "list_directory",
+      "decision": "allow"
+    },
+    {
+      "tool": "search_files",
+      "decision": "allow"
+    },
+    {
+      "tool": "grep",
+      "decision": "allow"
+    },
+    {
+      "tool": "now",
+      "decision": "allow"
+    },
+    {
+      "tool": "memory_*",
+      "decision": "allow"
+    },
+    {
+      "tool": "todos_*",
+      "decision": "allow"
+    }
+  ]
+}

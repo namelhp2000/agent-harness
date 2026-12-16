@@ -173,6 +173,7 @@ public sealed class AuthService
 
     public async Task InitializeAsync()
     {
+        MenuCatalog.Initialize(this._repoRoot);
         if (!this.Enabled)
         {
             this._log?.Invoke("数据库未启用，Web 登录与 RBAC 将保持关闭。");

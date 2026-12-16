@@ -1,0 +1,53 @@
+{
+  "version": 1,
+  "layers": [
+    {
+      "name": "core",
+      "profile": "minimal",
+      "order": 10,
+      "dependsOn": [],
+      "files": [
+        "core/10-menus.json",
+        "core/20-roles.json",
+        "core/30-admin.json"
+      ]
+    },
+    {
+      "name": "platform",
+      "profile": "standard",
+      "order": 20,
+      "dependsOn": [
+        "core"
+      ],
+      "files": [
+        "platform/10-models.json",
+        "platform/20-agents.json",
+        "platform/30-tools.json",
+        "platform/40-mcp.json"
+      ]
+    },
+    {
+      "name": "content",
+      "profile": "standard",
+      "order": 30,
+      "dependsOn": [
+        "platform"
+      ],
+      "files": [
+        "content/10-skills.json",
+        "content/20-approval-rules.json"
+      ]
+    },
+    {
+      "name": "demo",
+      "profile": "demo",
+      "order": 40,
+      "dependsOn": [
+        "content"
+      ],
+      "files": [
+        "demo/10-demo.json"
+      ]
+    }
+  ]
+}

@@ -570,67 +570,163 @@ OTLP 导出为批量的 `POST {endpoint}/v1/traces`（JSON），span 来源为 `
 
 ## 21. 种子数据（seed）
 
-启动时自动生成一套可用的基础数据，幂等执行；系统内置项与用户新增项通过数据库 `IsSystem` 列区分。
+种子数据已从代码抽离为声明式 JSON，按层组织；启动时校验、按 profile 选择并幂等执行。
+
+### 21.1 配置项
 
 ```json
 {
   "seed": {
     "enabled": true,
-    "mode": "missing-only"
-  },
-  "database": {
-    "enabled": true,
-    "seedFromConfig": true
+    "mode": "missing-only",
+    "profile": "standard"
   }
 }
 ```
 
 | 字段 | 默认值 | 说明 |
 | --- | --- | --- |
-| `seed.enabled` | `true` | 是否自动种子；关闭后不会自动创建管理员/菜单/角色/基线配置 |
-| `seed.mode` | `missing-only` | `missing-only` 只补缺失；`force` 启动时重置系统内置项 |
+| `seed.enabled` | `true` | 是否自动种子；关闭后不会创建管理员/菜单/角色/基线配置 |
+| `seed.mode` | `missing-only` | `missing-only` 只补缺失；`force` 重置系统内置项 |
+| `seed.profile` | `standard` | `minimal` / `standard` / `demo`，决定加载到哪一层 |
 
-- 环境变量：`HARNESS_SEED_ENABLED=true|false`、`HARNESS_SEED_MODE=missing-only|force`。
-- 兼容：`database.seedFromConfig=false` 等价于关闭种子（旧配置仍有效）。
-- 覆盖范围：菜单/权限（`MenuCatalog`，72 个码）、内置角色（admin/operator/viewer）、初始管理员、模型档案（default + openai/azure-openai/deepseek/ollama/mock）、智能体档案（default/researcher/coder/planner）、内置工具（模块 + 23 个工具）、demo MCP 服务器、示例技能（目录 + 内联）、默认审批规则（appsettings 中的 `approval.rules`）。
-- `IsSystem`：种子插入或匹配到基线的行标记为系统项；用户在管理端新增的行保持 `false`。`force` 只更新/删除系统项，**用户新增项永不删除**。
-- 服务器内置项在 `force` 下会恢复基线，包括菜单改名/排序/显隐、内置角色权限、模型/智能体/工具/MCP/技能配置；**不会重置已有 admin 密码**（避免把管理员锁在门外），仅保证账号启用且具备 admin 角色。
+- 环境变量：`HARNESS_SEED_ENABLED`、`HARNESS_SEED_MODE`、`HARNESS_SEED_PROFILE`。
+- 兼容：`database.seedFromConfig=false` 等价于关闭种子。
+- profile 层级：
 
-### 21.1 CLI
+| profile | 加载层 | 内容 |
+| --- | --- | --- |
+| `minimal` | core | 菜单/权限（72）、内置角色（admin/operator/viewer）、初始管理员 |
+| `standard` | core + platform + content | 追加模型档案、智能体、工具、MCP、技能、审批规则 |
+| `demo` | 全部 | 追加演示模型/智能体/技能/审批规则 |
+
+### 21.2 目录结构
+
+```text
+seed/
+  manifest.json                     # 版本、层、profile、依赖、文件清单
+  core/
+    10-menus.json                   # 菜单/权限树
+    20-roles.json                   # 内置角色与菜单授权
+    30-admin.json                   # 初始管理员
+  platform/
+    10-models.json                  # 模型档案
+    20-agents.json                  # 智能体档案
+    30-tools.json                   # 工具/模块配置
+    40-mcp.json                     # MCP 服务器
+  content/
+    10-skills.json                  # 目录/内联技能
+    20-approval-rules.json          # 默认审批规则
+  demo/
+    10-demo.json                    # 可选演示数据
+```
+
+`manifest.json` 示例：
+
+```json
+{
+  "version": 1,
+  "layers": [
+    { "name": "core", "profile": "minimal", "order": 10, "dependsOn": [], "files": ["core/10-menus.json"] },
+    { "name": "platform", "profile": "standard", "order": 20, "dependsOn": ["core"], "files": ["platform/10-models.json"] },
+    { "name": "demo", "profile": "demo", "order": 40, "dependsOn": ["content"], "files": ["demo/10-demo.json"] }
+  ]
+}
+```
+
+- `order` 决定加载顺序，必须大于所依赖层；`dependsOn` 支持多级，加载时自动补齐依赖层。
+- `profile` 是该层的最低 profile；`minimal < standard < demo`。
+- `version` 当前只支持 `1`，用于后续结构升级。
+
+### 21.3 文件结构
+
+每个文件都是对象，按数据类别使用一个或多个键：
+
+| 键 | 类别 | 关键字段 |
+| --- | --- | --- |
+| `menus` | 菜单/权限 | `code / name / type / parentCode / route / component / icon / sort / description` |
+| `roles` | 内置角色 | `name / displayName / description / menus[]` |
+| `admin` | 初始管理员 | `username / displayName / passwordEnv / mustChangePassword / enabled` |
+| `models` | 模型档案 | `name / provider / model / baseUrl / apiKeyEnv / enabled / isDefault` |
+| `agents` | 智能体 | `id / name / model / instructions / tools / skills / mcpServers / enable*` |
+| `tools` | 工具 | `name / kind(module\|tool) / category / enabled / settings` |
+| `mcpServers` | MCP | `name / transport(stdio\|http) / command\|url / args / env / timeoutSeconds` |
+| `skills` | 技能 | `name / kind(directory\|inline) / path\|body / enabled` |
+| `rules` | 审批规则 | `tool / category / decision(allow\|deny)` |
+
+`demo` 层的文件可以包含 `models / agents / skills / rules`，执行后统一计入 `demo` 类别。
+
+### 21.4 校验与报告
+
+- 启动前加载并校验：manifest 版本/层名/依赖/顺序、菜单父子引用、角色菜单码、管理员字段、
+  模型/工具/MCP/技能字段、智能体模型与 MCP 引用、审批规则重复项。
+- 错误会阻断启动/执行，消息包含文件与条目，例如：
+
+```text
+种子文件校验失败：
+  - seed/platform/10-models.json: models[0].provider 不能为空
+```
+
+- 报告同时包含分类与分层统计：
+
+```json
+{
+  "mode": "missing-only",
+  "profile": "standard",
+  "inserted": 124,
+  "updated": 0,
+  "skipped": 0,
+  "deleted": 0,
+  "layers": [
+    { "name": "core", "inserted": 76, "skipped": 0 },
+    { "name": "platform", "inserted": 39, "skipped": 0 },
+    { "name": "content", "inserted": 9, "skipped": 0 }
+  ],
+  "categories": []
+}
+```
+
+- `IsSystem`：种子插入或匹配基线的行标记为系统项；用户新增行保持 `false`。
+  `force` 只更新/删除系统项，**用户新增项与用户数据永不删除**。
+- `force` 会恢复菜单改名/排序/显隐、内置角色授权、模型/智能体/工具/MCP/技能/审批规则；
+  **不会重置 admin 密码**，只保证账号启用且具备 admin 角色。
+- `missing-only` 下 admin 角色会补入新增的系统菜单码，避免升级后丢失新功能入口；
+  其他内置角色的自定义授权不被覆盖。
+
+### 21.5 新增一层或一类数据
+
+1. 新增一层：在 `seed/` 下建目录与 JSON，在 `manifest.json` 增加 layer，设置 `order`、`profile`、
+   `dependsOn` 与 `files`；层内文件可复用现有键。
+2. 新增一类数据：扩展 `SeedCatalog` 的 DTO/校验、`SeedService` 的执行分支与报告分类，
+   并在 `seed/manifest.json` 的文件中加入对应键；无代码层的新数据优先复用现有类别。
+3. 调整内容：直接改 JSON；建议用 `seed.profile=minimal` 的独立库验证，再执行 `force` 看基线差异。
+4. 新增后运行 `--seed`（或启动）确认校验、分层报告与幂等。
+
+### 21.6 CLI / API
 
 ```bash
 # 只补缺失，打印 JSON 报告后退出
-dotnet run --project src/AgentHarness.Cli -- --seed
+HARNESS_SEED_PROFILE=standard dotnet run --project src/AgentHarness.Cli -- --seed
 
-# 重置系统内置项（保留用户新增项），打印 JSON 报告后退出
-dotnet run --project src/AgentHarness.Cli -- --seed-force
+# 重置系统内置项（保留用户新增项）
+HARNESS_SEED_PROFILE=standard dotnet run --project src/AgentHarness.Cli -- --seed-force
 ```
-
-报告结构：`mode / executed / inserted / updated / skipped / deleted / markedSystem / categories[] / durationMs`。
-
-### 21.2 API
 
 | 方法 | 路径 | 权限 | 说明 |
 | --- | --- | --- | --- |
-| GET | `/api/admin/seed` | `system.reseed` | 返回 `enabled / mode / lastRun`（最近一次执行统计） |
-| POST | `/api/admin/seed/run` | `system.reseed` | Body `{ "mode": "missing-only"\|"force", "confirm": true, "confirmText": "RESEED" }` |
-| POST | `/api/admin/database/reseed` | `system.reseed` | 兼容别名，语义同 missing-only |
-| POST | `/api/admin/database/reseed-force` | `system.reseed` | 兼容别名，强制 force |
+| GET | `/api/admin/seed` | `system.reseed` | 返回 `enabled / mode / profile / lastRun` |
+| POST | `/api/admin/seed/run` | `system.reseed` | Body `{ "mode": "missing-only"\|"force", "profile": "demo", "confirm": true, "confirmText": "RESEED" }` |
 
-二次确认规则：
+- 所有重新种子请求必须 `confirm=true`；`force` 还需 `confirmText="RESEED"`。
+- 种子文件校验失败返回 400 `seed_validation_failed`，`errors[]` 包含逐条文件/条目信息。
 
-- 所有重新种子请求必须 `confirm=true`，否则 400 `confirm_required`；
-- `mode=force` 必须同时传 `confirmText="RESEED"`，否则 400 `force_confirm_required`；
-- 执行后会重建运行时并返回同一份统计报告；前端“系统维护 → 补齐种子 / 强制重置种子”已接入。
+### 21.7 风险与限制
 
-### 21.3 风险与限制
-
-- `seed.mode=force` 每次启动都会把系统内置项重置为基线，适合演示/测试环境；生产环境建议保持 `missing-only`。
-- 菜单/角色/配置的系统项被用户修改后，`force` 会覆盖这些修改；用户新增项与用户数据不受影响。
-- 初始管理员只在不存在 `admin` 用户时创建；`force` 不会改密码。忘记密码应通过 `HARNESS_ADMIN_PASSWORD` 重建账号或使用管理端重置流程。
-- `seed.enabled=false` 时若库为空，系统不会创建管理员/菜单/角色，Web 登录不可用；需要先手动导入基线或临时开启种子。
-- 种子不清理会话、审计、用户、角色授权中的用户数据；只处理 `IsSystem` 的系统内置配置项。
-- 多实例同时启动时各自执行种子；建议只在单实例执行，或由部署流程指定一个实例负责初始化。
+- `force` 会覆盖系统内置项的用户修改；生产环境建议保持 `missing-only`。
+- 初始管理员只在不存在时创建；`force` 不改密码。忘记密码用 `HARNESS_ADMIN_PASSWORD` 重建或管理端重置。
+- `seed.enabled=false` 且空库时不会创建管理员/菜单/角色，Web 登录不可用。
+- 种子不清理会话、审计、用户、角色授权等用户数据，只处理 `IsSystem` 配置项。
+- 多实例同时启动会各自执行；建议由部署流程指定单实例初始化。
 
 ## 22. 日志中心 `logs`
 

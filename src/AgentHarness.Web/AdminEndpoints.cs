@@ -691,6 +691,7 @@ public static class AdminApi
             {
                 enabled = state.Config.Seed.Enabled,
                 mode = state.Config.Seed.Mode,
+                profile = state.Config.Seed.Profile,
                 lastRun = last,
             });
         });
@@ -765,11 +766,31 @@ public static class AdminApi
         }
 
         HarnessConfig baseline = ConfigLoader.Load(null, state.RepoRoot, validate: false);
-        SeedReport report = await SeedService.RunAsync(
-            state.Database,
-            baseline,
-            state.RepoRoot,
-            mode == "force" ? SeedMode.Force : SeedMode.MissingOnly);
+        if (!string.IsNullOrWhiteSpace(request?.Profile))
+        {
+            baseline.Seed.Profile = request.Profile;
+        }
+
+        SeedReport report;
+        try
+        {
+            report = await SeedService.RunAsync(
+                state.Database,
+                baseline,
+                state.RepoRoot,
+                mode == "force" ? SeedMode.Force : SeedMode.MissingOnly);
+        }
+        catch (SeedValidationException ex)
+        {
+            return Results.BadRequest(new
+            {
+                ok = false,
+                error = ex.Message,
+                errors = ex.Errors,
+                code = "seed_validation_failed",
+            });
+        }
+
         await DatabaseConfigStore.ApplyAsync(state.Database, baseline, state.RepoRoot);
 
         try

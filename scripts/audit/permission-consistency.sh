@@ -13,11 +13,14 @@ bad(){ FAIL=$((FAIL+1)); echo "  FAIL  $1 :: ${2:-}"; }
 
 TMP=$(mktemp -d); trap 'rm -rf "$TMP"' EXIT
 
-# 1) 菜单目录中的权限码（代码是定义源；只取 All 中的 MenuDefinition 行）
-grep -oE 'new\("[a-z][a-z0-9._-]+", "[^"]*", MenuTypes\.' "$ROOT/src/AgentHarness.Hosting/Security/MenuCatalog.cs" \
-  | sed -E 's/new\("//; s/", ".*$//' | sort -u > "$TMP/menu-codes.txt"
+# 1) 菜单目录中的权限码（seed/core 是定义源）
+python3 - "$ROOT/seed/core/10-menus.json" > "$TMP/menu-codes.txt" <<'PY'
+import json, sys
+data = json.load(open(sys.argv[1], encoding='utf-8'))
+print('\n'.join(sorted({item['code'] for item in data['menus']})))
+PY
 MENU_COUNT=$(wc -l < "$TMP/menu-codes.txt")
-[ "$MENU_COUNT" -gt 50 ] && ok "菜单目录解析到 $MENU_COUNT 个权限码" || bad "菜单目录解析" "$MENU COUNT=$MENU_COUNT"
+[ "$MENU_COUNT" -gt 50 ] && ok "菜单目录解析到 $MENU_COUNT 个权限码" || bad "菜单目录解析" "MENU_COUNT=$MENU_COUNT"
 
 # 2) 后端 RBAC 映射引用的权限码：所有带点的码必须存在于菜单目录
 grep -oE '"[a-z][a-z0-9._-]*\.[a-z0-9._-]+"' "$ROOT/src/AgentHarness.Web/RbacMiddleware.cs" \

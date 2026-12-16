@@ -1,0 +1,242 @@
+{
+  "version": 1,
+  "tools": [
+    {
+      "name": "file",
+      "kind": "module",
+      "category": "file",
+      "enabled": true,
+      "description": "文件工具：读/写/删除/搜索",
+      "settings": {
+        "enableWrite": true,
+        "enableDelete": true,
+        "maxReadBytes": 2000000,
+        "maxSearchResults": 300
+      }
+    },
+    {
+      "name": "shell",
+      "kind": "module",
+      "category": "shell",
+      "enabled": false,
+      "description": "命令工具：受黑名单与超时约束",
+      "settings": {
+        "timeoutSeconds": 30,
+        "maxOutputChars": 8000
+      }
+    },
+    {
+      "name": "http",
+      "kind": "module",
+      "category": "http",
+      "enabled": true,
+      "description": "网络抓取工具：可限制字符数与主机",
+      "settings": {
+        "maxChars": 12000,
+        "timeoutSeconds": 25
+      }
+    },
+    {
+      "name": "time",
+      "kind": "module",
+      "category": "time",
+      "enabled": true,
+      "description": "时间工具：返回指定时区的当前时间",
+      "settings": {
+        "defaultTimezone": "Asia/Shanghai"
+      }
+    },
+    {
+      "name": "todo",
+      "kind": "module",
+      "category": "todo",
+      "enabled": true,
+      "description": "待办上下文提供器（计划跟踪）",
+      "settings": {}
+    },
+    {
+      "name": "read_file",
+      "kind": "tool",
+      "category": "file",
+      "enabled": true,
+      "description": "读取工作区文本文件",
+      "settings": {}
+    },
+    {
+      "name": "list_directory",
+      "kind": "tool",
+      "category": "file",
+      "enabled": true,
+      "description": "列出工作区目录",
+      "settings": {}
+    },
+    {
+      "name": "search_files",
+      "kind": "tool",
+      "category": "file",
+      "enabled": true,
+      "description": "按文件名搜索",
+      "settings": {}
+    },
+    {
+      "name": "grep",
+      "kind": "tool",
+      "category": "file",
+      "enabled": true,
+      "description": "按内容搜索",
+      "settings": {}
+    },
+    {
+      "name": "write_file",
+      "kind": "tool",
+      "category": "file",
+      "enabled": true,
+      "description": "写入文本文件",
+      "settings": {}
+    },
+    {
+      "name": "create_directory",
+      "kind": "tool",
+      "category": "file",
+      "enabled": true,
+      "description": "创建目录",
+      "settings": {}
+    },
+    {
+      "name": "delete_file",
+      "kind": "tool",
+      "category": "file",
+      "enabled": true,
+      "description": "删除文件",
+      "settings": {}
+    },
+    {
+      "name": "run_command",
+      "kind": "tool",
+      "category": "shell",
+      "enabled": true,
+      "description": "执行受限 shell 命令",
+      "settings": {}
+    },
+    {
+      "name": "http_get",
+      "kind": "tool",
+      "category": "http",
+      "enabled": true,
+      "description": "抓取 HTTP 页面",
+      "settings": {}
+    },
+    {
+      "name": "now",
+      "kind": "tool",
+      "category": "time",
+      "enabled": true,
+      "description": "获取当前时间",
+      "settings": {}
+    },
+    {
+      "name": "list_skills",
+      "kind": "tool",
+      "category": "skill",
+      "enabled": true,
+      "description": "列出可用技能",
+      "settings": {}
+    },
+    {
+      "name": "load_skill",
+      "kind": "tool",
+      "category": "skill",
+      "enabled": true,
+      "description": "加载技能正文",
+      "settings": {}
+    },
+    {
+      "name": "run_skill_script",
+      "kind": "tool",
+      "category": "skill",
+      "enabled": true,
+      "description": "运行技能脚本",
+      "settings": {}
+    },
+    {
+      "name": "get_agent_mode",
+      "kind": "tool",
+      "category": "system",
+      "enabled": true,
+      "description": "读取计划/执行模式",
+      "settings": {}
+    },
+    {
+      "name": "set_agent_mode",
+      "kind": "tool",
+      "category": "system",
+      "enabled": true,
+      "description": "切换计划/执行模式",
+      "settings": {}
+    },
+    {
+      "name": "read_skill_resource",
+      "kind": "tool",
+      "category": "skill",
+      "enabled": true,
+      "description": "读取技能资源文件",
+      "settings": {}
+    },
+    {
+      "name": "todos_add",
+      "kind": "tool",
+      "category": "todo",
+      "enabled": true,
+      "description": "添加待办",
+      "settings": {}
+    },
+    {
+      "name": "todos_complete",
+      "kind": "tool",
+      "category": "todo",
+      "enabled": true,
+      "description": "完成待办",
+      "settings": {}
+    },
+    {
+      "name": "todos_remove",
+      "kind": "tool",
+      "category": "todo",
+      "enabled": true,
+      "description": "删除待办",
+      "settings": {}
+    },
+    {
+      "name": "todos_get_remaining",
+      "kind": "tool",
+      "category": "todo",
+      "enabled": true,
+      "description": "读取未完成待办",
+      "settings": {}
+    },
+    {
+      "name": "memory_write",
+      "kind": "tool",
+      "category": "memory",
+      "enabled": true,
+      "description": "写入会话记忆",
+      "settings": {}
+    },
+    {
+      "name": "memory_read",
+      "kind": "tool",
+      "category": "memory",
+      "enabled": true,
+      "description": "读取会话记忆",
+      "settings": {}
+    },
+    {
+      "name": "memory_list",
+      "kind": "tool",
+      "category": "memory",
+      "enabled": true,
+      "description": "列出会话记忆",
+      "settings": {}
+    }
+  ]
+}
