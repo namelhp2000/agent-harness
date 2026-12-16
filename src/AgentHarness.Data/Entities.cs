@@ -318,7 +318,7 @@ public sealed class SessionEntity
     [SugarColumn(ColumnName = nameof(OwnerUserId), Length = 64, IsNullable = true, ColumnDescription = "所属用户 ID；NULL 为历史共享会话")]
     public string? OwnerUserId { get; set; }
 
-    [SugarColumn(ColumnName = nameof(PayloadJson), ColumnDataType = "TEXT", DefaultValue = "'{}'", ColumnDescription = "完整会话 JSON")]
+    [SugarColumn(ColumnName = nameof(PayloadJson), ColumnDataType = "TEXT", ColumnDescription = "完整会话 JSON")]
     public string PayloadJson { get; set; } = "{}";
 }
 

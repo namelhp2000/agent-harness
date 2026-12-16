@@ -1362,3 +1362,60 @@ exit=4
 - 技能目录校验要求目录存在；仅拷贝种子文件、未同步技能目录的部署会报错，需要同时部署 `skills/`。
 - profile 切换时，`force` 会删除“当前 profile 之外的系统项”（如从 demo 切到 standard），这是基线语义；用户新增项不受影响。
 - 自定义新数据类别仍需扩展 `SeedCatalog`/`SeedService` 代码；仅新增层或调整现有类别无需改代码。
+
+## 26. SQL Server 实体映射兼容（2026-12-16）
+
+### 26.1 复现环境
+
+- 环境检查：无 `sqlservr`、`sqlcmd`、Docker、Podman、containerd，无法启动 SQL Server 实例。
+- 因此按用户约定采用 **provider 差异静态审计 + SQLite 全量回归**；
+  审计覆盖实体注解、CodeFirst 生成类型、默认值、索引宽度、行限制与保留字。
+
+### 26.2 定位到的问题
+
+| # | 问题 | 原因 | 处理 |
+| --- | --- | --- | --- |
+| 1 | `ah_sessions.PayloadJson` 在 SQL Server 建表失败 | `ColumnDataType="TEXT"` 且声明 `DefaultValue="'{}'"`；SQL Server 不允许 text/ntext 建默认值 | 移除数据库默认值，由仓储/实体写入 `"{}"` |
+| 2 | 异常日志插入可能报行超限 | `StackTrace varchar(8000)` 与 Message/Parameters/Path/UA 等相加超过 8060 字节 | `StackTrace` 改为大文本，SQL Server 下落为 `nvarchar(max)` |
+
+### 26.3 兼容性逐项结论
+
+| 检查项 | 结论 |
+| --- | --- |
+| 列类型与长度 | 字符串 `Length` → `nvarchar(n)`；长文本 `TEXT` → 启动后 `nvarchar(max)`；`bigint`/`bit`/`datetime` 映射正常 |
+| text/ntext 与索引 | 所有 TEXT 列均不在任何索引中；索引只覆盖短标识/时间/枚举列 |
+| 默认值语法 | 数字/布尔/短字符串默认值可用；TEXT 默认值已全部移除 |
+| 自增/主键 | 自增列均为 `int` 主键（`IDENTITY(1,1)`）；字符串主键长度 ≤128 |
+| 可空 | 与实体一致；升级脚本保留 NOT NULL/NULL |
+| 保留字 | `Key/Value/Action/Level/Module/Path/Method/Target/Reason` 由 SqlSugar 生成 `[]`；代码查询全部走表达式，无裸 SQL |
+| 表名/列名 | 均为 `ah_*` 与字母开头标识符，无特殊字符 |
+| 唯一索引长度 | 最大 `ah_role_menus(RoleId,MenuCode)` 128 字符≈256 字节，低于 900 字节限制 |
+| CodeFirst 建表 | 新库创建 21 张表；`PayloadJson` 不再触发 text 默认值错误 |
+| 增量升级 | `ApplySqlServerTextCompatibility` 将 text/ntext 原地转 `nvarchar(max)`，幂等；需 ALTER 权限 |
+| 中文/长文本 | 转为 `nvarchar(max)` 后不再受非 Unicode text 限制 |
+
+### 26.4 改动清单
+
+- `SessionEntity.PayloadJson`：移除 `DefaultValue`。
+- `ErrorLogEntity.StackTrace`：`varchar(8000)` → `TEXT`。
+- `HarnessDatabase.ApplySqlServerTextCompatibility()`：SQL Server 启动时升级 15 个大文本列为 `nvarchar(max)`，失败抛出可定位异常。
+- 自测新增“SQL Server 映射静态审计”：TEXT 默认值、TEXT 索引、唯一索引宽度、大文本列、字段/表描述。
+- 重新生成 `docs/data-dictionary.md`；更新 `configuration.md` 第 7 节与 `architecture.md` 第 15.4 节。
+
+### 26.5 验证结果
+
+| 验证 | 结果 |
+| --- | --- |
+| 构建 | 0 警告 / 0 错误 |
+| 离线自测 | **57/57**（新增 SQL Server 静态审计） |
+| SQLite 在线回归 | auth 29、权限 6、配置 175、RBAC 30、菜单 45、加固 20、安全 55、新功能 39、日志 26、legacy 31，合计 **456/456** |
+| 静态审计 | 21 张表全部通过：TEXT 列无默认值/无索引，唯一索引 ≤900 字节，`StackTrace` 为大文本 |
+| SQLite 建表/CRUD/索引/迁移 | 全新库与旧库升级均通过；日志查询、异常堆栈写入正常 |
+
+### 26.6 仍有限制
+
+- **未做 SQL Server 真实连通性验证**：环境无实例/容器运行时，以上为静态审计与 DDL 语义检查；
+  接入真实实例后应补跑建表、CRUD、索引、增量升级四项。
+- SQL Server 文本列升级需要 `ALTER TABLE` 权限；权限不足时启动会明确失败，不会静默使用 text。
+- 跨 provider 不自动迁移数据；从 SQLite 切 SQL Server 需要新库 + seed 或手工迁移。
+- 唯一索引宽度按 900 字节保守限制；若未来使用 SQL Server 2016+ 可放宽到 1700 字节，但当前无需要。

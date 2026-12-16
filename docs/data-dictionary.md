@@ -209,7 +209,7 @@
 | `CreatedAt` | datetime | 否 | —（应用写入） | — | 创建时间（UTC） | — |
 | `UpdatedAt` | datetime | 否 | —（应用写入） | — | 更新时间（UTC） | ix_ah_sessions_updated（普通）<br>ix_ah_sessions_owner_updated（普通） |
 | `OwnerUserId` | varchar(64) | 是 | — | — | 所属用户 ID；NULL 为历史共享会话 | ix_ah_sessions_owner_updated（普通） |
-| `PayloadJson` | TEXT | 否 | '{}' | — | 完整会话 JSON | — |
+| `PayloadJson` | TEXT | 否 | — | — | 完整会话 JSON | — |
 
 ## `ah_approval_rules`
 
@@ -535,7 +535,7 @@
 | `TraceId` | varchar(64) | 是 | — | — | 关联 TraceId | ix_ah_error_logs_trace（普通） |
 | `ExceptionType` | varchar(256) | 否 | '' | — | 异常类型全名 | — |
 | `Message` | varchar(1000) | 否 | '' | — | 异常消息（截断） | — |
-| `StackTrace` | varchar(8000) | 是 | — | — | 异常堆栈（截断） | — |
+| `StackTrace` | TEXT | 是 | — | — | 异常堆栈（截断） | — |
 | `Method` | varchar(8) | 否 | 'GET' | — | HTTP 方法 | — |
 | `Path` | varchar(512) | 否 | '' | — | 请求路径 | — |
 | `QueryString` | varchar(1024) | 是 | — | — | 脱敏后的查询串 | — |

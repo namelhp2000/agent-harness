@@ -33,8 +33,8 @@ public sealed class ErrorLogEntity
     [SugarColumn(ColumnName = nameof(Message), Length = 1000, DefaultValue = "''", ColumnDescription = "异常消息（截断）")]
     public string Message { get; set; } = string.Empty;
 
-    /// <summary>完整堆栈（含内部异常），已按配置截断。</summary>
-    [SugarColumn(ColumnName = nameof(StackTrace), Length = 8000, IsNullable = true, ColumnDescription = "异常堆栈（截断）")]
+    /// <summary>完整堆栈（含内部异常），已按配置截断；SQL Server 下由启动迁移转为 nvarchar(max)，避免行超限。</summary>
+    [SugarColumn(ColumnName = nameof(StackTrace), ColumnDataType = "TEXT", IsNullable = true, ColumnDescription = "异常堆栈（截断）")]
     public string? StackTrace { get; set; }
 
     [SugarColumn(ColumnName = nameof(Method), Length = 8, DefaultValue = "'GET'", ColumnDescription = "HTTP 方法")]

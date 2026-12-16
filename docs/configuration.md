@@ -338,18 +338,50 @@ dotnet run --project src/AgentHarness.Cli -- --prompt "你好"
 | `autoMigrate` | `true` | 启动时 CodeFirst 建库建表 |
 | `seedFromConfig` | `true` | 首次启动把 appsettings 中的智能体/工具/MCP/技能/审批规则写入数据库 |
 
-数据库表：`ah_agents`、`ah_tools`、`ah_mcp_servers`、`ah_skills`、`ah_sessions`、`ah_approval_rules`、`ah_meta`。
-seed 只执行一次（由 `ah_meta` 中的 `seed.*` 标记保证）；之后通过 Web 配置中心或管理 API 修改，重启后保留。
+数据库表共 21 张：配置（`ah_agents`、`ah_models`、`ah_tools`、`ah_mcp_servers`、`ah_skills`、`ah_approval_rules`、`ah_sessions`、`ah_meta`）、
+认证/RBAC（`ah_users`、`ah_roles`、`ah_user_roles`、`ah_role_permissions`、`ah_menus`、`ah_role_menus`、`ah_user_menus`、`ah_role_parents`、`ah_auth_sessions`、`ah_auth_audit`、`ah_password_history`）、
+日志（`ah_error_logs`、`ah_operation_logs`）。完整字段见 [data-dictionary.md](data-dictionary.md)，schema 版本 v9。
 
-切换到 MySQL / PostgreSQL 示例：
+种子数据已改为分层声明式文件，按 `seed.profile` 选择 core/platform/content/demo；详见第 21 节。
+
+### 7.1 切换数据库
 
 ```bash
+# PostgreSQL
 HARNESS_DB_PROVIDER=postgresql \
 HARNESS_DB_CONNECTION="Host=127.0.0.1;Port=5432;Database=agentharness;Username=harness;Password=***" \
 dotnet run --project src/AgentHarness.Web
+
+# SQL Server
+HARNESS_DB_PROVIDER=sqlserver \
+HARNESS_DB_CONNECTION="Server=127.0.0.1,1433;Database=AgentHarness;User Id=sa;Password=***;TrustServerCertificate=True;Encrypt=False" \
+dotnet run --project src/AgentHarness.Web
 ```
 
-> 说明：当前环境没有 MySQL/PostgreSQL 服务，切换能力已实现但未做真实连通性验证；SQLite 已完整实测。
+切换 provider 不会自动搬迁旧库数据；需要新建目标库后重新 seed，或自行做数据迁移。
+
+### 7.2 Provider 差异与 SQL Server 兼容
+
+| 项 | SQLite | SQL Server | MySQL / PostgreSQL |
+| --- | --- | --- | --- |
+| 字符串 | `varchar(n)` | `nvarchar(n)`（SqlSugar 映射） | `varchar(n)` / `text` |
+| 长文本 | `TEXT` | 启动时由 `TEXT` **ALTER 为 `nvarchar(max)`** | `TEXT` / `longtext` |
+| 布尔 | `bit` | `bit` | `tinyint(1)` / `boolean` |
+| 自增主键 | `AUTOINCREMENT` | `IDENTITY(1,1)` | `AUTO_INCREMENT` / `serial` |
+| 时间 | `datetime` | `datetime2` / `datetimeoffset` | `datetime` / `timestamp` |
+| 标识符引用 | `"列"` | `[列]`（Key/Value/Action/Level 等保留字由 SqlSugar 自动引用） | 反引号/双引号 |
+
+SQL Server 专项处理：
+
+1. `TEXT/ntext` 不支持默认值、不能建索引、非 Unicode；`ah_sessions.PayloadJson` 已移除数据库默认值（由应用写入 `"{}"`）。
+2. `ah_error_logs.StackTrace` 改为大文本，避免 `varchar(8000)` 与其余列相加超过 8060 字节行限制。
+3. 启动时 `HarnessDatabase.ApplySqlServerTextCompatibility()` 将 15 个大文本列原地升级为 `nvarchar(max)`，已是该类型时跳过；需要 `ALTER TABLE` 权限。
+4. 唯一索引最大宽度 128 字符（`nvarchar` 约 256 字节），低于 SQL Server 900 字节限制；大文本列均不在索引中。
+5. CodeFirst 只建表/加列/建索引，不删除已有列；跨 provider 切换请使用新库或手工迁移。
+
+> 验证状态：当前环境没有 SQL Server 实例，也没有 Docker/Podman，无法做真实连通性验证。
+> 已做 provider 差异静态审计与自测（`SQL Server 映射静态审计：文本列/默认值/索引宽度`，57/57 通过），
+> 覆盖 TEXT 默认值、TEXT 索引、唯一索引宽度、大文本列与保留字引用；SQLite 已完整实测 456/456。
 
 ## 8. 审批 `approval`
 

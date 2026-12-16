@@ -568,6 +568,24 @@ Kestrel
   CodeFirst 不会强制修改；应用写入始终赋非空值，新库则与实体完全一致。
 - 索引创建是幂等的（`IF NOT EXISTS` 语义），重复启动不会重复建索引，也不会删除自定义索引。
 
+### 15.4 Provider 差异与 SQL Server 兼容
+
+- 实体注解使用可移植类型：`varchar(n)` / `TEXT` / `integer` / `bigint` / `bit` / `real` / `datetime`；
+  SqlSugar 按 provider 映射（SQL Server 字符串为 `nvarchar(n)`，布尔为 `bit`，自增为 `IDENTITY`）。
+- SQL Server 的 `TEXT/ntext` 是旧类型：不支持默认值、不能进索引、非 Unicode，
+  且 `varchar(8000)` 堆栈列会触发 8060 字节行限制。
+- 处理方式：
+  1. `PayloadJson` 移除 TEXT 默认值，由仓储写入 `"{}"`；
+  2. `StackTrace` 改为 `TEXT` 大文本；
+  3. `ApplySqlServerTextCompatibility()` 在 CodeFirst 后把 15 个大文本列
+     `ALTER COLUMN ... nvarchar(max)`，已是目标类型时跳过；
+  4. 唯一索引宽度控制在 128 字符以内，大文本列不建索引；
+  5. 保留字（`Key/Value/Action/Level/Module/Path/Method/Target`）由 SqlSugar 自动加 `[]`，
+     应用查询全部使用表达式，未拼接裸 SQL。
+- 兼容边界：CodeFirst 只增表/列/索引，不重建表；SQL Server 首次升级需要 `ALTER TABLE` 权限。
+- 验证：环境无 SQL Server 实例与容器运行时，采用静态审计 + SQLite 全量回归；
+  审计用例覆盖 TEXT 默认值、TEXT 索引、唯一索引宽度、Stack 行限制与保留字。
+
 ## 16. 种子数据分层
 
 ### 16.1 设计目标

@@ -2,9 +2,11 @@ using System.IO.Compression;
 using System.Net;
 using System.Net.Sockets;
 using System.Runtime.CompilerServices;
+using System.Reflection;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using SqlSugar;
 using AgentHarness.Abstractions.Agent;
 using AgentHarness.Abstractions.Chat;
 using AgentHarness.Abstractions.Tools;
@@ -92,6 +94,7 @@ internal static class SelfTestRunner
             await RunTestAsync("新功能配置校验：后台限制与 MCP 技能源", TestNewFeatureConfigAsync);
             await RunTestAsync("种子数据：空库 / 幂等 / 保留用户修改 / force 重置", () => TestSeedAsync(workRoot, repoRoot, logger));
             await RunTestAsync("种子分层：minimal / standard / demo / 损坏文件报错", () => TestSeedProfilesAsync(workRoot, repoRoot, logger));
+            await RunTestAsync("SQL Server 映射静态审计：文本列/默认值/索引宽度", TestSqlServerMappingAsync);
             await RunTestAsync("日志脱敏：JSON / 文本 / 查询串与截断", TestLogMaskingAsync);
             await RunTestAsync("日志中心：异步落库 / 过滤 / 分页 / 清理", () => TestLogStoreAsync(workRoot, logger));
             await RunTestAsync("日志配置：级别 / 队列 / 保留天数校验与覆盖", () => TestLogConfigAsync(repoRoot));
@@ -2664,6 +2667,90 @@ internal static class SelfTestRunner
                 CopyDirectory(directory, Path.Combine(destination, Path.GetFileName(directory)));
             }
         }
+    }
+
+    /// <summary>
+    /// SQL Server 映射静态审计（无实例时兜底）：
+    /// TEXT 列不能有默认值/不能进索引；唯一索引宽度不超过 900 字节；保留字由 SqlSugar 统一引用。
+    /// </summary>
+    private static Task TestSqlServerMappingAsync()
+    {
+        Type[] entities =
+        [
+            typeof(AgentConfigEntity), typeof(ToolConfigEntity), typeof(McpServerConfigEntity),
+            typeof(SkillConfigEntity), typeof(ModelConfigEntity), typeof(SessionEntity),
+            typeof(ApprovalRuleEntity), typeof(MetaEntity), typeof(UserEntity), typeof(RoleEntity),
+            typeof(UserRoleEntity), typeof(RolePermissionEntity), typeof(MenuEntity),
+            typeof(RoleMenuEntity), typeof(UserMenuEntity), typeof(RoleParentEntity),
+            typeof(AuthSessionEntity), typeof(AuthAuditEntity), typeof(PasswordHistoryEntity),
+            typeof(ErrorLogEntity), typeof(OperationLogEntity),
+        ];
+
+        foreach (Type type in entities)
+        {
+            SugarTable table = type.GetCustomAttribute<SugarTable>()
+                ?? throw new InvalidOperationException($"{type.Name} 缺少 SugarTable。");
+            Assert(table.TableName.StartsWith("ah_", StringComparison.Ordinal), $"{type.Name} 表名不规范。");
+            Assert(!string.IsNullOrWhiteSpace(table.TableDescription), $"{table.TableName} 缺少表描述。");
+
+            PropertyInfo[] properties = type.GetProperties();
+            SugarIndexAttribute[] indexes = type.GetCustomAttributes<SugarIndexAttribute>().ToArray();
+            foreach (PropertyInfo property in properties)
+            {
+                SugarColumn? column = property.GetCustomAttribute<SugarColumn>();
+                if (column is null)
+                {
+                    continue;
+                }
+
+                Assert(!string.IsNullOrWhiteSpace(column.ColumnDescription),
+                    $"{table.TableName}.{property.Name} 缺少字段描述。");
+                Assert(!column.ColumnName.Contains(']'), $"{table.TableName}.{column.ColumnName} 非法列名。");
+
+                bool isText = string.Equals(column.ColumnDataType, "TEXT", StringComparison.OrdinalIgnoreCase);
+                if (!isText)
+                {
+                    continue;
+                }
+
+                Assert(string.IsNullOrEmpty(column.DefaultValue),
+                    $"{table.TableName}.{column.ColumnName} 为 TEXT，不能声明数据库默认值（SQL Server 不允许）。");
+                foreach (SugarIndexAttribute index in indexes)
+                {
+                    Assert(!index.IndexFields.Keys.Contains(property.Name, StringComparer.OrdinalIgnoreCase),
+                        $"{table.TableName}.{column.ColumnName} 为 TEXT，不能进入索引 {index.IndexName}。");
+                }
+            }
+
+            foreach (SugarIndexAttribute index in indexes.Where(item => item.IsUnique))
+            {
+                int bytes = 0;
+                foreach (string field in index.IndexFields.Keys)
+                {
+                    PropertyInfo property = type.GetProperty(field)
+                        ?? throw new InvalidOperationException($"{table.TableName} 索引 {index.IndexName} 引用未知字段 {field}。");
+                    SugarColumn column = property.GetCustomAttribute<SugarColumn>()
+                        ?? throw new InvalidOperationException($"{table.TableName}.{field} 缺少 SugarColumn。");
+                    int length = column.Length > 0 ? column.Length : 255;
+                    bytes += column.ColumnDataType?.Equals("TEXT", StringComparison.OrdinalIgnoreCase) == true
+                        ? 0
+                        : length * 2;
+                }
+
+                Assert(bytes <= 900,
+                    $"{table.TableName} 唯一索引 {index.IndexName} 宽度 {bytes} 字节超过 SQL Server 900 字节限制。");
+            }
+        }
+
+        SugarColumn stack = typeof(ErrorLogEntity).GetProperty(nameof(ErrorLogEntity.StackTrace))!
+            .GetCustomAttribute<SugarColumn>()!;
+        Assert(string.Equals(stack.ColumnDataType, "TEXT", StringComparison.OrdinalIgnoreCase),
+            "异常堆栈必须使用大文本类型，避免 SQL Server 8060 字节行限制。");
+        SugarColumn payload = typeof(SessionEntity).GetProperty(nameof(SessionEntity.PayloadJson))!
+            .GetCustomAttribute<SugarColumn>()!;
+        Assert(string.IsNullOrEmpty(payload.DefaultValue),
+            "PayloadJson 为 TEXT，不能声明数据库默认值。");
+        return Task.CompletedTask;
     }
 
     private static Task TestLogMaskingAsync()

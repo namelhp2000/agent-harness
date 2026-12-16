@@ -22,6 +22,8 @@ workspace/
 *.log
 
 # ===== 本地工具链与缓存（不提交依赖） =====
+__pycache__/
+*.pyc
 .dotnet/
 .dotnet11/
 .dotnet-home/

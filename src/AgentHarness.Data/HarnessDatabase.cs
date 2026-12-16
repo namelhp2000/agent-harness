@@ -142,6 +142,9 @@ public sealed class HarnessDatabase : IDisposable
             typeof(ErrorLogEntity),
             typeof(OperationLogEntity));
 
+        // SQL Server：TEXT 为旧类型且不支持中文/默认值/索引，启动时统一升级为 nvarchar(max)。
+        this.ApplySqlServerTextCompatibility();
+
         // v5：新增菜单可见/启用/系统标记、角色启用、用户级授权表。旧行需要回填，避免 CodeFirst 加列默认值把既有菜单判为“隐藏/禁用”。
         if (previousVersion < 5)
         {
@@ -229,6 +232,77 @@ public sealed class HarnessDatabase : IDisposable
 
         this._db.Deleteable<T>().In(duplicates).ExecuteCommand();
         return duplicates.Count;
+    }
+
+    /// <summary>
+    /// SQL Server 文本列兼容：
+    /// 1) 实体使用可移植的 TEXT 声明，SQL Server CodeFirst 会创建旧版 text 类型；
+    ///    text 不支持中文、不能建索引/默认值，且长堆栈会触发 8060 字节行限制。
+    /// 2) 在这里把这些列原地 ALTER 为 nvarchar(max)，只执行一次（已是 nvarchar(max) 时跳过）。
+    /// </summary>
+    private void ApplySqlServerTextCompatibility()
+    {
+        if (!string.Equals(this.Provider, "sqlserver", StringComparison.OrdinalIgnoreCase))
+        {
+            return;
+        }
+
+        (string Table, string Column, bool Nullable)[] targets =
+        [
+            ("ah_agents", "Instructions", true),
+            ("ah_agents", "ToolsJson", true),
+            ("ah_agents", "SkillsJson", true),
+            ("ah_agents", "McpServersJson", true),
+            ("ah_tools", "SettingsJson", true),
+            ("ah_mcp_servers", "ArgsJson", true),
+            ("ah_mcp_servers", "EnvJson", true),
+            ("ah_mcp_servers", "HeadersJson", true),
+            ("ah_mcp_servers", "ToolAllowJson", true),
+            ("ah_mcp_servers", "ToolDenyJson", true),
+            ("ah_skills", "Body", true),
+            ("ah_models", "ExtraHeadersJson", true),
+            ("ah_sessions", "PayloadJson", false),
+            ("ah_meta", "Value", true),
+            ("ah_error_logs", "StackTrace", true),
+        ];
+
+        int upgraded = 0;
+        try
+        {
+            foreach ((string table, string column, bool nullable) in targets)
+            {
+                DbColumnInfo? info = this._db.DbMaintenance
+                    .GetColumnInfosByTableName(table, false)
+                    .FirstOrDefault(item => string.Equals(
+                        item.DbColumnName, column, StringComparison.OrdinalIgnoreCase));
+                if (info is null)
+                {
+                    continue;
+                }
+
+                string type = (info.DataType ?? string.Empty).Trim().ToLowerInvariant();
+                if (type is not ("text" or "ntext"))
+                {
+                    continue;
+                }
+
+                this._db.Ado.ExecuteCommand(
+                    $"ALTER TABLE [{table}] ALTER COLUMN [{column}] nvarchar(max) {(nullable ? "NULL" : "NOT NULL")}");
+                upgraded++;
+            }
+        }
+        catch (Exception ex)
+        {
+            string message = "SQL Server 文本列升级失败（需要 ALTER TABLE 权限）：" + ex.Message;
+            this.Warning = message;
+            this.Log?.Invoke(message);
+            throw new InvalidOperationException(message, ex);
+        }
+
+        if (upgraded > 0)
+        {
+            this.Log?.Invoke($"SQL Server：已将 {upgraded} 个 TEXT 列升级为 nvarchar(max)（中文/长文本兼容）。");
+        }
     }
 
     /// <summary>读取数据库里已记录的 schema 版本；表不存在（全新库）时返回 0。</summary>
