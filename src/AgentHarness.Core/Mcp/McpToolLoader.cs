@@ -1,0 +1,273 @@
+using System.Text;
+using System.Text.Json;
+using AgentHarness.Abstractions.Tools;
+using AgentHarness.Core.Diagnostics;
+
+namespace AgentHarness.Core.Mcp;
+
+/// <summary>MCP 工具集：把远端 MCP 工具适配成本地 <see cref="AITool"/>，并持有客户端生命周期。</summary>
+public sealed class McpToolset : IAsyncDisposable
+{
+    private readonly Dictionary<string, string> _remoteNames = new(StringComparer.OrdinalIgnoreCase);
+
+    public McpToolset(McpClient client, IReadOnlyList<AITool> tools)
+    {
+        this.Client = client;
+        this.Tools = tools;
+    }
+
+    public McpClient Client { get; }
+
+    public IReadOnlyList<AITool> Tools { get; }
+
+    public string RemoteToolName(string exposedName)
+        => this._remoteNames.TryGetValue(exposedName, out string? remote) ? remote : exposedName;
+
+    internal void Map(string exposedName, string remoteName) => this._remoteNames[exposedName] = remoteName;
+
+    public ValueTask DisposeAsync() => this.Client.DisposeAsync();
+}
+
+/// <summary>连接 MCP 服务器并把其工具 / 资源 / 提示词转换成 AITool。</summary>
+public static class McpToolLoader
+{
+    public static async Task<McpToolset> LoadAsync(
+        McpServerConfig config,
+        IHarnessLogger? logger = null,
+        CancellationToken cancellationToken = default)
+    {
+        logger ??= new ConsoleHarnessLogger();
+        McpClient client = await McpClient.ConnectAsync(config, logger, cancellationToken).ConfigureAwait(false);
+
+        try
+        {
+            IReadOnlyList<McpToolInfo> infos = await client.ListToolsAsync(cancellationToken).ConfigureAwait(false);
+            var tools = new List<AITool>();
+            var toolset = new McpToolset(client, tools);
+            int skipped = 0;
+
+            foreach (McpToolInfo info in infos)
+            {
+                if (!IsToolSelected(info.Name, config))
+                {
+                    skipped++;
+                    continue;
+                }
+
+                string exposedName = Sanitize($"{config.Name}__{info.Name}");
+                toolset.Map(exposedName, info.Name);
+
+                tools.Add(new AIFunction(
+                    exposedName,
+                    info.Description ?? $"{config.Name} MCP 工具 {info.Name}",
+                    info.InputSchema ?? JsonSchemaFactory.EmptyObjectSchema,
+                    (arguments, token) => CallAsync(client, info.Name, arguments, token),
+                    config.RequireApproval,
+                    "mcp"));
+            }
+
+            if (config.ExposeResourcesAsTools)
+            {
+                tools.AddRange(await CreateResourceToolsAsync(client, config, logger, cancellationToken).ConfigureAwait(false));
+            }
+
+            if (config.ExposePromptsAsTools)
+            {
+                tools.AddRange(await CreatePromptToolsAsync(client, config, logger, cancellationToken).ConfigureAwait(false));
+            }
+
+            logger.Info(
+                "mcp",
+                $"'{config.Name}' 提供 {tools.Count} 个可用工具" +
+                (skipped > 0 ? $"（白/黑名单跳过 {skipped} 个）" : " ") +
+                $"{string.Join(", ", tools.Select(t => t.Name))}");
+            return toolset;
+        }
+        catch
+        {
+            await client.DisposeAsync().ConfigureAwait(false);
+            throw;
+        }
+    }
+
+    internal static bool IsToolSelected(string remoteName, McpServerConfig config)
+    {
+        if ((config.ToolDeny ?? []).Any(pattern => ApprovalRuleSet.GlobMatch(remoteName, pattern)))
+        {
+            return false;
+        }
+
+        List<string> allow = config.ToolAllow ?? [];
+        return allow.Count == 0 || allow.Any(pattern => ApprovalRuleSet.GlobMatch(remoteName, pattern));
+    }
+
+    private static async Task<IReadOnlyList<AITool>> CreateResourceToolsAsync(
+        McpClient client,
+        McpServerConfig config,
+        IHarnessLogger logger,
+        CancellationToken cancellationToken)
+    {
+        var tools = new List<AITool>();
+        IReadOnlyList<(string Uri, string? Name, string? Description)> resources;
+
+        try
+        {
+            resources = await client.ListResourcesAsync(cancellationToken).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is TimeoutException or InvalidOperationException or IOException)
+        {
+            logger.Warn("mcp", $"读取 '{config.Name}' 资源列表失败，无法暴露资源工具：{ex.Message}");
+            return tools;
+        }
+
+        foreach ((string uri, string? name, string? description) in resources)
+        {
+            string exposedName = Sanitize($"{config.Name}__resource__{name ?? ShortName(uri)}");
+            string fixedUri = uri;
+            tools.Add(new AIFunction(
+                exposedName,
+                description ?? $"读取 MCP 资源 {uri}（{config.Name}）",
+                JsonSchemaFactory.EmptyObjectSchema,
+                async (_, token) =>
+                {
+                    string text = await client.ReadResourceAsync(fixedUri, token).ConfigureAwait(false);
+                    return text;
+                },
+                config.RequireApproval,
+                "mcp"));
+        }
+
+        return tools;
+    }
+
+    private static async Task<IReadOnlyList<AITool>> CreatePromptToolsAsync(
+        McpClient client,
+        McpServerConfig config,
+        IHarnessLogger logger,
+        CancellationToken cancellationToken)
+    {
+        var tools = new List<AITool>();
+        IReadOnlyList<(string Name, string? Description)> prompts;
+
+        try
+        {
+            prompts = await client.ListPromptsAsync(cancellationToken).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is TimeoutException or InvalidOperationException or IOException)
+        {
+            logger.Warn("mcp", $"读取 '{config.Name}' 提示词列表失败，无法暴露提示词工具：{ex.Message}");
+            return tools;
+        }
+
+        JsonElement schema = JsonSchemaFactory.Parse("""
+            {
+              "type": "object",
+              "properties": {
+                "arguments": {
+                  "type": "string",
+                  "description": "提示词参数，JSON 对象字符串；无参数时留空。"
+                }
+              }
+            }
+            """);
+
+        foreach ((string name, string? description) in prompts)
+        {
+            string exposedName = Sanitize($"{config.Name}__prompt__{name}");
+            string promptName = name;
+            tools.Add(new AIFunction(
+                exposedName,
+                description ?? $"渲染 MCP 提示词 {name}（{config.Name}）",
+                schema,
+                async (arguments, token) =>
+                {
+                    Dictionary<string, string> values = ParsePromptArguments(arguments);
+                    string text = await client.GetPromptAsync(promptName, values, token).ConfigureAwait(false);
+                    return text;
+                },
+                config.RequireApproval,
+                "mcp"));
+        }
+
+        return tools;
+    }
+
+    private static Dictionary<string, string> ParsePromptArguments(AIFunctionArguments arguments)
+    {
+        var result = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        if (!arguments.TryGetValue("arguments", out object? raw) || raw is null)
+        {
+            return result;
+        }
+
+        string json = raw switch
+        {
+            JsonElement element when element.ValueKind == JsonValueKind.String => element.GetString() ?? string.Empty,
+            JsonElement element => element.GetRawText(),
+            string text => text,
+            _ => string.Empty,
+        };
+
+        if (string.IsNullOrWhiteSpace(json))
+        {
+            return result;
+        }
+
+        try
+        {
+            using JsonDocument document = JsonDocument.Parse(json);
+            if (document.RootElement.ValueKind == JsonValueKind.Object)
+            {
+                foreach (JsonProperty property in document.RootElement.EnumerateObject())
+                {
+                    result[property.Name] = property.Value.ValueKind == JsonValueKind.String
+                        ? property.Value.GetString() ?? string.Empty
+                        : property.Value.GetRawText();
+                }
+            }
+        }
+        catch (JsonException)
+        {
+            // 参数不是合法 JSON 时忽略，按无参数渲染。
+        }
+
+        return result;
+    }
+
+    private static string ShortName(string uri)
+    {
+        string trimmed = uri.TrimEnd('/');
+        int index = trimmed.LastIndexOfAny(['/', ':']);
+        return index >= 0 && index + 1 < trimmed.Length ? trimmed[(index + 1)..] : trimmed;
+    }
+
+    private static async ValueTask<object?> CallAsync(
+        McpClient client,
+        string remoteName,
+        AIFunctionArguments arguments,
+        CancellationToken cancellationToken)
+    {
+        JsonElement payload = arguments.Raw.ValueKind == JsonValueKind.Object
+            ? arguments.Raw
+            : JsonDocument.Parse("{}").RootElement;
+
+        McpToolResult result = await client.CallToolAsync(remoteName, payload, cancellationToken).ConfigureAwait(false);
+        if (result.IsError)
+        {
+            throw new InvalidOperationException(result.Text);
+        }
+
+        return result.Text;
+    }
+
+    private static string Sanitize(string name)
+    {
+        var sb = new StringBuilder(name.Length);
+        foreach (char c in name)
+        {
+            sb.Append(char.IsLetterOrDigit(c) || c is '_' or '-' ? c : '_');
+        }
+
+        return sb.ToString();
+    }
+}

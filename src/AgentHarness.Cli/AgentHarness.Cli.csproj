@@ -1,0 +1,16 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <RootNamespace>AgentHarness.Cli</RootNamespace>
+    <AssemblyName>AgentHarness.Cli</AssemblyName>
+    <Description>智能体 harness 命令行：交互式对话、工具/技能/MCP 管理、会话持久化、自测。</Description>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\AgentHarness.Core\AgentHarness.Core.csproj" />
+    <ProjectReference Include="..\AgentHarness.Data\AgentHarness.Data.csproj" />
+    <ProjectReference Include="..\AgentHarness.Hosting\AgentHarness.Hosting.csproj" />
+  </ItemGroup>
+
+</Project>

@@ -1,0 +1,363 @@
+using SqlSugar;
+
+namespace AgentHarness.Data;
+
+/// <summary>数据库连接选项（来自 appsettings 的 database 节点，可被环境变量覆盖）。</summary>
+public sealed class DatabaseOptions
+{
+    /// <summary>是否启用数据库持久化；关闭时回退文件存储。</summary>
+    public bool Enabled { get; set; } = true;
+
+    /// <summary>sqlite | mysql | postgresql | sqlserver。</summary>
+    public string Provider { get; set; } = "sqlite";
+
+    /// <summary>连接串。SQLite 默认 Data Source=.harness/harness.db（相对仓库根）。</summary>
+    public string ConnectionString { get; set; } = "Data Source=.harness/harness.db";
+
+    /// <summary>启动时自动建库建表。</summary>
+    public bool AutoMigrate { get; set; } = true;
+
+    /// <summary>首次启动时把 appsettings 中的智能体/工具/MCP/技能配置写入数据库。</summary>
+    public bool SeedFromConfig { get; set; } = true;
+}
+
+/// <summary>配置表：智能体档案。所有运行期字段都显式存储，便于 UI 直接编辑。</summary>
+[SugarTable("ah_agents", "智能体档案")]
+[SugarIndex("ix_ah_agents_model", nameof(Model), OrderByType.Asc)]
+[SugarIndex("ix_ah_agents_enabled_updated", nameof(Enabled), OrderByType.Asc, nameof(UpdatedAt), OrderByType.Desc)]
+public sealed class AgentConfigEntity
+{
+    [SugarColumn(ColumnName = nameof(Id), Length = 64, IsPrimaryKey = true, ColumnDescription = "智能体标识（稳定主键）")]
+    public string Id { get; set; } = string.Empty;
+
+    [SugarColumn(ColumnName = nameof(Name), Length = 128, DefaultValue = "''", ColumnDescription = "显示名称")]
+    public string Name { get; set; } = string.Empty;
+
+    [SugarColumn(ColumnName = nameof(Description), Length = 512, IsNullable = true, ColumnDescription = "描述")]
+    public string? Description { get; set; }
+
+    [SugarColumn(ColumnName = nameof(Model), Length = 64, DefaultValue = "'default'", ColumnDescription = "引用的模型档案名")]
+    public string Model { get; set; } = "default";
+
+    [SugarColumn(ColumnName = nameof(Instructions), ColumnDataType = "TEXT", IsNullable = true, ColumnDescription = "系统提示词/指令")]
+    public string? Instructions { get; set; }
+
+    [SugarColumn(ColumnName = nameof(Mode), Length = 32, DefaultValue = "'execute'", ColumnDescription = "运行模式：execute/plan")]
+    public string Mode { get; set; } = "execute";
+
+    [SugarColumn(ColumnName = nameof(MaxIterations), DefaultValue = "12", ColumnDescription = "最大迭代轮数")]
+    public int MaxIterations { get; set; } = 12;
+
+    [SugarColumn(ColumnName = nameof(MaxToolCalls), DefaultValue = "40", ColumnDescription = "单轮最大工具调用数")]
+    public int MaxToolCalls { get; set; } = 40;
+
+    [SugarColumn(ColumnName = nameof(MaxToolResultChars), DefaultValue = "32000", ColumnDescription = "工具结果最大字符数")]
+    public int MaxToolResultChars { get; set; } = 32000;
+
+    [SugarColumn(ColumnName = nameof(ToolTimeoutSeconds), DefaultValue = "120", ColumnDescription = "工具调用超时（秒）")]
+    public int ToolTimeoutSeconds { get; set; } = 120;
+
+    [SugarColumn(ColumnName = nameof(Temperature), IsNullable = true, DefaultValue = "0.3", ColumnDescription = "采样温度")]
+    public double? Temperature { get; set; } = 0.3;
+
+    [SugarColumn(ColumnName = nameof(MaxOutputTokens), IsNullable = true, ColumnDescription = "最大输出 token 数")]
+    public int? MaxOutputTokens { get; set; }
+
+    [SugarColumn(ColumnName = nameof(CompactionTokenBudget), DefaultValue = "48000", ColumnDescription = "上下文压缩 token 预算")]
+    public int CompactionTokenBudget { get; set; } = 48000;
+
+    [SugarColumn(ColumnName = nameof(EnableAgentMode), DefaultValue = "1", ColumnDescription = "是否启用 Agent 模式")]
+    public bool EnableAgentMode { get; set; } = true;
+
+    [SugarColumn(ColumnName = nameof(EnableTodo), DefaultValue = "1", ColumnDescription = "是否启用待办工具")]
+    public bool EnableTodo { get; set; } = true;
+
+    [SugarColumn(ColumnName = nameof(EnableMemory), DefaultValue = "1", ColumnDescription = "是否启用记忆")]
+    public bool EnableMemory { get; set; } = true;
+
+    [SugarColumn(ColumnName = nameof(EnableSkills), DefaultValue = "1", ColumnDescription = "是否启用技能")]
+    public bool EnableSkills { get; set; } = true;
+
+    [SugarColumn(ColumnName = nameof(EnableCompaction), DefaultValue = "1", ColumnDescription = "是否启用上下文压缩")]
+    public bool EnableCompaction { get; set; } = true;
+
+    /// <summary>工具选择 JSON：{ include, exclude, excludeCategories }。</summary>
+    [SugarColumn(ColumnName = nameof(ToolsJson), ColumnDataType = "TEXT", IsNullable = true, ColumnDescription = "工具选择 JSON")]
+    public string? ToolsJson { get; set; }
+
+    /// <summary>技能选择 JSON：{ include, exclude, additionalPaths, enableScripts }。</summary>
+    [SugarColumn(ColumnName = nameof(SkillsJson), ColumnDataType = "TEXT", IsNullable = true, ColumnDescription = "技能选择 JSON")]
+    public string? SkillsJson { get; set; }
+
+    /// <summary>可用的 MCP 服务器名称 JSON 数组；空数组表示全部启用服务器。</summary>
+    [SugarColumn(ColumnName = nameof(McpServersJson), ColumnDataType = "TEXT", IsNullable = true, ColumnDescription = "MCP 服务器白名单 JSON")]
+    public string? McpServersJson { get; set; }
+
+    [SugarColumn(ColumnName = nameof(Enabled), DefaultValue = "1", ColumnDescription = "是否启用")]
+    public bool Enabled { get; set; } = true;
+
+    [SugarColumn(ColumnName = nameof(IsDefault), DefaultValue = "0", ColumnDescription = "是否默认智能体")]
+    public bool IsDefault { get; set; }
+
+    /// <summary>由种子基线创建：force 重置时会被还原，缺失模式下不会被覆盖。</summary>
+    [SugarColumn(ColumnName = nameof(IsSystem), DefaultValue = "0", ColumnDescription = "是否系统内置（force 重置会还原）")]
+    public bool IsSystem { get; set; }
+
+    [SugarColumn(ColumnName = nameof(UpdatedAt), ColumnDescription = "更新时间（UTC，应用写入）")]
+    public DateTime UpdatedAt { get; set; } = DateTime.UtcNow;
+}
+
+/// <summary>
+/// 工具配置表。
+/// Kind=module 表示内置工具模块（file/shell/http/time/todo），SettingsJson 直接映射到 ToolsSettings；
+/// Kind=tool 表示按工具名的启用/禁用覆盖（支持 * 通配）。
+/// </summary>
+[SugarTable("ah_tools", "工具配置")]
+[SugarIndex("ix_ah_tools_kind", nameof(Kind), OrderByType.Asc)]
+[SugarIndex("ix_ah_tools_category", nameof(Category), OrderByType.Asc)]
+public sealed class ToolConfigEntity
+{
+    [SugarColumn(ColumnName = nameof(Name), Length = 128, IsPrimaryKey = true, ColumnDescription = "工具或模块名")]
+    public string Name { get; set; } = string.Empty;
+
+    [SugarColumn(ColumnName = nameof(Kind), Length = 32, DefaultValue = "'module'", ColumnDescription = "module/tool")]
+    public string Kind { get; set; } = "module";
+
+    [SugarColumn(ColumnName = nameof(Category), Length = 32, DefaultValue = "'general'", ColumnDescription = "工具分类")]
+    public string Category { get; set; } = "general";
+
+    [SugarColumn(ColumnName = nameof(Enabled), DefaultValue = "1", ColumnDescription = "是否启用")]
+    public bool Enabled { get; set; } = true;
+
+    [SugarColumn(ColumnName = nameof(Description), Length = 512, IsNullable = true, ColumnDescription = "描述")]
+    public string? Description { get; set; }
+
+    [SugarColumn(ColumnName = nameof(SettingsJson), ColumnDataType = "TEXT", IsNullable = true, ColumnDescription = "工具设置 JSON")]
+    public string? SettingsJson { get; set; }
+
+    /// <summary>系统内置工具：force 重置时还原，用户新增工具不受影响。</summary>
+    [SugarColumn(ColumnName = nameof(IsSystem), DefaultValue = "0", ColumnDescription = "是否系统内置")]
+    public bool IsSystem { get; set; }
+
+    [SugarColumn(ColumnName = nameof(UpdatedAt), ColumnDescription = "更新时间（UTC，应用写入）")]
+    public DateTime UpdatedAt { get; set; } = DateTime.UtcNow;
+}
+
+/// <summary>MCP 服务器配置表。</summary>
+[SugarTable("ah_mcp_servers", "MCP 服务器配置")]
+[SugarIndex("ix_ah_mcp_servers_transport", nameof(Transport), OrderByType.Asc)]
+[SugarIndex("ix_ah_mcp_servers_enabled", nameof(Enabled), OrderByType.Asc)]
+public sealed class McpServerConfigEntity
+{
+    [SugarColumn(ColumnName = nameof(Name), Length = 64, IsPrimaryKey = true, ColumnDescription = "服务器名")]
+    public string Name { get; set; } = string.Empty;
+
+    [SugarColumn(ColumnName = nameof(Transport), Length = 16, DefaultValue = "'stdio'", ColumnDescription = "传输方式：stdio/http")]
+    public string Transport { get; set; } = "stdio";
+
+    [SugarColumn(ColumnName = nameof(Command), Length = 256, IsNullable = true, ColumnDescription = "stdio 启动命令")]
+    public string? Command { get; set; }
+
+    [SugarColumn(ColumnName = nameof(ArgsJson), ColumnDataType = "TEXT", IsNullable = true, ColumnDescription = "命令参数 JSON 数组")]
+    public string? ArgsJson { get; set; }
+
+    [SugarColumn(ColumnName = nameof(EnvJson), ColumnDataType = "TEXT", IsNullable = true, ColumnDescription = "环境变量 JSON 对象")]
+    public string? EnvJson { get; set; }
+
+    [SugarColumn(ColumnName = nameof(Url), Length = 512, IsNullable = true, ColumnDescription = "HTTP 端点")]
+    public string? Url { get; set; }
+
+    [SugarColumn(ColumnName = nameof(HeadersJson), ColumnDataType = "TEXT", IsNullable = true, ColumnDescription = "HTTP 头 JSON 对象")]
+    public string? HeadersJson { get; set; }
+
+    [SugarColumn(ColumnName = nameof(Enabled), DefaultValue = "1", ColumnDescription = "是否启用")]
+    public bool Enabled { get; set; } = true;
+
+    [SugarColumn(ColumnName = nameof(RequireApproval), DefaultValue = "0", ColumnDescription = "调用是否需要审批")]
+    public bool RequireApproval { get; set; }
+
+    [SugarColumn(ColumnName = nameof(Required), DefaultValue = "0", ColumnDescription = "是否必需（失败阻断启动）")]
+    public bool Required { get; set; }
+
+    [SugarColumn(ColumnName = nameof(TimeoutSeconds), DefaultValue = "60", ColumnDescription = "调用超时（秒）")]
+    public int TimeoutSeconds { get; set; } = 60;
+
+    [SugarColumn(ColumnName = nameof(ToolAllowJson), ColumnDataType = "TEXT", IsNullable = true, ColumnDescription = "工具白名单 JSON")]
+    public string? ToolAllowJson { get; set; }
+
+    [SugarColumn(ColumnName = nameof(ToolDenyJson), ColumnDataType = "TEXT", IsNullable = true, ColumnDescription = "工具黑名单 JSON")]
+    public string? ToolDenyJson { get; set; }
+
+    [SugarColumn(ColumnName = nameof(ExposeResourcesAsTools), DefaultValue = "0", ColumnDescription = "是否把资源暴露为工具")]
+    public bool ExposeResourcesAsTools { get; set; }
+
+    [SugarColumn(ColumnName = nameof(ExposePromptsAsTools), DefaultValue = "0", ColumnDescription = "是否把提示词暴露为工具")]
+    public bool ExposePromptsAsTools { get; set; }
+
+    /// <summary>系统内置 MCP 服务器：force 重置时还原，用户新增服务器不受影响。</summary>
+    [SugarColumn(ColumnName = nameof(IsSystem), DefaultValue = "0", ColumnDescription = "是否系统内置")]
+    public bool IsSystem { get; set; }
+
+    [SugarColumn(ColumnName = nameof(UpdatedAt), ColumnDescription = "更新时间（UTC，应用写入）")]
+    public DateTime UpdatedAt { get; set; } = DateTime.UtcNow;
+}
+
+/// <summary>
+/// 技能配置表。Kind=directory 表示技能目录来源（Path），Kind=inline 表示内联技能（Body）。
+/// </summary>
+[SugarTable("ah_skills", "技能配置")]
+[SugarIndex("ix_ah_skills_kind", nameof(Kind), OrderByType.Asc)]
+[SugarIndex("ix_ah_skills_enabled", nameof(Enabled), OrderByType.Asc)]
+public sealed class SkillConfigEntity
+{
+    [SugarColumn(ColumnName = nameof(Name), Length = 128, IsPrimaryKey = true, ColumnDescription = "技能名")]
+    public string Name { get; set; } = string.Empty;
+
+    [SugarColumn(ColumnName = nameof(Kind), Length = 16, DefaultValue = "'directory'", ColumnDescription = "directory/inline")]
+    public string Kind { get; set; } = "directory";
+
+    [SugarColumn(ColumnName = nameof(Path), Length = 512, IsNullable = true, ColumnDescription = "技能目录/文件路径")]
+    public string? Path { get; set; }
+
+    [SugarColumn(ColumnName = nameof(Description), Length = 512, IsNullable = true, ColumnDescription = "描述")]
+    public string? Description { get; set; }
+
+    [SugarColumn(ColumnName = nameof(Body), ColumnDataType = "TEXT", IsNullable = true, ColumnDescription = "内联技能正文")]
+    public string? Body { get; set; }
+
+    [SugarColumn(ColumnName = nameof(Enabled), DefaultValue = "1", ColumnDescription = "是否启用")]
+    public bool Enabled { get; set; } = true;
+
+    /// <summary>系统内置技能：force 重置时还原，用户新增技能不受影响。</summary>
+    [SugarColumn(ColumnName = nameof(IsSystem), DefaultValue = "0", ColumnDescription = "是否系统内置")]
+    public bool IsSystem { get; set; }
+
+    [SugarColumn(ColumnName = nameof(UpdatedAt), ColumnDescription = "更新时间（UTC，应用写入）")]
+    public DateTime UpdatedAt { get; set; } = DateTime.UtcNow;
+}
+
+/// <summary>
+/// 模型配置表：每个智能体可引用不同模型档案。
+/// 密钥不落库，只保存环境变量名（ApiKeyEnv），由运行时解析。
+/// </summary>
+[SugarTable("ah_models", "模型档案")]
+[SugarIndex("ix_ah_models_provider", nameof(Provider), OrderByType.Asc)]
+[SugarIndex("ix_ah_models_enabled", nameof(Enabled), OrderByType.Asc)]
+public sealed class ModelConfigEntity
+{
+    [SugarColumn(ColumnName = nameof(Name), Length = 64, IsPrimaryKey = true, ColumnDescription = "模型档案名")]
+    public string Name { get; set; } = string.Empty;
+
+    [SugarColumn(ColumnName = nameof(Provider), Length = 32, DefaultValue = "'openai'", ColumnDescription = "提供方：openai/azure-openai/deepseek/ollama/mock")]
+    public string Provider { get; set; } = "openai";
+
+    [SugarColumn(ColumnName = nameof(Model), Length = 128, DefaultValue = "'gpt-4o-mini'", ColumnDescription = "模型名")]
+    public string Model { get; set; } = "gpt-4o-mini";
+
+    [SugarColumn(ColumnName = nameof(BaseUrl), Length = 512, IsNullable = true, ColumnDescription = "API 基地址")]
+    public string? BaseUrl { get; set; }
+
+    [SugarColumn(ColumnName = nameof(ApiVersion), Length = 32, IsNullable = true, ColumnDescription = "Azure API 版本")]
+    public string? ApiVersion { get; set; }
+
+    [SugarColumn(ColumnName = nameof(TimeoutSeconds), DefaultValue = "180", ColumnDescription = "请求超时（秒）")]
+    public int TimeoutSeconds { get; set; } = 180;
+
+    [SugarColumn(ColumnName = nameof(MaxRetries), DefaultValue = "2", ColumnDescription = "最大重试次数")]
+    public int MaxRetries { get; set; } = 2;
+
+    /// <summary>密钥所在环境变量名；为空表示使用 provider 内置回退链。</summary>
+    [SugarColumn(ColumnName = nameof(ApiKeyEnv), Length = 128, IsNullable = true, ColumnDescription = "密钥环境变量名（不存密钥）")]
+    public string? ApiKeyEnv { get; set; }
+
+    [SugarColumn(ColumnName = nameof(ExtraHeadersJson), ColumnDataType = "TEXT", IsNullable = true, ColumnDescription = "额外请求头 JSON")]
+    public string? ExtraHeadersJson { get; set; }
+
+    [SugarColumn(ColumnName = nameof(Description), Length = 512, IsNullable = true, ColumnDescription = "描述")]
+    public string? Description { get; set; }
+
+    [SugarColumn(ColumnName = nameof(Enabled), DefaultValue = "1", ColumnDescription = "是否启用")]
+    public bool Enabled { get; set; } = true;
+
+    [SugarColumn(ColumnName = nameof(IsDefault), DefaultValue = "0", ColumnDescription = "是否默认模型")]
+    public bool IsDefault { get; set; }
+
+    /// <summary>系统内置模型档案：force 重置时还原，用户新增模型不受影响。</summary>
+    [SugarColumn(ColumnName = nameof(IsSystem), DefaultValue = "0", ColumnDescription = "是否系统内置")]
+    public bool IsSystem { get; set; }
+
+    [SugarColumn(ColumnName = nameof(UpdatedAt), ColumnDescription = "更新时间（UTC，应用写入）")]
+    public DateTime UpdatedAt { get; set; } = DateTime.UtcNow;
+}
+
+/// <summary>会话表：PayloadJson 保存完整会话（历史 + 提供器状态），其余列用于列表与排序。</summary>
+[SugarTable("ah_sessions", "会话")]
+[SugarIndex("ix_ah_sessions_updated", nameof(UpdatedAt), OrderByType.Desc)]
+[SugarIndex("ix_ah_sessions_owner_updated", nameof(OwnerUserId), OrderByType.Asc, nameof(UpdatedAt), OrderByType.Desc)]
+public sealed class SessionEntity
+{
+    [SugarColumn(ColumnName = nameof(SessionId), Length = 64, IsPrimaryKey = true, ColumnDescription = "会话 ID")]
+    public string SessionId { get; set; } = string.Empty;
+
+    [SugarColumn(ColumnName = nameof(Title), Length = 200, DefaultValue = "''", ColumnDescription = "会话标题")]
+    public string Title { get; set; } = string.Empty;
+
+    [SugarColumn(ColumnName = nameof(MessageCount), DefaultValue = "0", ColumnDescription = "消息条数")]
+    public int MessageCount { get; set; }
+
+    [SugarColumn(ColumnName = nameof(TokenEstimate), ColumnDataType = "bigint", DefaultValue = "0", ColumnDescription = "估算 token 数")]
+    public long TokenEstimate { get; set; }
+
+    [SugarColumn(ColumnName = nameof(CreatedAt), ColumnDescription = "创建时间（UTC）")]
+    public DateTimeOffset CreatedAt { get; set; } = DateTimeOffset.UtcNow;
+
+    [SugarColumn(ColumnName = nameof(UpdatedAt), ColumnDescription = "更新时间（UTC）")]
+    public DateTimeOffset UpdatedAt { get; set; } = DateTimeOffset.UtcNow;
+
+    /// <summary>会话所属用户；null 表示历史共享会话（升级前创建），仅数据范围 all 的账号可见。</summary>
+    [SugarColumn(ColumnName = nameof(OwnerUserId), Length = 64, IsNullable = true, ColumnDescription = "所属用户 ID；NULL 为历史共享会话")]
+    public string? OwnerUserId { get; set; }
+
+    [SugarColumn(ColumnName = nameof(PayloadJson), ColumnDataType = "TEXT", DefaultValue = "'{}'", ColumnDescription = "完整会话 JSON")]
+    public string PayloadJson { get; set; } = "{}";
+}
+
+/// <summary>审批规则表（“总是允许/总是拒绝”）。</summary>
+[SugarTable("ah_approval_rules", "审批规则")]
+[SugarIndex("ix_ah_approval_rules_tool", nameof(ToolPattern), OrderByType.Asc)]
+[SugarIndex("ix_ah_approval_rules_category", nameof(Category), OrderByType.Asc)]
+public sealed class ApprovalRuleEntity
+{
+    [SugarColumn(ColumnName = nameof(Id), IsPrimaryKey = true, IsIdentity = true, ColumnDescription = "自增主键")]
+    public int Id { get; set; }
+
+    [SugarColumn(ColumnName = nameof(ToolPattern), Length = 128, IsNullable = true, ColumnDescription = "工具名匹配模式（支持 *）")]
+    public string? ToolPattern { get; set; }
+
+    [SugarColumn(ColumnName = nameof(Category), Length = 32, IsNullable = true, ColumnDescription = "工具分类")]
+    public string? Category { get; set; }
+
+    [SugarColumn(ColumnName = nameof(Decision), Length = 16, DefaultValue = "'allow'", ColumnDescription = "allow/deny")]
+    public string Decision { get; set; } = "allow";
+
+    /// <summary>系统内置审批规则：force 重置时还原，用户新增规则不受影响。</summary>
+    [SugarColumn(ColumnName = nameof(IsSystem), DefaultValue = "0", ColumnDescription = "是否系统内置")]
+    public bool IsSystem { get; set; }
+
+    [SugarColumn(ColumnName = nameof(CreatedAt), ColumnDescription = "创建时间（UTC，应用写入）")]
+    public DateTime CreatedAt { get; set; } = DateTime.UtcNow;
+}
+
+/// <summary>元数据表：schema 版本与各类配置的 seed 标记。</summary>
+[SugarTable("ah_meta", "元数据")]
+public sealed class MetaEntity
+{
+    [SugarColumn(ColumnName = nameof(Key), Length = 128, IsPrimaryKey = true, ColumnDescription = "元数据键")]
+    public string Key { get; set; } = string.Empty;
+
+    [SugarColumn(ColumnName = nameof(Value), ColumnDataType = "TEXT", IsNullable = true, ColumnDescription = "元数据值")]
+    public string? Value { get; set; }
+
+    [SugarColumn(ColumnName = nameof(UpdatedAt), ColumnDescription = "更新时间（UTC，应用写入）")]
+    public DateTime UpdatedAt { get; set; } = DateTime.UtcNow;
+}

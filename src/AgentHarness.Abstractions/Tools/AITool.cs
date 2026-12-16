@@ -1,0 +1,87 @@
+using System.Text.Json;
+
+namespace AgentHarness.Abstractions.Tools;
+
+/// <summary>所有可被模型调用的工具的基类。</summary>
+public abstract class AITool
+{
+    public abstract string Name { get; }
+
+    public virtual string? Description { get; }
+
+    /// <summary>参数的 JSON Schema（object 类型）。无参数时返回空 object schema。</summary>
+    public virtual JsonElement JsonSchema => JsonSchemaFactory.EmptyObjectSchema;
+
+    /// <summary>是否需要在执行前获得人工/策略审批。写操作与命令执行默认需要审批。</summary>
+    public virtual bool RequiresApproval => false;
+
+    /// <summary>工具分类，用于审批策略与展示（如 mcp / file / shell / skill）。</summary>
+    public virtual string Category => "general";
+
+    public override string ToString() => this.Name;
+}
+
+/// <summary>工具调用的参数包。</summary>
+public sealed class AIFunctionArguments : Dictionary<string, object?>
+{
+    public AIFunctionArguments()
+        : base(StringComparer.OrdinalIgnoreCase)
+    {
+    }
+
+    public AIFunctionArguments(IDictionary<string, object?> values)
+        : base(values, StringComparer.OrdinalIgnoreCase)
+    {
+    }
+
+    /// <summary>原始 JSON 参数，供需要自行解析的工具使用。</summary>
+    public JsonElement Raw { get; set; }
+
+    /// <summary>本轮运行可用的服务（会话、日志、取消令牌等），由运行时注入。</summary>
+    public IServiceProvider? Services { get; set; }
+}
+
+/// <summary>具体可执行的函数工具。</summary>
+public sealed class AIFunction : AITool
+{
+    private readonly Func<AIFunctionArguments, CancellationToken, ValueTask<object?>> _invoker;
+
+    public AIFunction(
+        string name,
+        string? description,
+        JsonElement jsonSchema,
+        Func<AIFunctionArguments, CancellationToken, ValueTask<object?>> invoker,
+        bool requiresApproval = false,
+        string category = "general")
+    {
+        this.Name = name;
+        this.Description = description;
+        this.JsonSchemaValue = jsonSchema;
+        this.RequiresApproval = requiresApproval;
+        this.Category = category;
+        this._invoker = invoker;
+    }
+
+    public override string Name { get; }
+
+    public override string? Description { get; }
+
+    public override bool RequiresApproval { get; }
+
+    public override string Category { get; }
+
+    public JsonElement JsonSchemaValue { get; }
+
+    public override JsonElement JsonSchema => this.JsonSchemaValue;
+
+    public ValueTask<object?> InvokeAsync(AIFunctionArguments arguments, CancellationToken cancellationToken = default)
+        => this._invoker(arguments, cancellationToken);
+}
+
+/// <summary>JSON Schema 辅助工具。</summary>
+public static class JsonSchemaFactory
+{
+    public static JsonElement EmptyObjectSchema { get; } = JsonDocument.Parse("""{"type":"object","properties":{}}""").RootElement.Clone();
+
+    public static JsonElement Parse(string json) => JsonDocument.Parse(json).RootElement.Clone();
+}

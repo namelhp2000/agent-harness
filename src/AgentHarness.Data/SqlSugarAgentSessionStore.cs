@@ -1,0 +1,118 @@
+using System.Text.Json;
+using AgentHarness.Abstractions.Agent;
+using SqlSugar;
+using AgentHarness.Abstractions.Chat;
+using AgentHarness.Core.Sessions;
+
+namespace AgentHarness.Data;
+
+/// <summary>把会话（历史 + 状态）持久化到数据库；PayloadJson 保留完整结构，列用于列表排序。</summary>
+public sealed class SqlSugarAgentSessionStore : IAgentSessionStore
+{
+    private readonly HarnessDatabase _database;
+
+    public SqlSugarAgentSessionStore(HarnessDatabase database) => this._database = database;
+
+    public async Task SaveAsync(AgentSession session, CancellationToken cancellationToken = default)
+    {
+        string payload = JsonSerializer.Serialize(AgentSessionSerializer.Serialize(session));
+        string? owner = session.StateBag.GetValue<string>("web_owner");
+        if (string.IsNullOrWhiteSpace(owner))
+        {
+            // 会话在升级前创建或由非 Web 渠道创建：保留数据库中已有归属，避免覆盖为 null。
+            owner = await this._database.Db.Queryable<SessionEntity>()
+                .Where(x => x.SessionId == session.SessionId)
+                .Select(x => x.OwnerUserId)
+                .FirstAsync()
+                .ConfigureAwait(false);
+        }
+
+        var entity = new SessionEntity
+        {
+            SessionId = session.SessionId,
+            Title = DeriveTitle(session),
+            MessageCount = session.ChatHistory.Count,
+            TokenEstimate = session.EstimateTokenCount(),
+            CreatedAt = session.CreatedAt,
+            UpdatedAt = session.UpdatedAt,
+            OwnerUserId = string.IsNullOrWhiteSpace(owner) ? null : owner,
+            PayloadJson = payload,
+        };
+
+        await this._database.Db.Storageable(entity)
+            .WhereColumns(x => x.SessionId)
+            .ExecuteCommandAsync()
+            .ConfigureAwait(false);
+    }
+
+    public async Task<AgentSession?> LoadAsync(string sessionId, CancellationToken cancellationToken = default)
+    {
+        SessionEntity? entity = await this._database.Db.Queryable<SessionEntity>()
+            .Where(x => x.SessionId == sessionId)
+            .FirstAsync()
+            .ConfigureAwait(false);
+
+        if (entity is null || string.IsNullOrWhiteSpace(entity.PayloadJson))
+        {
+            return null;
+        }
+
+        try
+        {
+            using JsonDocument document = JsonDocument.Parse(entity.PayloadJson);
+            return AgentSessionSerializer.Deserialize(document.RootElement);
+        }
+        catch (JsonException)
+        {
+            return null;
+        }
+    }
+
+    public async Task<IReadOnlyList<SessionSummary>> ListAsync(CancellationToken cancellationToken = default)
+    {
+        List<SessionEntity> rows = await this._database.Db.Queryable<SessionEntity>()
+            .OrderBy(x => x.UpdatedAt, OrderByType.Desc)
+            .ToListAsync()
+            .ConfigureAwait(false);
+
+        return rows
+            .Where(row => row.MessageCount > 0)
+            .Select(row => new SessionSummary(row.SessionId, row.UpdatedAt, row.MessageCount, row.TokenEstimate)
+            {
+                Title = string.IsNullOrWhiteSpace(row.Title) ? null : row.Title,
+                OwnerUserId = row.OwnerUserId,
+            })
+            .ToList();
+    }
+
+    public async Task<bool> DeleteAsync(string sessionId, CancellationToken cancellationToken = default)
+    {
+        int affected = await this._database.Db.Deleteable<SessionEntity>()
+            .Where(x => x.SessionId == sessionId)
+            .ExecuteCommandAsync()
+            .ConfigureAwait(false);
+        return affected > 0;
+    }
+
+    public async Task<int> CountAsync()
+        => await this._database.Db.Queryable<SessionEntity>().CountAsync().ConfigureAwait(false);
+
+    private static string DeriveTitle(AgentSession session)
+    {
+        string? custom = session.StateBag.GetValue<string>("web_title");
+        if (!string.IsNullOrWhiteSpace(custom))
+        {
+            return custom.Trim();
+        }
+
+        ChatMessage? first = session.ChatHistory.FirstOrDefault(m =>
+            m.Role == ChatRole.User && !string.IsNullOrWhiteSpace(m.Text));
+        if (first is null)
+        {
+            return "新会话";
+        }
+
+        string text = first.Text.Replace('\r', ' ').Replace('\n', ' ').Trim();
+        return text.Length <= 60 ? text : text[..60] + "…";
+    }
+}

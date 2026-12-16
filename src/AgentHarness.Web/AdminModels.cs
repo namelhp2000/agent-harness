@@ -1,0 +1,213 @@
+using System.Text.Json;
+
+namespace AgentHarness.Web;
+
+public sealed record AdminToolSelectionDto(
+    IReadOnlyList<string> Include,
+    IReadOnlyList<string> Exclude,
+    IReadOnlyList<string> ExcludeCategories);
+
+public sealed record AdminSkillSelectionDto(
+    IReadOnlyList<string> Include,
+    IReadOnlyList<string> Exclude,
+    IReadOnlyList<string> AdditionalPaths,
+    bool? EnableScripts,
+    IReadOnlyList<string>? McpSources = null);
+
+public sealed record AdminAgentDto(
+    string Id,
+    string Name,
+    string? Description,
+    string Model,
+    string? Instructions,
+    string Mode,
+    int MaxIterations,
+    int MaxToolCalls,
+    int MaxToolResultChars,
+    int ToolTimeoutSeconds,
+    double? Temperature,
+    int? MaxOutputTokens,
+    int CompactionTokenBudget,
+    bool EnableAgentMode,
+    bool EnableTodo,
+    bool EnableMemory,
+    bool EnableSkills,
+    bool EnableCompaction,
+    AdminToolSelectionDto Tools,
+    AdminSkillSelectionDto Skills,
+    IReadOnlyList<string> McpServers,
+    bool Enabled,
+    bool IsDefault,
+    DateTime UpdatedAt,
+    bool IsSystem = false);
+
+public sealed record AgentUpsertRequest(
+    string? Id,
+    string? Name,
+    string? Description,
+    string? Model,
+    string? Instructions,
+    string? Mode,
+    int? MaxIterations,
+    int? MaxToolCalls,
+    int? MaxToolResultChars,
+    int? ToolTimeoutSeconds,
+    double? Temperature,
+    int? MaxOutputTokens,
+    int? CompactionTokenBudget,
+    bool? EnableAgentMode,
+    bool? EnableTodo,
+    bool? EnableMemory,
+    bool? EnableSkills,
+    bool? EnableCompaction,
+    AdminToolSelectionDto? Tools,
+    AdminSkillSelectionDto? Skills,
+    List<string>? McpServers,
+    bool? Enabled,
+    bool? IsDefault);
+
+public sealed record AdminToolDto(
+    string Name,
+    string Kind,
+    string Category,
+    bool Enabled,
+    string? Description,
+    JsonElement Settings,
+    bool BuiltInModule,
+    DateTime UpdatedAt,
+    bool IsSystem = false);
+
+public sealed record ToolUpsertRequest(
+    string? Name,
+    string? Kind,
+    string? Category,
+    bool? Enabled,
+    string? Description,
+    JsonElement? Settings);
+
+public sealed record AdminMcpServerDto(
+    string Name,
+    string Transport,
+    string? Command,
+    IReadOnlyList<string> Args,
+    Dictionary<string, string> Env,
+    string? Url,
+    Dictionary<string, string> Headers,
+    bool Enabled,
+    bool RequireApproval,
+    bool Required,
+    int TimeoutSeconds,
+    IReadOnlyList<string> ToolAllow,
+    IReadOnlyList<string> ToolDeny,
+    bool ExposeResourcesAsTools,
+    bool ExposePromptsAsTools,
+    DateTime UpdatedAt,
+    bool IsSystem = false);
+
+public sealed record McpServerUpsertRequest(
+    string? Name,
+    string? Transport,
+    string? Command,
+    List<string>? Args,
+    Dictionary<string, string>? Env,
+    string? Url,
+    Dictionary<string, string>? Headers,
+    bool? Enabled,
+    bool? RequireApproval,
+    bool? Required,
+    int? TimeoutSeconds,
+    List<string>? ToolAllow,
+    List<string>? ToolDeny,
+    bool? ExposeResourcesAsTools,
+    bool? ExposePromptsAsTools);
+
+public sealed record AdminSkillDto(
+    string Name,
+    string Kind,
+    string? Path,
+    string? Description,
+    string? Body,
+    bool Enabled,
+    IReadOnlyList<string> ResolvedSkills,
+    DateTime UpdatedAt,
+    bool IsSystem = false);
+
+public sealed record SkillUpsertRequest(
+    string? Name,
+    string? Kind,
+    string? Path,
+    string? Description,
+    string? Body,
+    bool? Enabled);
+
+/// <summary>模型档案（密钥只暴露环境变量名与是否已解析，不返回密钥值）。</summary>
+public sealed record AdminModelDto(
+    string Name,
+    string Provider,
+    string Model,
+    string? BaseUrl,
+    string? ApiVersion,
+    int TimeoutSeconds,
+    int MaxRetries,
+    string? ApiKeyEnv,
+    Dictionary<string, string> ExtraHeaders,
+    string? Description,
+    bool Enabled,
+    bool IsDefault,
+    bool HasCredentials,
+    string? KeySource,
+    DateTime UpdatedAt,
+    bool IsSystem = false);
+
+public sealed record ModelUpsertRequest(
+    string? Name,
+    string? Provider,
+    string? Model,
+    string? BaseUrl,
+    string? ApiVersion,
+    int? TimeoutSeconds,
+    int? MaxRetries,
+    string? ApiKeyEnv,
+    Dictionary<string, string>? ExtraHeaders,
+    string? Description,
+    bool? Enabled,
+    bool? IsDefault);
+
+public sealed record AdminModelProviderDto(
+    string Name,
+    string Description,
+    bool RequiresApiKey,
+    bool IsOffline,
+    IReadOnlyList<string> Aliases);
+
+public sealed record AdminPluginDto(
+    string Name,
+    string Description,
+    string? Version,
+    string Assembly,
+    string Type,
+    string? Error);
+
+/// <summary>插件生态总览：4 类扩展点的注册与发现结果。</summary>
+public sealed record AdminPluginOverviewDto(
+    bool PluginLoadingEnabled,
+    IReadOnlyList<AdminPluginDto> Plugins,
+    IReadOnlyList<AdminModelProviderDto> ModelProviders,
+    IReadOnlyList<string> ToolPlugins,
+    IReadOnlyList<string> McpTransports,
+    IReadOnlyList<string> SkillSources);
+
+/// <summary>从 Git 仓库导入技能：url 必填，path 可选（仓库内技能子目录）。</summary>
+public sealed record SkillGitImportRequest(string? Url, string? Path);
+
+public sealed record AdminMutationResult(
+    bool Ok,
+    bool Saved,
+    bool Applied,
+    string? Message,
+    object? Entity);
+
+/// <summary>重新种子请求：confirm 必须为 true；force 还需要 confirmText=RESEED。</summary>
+public sealed record SeedRunRequest(string? Mode, bool? Confirm, string? ConfirmText);
+
+public sealed record AdminReloadRequest(bool? Seeds, bool? ValidateOnly);

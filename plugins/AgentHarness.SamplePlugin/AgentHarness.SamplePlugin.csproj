@@ -1,0 +1,15 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>Library</OutputType>
+    <RootNamespace>AgentHarness.SamplePlugin</RootNamespace>
+    <AssemblyName>AgentHarness.SamplePlugin</AssemblyName>
+    <Description>示例插件：演示类技能（IAgentClassSkill）与插件扩展点。</Description>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="../../src/AgentHarness.Core/AgentHarness.Core.csproj" />
+    <ProjectReference Include="../../src/AgentHarness.Hosting/AgentHarness.Hosting.csproj" />
+  </ItemGroup>
+
+</Project>

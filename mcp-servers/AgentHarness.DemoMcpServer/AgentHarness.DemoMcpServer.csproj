@@ -1,0 +1,10 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <RootNamespace>AgentHarness.DemoMcpServer</RootNamespace>
+    <AssemblyName>AgentHarness.DemoMcpServer</AssemblyName>
+    <Description>示例 MCP 服务器（JSON-RPC over stdio），用于验证 harness 的 MCP 集成。</Description>
+  </PropertyGroup>
+
+</Project>

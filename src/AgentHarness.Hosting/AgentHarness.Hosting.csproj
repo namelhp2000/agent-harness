@@ -1,0 +1,13 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <RootNamespace>AgentHarness.Hosting</RootNamespace>
+    <Description>宿主层：配置文件、环境变量、模型客户端与 harness 运行时的统一装配（CLI 与 Web 共用）。</Description>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\AgentHarness.Core\AgentHarness.Core.csproj" />
+    <ProjectReference Include="..\AgentHarness.Data\AgentHarness.Data.csproj" />
+  </ItemGroup>
+
+</Project>

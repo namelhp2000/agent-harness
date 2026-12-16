@@ -1,0 +1,261 @@
+using AgentHarness.Abstractions.Chat;
+using AgentHarness.Abstractions.Tools;
+using AgentHarness.Core.Agent;
+using AgentHarness.Core.ChatClients;
+using AgentHarness.Core.Diagnostics;
+using AgentHarness.Core.Sessions;
+using AgentHarness.Core.Skills;
+using AgentHarness.Data;
+
+namespace AgentHarness.Hosting;
+
+/// <summary>
+/// 把配置翻译成 harness 运行时所需对象。CLI 与 Web 共用同一套装配逻辑，
+/// 避免两个宿主对配置项的理解出现偏差（例如工具白名单、审批规则、压缩策略）。
+/// </summary>
+public static class HarnessRuntimeBuilder
+{
+    public static HarnessOptions BuildOptions(HarnessConfig config, IToolApprovalPolicy? approval = null)
+        => BuildOptions(AgentProfileResolver.Resolve(config, null), approval);
+
+    public static HarnessOptions BuildOptions(
+        ResolvedProfile profile,
+        IToolApprovalPolicy? approval = null,
+        IHarnessLogger? logger = null)
+    {
+        HarnessConfig config = profile.Config;
+        AgentSettings agent = profile.Agent;
+        logger ??= new ConsoleHarnessLogger();
+
+        var options = new HarnessOptions
+        {
+            AgentName = agent.Name,
+            Instructions = agent.Instructions,
+            WorkspaceRoot = config.Tools.WorkspaceRoot,
+            MaxIterations = agent.MaxIterations,
+            MaxToolCalls = agent.MaxToolCalls,
+            MaxToolResultChars = agent.MaxToolResultChars,
+            ToolTimeout = TimeSpan.FromSeconds(agent.ToolTimeoutSeconds),
+            Temperature = agent.Temperature is double temperature ? (float)temperature : null,
+            MaxOutputTokens = agent.MaxOutputTokens,
+            EnableCompaction = profile.EnableCompaction && agent.EnableCompaction,
+            CompactionTokenBudget = agent.CompactionTokenBudget,
+            CompactionStrategy = config.Compaction.Strategy,
+            MinRetainedMessages = config.Compaction.MinRetainedMessages,
+            MaxSummaryChars = config.Compaction.MaxSummaryChars,
+            SummaryPrompt = config.Compaction.SummaryPrompt,
+            CompactionContextWindowTokens = config.Compaction.ContextWindowTokens,
+            CompactionReserveTokens = config.Compaction.ReserveTokens,
+            MaxRetries = profile.Model.MaxRetries,
+            InitialMode = agent.Mode,
+            EnableFileTools = config.Tools.EnableFileTools && config.Tools.File.Enabled,
+            EnableFileWriteTools = config.Tools.File.EnableWrite,
+            EnableFileDeleteTools = config.Tools.File.EnableDelete,
+            MaxFileReadBytes = config.Tools.File.MaxReadBytes,
+            MaxSearchResults = config.Tools.File.MaxSearchResults,
+            EnableShellTool = config.Tools.EnableShellTool || config.Tools.Shell.Enabled,
+            ShellTimeout = TimeSpan.FromSeconds(config.Tools.Shell.TimeoutSeconds),
+            ShellMaxOutputChars = config.Tools.Shell.MaxOutputChars,
+            EnableHttpTool = config.Tools.EnableHttpTool && config.Tools.Http.Enabled,
+            HttpMaxChars = config.Tools.Http.MaxChars,
+            HttpTimeoutSeconds = config.Tools.Http.TimeoutSeconds,
+            EnableTimeTool = config.Tools.Time.Enabled,
+            DefaultTimezone = config.Tools.Time.DefaultTimezone,
+            EnableTodo = config.Tools.EnableTodo && agent.EnableTodo,
+            EnableAgentMode = agent.EnableAgentMode,
+            EnableMemory = config.Memory.Enabled && agent.EnableMemory,
+            MemoryDirectory = config.Memory.Directory,
+            EnableSkills = config.Skills.Enabled && agent.EnableSkills,
+            EnableSkillScripts = config.Skills.EnableScripts && (agent.Skills.EnableScripts ?? true),
+            RequireApprovalForSkillScripts = config.Skills.RequireApprovalForScripts,
+            EnableBackgroundAgents = config.BackgroundAgents.Enabled && agent.EnableBackgroundAgents,
+            MaxSkillBodyChars = config.Skills.MaxBodyChars,
+            SkillScriptTimeout = TimeSpan.FromSeconds(config.Skills.ScriptTimeoutSeconds),
+            ApprovalPolicy = approval,
+            EnableMessageInjection = profile.EnableMessageInjection,
+            ToolFilter = CombineToolFilters(
+                BuildToolFilter(agent.Tools),
+                BuildToolFilter(new ToolSelectionSettings { Exclude = [.. config.ToolExcludes] })),
+            LoopAgent = new LoopAgentOptions
+            {
+                Enabled = profile.LoopAgent.Enabled,
+                MaxAttempts = profile.LoopAgent.MaxAttempts,
+                SuccessContains = profile.LoopAgent.SuccessContains,
+                RetryPrompt = profile.LoopAgent.RetryPrompt,
+            },
+        };
+
+        options.ShellDeniedPatterns.AddRange(config.Tools.Shell.DeniedPatterns);
+        options.ShellAllowedCommands.AddRange(config.Tools.Shell.AllowedCommands);
+        options.CompactionPipeline.AddRange(config.Compaction.Pipeline);
+        options.HttpAllowedHosts.AddRange(config.Tools.Http.AllowedHosts);
+        options.SkillPaths.AddRange(profile.SkillPaths);
+        options.AllMcpServers.AddRange(config.McpServers.Where(server => server.Enabled));
+        options.BackgroundAgentOptions.MaxConcurrent = config.BackgroundAgents.MaxConcurrent;
+        options.BackgroundAgentOptions.TimeoutSeconds = config.BackgroundAgents.TimeoutSeconds;
+        options.BackgroundAgentOptions.MaxTasksPerSession = config.BackgroundAgents.MaxTasksPerSession;
+        options.BackgroundAgentOptions.MaxRetainedTasks = config.BackgroundAgents.MaxRetainedTasks;
+        options.BackgroundAgentOptions.MaxResultChars = config.BackgroundAgents.MaxResultChars;
+        options.BackgroundAgentOptions.MaxDepth = config.BackgroundAgents.MaxDepth;
+        options.BackgroundAgentOptions.RequireApproval = config.BackgroundAgents.RequireApproval;
+        options.BackgroundAgentOptions.ApprovalMode = config.BackgroundAgents.ApprovalMode;
+        options.BackgroundAgentOptions.AllowedAgents.AddRange(config.BackgroundAgents.AllowedAgents);
+
+        List<string> mcpSkillSelection = agent.Skills.McpSources;
+        bool noMcpSkills = mcpSkillSelection.Any(item =>
+            item.Equals(AgentProfileResolver.NoMcp, StringComparison.OrdinalIgnoreCase));
+
+        foreach (SkillSourceSettings source in config.Skills.Sources.Where(source =>
+                     source.Enabled && !string.Equals(source.Type, "directory", StringComparison.OrdinalIgnoreCase)))
+        {
+            var request = new SkillSourceRequest
+            {
+                Type = source.Type,
+                Root = source.Path,
+                Options = new Dictionary<string, string>(source.Options, StringComparer.OrdinalIgnoreCase),
+            };
+
+            if (string.Equals(source.Type, "mcp", StringComparison.OrdinalIgnoreCase))
+            {
+                if (noMcpSkills)
+                {
+                    continue;
+                }
+
+                string server = request.Options.TryGetValue("server", out string? configured) && !string.IsNullOrWhiteSpace(configured)
+                    ? configured.Trim()
+                    : request.Root.Trim();
+                if (mcpSkillSelection.Count > 0 &&
+                    !mcpSkillSelection.Contains(server, StringComparer.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+            }
+
+            options.SkillSources.Add(request);
+        }
+
+        options.SkillInclude.AddRange(config.Skills.Include);
+        options.SkillInclude.AddRange(agent.Skills.Include);
+        options.SkillExclude.AddRange(config.Skills.Exclude);
+        options.SkillExclude.AddRange(agent.Skills.Exclude);
+        options.InlineSkills.AddRange(config.Skills.Inline
+            .Where(s => s.Enabled)
+            .Select(s => new InlineSkillDefinition
+            {
+                Name = s.Name,
+                Description = s.Description,
+                Body = s.Body,
+            }));
+        options.McpServers.AddRange(profile.McpServers);
+
+        // 插件工具：与内置工具统一参与档案过滤、审批与计划模式拦截。
+        options.ExtraTools.AddRange(ToolPluginRegistry.CreateTools(new ToolPluginContext
+        {
+            Config = config,
+            Agent = agent,
+            Profile = profile,
+            WorkspaceRoot = config.Tools.WorkspaceRoot,
+            Logger = logger,
+        }));
+
+        return options;
+    }
+
+    /// <summary>把档案的工具选择规则编译成运行时过滤器（静态工具、技能工具、MCP 工具统一生效）。</summary>
+    public static Func<AITool, bool>? BuildToolFilter(ToolSelectionSettings selection)
+    {
+        bool hasInclude = selection.Include.Count > 0;
+        bool hasExclude = selection.Exclude.Count > 0;
+        bool hasCategories = selection.ExcludeCategories.Count > 0;
+        if (!hasInclude && !hasExclude && !hasCategories)
+        {
+            return null;
+        }
+
+        return tool =>
+        {
+            if (hasCategories &&
+                selection.ExcludeCategories.Any(category =>
+                    string.Equals(category, tool.Category, StringComparison.OrdinalIgnoreCase)))
+            {
+                return false;
+            }
+
+            if (hasExclude && selection.Exclude.Any(pattern => ApprovalRuleSet.GlobMatch(tool.Name, pattern)))
+            {
+                return false;
+            }
+
+            return !hasInclude || selection.Include.Any(pattern => ApprovalRuleSet.GlobMatch(tool.Name, pattern));
+        };
+    }
+
+    public static IChatClient CreateChatClient(ResolvedProfile profile, IHarnessLogger logger)
+        => CreateChatClient(profile.Model, profile.ModelSettings, logger);
+
+    public static IChatClient CreateChatClient(ModelConnection model, HarnessConfig config, IHarnessLogger logger)
+        => CreateChatClient(model, config.Model, logger);
+
+    public static IChatClient CreateChatClient(ModelConnection model, ModelSettings settings, IHarnessLogger logger)
+    {
+        if (!ModelProviderRegistry.TryGet(model.Provider, out IModelProviderFactory factory))
+        {
+            logger.Warn(
+                "model",
+                $"未知模型 Provider '{model.Provider}'（可用：{ModelProviderRegistry.Names}），已回退到离线 Mock 模型。");
+            return new MockChatClient();
+        }
+
+        // 需要鉴权的厂商缺少密钥时回退 Mock，避免静默 401；Ollama / Mock 无需密钥。
+        if (factory.RequiresApiKey && !model.HasCredentials)
+        {
+            logger.Warn(
+                "model",
+                $"模型 '{model.Provider}/{model.Model}' 未找到密钥（model.apiKeyEnv 或 HARNESS_API_KEY / OPENAI_API_KEY / " +
+                "DEEPSEEK_API_KEY / AZURE_OPENAI_API_KEY），已回退到离线 Mock 模型。");
+            return new MockChatClient();
+        }
+
+        if (factory.Name == "ollama" && !model.HasCredentials)
+        {
+            logger.Info("model", $"Ollama 未配置密钥，使用无鉴权连接（{model.BaseUrl}）。");
+        }
+
+        return factory.Create(model, settings, logger);
+    }
+
+    /// <summary>合并档案级过滤与数据库全局工具开关：任一排除即不暴露。</summary>
+    public static Func<AITool, bool>? CombineToolFilters(Func<AITool, bool>? first, Func<AITool, bool>? second)
+    {
+        if (first is null)
+        {
+            return second;
+        }
+
+        if (second is null)
+        {
+            return first;
+        }
+
+        return tool => first(tool) && second(tool);
+    }
+
+    public static IAgentSessionStore CreateSessionStore(HarnessConfig config, HarnessDatabase? database)
+    {
+        if (!config.Sessions.Enabled || config.Sessions.Store.Equals("memory", StringComparison.OrdinalIgnoreCase))
+        {
+            return new InMemoryAgentSessionStore();
+        }
+
+        bool wantsDatabase = config.Sessions.Store.Equals("database", StringComparison.OrdinalIgnoreCase) ||
+                             config.Sessions.Store.Equals("db", StringComparison.OrdinalIgnoreCase) ||
+                             config.Sessions.Store.Equals("sqlite", StringComparison.OrdinalIgnoreCase);
+        if (wantsDatabase && database is not null)
+        {
+            return new SqlSugarAgentSessionStore(database);
+        }
+
+        return new FileAgentSessionStore(config.Sessions.Directory);
+    }
+}

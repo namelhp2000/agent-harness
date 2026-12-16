@@ -1,0 +1,502 @@
+using System.Security.Cryptography;
+using System.Text;
+using AgentHarness.Core.Diagnostics;
+using AgentHarness.Hosting.Logging;
+using AgentHarness.Hosting.Security;
+
+namespace AgentHarness.Web;
+
+/// <summary>接口所需权限：满足其中任意一个码即可通过（用于“多个页面都能读取”的共享接口）。</summary>
+public sealed record PermissionRequirement(IReadOnlyList<string> Codes)
+{
+    public string Display => string.Join(" | ", this.Codes);
+}
+
+/// <summary>
+/// 认证 + RBAC 中间件。
+/// 借鉴 ASP.NET Core 的“认证中间件 + Policy 授权”分层：先确认身份，再按“方法 + 路径”映射到权限码。
+/// 每个接口绑定到菜单目录中的页面码或按钮码（与前端 can() 使用同一份码），
+/// 读接口通常用页面码，写接口用按钮码，因此前端隐藏按钮与服务端 403 完全同源。
+/// 保留 HARNESS_WEB_TOKEN 作为自动化令牌（拥有全部权限），保证既有 CI/脚本可继续使用。
+/// </summary>
+public static class RbacMiddleware
+{
+    public const string PrincipalKey = "harness.auth";
+
+    private static readonly string[] ConfigViews =
+    [
+        "agents.view", "models.view", "tools.view", "mcp.view", "skills.view",
+    ];
+
+    public static void UseHarnessAuth(
+        this WebApplication app,
+        AuthService auth,
+        string? automationToken,
+        IHarnessLogger logger)
+    {
+        bool hasAutomationToken = !string.IsNullOrWhiteSpace(automationToken);
+        byte[] automationBytes = hasAutomationToken ? Encoding.UTF8.GetBytes(automationToken!) : [];
+
+        app.Use(async (context, next) =>
+        {
+            PathString path = context.Request.Path;
+            if (!path.StartsWithSegments("/api") ||
+                path.Equals("/api/health", StringComparison.OrdinalIgnoreCase) ||
+                path.StartsWithSegments("/api/auth/login") ||
+                path.StartsWithSegments("/api/auth/refresh"))
+            {
+                await next().ConfigureAwait(false);
+                return;
+            }
+
+            // 数据库未启用且未配置自动化令牌时保持旧的本地开发模式。
+            if (!auth.Enabled && !hasAutomationToken)
+            {
+                await next().ConfigureAwait(false);
+                return;
+            }
+
+            string provided = ReadToken(context);
+            if (hasAutomationToken && FixedTimeEquals(provided, automationBytes))
+            {
+                context.Items[PrincipalKey] = AutomationPrincipal();
+                RequestLogScope.StampUser("automation", "automation");
+                await next().ConfigureAwait(false);
+                return;
+            }
+
+            AuthPrincipal? principal = auth.Enabled ? await auth.AuthenticateAsync(provided) : null;
+            if (principal is null)
+            {
+                logger.Debug("auth", $"401 {context.Request.Method} {path}");
+                await WriteErrorAsync(context, 401, "未授权：请先登录或提供有效令牌。", "unauthorized");
+                return;
+            }
+
+            context.Items[PrincipalKey] = principal;
+            RequestLogScope.StampUser(principal.User.Id, principal.User.Username);
+
+            // 首次登录/重置密码后只允许访问认证相关 API，避免绕过强制改密。
+            if (principal.User.MustChangePassword && !path.StartsWithSegments("/api/auth"))
+            {
+                await WriteErrorAsync(context, 403, "首次登录需要先修改密码。", "password_change_required");
+                return;
+            }
+
+            PermissionRequirement? required = RequiredPermission(context.Request.Method, path);
+            if (required is null && !path.StartsWithSegments("/api/auth", StringComparison.OrdinalIgnoreCase))
+            {
+                // 默认拒绝：新接口必须先登记权限码，避免“忘记加鉴权”导致裸奔。
+                logger.Warn("auth", $"403 {context.Request.Method} {path} 未登记权限码（默认拒绝）");
+                await WriteErrorAsync(
+                    context,
+                    403,
+                    "该接口尚未登记权限码，已按默认拒绝处理。",
+                    "unmapped_endpoint");
+                return;
+            }
+
+            if (required is not null &&
+                !required.Codes.Any(code =>
+                    principal.User.Permissions.Contains(code, StringComparer.OrdinalIgnoreCase)))
+            {
+                logger.Debug("auth", $"403 {context.Request.Method} {path} 需要 {required.Display}");
+                await WriteErrorAsync(
+                    context,
+                    403,
+                    $"无权限执行该操作（需要 {required.Display}）。",
+                    "forbidden",
+                    required.Display);
+                return;
+            }
+
+            await next().ConfigureAwait(false);
+        });
+    }
+
+    public static AuthPrincipal? GetPrincipal(this HttpContext context)
+        => context.Items.TryGetValue(PrincipalKey, out object? value) ? value as AuthPrincipal : null;
+
+    /// <summary>按“方法 + 路径”解析所需权限码；null 表示只需登录。</summary>
+    public static PermissionRequirement? RequiredPermission(string method, PathString path)
+    {
+        string value = path.Value ?? string.Empty;
+        bool read = HttpMethods.IsGet(method) || HttpMethods.IsHead(method);
+        bool post = HttpMethods.IsPost(method);
+
+        static PermissionRequirement Any(params string[] codes) => new(codes);
+
+        // ---------------- 菜单 / 权限树：角色编辑器与菜单管理共用一个读接口 ----------------
+        if (value.StartsWith("/api/admin/menus", StringComparison.OrdinalIgnoreCase) ||
+            value.StartsWith("/api/admin/permissions", StringComparison.OrdinalIgnoreCase))
+        {
+            if (read || value.StartsWith("/api/admin/permissions", StringComparison.OrdinalIgnoreCase))
+            {
+                return Any("roles.view", "menus.view");
+            }
+
+            if (post && value.Equals("/api/admin/menus", StringComparison.OrdinalIgnoreCase))
+            {
+                return Any("menus.create");
+            }
+
+            if (HttpMethods.IsDelete(method))
+            {
+                return Any("menus.delete");
+            }
+
+            return Any("menus.edit");
+        }
+
+        // ---------------- 用户 / 角色 ----------------
+        if (value.StartsWith("/api/admin/users", StringComparison.OrdinalIgnoreCase))
+        {
+            if (read)
+            {
+                return Any("users.view");
+            }
+
+            if (value.EndsWith("/grants", StringComparison.OrdinalIgnoreCase))
+            {
+                return Any("users.grant");
+            }
+
+            if (value.EndsWith("/reset-password", StringComparison.OrdinalIgnoreCase))
+            {
+                return Any("users.reset");
+            }
+
+            if (value.EndsWith("/toggle", StringComparison.OrdinalIgnoreCase))
+            {
+                return Any("users.toggle");
+            }
+
+            return post && value.Equals("/api/admin/users", StringComparison.OrdinalIgnoreCase)
+                ? Any("users.create")
+                : Any("users.edit");
+        }
+
+        if (value.StartsWith("/api/admin/roles", StringComparison.OrdinalIgnoreCase))
+        {
+            if (read)
+            {
+                return Any("roles.view");
+            }
+
+            if (value.EndsWith("/copy", StringComparison.OrdinalIgnoreCase))
+            {
+                return Any("roles.copy");
+            }
+
+            if (value.EndsWith("/toggle", StringComparison.OrdinalIgnoreCase))
+            {
+                return Any("roles.toggle");
+            }
+
+            if (post && value.Equals("/api/admin/roles", StringComparison.OrdinalIgnoreCase))
+            {
+                return Any("roles.create");
+            }
+
+            return HttpMethods.IsDelete(method) ? Any("roles.delete") : Any("roles.edit");
+        }
+
+        // ---------------- 配置中心：读=页面码，写=按钮码 ----------------
+        if (value.StartsWith("/api/admin/agents", StringComparison.OrdinalIgnoreCase))
+        {
+            if (read)
+            {
+                return Any("agents.view");
+            }
+
+            if (value.EndsWith("/default", StringComparison.OrdinalIgnoreCase))
+            {
+                return Any("agents.default");
+            }
+
+            if (value.EndsWith("/toggle", StringComparison.OrdinalIgnoreCase))
+            {
+                return Any("agents.toggle");
+            }
+
+            if (HttpMethods.IsDelete(method))
+            {
+                return Any("agents.delete");
+            }
+
+            return post && value.Equals("/api/admin/agents", StringComparison.OrdinalIgnoreCase)
+                ? Any("agents.create")
+                : Any("agents.edit");
+        }
+
+        if (value.StartsWith("/api/admin/models", StringComparison.OrdinalIgnoreCase))
+        {
+            if (read)
+            {
+                return Any("models.view");
+            }
+
+            if (value.EndsWith("/default", StringComparison.OrdinalIgnoreCase))
+            {
+                return Any("models.default");
+            }
+
+            if (value.EndsWith("/toggle", StringComparison.OrdinalIgnoreCase))
+            {
+                return Any("models.toggle");
+            }
+
+            if (HttpMethods.IsDelete(method))
+            {
+                return Any("models.delete");
+            }
+
+            return post && value.Equals("/api/admin/models", StringComparison.OrdinalIgnoreCase)
+                ? Any("models.create")
+                : Any("models.edit");
+        }
+
+        if (value.StartsWith("/api/admin/tools", StringComparison.OrdinalIgnoreCase))
+        {
+            if (read)
+            {
+                return Any("tools.view");
+            }
+
+            if (value.EndsWith("/toggle", StringComparison.OrdinalIgnoreCase))
+            {
+                return Any("tools.toggle");
+            }
+
+            if (HttpMethods.IsDelete(method))
+            {
+                return Any("tools.delete");
+            }
+
+            return post && value.Equals("/api/admin/tools", StringComparison.OrdinalIgnoreCase)
+                ? Any("tools.create")
+                : Any("tools.edit");
+        }
+
+        if (value.StartsWith("/api/admin/mcp-servers", StringComparison.OrdinalIgnoreCase))
+        {
+            if (read)
+            {
+                return Any("mcp.view");
+            }
+
+            if (value.EndsWith("/toggle", StringComparison.OrdinalIgnoreCase))
+            {
+                return Any("mcp.toggle");
+            }
+
+            if (value.EndsWith("/debug", StringComparison.OrdinalIgnoreCase))
+            {
+                return Any("mcp.debug");
+            }
+
+            if (HttpMethods.IsDelete(method))
+            {
+                return Any("mcp.delete");
+            }
+
+            return post && value.Equals("/api/admin/mcp-servers", StringComparison.OrdinalIgnoreCase)
+                ? Any("mcp.create")
+                : Any("mcp.edit");
+        }
+
+        if (value.StartsWith("/api/admin/skills", StringComparison.OrdinalIgnoreCase))
+        {
+            if (value.StartsWith("/api/admin/skills/toggle/", StringComparison.OrdinalIgnoreCase))
+            {
+                return Any("skills.toggle");
+            }
+
+            if (value.StartsWith("/api/admin/skills/import", StringComparison.OrdinalIgnoreCase))
+            {
+                return Any("skills.import");
+            }
+
+            if (read)
+            {
+                return Any("skills.view");
+            }
+
+            if (HttpMethods.IsDelete(method))
+            {
+                return Any("skills.delete");
+            }
+
+            return post && value.Equals("/api/admin/skills", StringComparison.OrdinalIgnoreCase)
+                ? Any("skills.create")
+                : Any("skills.edit");
+        }
+
+        // ---------------- 系统维护 ----------------
+        if (value.StartsWith("/api/admin/database", StringComparison.OrdinalIgnoreCase))
+        {
+            if (value.EndsWith("/transaction-probe", StringComparison.OrdinalIgnoreCase))
+            {
+                return Any("system.database.probe");
+            }
+
+            if (value.EndsWith("/reseed", StringComparison.OrdinalIgnoreCase) ||
+                value.Contains("/seed", StringComparison.OrdinalIgnoreCase))
+            {
+                return Any("system.reseed");
+            }
+
+            return Any("system.database");
+        }
+
+        // ---------------- 日志中心：查看 / 导出 / 清理 三权分立 ----------------
+        if (value.StartsWith("/api/admin/logs", StringComparison.OrdinalIgnoreCase))
+        {
+            if (value.EndsWith("/export", StringComparison.OrdinalIgnoreCase))
+            {
+                return Any("logs.export");
+            }
+
+            if (value.EndsWith("/cleanup", StringComparison.OrdinalIgnoreCase) ||
+                value.EndsWith("/probe", StringComparison.OrdinalIgnoreCase))
+            {
+                return Any("logs.clean");
+            }
+
+            return Any("logs.view");
+        }
+
+        if (value.StartsWith("/api/admin/seed", StringComparison.OrdinalIgnoreCase))
+        {
+            return Any("system.reseed");
+        }
+
+        if (value.StartsWith("/api/admin/audit", StringComparison.OrdinalIgnoreCase))
+        {
+            return Any("system.audit");
+        }
+
+        if (value.StartsWith("/api/admin/reload", StringComparison.OrdinalIgnoreCase))
+        {
+            return Any("system.reload");
+        }
+
+        if (value.StartsWith("/api/admin/plugins", StringComparison.OrdinalIgnoreCase))
+        {
+            return Any(ConfigViews);
+        }
+
+        if (value.StartsWith("/api/admin", StringComparison.OrdinalIgnoreCase))
+        {
+            return null;
+        }
+
+        // ---------------- 认证会话：登录即可访问，权限码不参与 ----------------
+        if (value.StartsWith("/api/auth", StringComparison.OrdinalIgnoreCase))
+        {
+            return null;
+        }
+
+        // ---------------- 通用接口 ----------------
+        if (value.Equals("/api/config", StringComparison.OrdinalIgnoreCase))
+        {
+            return Any(ConfigViews);
+        }
+
+        if (value.StartsWith("/api/approval-mode", StringComparison.OrdinalIgnoreCase))
+        {
+            return Any("approval.mode");
+        }
+
+        if (value.StartsWith("/api/approval-rules", StringComparison.OrdinalIgnoreCase))
+        {
+            return Any("approval.rules");
+        }
+
+        if (value.StartsWith("/api/approvals", StringComparison.OrdinalIgnoreCase))
+        {
+            return Any(read ? "chat.use" : "chat.approve");
+        }
+
+        if (value.StartsWith("/api/skills", StringComparison.OrdinalIgnoreCase))
+        {
+            return Any("skills.browse");
+        }
+
+        if (value.StartsWith("/api/mcp", StringComparison.OrdinalIgnoreCase))
+        {
+            return Any("mcp.debug");
+        }
+
+        if (value.StartsWith("/api/chat", StringComparison.OrdinalIgnoreCase) ||
+            value.StartsWith("/api/sessions", StringComparison.OrdinalIgnoreCase) ||
+            value.StartsWith("/api/background-tasks", StringComparison.OrdinalIgnoreCase))
+        {
+            return Any("chat.use");
+        }
+
+        if (value.StartsWith("/api/agents", StringComparison.OrdinalIgnoreCase) ||
+            value.StartsWith("/api/meta", StringComparison.OrdinalIgnoreCase))
+        {
+            return Any(["chat.use", .. ConfigViews]);
+        }
+
+        return null;
+    }
+
+    private static string ReadToken(HttpContext context)
+    {
+        string provided = context.Request.Headers.Authorization.ToString();
+        if (provided.StartsWith("Bearer ", StringComparison.OrdinalIgnoreCase))
+        {
+            provided = provided[7..];
+        }
+
+        if (string.IsNullOrWhiteSpace(provided))
+        {
+            provided = context.Request.Headers["X-Harness-Token"].ToString();
+        }
+
+        return provided.Trim();
+    }
+
+    private static bool FixedTimeEquals(string provided, byte[] expected)
+    {
+        if (string.IsNullOrEmpty(provided))
+        {
+            return false;
+        }
+
+        byte[] actual = Encoding.UTF8.GetBytes(provided);
+        return actual.Length == expected.Length && CryptographicOperations.FixedTimeEquals(actual, expected);
+    }
+
+    private static AuthPrincipal AutomationPrincipal()
+    {
+        IReadOnlyList<string> all = MenuCatalog.AllCodes;
+        var info = new AuthUserInfo(
+            "automation",
+            "automation",
+            "自动化令牌",
+            true,
+            false,
+            ["automation"],
+            ["automation"],
+            all,
+            all,
+            MenuCatalog.BuildTree(null),
+            null);
+        return new AuthPrincipal(info, null!, IsAutomation: true);
+    }
+
+    private static async Task WriteErrorAsync(
+        HttpContext context,
+        int status,
+        string message,
+        string code,
+        string? permission = null)
+    {
+        context.Response.StatusCode = status;
+        await context.Response.WriteAsJsonAsync(new { error = message, code, permission }).ConfigureAwait(false);
+    }
+}

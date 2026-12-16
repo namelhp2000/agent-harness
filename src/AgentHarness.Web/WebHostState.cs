@@ -1,0 +1,926 @@
+using System.Collections.Concurrent;
+using System.Text.Json;
+using AgentHarness.Abstractions.Agent;
+using AgentHarness.Abstractions.Chat;
+using AgentHarness.Abstractions.Tools;
+using AgentHarness.Core.Agent;
+using AgentHarness.Core.Diagnostics;
+using AgentHarness.Core.Mcp;
+using AgentHarness.Core.Providers;
+using AgentHarness.Core.Sessions;
+using AgentHarness.Core.Skills;
+using AgentHarness.Data;
+using AgentHarness.Hosting;
+
+namespace AgentHarness.Web;
+
+/// <summary>一个智能体档案对应的运行时资产。</summary>
+public sealed class AgentRuntimeEntry
+{
+    public required ResolvedProfile Profile { get; init; }
+
+    public required IChatClient ChatClient { get; init; }
+
+    public required HarnessRuntime Runtime { get; init; }
+}
+
+/// <summary>Web 宿主持有的全部运行时资产（与进程同生命周期）。</summary>
+public sealed class WebHostState : IAsyncDisposable
+{
+    private readonly SemaphoreSlim _metaGate = new(1, 1);
+    private readonly SemaphoreSlim _reloadGate = new(1, 1);
+    private readonly ConcurrentDictionary<string, string> _toolCategories = new(StringComparer.OrdinalIgnoreCase);
+    private readonly ConcurrentDictionary<string, MetaDto> _metaByAgent = new(StringComparer.OrdinalIgnoreCase);
+    private readonly HarnessDatabase? _database;
+    private readonly ApprovalRuleRepository? _ruleRepository;
+    private Dictionary<string, AgentRuntimeEntry> _entries = new(StringComparer.OrdinalIgnoreCase);
+    private AgentRuntimeEntry _defaultEntry;
+    private HarnessConfig _config;
+    private BackgroundAgentManager? _backgroundAgents;
+
+    private WebHostState(
+        HarnessConfig config,
+        string repoRoot,
+        Dictionary<string, AgentRuntimeEntry> entries,
+        AgentRuntimeEntry defaultEntry,
+        IAgentSessionStore store,
+        ApprovalBroker approvals,
+        HarnessDatabase? database,
+        EventJournal? journal,
+        OtlpTelemetryExporter? otlp,
+        IHarnessLogger logger,
+        HarnessPluginHost? plugins = null,
+        BackgroundAgentManager? backgroundAgents = null)
+    {
+        this._config = config;
+        this.RepoRoot = repoRoot;
+        this._entries = entries;
+        this._defaultEntry = defaultEntry;
+        this.Store = store;
+        this.Journal = journal;
+        this.Otlp = otlp;
+        this.Logger = logger;
+        this.Plugins = plugins;
+        this._database = database;
+        this._backgroundAgents = backgroundAgents;
+        this._ruleRepository = database is null ? null : new ApprovalRuleRepository(database);
+        this.Approvals = approvals;
+        this.Sessions = new SessionManager(store, config);
+        this.JournalSink = journal is null
+            ? null
+            : new DelegateAgentEventSink(agentEvent => journal.Write("agent_event", agentEvent));
+
+        foreach (AgentRuntimeEntry entry in entries.Values)
+        {
+            foreach (AITool tool in entry.Runtime.Tools)
+            {
+                this._toolCategories[tool.Name] = tool.Category;
+            }
+        }
+    }
+
+    public HarnessConfig Config => this._config;
+
+    /// <summary>默认档案的模型连接（兼容旧调用方）。</summary>
+    public ModelConnection Model => this._defaultEntry.Profile.Model;
+
+    public string RepoRoot { get; }
+
+    public HarnessRuntime Runtime => this._defaultEntry.Runtime;
+
+    public IChatClient ChatClient => this._defaultEntry.ChatClient;
+
+    public ResolvedProfile DefaultProfile => this._defaultEntry.Profile;
+
+    public HarnessDatabase? Database => this._database;
+
+    public ApprovalRuleRepository? RuleRepository => this._ruleRepository;
+
+    public IAgentSessionStore Store { get; }
+
+    public SessionManager Sessions { get; }
+
+    public ApprovalBroker Approvals { get; }
+
+    /// <summary>后台智能体宿主（未启用时为 null）。</summary>
+    public BackgroundAgentManager? BackgroundAgents => this._backgroundAgents;
+
+    public EventJournal? Journal { get; }
+
+    /// <summary>可选的 OTLP 导出器（telemetry.otlpEndpoint 配置后启用）。</summary>
+    public OtlpTelemetryExporter? Otlp { get; }
+
+    public IAgentEventSink? JournalSink { get; }
+
+    public IHarnessLogger Logger { get; }
+
+    /// <summary>已加载的插件（用于诊断接口；未启用插件时为 null）。</summary>
+    public HarnessPluginHost? Plugins { get; }
+
+    public IReadOnlyList<AgentRuntimeEntry> Entries => this._entries.Values.ToList();
+
+    public string DisplayModel => this._defaultEntry.Profile.DisplayModel;
+
+    public static async Task<WebHostState> CreateAsync(
+        HarnessConfig config,
+        string repoRoot,
+        IHarnessLogger logger,
+        HarnessDatabase? database,
+        HarnessPluginHost? plugins,
+        CancellationToken cancellationToken)
+    {
+        ApprovalRuleSet rules;
+        if (database is not null)
+        {
+            List<ApprovalRuleEntity> stored = await new ApprovalRuleRepository(database)
+                .GetAllAsync()
+                .ConfigureAwait(false);
+            rules = ApprovalRuleStore.Load(config, stored.Select(ApprovalRuleRepository.ToRule));
+        }
+        else
+        {
+            rules = ApprovalRuleStore.Load(config);
+        }
+
+        var approvals = new ApprovalBroker(config.Approval.ToMode(), config.Web.ApprovalTimeoutSeconds, rules);
+        BackgroundAgentManager? backgroundAgents = null;
+        var entries = new Dictionary<string, AgentRuntimeEntry>(StringComparer.OrdinalIgnoreCase);
+
+        if (config.BackgroundAgents.Enabled)
+        {
+            backgroundAgents = new BackgroundAgentManager(
+                (agentId, _) => Task.FromResult(ResolveBackgroundAgent(entries, config.DefaultAgent, agentId)),
+                BuildBackgroundOptions(config),
+                logger,
+                () => approvals);
+        }
+
+        (Dictionary<string, AgentRuntimeEntry> built, AgentRuntimeEntry defaultEntry) =
+            await BuildEntriesAsync(config, logger, backgroundAgents, cancellationToken).ConfigureAwait(false);
+        entries = built;
+
+        IAgentSessionStore store = HarnessRuntimeBuilder.CreateSessionStore(config, database);
+        var state = new WebHostState(
+            config,
+            repoRoot,
+            entries,
+            defaultEntry,
+            store,
+            approvals,
+            database,
+            config.Telemetry.Enabled ? new EventJournal(config.Telemetry.JournalPath) : null,
+            CreateOtlpExporter(config, logger),
+            logger,
+            plugins,
+            backgroundAgents);
+
+        return state;
+    }
+
+    private static BackgroundAgentOptions BuildBackgroundOptions(HarnessConfig config)
+    {
+        var options = new BackgroundAgentOptions
+        {
+            Enabled = config.BackgroundAgents.Enabled,
+            MaxConcurrent = config.BackgroundAgents.MaxConcurrent,
+            TimeoutSeconds = config.BackgroundAgents.TimeoutSeconds,
+            MaxTasksPerSession = config.BackgroundAgents.MaxTasksPerSession,
+            MaxRetainedTasks = config.BackgroundAgents.MaxRetainedTasks,
+            MaxResultChars = config.BackgroundAgents.MaxResultChars,
+            MaxDepth = config.BackgroundAgents.MaxDepth,
+            RequireApproval = config.BackgroundAgents.RequireApproval,
+            ApprovalMode = config.BackgroundAgents.ApprovalMode,
+        };
+
+        options.AllowedAgents.AddRange(config.BackgroundAgents.AllowedAgents);
+        return options;
+    }
+
+    /// <summary>后台任务解析智能体：未知 ID 回退到默认档案，保证任务不会因档案改名而静默失败。</summary>
+    private static AIAgent ResolveBackgroundAgent(
+        Dictionary<string, AgentRuntimeEntry> entries,
+        string defaultId,
+        string? agentId)
+    {
+        if (!string.IsNullOrWhiteSpace(agentId) &&
+            entries.TryGetValue(agentId.Trim(), out AgentRuntimeEntry? entry))
+        {
+            return entry.Runtime.Agent;
+        }
+
+        if (entries.TryGetValue(defaultId, out AgentRuntimeEntry? fallback))
+        {
+            return fallback.Runtime.Agent;
+        }
+
+        return entries.Values.First().Runtime.Agent;
+    }
+
+    private static async Task<(Dictionary<string, AgentRuntimeEntry> Entries, AgentRuntimeEntry Default)> BuildEntriesAsync(
+        HarnessConfig config,
+        IHarnessLogger logger,
+        BackgroundAgentManager? backgroundAgents,
+        CancellationToken cancellationToken)
+    {
+        var entries = new Dictionary<string, AgentRuntimeEntry>(StringComparer.OrdinalIgnoreCase);
+
+        try
+        {
+            foreach (string id in AgentProfileResolver.GetProfileIds(config))
+            {
+                ResolvedProfile profile = AgentProfileResolver.Resolve(config, id);
+                IChatClient chatClient = HarnessRuntimeBuilder.CreateChatClient(profile, logger);
+                HarnessOptions options = HarnessRuntimeBuilder.BuildOptions(profile, null, logger);
+                options.BackgroundAgentHost = backgroundAgents;
+                HarnessRuntime runtime = await HarnessAgentFactory
+                    .CreateAsync(chatClient, options, logger, cancellationToken)
+                    .ConfigureAwait(false);
+
+                entries[profile.Id] = new AgentRuntimeEntry
+                {
+                    Profile = profile,
+                    ChatClient = chatClient,
+                    Runtime = runtime,
+                };
+            }
+        }
+        catch
+        {
+            await DisposeEntriesAsync(entries.Values).ConfigureAwait(false);
+            throw;
+        }
+
+        string defaultId = config.DefaultAgent;
+        if (!entries.TryGetValue(defaultId, out AgentRuntimeEntry? defaultEntry))
+        {
+            defaultEntry = entries.Values.First();
+        }
+
+        return (entries, defaultEntry);
+    }
+
+    /// <summary>
+    /// 按当前内存配置重建全部智能体运行时（管理 API 保存配置后调用）。
+    /// 有运行中的会话时拒绝重载，避免中断正在进行的工具调用。
+    /// </summary>
+    public Task ReloadAsync(CancellationToken cancellationToken = default)
+        => this.ApplyConfigAndReloadAsync(this._config, cancellationToken);
+
+    private static async Task DisposeEntriesAsync(IEnumerable<AgentRuntimeEntry> entries)
+    {
+        foreach (AgentRuntimeEntry entry in entries)
+        {
+            await entry.Runtime.DisposeAsync().ConfigureAwait(false);
+            entry.ChatClient.Dispose();
+        }
+    }
+
+    /// <summary>应用一份新的生效配置并重建运行时；重建失败时保留旧配置与运行时。</summary>
+    public async Task ApplyConfigAndReloadAsync(HarnessConfig config, CancellationToken cancellationToken = default)
+    {
+        await this._reloadGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            if (this.Sessions.AnyRunning)
+            {
+                throw new InvalidOperationException("存在运行中的会话，请停止后再应用配置。");
+            }
+
+            var newEntries = new Dictionary<string, AgentRuntimeEntry>(StringComparer.OrdinalIgnoreCase);
+            BackgroundAgentManager? newBackground = null;
+            Dictionary<string, AgentRuntimeEntry> entries;
+            AgentRuntimeEntry defaultEntry;
+
+            try
+            {
+                if (config.BackgroundAgents.Enabled)
+                {
+                    newBackground = new BackgroundAgentManager(
+                        (agentId, _) => Task.FromResult(ResolveBackgroundAgent(newEntries, config.DefaultAgent, agentId)),
+                        BuildBackgroundOptions(config),
+                        this.Logger,
+                        () => this.Approvals);
+                }
+
+                (entries, defaultEntry) = await BuildEntriesAsync(config, this.Logger, newBackground, cancellationToken)
+                    .ConfigureAwait(false);
+                newEntries = entries;
+            }
+            catch
+            {
+                if (newBackground is not null)
+                {
+                    await newBackground.DisposeAsync().ConfigureAwait(false);
+                }
+
+                throw;
+            }
+
+            // 构建期间可能启动了新会话；重新检查，避免销毁正在使用的运行时。
+            if (this.Sessions.AnyRunning)
+            {
+                await DisposeEntriesAsync(entries.Values).ConfigureAwait(false);
+                if (newBackground is not null)
+                {
+                    await newBackground.DisposeAsync().ConfigureAwait(false);
+                }
+
+                throw new InvalidOperationException("存在运行中的会话，请停止后再应用配置。");
+            }
+
+            Dictionary<string, AgentRuntimeEntry> previous = this._entries;
+            BackgroundAgentManager? previousBackground = this._backgroundAgents;
+            this._config = config;
+            this._entries = entries;
+            this._defaultEntry = defaultEntry;
+            this._backgroundAgents = newBackground;
+
+            this._metaByAgent.Clear();
+            this._toolCategories.Clear();
+            this.Sessions.UpdateConfig(config);
+            this.Approvals.UpdateTimeout(config.Web.ApprovalTimeoutSeconds);
+            foreach (AgentRuntimeEntry entry in entries.Values)
+            {
+                foreach (AITool tool in entry.Runtime.Tools)
+                {
+                    this._toolCategories[tool.Name] = tool.Category;
+                }
+            }
+
+            // 先停止旧的后台任务，再释放旧运行时，避免任务持有已释放的资源。
+            if (previousBackground is not null)
+            {
+                await previousBackground.DisposeAsync().ConfigureAwait(false);
+            }
+
+            foreach (AgentRuntimeEntry entry in previous.Values)
+            {
+                if (entries.Values.Any(current => ReferenceEquals(current, entry)))
+                {
+                    continue;
+                }
+
+                await entry.Runtime.DisposeAsync().ConfigureAwait(false);
+                entry.ChatClient.Dispose();
+            }
+
+            this.Approvals.ResetRules(ApprovalRuleStore.Load(
+                this._config,
+                this._ruleRepository is null
+                    ? null
+                    : (await this._ruleRepository.GetAllAsync().ConfigureAwait(false))
+                        .Select(ApprovalRuleRepository.ToRule)));
+        }
+        finally
+        {
+            this._reloadGate.Release();
+        }
+    }
+
+    /// <summary>按 ID 取运行时；未知 ID 回退到默认档案。</summary>
+    public AgentRuntimeEntry GetEntry(string? agentId)
+    {
+        if (!string.IsNullOrWhiteSpace(agentId) &&
+            this._entries.TryGetValue(agentId.Trim(), out AgentRuntimeEntry? entry))
+        {
+            return entry;
+        }
+
+        return this._defaultEntry;
+    }
+
+    /// <summary>工具分类：用于前端给工具卡片打标签。</summary>
+    public string ResolveToolCategory(string toolName)
+    {
+        if (this._toolCategories.TryGetValue(toolName, out string? category))
+        {
+            return category;
+        }
+
+        if (toolName.Contains("__", StringComparison.Ordinal))
+        {
+            return "mcp";
+        }
+
+        if (toolName.StartsWith("todos_", StringComparison.OrdinalIgnoreCase))
+        {
+            return "todo";
+        }
+
+        if (toolName.StartsWith("memory_", StringComparison.OrdinalIgnoreCase))
+        {
+            return "memory";
+        }
+
+        if (toolName.Contains("skill", StringComparison.OrdinalIgnoreCase))
+        {
+            return "skill";
+        }
+
+        return "general";
+    }
+
+    public async Task<MetaDto> GetMetaAsync(string? agentId, CancellationToken cancellationToken)
+    {
+        AgentRuntimeEntry entry = this.GetEntry(agentId);
+        string key = entry.Profile.Id;
+
+        if (this._metaByAgent.TryGetValue(key, out MetaDto? cached))
+        {
+            return this.WithDynamicApproval(cached);
+        }
+
+        await this._metaGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            if (this._metaByAgent.TryGetValue(key, out cached))
+            {
+                return this.WithDynamicApproval(cached);
+            }
+
+            var tools = new List<ToolInfoDto>();
+            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+            void AddTool(AITool tool)
+            {
+                if (!entry.Runtime.IsToolAllowed(tool))
+                {
+                    return;
+                }
+
+                this._toolCategories[tool.Name] = tool.Category;
+                if (!seen.Add(tool.Name))
+                {
+                    return;
+                }
+
+                tools.Add(new ToolInfoDto(
+                    tool.Name,
+                    tool.Description ?? string.Empty,
+                    tool.Category,
+                    tool.RequiresApproval,
+                    tool.JsonSchema.Clone()));
+            }
+
+            foreach (AITool tool in entry.Runtime.Tools)
+            {
+                AddTool(tool);
+            }
+
+            // 上下文提供器在运行时才注入工具，这里用一次性会话探测，让前端看到完整工具表。
+            var probeSession = new AgentSession { SessionId = "meta-probe-" + entry.Profile.Id };
+            foreach (AIContextProvider provider in entry.Runtime.ContextProviders)
+            {
+                try
+                {
+                    AIContext context = await provider
+                        .InvokingAsync(new InvokingContext(entry.Runtime.CoreAgent, probeSession, new AIContext()), cancellationToken)
+                        .ConfigureAwait(false);
+                    foreach (AITool tool in context.Tools ?? [])
+                    {
+                        AddTool(tool);
+                    }
+                }
+                catch (Exception ex) when (ex is not OperationCanceledException)
+                {
+                    this.Logger.Debug("web", $"探测上下文提供器 {provider.GetType().Name} 的工具失败：{ex.Message}");
+                }
+            }
+
+            this.CleanupProbeSession(probeSession);
+
+            var skills = entry.Runtime.Skills
+                .Select(skill => new SkillInfoDto(
+                    skill.Name,
+                    skill.Description,
+                    this.RelativePath(skill.DirectoryPath),
+                    skill.Resources.ToList(),
+                    skill.Scripts.ToList(),
+                    skill.SourceType))
+                .ToList();
+
+            var mcp = new List<McpServerInfoDto>();
+            foreach (McpToolset toolset in entry.Runtime.McpToolsets)
+            {
+                mcp.Add(await this.DescribeMcpAsync(toolset, entry, cancellationToken).ConfigureAwait(false));
+            }
+
+            var meta = new MetaDto(
+                this.Config.Web.Title,
+                entry.Profile.Model.Provider,
+                entry.Profile.Model.Model,
+                entry.Profile.Model.IsMock,
+                this.RelativePath(this.Config.Tools.WorkspaceRoot),
+                this.Approvals.ModeName,
+                ["readonly", "all", "deny"],
+                this.Config.Web.ApprovalTimeoutSeconds,
+                this.Config.Sessions.Enabled,
+                tools.OrderBy(t => t.Category, StringComparer.Ordinal).ThenBy(t => t.Name, StringComparer.Ordinal).ToList(),
+                skills,
+                mcp,
+                entry.Profile.Id,
+                entry.Profile.Name,
+                this.DescribeAgents(),
+                this.DescribeRules(),
+                entry.Profile.EnableMessageInjection);
+
+            this._metaByAgent[key] = meta;
+            return meta;
+        }
+        finally
+        {
+            this._metaGate.Release();
+        }
+    }
+
+    private MetaDto WithDynamicApproval(MetaDto meta) => meta with
+    {
+        ApprovalMode = this.Approvals.ModeName,
+        ApprovalRules = this.DescribeRules(),
+    };
+
+    private IReadOnlyList<AgentProfileDto> DescribeAgents()
+        => this._entries.Values
+            .OrderBy(e => e.Profile.IsDefault ? 0 : 1)
+            .ThenBy(e => e.Profile.Id, StringComparer.Ordinal)
+            .Select(e => new AgentProfileDto(
+                e.Profile.Id,
+                e.Profile.Name,
+                e.Profile.Description,
+                e.Profile.DisplayModel,
+                e.Profile.Agent.Mode,
+                e.Profile.IsDefault))
+            .ToList();
+
+    private IReadOnlyList<ApprovalRuleDto> DescribeRules()
+        => this.Approvals.Rules.Rules
+            .Select(rule => new ApprovalRuleDto(rule.ToolPattern, rule.Category, rule.DecisionName))
+            .ToList();
+
+    public SkillDetailDto? FindSkill(string name, string? agentId)
+    {
+        AgentSkill? skill = this.FindSkillEntity(name, agentId);
+        return skill is null
+            ? null
+            : new SkillDetailDto(
+                skill.Name,
+                skill.Description,
+                this.RelativePath(skill.DirectoryPath),
+                skill.Body,
+                skill.Resources.ToList(),
+                skill.Scripts.ToList(),
+                skill.SourceType);
+    }
+
+    /// <summary>在指定智能体（或全部智能体）中查找技能实体，用于文件浏览。</summary>
+    public AgentSkill? FindSkillEntity(string name, string? agentId = null)
+    {
+        if (!string.IsNullOrWhiteSpace(agentId))
+        {
+            return this.GetEntry(agentId).Runtime.Skills.FirstOrDefault(skill =>
+                string.Equals(skill.Name, name, StringComparison.OrdinalIgnoreCase));
+        }
+
+        foreach (AgentRuntimeEntry entry in this._entries.Values)
+        {
+            AgentSkill? skill = entry.Runtime.Skills.FirstOrDefault(item =>
+                string.Equals(item.Name, name, StringComparison.OrdinalIgnoreCase));
+            if (skill is not null)
+            {
+                return skill;
+            }
+        }
+
+        return null;
+    }
+
+    public async Task<(bool Success, string Text)> CallMcpAsync(
+        string? agentId,
+        string serverName,
+        string toolName,
+        JsonElement? arguments,
+        CancellationToken cancellationToken)
+    {
+        McpToolset? toolset = this.FindMcpServer(this.GetEntry(agentId), serverName);
+        if (toolset is null)
+        {
+            return (false, $"未找到 MCP 服务器 '{serverName}'。");
+        }
+
+        JsonElement payload = arguments is { ValueKind: JsonValueKind.Object } value
+            ? value
+            : JsonDocument.Parse("{}").RootElement.Clone();
+
+        try
+        {
+            McpToolResult result = await toolset.Client
+                .CallToolAsync(toolset.RemoteToolName(toolName), payload, cancellationToken)
+                .ConfigureAwait(false);
+            return (!result.IsError, result.Text);
+        }
+        catch (Exception ex) when (ex is TimeoutException or InvalidOperationException or IOException)
+        {
+            return (false, ex.Message);
+        }
+    }
+
+    public async Task<(bool Success, string Text)> ReadMcpResourceAsync(
+        string? agentId,
+        string serverName,
+        string uri,
+        CancellationToken cancellationToken)
+    {
+        McpToolset? toolset = this.FindMcpServer(this.GetEntry(agentId), serverName);
+        if (toolset is null)
+        {
+            return (false, $"未找到 MCP 服务器 '{serverName}'。");
+        }
+
+        try
+        {
+            string text = await toolset.Client.ReadResourceAsync(uri, cancellationToken).ConfigureAwait(false);
+            return (true, text);
+        }
+        catch (Exception ex) when (ex is TimeoutException or InvalidOperationException or IOException or ArgumentException)
+        {
+            return (false, ex.Message);
+        }
+    }
+
+    public async Task<(bool Success, string Text)> GetMcpPromptAsync(
+        string? agentId,
+        string serverName,
+        string promptName,
+        Dictionary<string, string>? arguments,
+        CancellationToken cancellationToken)
+    {
+        McpToolset? toolset = this.FindMcpServer(this.GetEntry(agentId), serverName);
+        if (toolset is null)
+        {
+            return (false, $"未找到 MCP 服务器 '{serverName}'。");
+        }
+
+        try
+        {
+            string text = await toolset.Client
+                .GetPromptAsync(promptName, arguments, cancellationToken)
+                .ConfigureAwait(false);
+            return (true, text);
+        }
+        catch (Exception ex) when (ex is TimeoutException or InvalidOperationException or IOException or ArgumentException)
+        {
+            return (false, ex.Message);
+        }
+    }
+
+    private McpToolset? FindMcpServer(AgentRuntimeEntry entry, string serverName)
+        => entry.Runtime.McpToolsets.FirstOrDefault(t =>
+            string.Equals(t.Client.ServerName, serverName, StringComparison.OrdinalIgnoreCase));
+
+    public string RelativePath(string path)
+    {
+        string relative = Path.GetRelativePath(this.RepoRoot, path).Replace('\\', '/');
+        return relative.StartsWith("..", StringComparison.Ordinal) ? path : relative;
+    }
+
+    /// <summary>生效配置 + 运行时诊断（不含密钥，只报告是否已从环境变量注入）。</summary>
+    public object GetConfigSnapshot(string? agentId)
+    {
+        AgentRuntimeEntry entry = this.GetEntry(agentId);
+        JsonElement configJson = JsonSerializer.Deserialize<JsonElement>(ConfigLoader.ToJson(this.Config));
+
+        return new
+        {
+            agent = new
+            {
+                id = entry.Profile.Id,
+                name = entry.Profile.Name,
+                description = entry.Profile.Description,
+                mode = entry.Profile.Agent.Mode,
+            },
+            profiles = this.DescribeAgents(),
+            modelProviders = ModelProviderRegistry.List(),
+            model = new
+            {
+                provider = entry.Profile.Model.Provider,
+                model = entry.Profile.Model.Model,
+                baseUrl = entry.Profile.Model.BaseUrl,
+                hasCredentials = entry.Profile.Model.HasCredentials,
+                apiKeySource = entry.Profile.Model.ApiKeySource,
+                isMock = entry.Profile.Model.IsMock,
+            },
+            runtime = new
+            {
+                tools = entry.Runtime.Tools.Count(t => entry.Runtime.IsToolAllowed(t)),
+                skills = entry.Runtime.Skills.Count,
+                skillsBySource = entry.Runtime.Skills
+                    .GroupBy(skill => skill.SourceType, StringComparer.OrdinalIgnoreCase)
+                    .ToDictionary(group => group.Key, group => group.Count(), StringComparer.OrdinalIgnoreCase),
+                mcpServers = entry.Runtime.McpToolsets.Count,
+                contextProviders = entry.Runtime.ContextProviders.Count,
+                backgroundTasks = this._backgroundAgents?.List().Count ?? 0,
+            },
+            backgroundAgents = new
+            {
+                enabled = entry.Runtime.BackgroundAgents is not null,
+                maxConcurrent = this.Config.BackgroundAgents.MaxConcurrent,
+                timeoutSeconds = this.Config.BackgroundAgents.TimeoutSeconds,
+                maxTasksPerSession = this.Config.BackgroundAgents.MaxTasksPerSession,
+                maxDepth = this.Config.BackgroundAgents.MaxDepth,
+                approvalMode = this.Config.BackgroundAgents.ApprovalMode,
+                active = this._backgroundAgents?.List().Count(task =>
+                    task.Status is BackgroundTaskStatus.Queued or BackgroundTaskStatus.Running) ?? 0,
+            },
+            capabilities = new
+            {
+                toolFilter = entry.Profile.Agent.Tools.Include.Count > 0 ||
+                              entry.Profile.Agent.Tools.Exclude.Count > 0 ||
+                              entry.Profile.Agent.Tools.ExcludeCategories.Count > 0,
+                compaction = entry.Profile.EnableCompaction,
+                compactionStrategy = entry.Profile.CompactionStrategy,
+                compactionContextWindowTokens = this.Config.Compaction.ContextWindowTokens,
+                compactionPipeline = this.Config.Compaction.Pipeline,
+                messageInjection = entry.Profile.EnableMessageInjection,
+                checkpointEachStep = entry.Profile.CheckpointEachStep,
+                loopAgent = entry.Profile.LoopAgent.Enabled,
+                sessionsStore = this.Config.Sessions.Store,
+                otlpEnabled = this.Otlp is not null,
+                webAuth = !string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable("HARNESS_WEB_TOKEN")),
+            },
+            approval = new
+            {
+                mode = this.Approvals.ModeName,
+                rules = this.DescribeRules(),
+                storage = this._database is null ? "file" : "database",
+            },
+            database = this._database is null
+                ? null
+                : new
+                {
+                    provider = this._database.Provider,
+                    connection = this._database.ConnectionDisplay,
+                    sqlitePath = this._database.SqlitePath,
+                    schemaVersion = HarnessDatabase.SchemaVersion,
+                },
+            config = configJson,
+        };
+    }
+
+    /// <summary>记住“总是允许/拒绝”：写数据库（启用时），否则写规则文件。</summary>
+    public async Task RememberRuleAsync(string toolName, bool allow, CancellationToken cancellationToken = default)
+    {
+        this.Approvals.Rules.Add(new ApprovalRule(toolName, null, allow));
+        if (this._ruleRepository is not null)
+        {
+            await this._ruleRepository.AddAsync(toolName, null, allow).ConfigureAwait(false);
+            return;
+        }
+
+        ApprovalRuleStore.Save(this.Config, this.Approvals.Rules);
+    }
+
+    public async Task<bool> AddRuleAsync(string? tool, string? category, bool allow, CancellationToken cancellationToken = default)
+    {
+        this.Approvals.Rules.Add(new ApprovalRule(tool, category, allow));
+        if (this._ruleRepository is not null)
+        {
+            await this._ruleRepository.AddAsync(tool, category, allow).ConfigureAwait(false);
+            return true;
+        }
+
+        ApprovalRuleStore.Save(this.Config, this.Approvals.Rules);
+        return true;
+    }
+
+    public async Task<bool> RemoveRuleAsync(string? tool, string? category, string? decision, CancellationToken cancellationToken = default)
+    {
+        bool? allow = decision is null
+            ? null
+            : decision.Equals("allow", StringComparison.OrdinalIgnoreCase);
+        bool removed = this.Approvals.Rules.Remove(tool, category, allow);
+        if (!removed)
+        {
+            return false;
+        }
+
+        if (this._ruleRepository is not null)
+        {
+            await this._ruleRepository.RemoveAsync(tool, category, allow).ConfigureAwait(false);
+        }
+        else
+        {
+            ApprovalRuleStore.Save(this.Config, this.Approvals.Rules);
+        }
+
+        return true;
+    }
+
+    private async Task<McpServerInfoDto> DescribeMcpAsync(McpToolset toolset, AgentRuntimeEntry entry, CancellationToken cancellationToken)
+    {
+        McpClient client = toolset.Client;
+        var resources = new List<McpResourceDto>();
+        var prompts = new List<McpPromptDto>();
+
+        try
+        {
+            foreach ((string uri, string? name, string? description) in await client
+                .ListResourcesAsync(cancellationToken)
+                .ConfigureAwait(false))
+            {
+                resources.Add(new McpResourceDto(uri, name, description));
+            }
+        }
+        catch (Exception ex) when (ex is TimeoutException or InvalidOperationException or IOException)
+        {
+            this.Logger.Debug("web", $"读取 MCP 资源失败（{client.ServerName}）：{ex.Message}");
+        }
+
+        try
+        {
+            foreach ((string name, string? description) in await client
+                .ListPromptsAsync(cancellationToken)
+                .ConfigureAwait(false))
+            {
+                prompts.Add(new McpPromptDto(name, description));
+            }
+        }
+        catch (Exception ex) when (ex is TimeoutException or InvalidOperationException or IOException)
+        {
+            this.Logger.Debug("web", $"读取 MCP 提示词失败（{client.ServerName}）：{ex.Message}");
+        }
+
+        return new McpServerInfoDto(
+            client.ServerName,
+            client.ServerNameFromServer,
+            client.ServerVersion,
+            client.ProtocolVersion,
+            toolset.Tools
+                .Where(tool => entry.Runtime.IsToolAllowed(tool))
+                .Select(t => new ToolInfoDto(t.Name, t.Description ?? string.Empty, t.Category, t.RequiresApproval))
+                .ToList(),
+            resources,
+            prompts);
+    }
+
+    private void CleanupProbeSession(AgentSession probeSession)
+    {
+        try
+        {
+            string directory = Path.Combine(this.Config.Memory.Directory, probeSession.SessionId);
+            if (Directory.Exists(directory))
+            {
+                Directory.Delete(directory, recursive: true);
+            }
+        }
+        catch (IOException)
+        {
+            // 探测目录清理失败不影响主流程。
+        }
+    }
+
+    /// <summary>按配置创建 OTLP 导出器；端点为空或遥测关闭时返回 null。</summary>
+    private static OtlpTelemetryExporter? CreateOtlpExporter(HarnessConfig config, IHarnessLogger logger)
+    {
+        if (!config.Telemetry.Enabled || string.IsNullOrWhiteSpace(config.Telemetry.OtlpEndpoint))
+        {
+            return null;
+        }
+
+        try
+        {
+            var exporter = new OtlpTelemetryExporter(
+                config.Telemetry.OtlpEndpoint,
+                config.Telemetry.ServiceName,
+                config.Telemetry.ExportTimeoutSeconds,
+                logger);
+            logger.Info("telemetry", $"OTLP 导出已启用：{exporter.Endpoint}");
+            return exporter;
+        }
+        catch (Exception ex) when (ex is UriFormatException or ArgumentException)
+        {
+            logger.Warn("telemetry", $"OTLP 端点非法，已跳过导出：{ex.Message}");
+            return null;
+        }
+    }
+
+    public async ValueTask DisposeAsync()
+    {
+        if (this._backgroundAgents is not null)
+        {
+            await this._backgroundAgents.DisposeAsync().ConfigureAwait(false);
+        }
+
+        this.Otlp?.Dispose();
+        this.Journal?.Dispose();
+        await this.Sessions.DisposeAsync().ConfigureAwait(false);
+        foreach (AgentRuntimeEntry entry in this._entries.Values)
+        {
+            await entry.Runtime.DisposeAsync().ConfigureAwait(false);
+            entry.ChatClient.Dispose();
+        }
+
+        this._metaGate.Dispose();
+        this._reloadGate.Dispose();
+        this._database?.Dispose();
+    }
+}

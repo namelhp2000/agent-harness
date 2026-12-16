@@ -1,0 +1,472 @@
+using System.Text.Json;
+using AgentHarness.Abstractions.Agent;
+using AgentHarness.Abstractions.Tools;
+
+namespace AgentHarness.Web;
+
+/// <summary>等待用户审批的工具调用。</summary>
+public sealed class PendingApproval
+{
+    public PendingApproval(string callId, string toolName, string category, string argumentsJson, string? sessionId, int timeoutSeconds, string? ownerUserId = null)
+    {
+        this.CallId = callId;
+        this.ToolName = toolName;
+        this.Category = category;
+        this.ArgumentsJson = argumentsJson;
+        this.SessionId = sessionId;
+        this.TimeoutSeconds = timeoutSeconds;
+        this.OwnerUserId = ownerUserId;
+        this.CreatedAt = DateTimeOffset.UtcNow;
+    }
+
+    public string CallId { get; }
+
+    public string ToolName { get; }
+
+    public string Category { get; }
+
+    public string ArgumentsJson { get; }
+
+    public string? SessionId { get; }
+
+    /// <summary>会话所有者（web_owner）；用于审批的跨用户隔离。</summary>
+    public string? OwnerUserId { get; }
+
+    public int TimeoutSeconds { get; }
+
+    public DateTimeOffset CreatedAt { get; }
+
+    public TaskCompletionSource<bool> Completion { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+}
+
+/// <summary>
+/// Web 审批策略：把「需要人工确认」的工具调用挂起，等待浏览器回执。
+/// 关键点：
+/// - 先注册等待槽再等待，避免审批事件与用户点击之间的竞态；
+/// - 支持「本会话全部允许」；
+/// - 超时按拒绝处理，避免请求永久悬挂；
+/// - 与 SSE 事件流配合：ToolInvoker 会发出 ApprovalRequested/ApprovalDecided 事件。
+/// </summary>
+public sealed class ApprovalBroker : IToolApprovalPolicy
+{
+    private readonly object _gate = new();
+    private readonly Dictionary<string, PendingApproval> _pending = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, bool> _earlyDecisions = new(StringComparer.Ordinal);
+    private readonly HashSet<string> _autoApproveSessions = new(StringComparer.Ordinal);
+    private int _timeoutSeconds;
+    private ApprovalMode _mode;
+    private readonly ApprovalRuleSet _rules;    public ApprovalBroker(ApprovalMode mode, int timeoutSeconds, ApprovalRuleSet? rules = null)
+    {
+        this._mode = mode;
+        this._timeoutSeconds = Math.Clamp(timeoutSeconds, 5, 3600);
+        this._rules = rules ?? new ApprovalRuleSet();
+    }
+
+    public ApprovalMode Mode => this._mode;
+
+    public ApprovalRuleSet Rules => this._rules;
+
+    /// <summary>配置热重载后同步新的审批超时；已在等待中的审批仍按创建时的超时。</summary>
+    public void UpdateTimeout(int timeoutSeconds)
+        => this._timeoutSeconds = Math.Clamp(timeoutSeconds, 5, 3600);
+
+    /// <summary>用一组新规则替换内存规则（配置重载 / 重新 seed 后调用）。</summary>
+    public void ResetRules(ApprovalRuleSet rules)
+    {
+        lock (this._gate)
+        {
+            this._rules.Clear();
+            foreach (ApprovalRule rule in rules.Rules)
+            {
+                this._rules.Add(rule);
+            }
+        }
+    }
+
+    public string ModeName => ToName(this._mode);
+
+    public static string ToName(ApprovalMode mode) => mode switch
+    {
+        ApprovalMode.ApproveAll => "all",
+        ApprovalMode.DenyAll => "deny",
+        _ => "readonly",
+    };
+
+    public bool TrySetMode(string? name)
+    {
+        ApprovalMode mode;
+        switch (name?.Trim().ToLowerInvariant())
+        {
+            case "all" or "approveall" or "auto":
+                mode = ApprovalMode.ApproveAll;
+                break;
+            case "deny" or "denyall" or "strict":
+                mode = ApprovalMode.DenyAll;
+                break;
+            case "readonly" or "read-only":
+                mode = ApprovalMode.ReadOnly;
+                break;
+            default:
+                return false;
+        }
+
+        this._mode = mode;
+
+        // 模式切换后立即了结挂起的审批，避免弹窗一直等到超时。
+        if (mode is ApprovalMode.ApproveAll or ApprovalMode.DenyAll)
+        {
+            List<PendingApproval> pending;
+            lock (this._gate)
+            {
+                pending = this._pending.Values.ToList();
+            }
+
+            foreach (PendingApproval approval in pending)
+            {
+                approval.Completion.TrySetResult(mode == ApprovalMode.ApproveAll);
+            }
+        }
+
+        return true;
+    }
+
+    /// <summary>当前模式下，该会话 / 工具调用是否真的需要弹窗确认。</summary>
+    public bool ShouldPrompt(string? sessionId, string? toolName = null, string? category = null)
+    {
+        if (this._mode != ApprovalMode.ReadOnly)
+        {
+            return false;
+        }
+
+        if (toolName is not null && this._rules.HasRuleFor(toolName, category))
+        {
+            return false;
+        }
+
+        lock (this._gate)
+        {
+            return sessionId is null || !this._autoApproveSessions.Contains(sessionId);
+        }
+    }
+
+    public bool TryGetPending(string callId, out PendingApproval? pending)
+    {
+        lock (this._gate)
+        {
+            return this._pending.TryGetValue(callId, out pending);
+        }
+    }
+
+    public IReadOnlyList<PendingApproval> ListPending()
+    {
+        lock (this._gate)
+        {
+            return this._pending.Values.OrderBy(p => p.CreatedAt).ToList();
+        }
+    }
+
+    public async ValueTask<ToolApprovalDecision> EvaluateAsync(ToolApprovalRequest request, CancellationToken cancellationToken = default)
+    {
+        if (!request.Tool.RequiresApproval)
+        {
+            return ToolApprovalDecision.Approve;
+        }
+
+        ToolApprovalDecision? ruleDecision = this._rules.Evaluate(request.Tool);
+        if (ruleDecision is not null)
+        {
+            return ruleDecision.Value;
+        }
+
+        if (this._mode == ApprovalMode.ApproveAll)
+        {
+            return ToolApprovalDecision.Approve;
+        }
+
+        if (this._mode == ApprovalMode.DenyAll)
+        {
+            return ToolApprovalDecision.Deny;
+        }
+
+        string? sessionId = request.Session?.SessionId;
+        PendingApproval pending;
+
+        lock (this._gate)
+        {
+            if (sessionId is not null && this._autoApproveSessions.Contains(sessionId))
+            {
+                return ToolApprovalDecision.Approve;
+            }
+
+            if (this._earlyDecisions.Remove(request.CallId, out bool early))
+            {
+                return early ? ToolApprovalDecision.Approve : ToolApprovalDecision.Deny;
+            }
+
+            pending = new PendingApproval(
+                request.CallId,
+                request.Tool.Name,
+                request.Tool.Category,
+                request.ArgumentsJson,
+                sessionId,
+                this._timeoutSeconds,
+                request.Session?.StateBag.GetValue<string>("web_owner"));
+            this._pending[request.CallId] = pending;
+        }
+
+        try
+        {
+            bool approved = await pending.Completion.Task
+                .WaitAsync(TimeSpan.FromSeconds(this._timeoutSeconds), cancellationToken)
+                .ConfigureAwait(false);
+            return approved ? ToolApprovalDecision.Approve : ToolApprovalDecision.Deny;
+        }
+        catch (TimeoutException)
+        {
+            return ToolApprovalDecision.Deny;
+        }
+        finally
+        {
+            lock (this._gate)
+            {
+                this._pending.Remove(request.CallId);
+            }
+        }
+    }
+
+    /// <summary>浏览器回执。返回该 callId 是否被接受（可能先于等待槽到达）。</summary>
+    public bool Decide(string callId, bool approved, string? scope)
+    {
+        PendingApproval? pending;
+        string? sessionId = null;
+        bool remember = approved && string.Equals(scope, "session", StringComparison.OrdinalIgnoreCase);
+
+        lock (this._gate)
+        {
+            if (this._pending.TryGetValue(callId, out pending))
+            {
+                sessionId = pending.SessionId;
+            }
+            else
+            {
+                // 用户点击早于等待槽注册：记下决定，EvaluateAsync 会立即消费。
+                this._earlyDecisions[callId] = approved;
+                PruneEarlyDecisions();
+                return true;
+            }
+
+            if (remember && sessionId is not null)
+            {
+                this._autoApproveSessions.Add(sessionId);
+            }
+        }
+
+        pending.Completion.TrySetResult(approved);
+        return true;
+    }
+
+    private void PruneEarlyDecisions()
+    {
+        while (this._earlyDecisions.Count > 64)
+        {
+            string oldest = this._earlyDecisions.Keys.First();
+            this._earlyDecisions.Remove(oldest);
+        }
+    }
+}
+
+/// <summary>SSE 事件载荷。</summary>
+public sealed record SseMessage(string Event, object Data);
+
+/// <summary>把 AgentEvent 翻译成浏览器可消费的 SSE 事件，写入无界通道（Emit 不能阻塞 Agent 循环）。</summary>
+public sealed class SseEventSink : IAgentEventSink
+{
+    private readonly System.Threading.Channels.Channel<SseMessage> _channel =
+        System.Threading.Channels.Channel.CreateUnbounded<SseMessage>(new System.Threading.Channels.UnboundedChannelOptions
+        {
+            SingleReader = true,
+            SingleWriter = false,
+        });
+
+    private readonly Func<string, string> _categoryResolver;
+    private readonly int _approvalTimeoutSeconds;
+    private readonly Func<string, string, bool> _shouldPrompt;
+    private ApprovalRequestedEvent? _pendingApproval;
+
+    public SseEventSink(Func<string, string> categoryResolver, int approvalTimeoutSeconds, Func<string, string, bool> shouldPrompt)
+    {
+        this._categoryResolver = categoryResolver;
+        this._approvalTimeoutSeconds = approvalTimeoutSeconds;
+        this._shouldPrompt = shouldPrompt;
+    }
+
+    public System.Threading.Channels.ChannelReader<SseMessage> Reader => this._channel.Reader;
+
+    public void Emit(AgentEvent agentEvent)
+    {
+        if (agentEvent is ApprovalRequestedEvent approvalRequest &&
+            this._shouldPrompt(approvalRequest.ToolName, this._categoryResolver(approvalRequest.ToolName)))
+        {
+            this._pendingApproval = approvalRequest;
+        }
+        else if (agentEvent is ApprovalDecidedEvent decided)
+        {
+            // 被拒绝时 ToolInvoker 不会发出 tool_start/tool_end，这里补一张错误卡片，
+            // 让用户能看到“哪个调用被拦下了”，而不是只看到弹窗关闭。
+            ApprovalRequestedEvent? approval = this._pendingApproval;
+            this._pendingApproval = null;
+            if (!decided.Approved && approval is not null)
+            {
+                this._channel.Writer.TryWrite(new SseMessage("tool_end", new
+                {
+                    callId = approval.CallId,
+                    name = approval.ToolName,
+                    argumentsJson = approval.ArgumentsJson,
+                    category = this._categoryResolver(approval.ToolName),
+                    isError = true,
+                    preview = "审批被拒绝，工具未执行。",
+                    result = "审批被拒绝，工具未执行。",
+                    durationMs = 0,
+                }));
+            }
+        }
+
+        SseMessage? message = this.Map(agentEvent);
+        if (message is not null)
+        {
+            this._channel.Writer.TryWrite(message);
+        }
+    }
+
+    public void EmitRaw(string eventName, object data) => this._channel.Writer.TryWrite(new SseMessage(eventName, data));
+
+    public void Complete() => this._channel.Writer.TryComplete();
+
+    private SseMessage? Map(AgentEvent agentEvent) => agentEvent switch
+    {
+        RunStartedEvent e => new SseMessage("run_start", new
+        {
+            agentId = e.AgentId,
+            sessionId = e.SessionId,
+            historyCount = e.HistoryMessageCount,
+        }),
+        ModelRequestEvent e => new SseMessage("model_request", new
+        {
+            iteration = e.Iteration,
+            messageCount = e.MessageCount,
+            toolCount = e.ToolCount,
+        }),
+        TextDeltaEvent e => new SseMessage("delta", new { text = e.Delta }),
+        ToolCallStartedEvent e => new SseMessage("tool_start", new
+        {
+            callId = e.CallId,
+            name = e.ToolName,
+            argumentsJson = e.ArgumentsJson,
+            category = this._categoryResolver(e.ToolName),
+        }),
+        ToolCallCompletedEvent e => new SseMessage("tool_end", new
+        {
+            callId = e.CallId,
+            name = e.ToolName,
+            isError = e.IsError,
+            preview = e.ResultPreview,
+            result = e.ResultText ?? e.ResultPreview,
+            durationMs = Math.Round(e.Duration.TotalMilliseconds, 1),
+        }),
+        ApprovalRequestedEvent e => this._shouldPrompt(e.ToolName, this._categoryResolver(e.ToolName))
+            ? new SseMessage("approval_required", new
+            {
+                callId = e.CallId,
+                name = e.ToolName,
+                category = this._categoryResolver(e.ToolName),
+                argumentsJson = e.ArgumentsJson,
+                timeoutSeconds = this._approvalTimeoutSeconds,
+            })
+            : null,
+        ApprovalDecidedEvent e => new SseMessage("approval_decided", new
+        {
+            name = e.ToolName,
+            approved = e.Approved,
+        }),
+        MessageInjectedEvent e => new SseMessage("message_injected", new
+        {
+            role = e.Role.ToString().ToLowerInvariant(),
+            text = e.Text,
+        }),        CompactionEvent e => new SseMessage("compaction", new
+        {
+            removedMessages = e.RemovedMessages,
+            remainingMessages = e.RemainingMessages,
+        }),
+        WarningEvent e => new SseMessage("warning", new { message = e.Message }),
+        RunCompletedEvent e => new SseMessage("run_complete", new
+        {
+            agentId = e.AgentId,
+            sessionId = e.SessionId,
+            iterations = e.Iterations,
+            toolCalls = e.ToolCalls,
+            durationMs = Math.Round(e.Duration.TotalMilliseconds, 1),
+            usage = new
+            {
+                input = e.Usage?.InputTokens ?? 0,
+                output = e.Usage?.OutputTokens ?? 0,
+                total = e.Usage?.TotalTokens ?? 0,
+            },
+        }),
+        _ => null,
+    };
+}
+
+/// <summary>SSE 写出器：带 15 秒心跳，避免长审批被代理断开。</summary>
+public static class SseWriter
+{
+    private static readonly JsonSerializerOptions JsonOptions = AgentJson.Options;
+
+    public static async Task WriteAsync(HttpResponse response, System.Threading.Channels.ChannelReader<SseMessage> reader, CancellationToken cancellationToken)
+    {
+        try
+        {
+            while (!cancellationToken.IsCancellationRequested)
+            {
+                Task<bool> waitTask = reader.WaitToReadAsync(cancellationToken).AsTask();
+                Task delayTask = Task.Delay(TimeSpan.FromSeconds(15), cancellationToken);
+                Task finished = await Task.WhenAny(waitTask, delayTask).ConfigureAwait(false);
+
+                if (finished == delayTask)
+                {
+                    await WriteRawAsync(response, ": ping\n\n", cancellationToken).ConfigureAwait(false);
+                    continue;
+                }
+
+                if (!await waitTask.ConfigureAwait(false))
+                {
+                    break;
+                }
+
+                while (reader.TryRead(out SseMessage? message))
+                {
+                    string json = JsonSerializer.Serialize(message.Data, JsonOptions);
+                    string frame = $"event: {message.Event}\ndata: {json}\n\n";
+                    await WriteRawAsync(response, frame, cancellationToken).ConfigureAwait(false);
+                }
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            // 客户端断开或服务停止。
+        }
+        catch (ObjectDisposedException)
+        {
+            // 响应已结束。
+        }
+        catch (IOException)
+        {
+            // 连接被对端关闭。
+        }
+    }
+
+    private static async Task WriteRawAsync(HttpResponse response, string text, CancellationToken cancellationToken)
+    {
+        await response.WriteAsync(text, cancellationToken).ConfigureAwait(false);
+        await response.Body.FlushAsync(cancellationToken).ConfigureAwait(false);
+    }
+}

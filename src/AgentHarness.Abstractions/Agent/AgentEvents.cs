@@ -1,0 +1,88 @@
+using AgentHarness.Abstractions.Chat;
+using AgentHarness.Abstractions.Tools;
+
+namespace AgentHarness.Abstractions.Agent;
+
+/// <summary>harness 事件：CLI、日志、遥测都通过这些事件观察运行过程。</summary>
+public abstract record AgentEvent
+{
+    public DateTimeOffset Timestamp { get; init; } = DateTimeOffset.UtcNow;
+}
+
+public sealed record RunStartedEvent(string AgentId, string? SessionId, int HistoryMessageCount) : AgentEvent;
+
+public sealed record ModelRequestEvent(int Iteration, int MessageCount, int ToolCount) : AgentEvent;
+
+public sealed record TextDeltaEvent(string Delta) : AgentEvent;
+
+public sealed record ToolCallStartedEvent(string CallId, string ToolName, string ArgumentsJson) : AgentEvent;
+
+public sealed record ToolCallCompletedEvent(string CallId, string ToolName, bool IsError, string ResultPreview, TimeSpan Duration) : AgentEvent
+{
+    /// <summary>完整结果（已受 MaxToolResultChars 限制），供 Web / 审计展示。</summary>
+    public string? ResultText { get; init; }
+}
+
+public sealed record ApprovalRequestedEvent(string CallId, string ToolName, string ArgumentsJson) : AgentEvent;
+
+public sealed record ApprovalDecidedEvent(string ToolName, bool Approved) : AgentEvent;
+
+public sealed record CompactionEvent(int RemovedMessages, int RemainingMessages) : AgentEvent;
+
+/// <summary>运行中注入的用户/系统消息（对应 MessageInjectingChatClient）。</summary>
+public sealed record MessageInjectedEvent(string Text, ChatRole Role = ChatRole.User) : AgentEvent;
+
+public sealed record WarningEvent(string Message) : AgentEvent;
+
+public sealed record RunCompletedEvent(string AgentId, string? SessionId, int Iterations, int ToolCalls, TimeSpan Duration, UsageDetails? Usage) : AgentEvent;
+
+/// <summary>事件接收器。</summary>
+public interface IAgentEventSink
+{
+    void Emit(AgentEvent agentEvent);
+}
+
+/// <summary>空实现，便于在不关心事件时使用。</summary>
+public sealed class NullAgentEventSink : IAgentEventSink
+{
+    public static NullAgentEventSink Instance { get; } = new();
+
+    public void Emit(AgentEvent agentEvent)
+    {
+    }
+}
+
+/// <summary>委托式接收器。</summary>
+public sealed class DelegateAgentEventSink : IAgentEventSink
+{
+    private readonly Action<AgentEvent> _handler;
+
+    public DelegateAgentEventSink(Action<AgentEvent> handler) => this._handler = handler;
+
+    public void Emit(AgentEvent agentEvent) => this._handler(agentEvent);
+}
+
+/// <summary>单次运行参数。</summary>
+public sealed class AgentRunOptions
+{
+    public int? MaxIterations { get; set; }
+
+    public int? MaxToolCalls { get; set; }
+
+    public ChatOptions? ChatOptions { get; set; }
+
+    public IAgentEventSink? EventSink { get; set; }
+
+    public IToolApprovalPolicy? ApprovalPolicy { get; set; }
+
+    /// <summary>
+    /// 运行中消息注入：每轮模型调用前轮询一次，返回的消息会追加到本次上下文。
+    /// Web 宿主用它实现“运行中插话”，脚本化测试也可以直接喂消息。
+    /// </summary>
+    public Func<IReadOnlyList<ChatMessage>>? MessageProvider { get; set; }
+
+    /// <summary>每个模型/工具步骤后的持久化回调（对应 PerServiceCallChatHistoryPersisting）。</summary>
+    public Func<AgentSession, CancellationToken, Task>? CheckpointAsync { get; set; }
+
+    public IAgentEventSink Events => this.EventSink ?? NullAgentEventSink.Instance;
+}

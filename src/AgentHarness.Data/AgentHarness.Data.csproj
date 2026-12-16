@@ -1,0 +1,16 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <RootNamespace>AgentHarness.Data</RootNamespace>
+    <Description>数据访问层：SqlSugar ORM 实体、仓储、数据库初始化与会话持久化。</Description>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="SqlSugarCore" Version="5.1.4.222" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\AgentHarness.Core\AgentHarness.Core.csproj" />
+  </ItemGroup>
+
+</Project>

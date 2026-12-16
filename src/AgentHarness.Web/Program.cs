@@ -1,0 +1,868 @@
+using System.Security.Cryptography;
+using System.Text;
+using AgentHarness.Abstractions.Agent;
+using AgentHarness.Abstractions.Chat;
+using AgentHarness.Core.Agent;
+using AgentHarness.Core.Diagnostics;
+using AgentHarness.Core.Skills;
+using AgentHarness.Data;
+using AgentHarness.Hosting;
+using AgentHarness.Hosting.Logging;
+using AgentHarness.Hosting.Seed;
+using AgentHarness.Hosting.Security;
+using AgentHarness.Web;
+using AgentHarness.Web.Logging;
+using Microsoft.AspNetCore.Http.Features;
+
+string repoRoot = RepoLayout.FindRepoRoot();
+IHarnessLogger logger = new ConsoleHarnessLogger(
+    verbose: Environment.GetEnvironmentVariable("HARNESS_VERBOSE") is "1" or "true");
+
+HarnessConfig config;
+HarnessDatabase? database = null;
+HarnessPluginHost pluginHost;
+try
+{
+    // 1) appsettings（含环境覆盖）→ 2) 数据库 seed/覆盖 → 3) 插件注册 → 4) 最终校验。
+    config = ConfigLoader.Load(configPath: null, repoRoot, validate: false);
+    if (config.Database.Enabled)
+    {
+        database = HarnessDatabase.Create(config.Database.ToOptions(), repoRoot, message => logger.Warn("db", message));
+        database.Initialize();
+        SeedReport seedReport = await DatabaseConfigStore.SeedAsync(database, config, repoRoot);
+        if (!seedReport.Executed)
+        {
+            logger.Info("seed", "启动种子已跳过：" + seedReport.SkippedReason);
+        }
+
+        await DatabaseConfigStore.ApplyAsync(database, config, repoRoot);
+    }
+
+    // 插件必须先于校验加载：自定义 provider / 传输 / 技能来源需要参与配置校验。
+    pluginHost = HarnessPluginHost.Load(config, repoRoot, logger);
+
+    ConfigLoader.ValidateOrThrow(config, repoRoot, config.Database.Enabled ? "appsettings + database" : "appsettings");
+}
+catch (Exception ex)
+{
+    Console.Error.WriteLine($"启动失败：{ex.Message}");
+    return 1;
+}
+
+var builder = WebApplication.CreateBuilder(new WebApplicationOptions
+{
+    Args = args,
+    ContentRootPath = AppContext.BaseDirectory,
+    WebRootPath = Path.Combine(AppContext.BaseDirectory, "wwwroot"),
+});
+
+builder.WebHost.UseUrls($"http://{config.Web.Host}:{config.Web.Port}");
+builder.Logging.ClearProviders();
+builder.Logging.AddSimpleConsole(options =>
+{
+    options.SingleLine = true;
+    options.TimestampFormat = "HH:mm:ss ";
+});
+builder.Logging.SetMinimumLevel(LogLevel.Warning);
+
+if (config.Web.AllowedOrigins.Count > 0)
+{
+    builder.Services.AddCors(options => options.AddDefaultPolicy(policy => policy
+        .WithOrigins(config.Web.AllowedOrigins.ToArray())
+        .AllowAnyHeader()
+        .AllowAnyMethod()));
+}
+
+WebHostState state;
+try
+{
+    state = await WebHostState.CreateAsync(config, repoRoot, logger, database, pluginHost, CancellationToken.None);
+}
+catch (Exception ex)
+{
+    Console.Error.WriteLine($"启动失败：{ex.Message}");
+    return 1;
+}
+
+builder.Services.AddSingleton(state);
+WebApplication app = builder.Build();
+
+if (config.Web.AllowedOrigins.Count > 0)
+{
+    app.UseCors();
+}
+
+// 认证与 RBAC：数据库启用时强制登录；HARNESS_WEB_TOKEN 作为可选自动化令牌保留。
+string? webToken = Environment.GetEnvironmentVariable("HARNESS_WEB_TOKEN");
+var auth = new AuthService(
+    database,
+    repoRoot,
+    message => logger.Info("auth", message),
+    seedSecurity: config.Seed.Enabled);
+await auth.InitializeAsync();
+
+// 日志中心：异常/操作日志异步落库；数据库关闭时自动降级为仅控制台。
+var logCenter = new LogCenter(
+    database is null ? null : new SqlSugarLogStore(database),
+    config.Logs,
+    logger);
+logCenter.Start();
+
+app.UseHarnessRequestTrace();
+app.UseHarnessExceptionLogging(logCenter);
+
+app.UseDefaultFiles();
+app.UseStaticFiles();
+
+// 操作日志拦截器放在认证之前：认证/授权失败（401/403）同样会被记录。
+app.UseHarnessOperationLogging(logCenter);
+
+app.UseHarnessAuth(auth, webToken, logger);
+
+// 配置管理 API：智能体 / 工具 / MCP / 技能 CRUD + 数据库诊断。
+app.MapAdminApi(state);
+LogEndpoints.Map(app, state, logCenter);
+AuthApi.Map(app, auth);
+
+app.MapGet("/api/health", () => Results.Ok(new
+{
+    status = "ok",
+    time = DateTimeOffset.UtcNow,
+    provider = state.DefaultProfile.Model.Provider,
+    model = state.DefaultProfile.Model.Model,
+    mock = state.DefaultProfile.Model.IsMock,
+    approvalMode = state.Approvals.ModeName,
+    profiles = state.Entries.Select(e => e.Profile.Id).ToList(),
+    database = database is null ? null : new
+    {
+        provider = database.Provider,
+        connection = database.ConnectionDisplay,
+        sqlitePath = database.SqlitePath,
+        schemaVersion = HarnessDatabase.SchemaVersion,
+    },
+}));
+
+app.MapGet("/api/agents", () => Results.Ok(new
+{
+    defaultAgent = state.DefaultProfile.Id,
+    agents = state.Entries
+        .OrderBy(e => e.Profile.IsDefault ? 0 : 1)
+        .ThenBy(e => e.Profile.Id, StringComparer.Ordinal)
+        .Select(e => new AgentProfileDto(
+            e.Profile.Id,
+            e.Profile.Name,
+            e.Profile.Description,
+            e.Profile.DisplayModel,
+            e.Profile.Agent.Mode,
+            e.Profile.IsDefault))
+        .ToList(),
+}));
+
+app.MapGet("/api/meta", async (string? agent, CancellationToken cancellationToken) =>
+    Results.Ok(await state.GetMetaAsync(agent, cancellationToken)));
+
+app.MapGet("/api/config", (string? agent) =>
+{
+    if (!state.Config.Web.EnableConfigApi)
+    {
+        return Results.NotFound(new { error = "配置诊断接口已关闭（web.enableConfigApi=false）。" });
+    }
+
+    return Results.Ok(state.GetConfigSnapshot(agent));
+});
+
+app.MapGet("/api/sessions", async (HttpContext context, CancellationToken cancellationToken) =>
+{
+    IReadOnlyList<SessionListItemDto> items = await state.Sessions.ListAsync(cancellationToken);
+    if (!SeesAllSessions(context))
+    {
+        string userId = context.GetPrincipal()!.User.Id;
+        items = items
+            .Where(item => string.Equals(item.OwnerUserId, userId, StringComparison.Ordinal))
+            .ToList();
+    }
+
+    return Results.Ok(items);
+});
+
+app.MapPost("/api/sessions", async (HttpContext context, CancellationToken cancellationToken) =>
+{
+    SessionEntry entry = await state.Sessions.GetOrCreateAsync(null, cancellationToken);
+    StampOwner(context, entry);
+    await state.Sessions.SaveAsync(entry, cancellationToken);
+    return Results.Ok(BuildSessionDetail(entry));
+});
+
+app.MapGet("/api/sessions/{sessionId}", async (string sessionId, HttpContext context, CancellationToken cancellationToken) =>
+{
+    if (!SessionManager.IsValidId(sessionId))
+    {
+        return Results.BadRequest(new { error = "非法的会话 ID。" });
+    }
+
+    SessionEntry? entry = await state.Sessions.FindAsync(sessionId, cancellationToken);
+    if (entry is null)
+    {
+        return Results.NotFound(new { error = "会话不存在。" });
+    }
+
+    return CanAccessSession(context, entry)
+        ? Results.Ok(BuildSessionDetail(entry))
+        : Results.Json(new { error = "无权访问其他用户的会话。" }, statusCode: 403);
+});
+
+app.MapPatch("/api/sessions/{sessionId}", async (string sessionId, RenameRequest request, HttpContext context, CancellationToken cancellationToken) =>
+{
+    if (!SessionManager.IsValidId(sessionId))
+    {
+        return Results.BadRequest(new { error = "非法的会话 ID。" });
+    }
+
+    SessionEntry? entry = await state.Sessions.FindAsync(sessionId, cancellationToken);
+    if (entry is null)
+    {
+        return Results.NotFound(new { error = "会话不存在。" });
+    }
+
+    if (!CanAccessSession(context, entry))
+    {
+        return Results.Json(new { error = "无权修改其他用户的会话。" }, statusCode: 403);
+    }
+
+    string title = (request.Title ?? string.Empty).Trim();
+    if (title.Length is 0 or > 80)
+    {
+        return Results.BadRequest(new { error = "标题长度需在 1-80 个字符之间。" });
+    }
+
+    entry.Session.StateBag.SetValue("web_title", title);
+    await state.Sessions.SaveAsync(entry, cancellationToken);
+    return Results.Ok(BuildSessionDetail(entry));
+});
+
+app.MapDelete("/api/sessions/{sessionId}", async (string sessionId, HttpContext context, CancellationToken cancellationToken) =>
+{
+    if (!SessionManager.IsValidId(sessionId))
+    {
+        return Results.BadRequest(new { error = "非法的会话 ID。" });
+    }
+
+    SessionEntry? existing = await state.Sessions.FindAsync(sessionId, cancellationToken);
+    if (existing is not null && !CanAccessSession(context, existing))
+    {
+        return Results.Json(new { error = "无权删除其他用户的会话。" }, statusCode: 403);
+    }
+
+    if (existing is not null && existing.Gate.CurrentCount == 0)
+    {
+        return Results.Conflict(new { error = "会话正在运行，请先停止本轮运行再删除。" });
+    }
+
+    bool deleted = await state.Sessions.DeleteAsync(sessionId, cancellationToken);
+    return deleted ? Results.Ok(new { deleted }) : Results.NotFound(new { error = "会话不存在。" });
+});
+
+// 运行中插话：消息进入会话队列，Agent 在下一轮模型调用前消费。
+app.MapPost("/api/sessions/{sessionId}/inject", async (string sessionId, InjectRequest request, HttpContext context, CancellationToken cancellationToken) =>
+{
+    HarnessConfig current = state.Config;
+    if (!current.MessageInjection.Enabled)
+    {
+        return Results.BadRequest(new { error = "运行中消息注入已关闭（messageInjection.enabled=false）。" });
+    }
+
+    if (!SessionManager.IsValidId(sessionId))
+    {
+        return Results.BadRequest(new { error = "非法的会话 ID。" });
+    }
+
+    string text = (request.Message ?? string.Empty).Trim();
+    if (text.Length == 0)
+    {
+        return Results.BadRequest(new { error = "插话内容不能为空。" });
+    }
+
+    SessionEntry? entry = await state.Sessions.FindAsync(sessionId, cancellationToken);
+    if (entry is null)
+    {
+        return Results.NotFound(new { error = "会话不存在。" });
+    }
+
+    if (!CanAccessSession(context, entry))
+    {
+        return Results.Json(new { error = "无权操作其他用户的会话。" }, statusCode: 403);
+    }
+
+    if (!entry.IsRunning)
+    {
+        return Results.Conflict(new { error = "会话当前没有运行中的任务，无法插话。" });
+    }
+
+    bool queued = entry.EnqueueInjection(text, current.MessageInjection.MaxQueuedMessages);
+    return queued
+        ? Results.Ok(new { queued = true })
+        : Results.Conflict(new { error = $"插话队列已满（上限 {current.MessageInjection.MaxQueuedMessages} 条）。" });
+});
+
+app.MapPost("/api/chat", async (HttpContext context, ChatRequest request, CancellationToken cancellationToken) =>
+{
+    if (string.IsNullOrWhiteSpace(request.Message))
+    {
+        return Results.BadRequest(new { error = "消息不能为空。" });
+    }
+
+    if (request.SessionId is not null && !SessionManager.IsValidId(request.SessionId))
+    {
+        return Results.BadRequest(new { error = "非法的会话 ID。" });
+    }
+
+    AgentRuntimeEntry entryAgent = state.GetEntry(request.Agent);
+    SessionEntry entry = await state.Sessions.GetOrCreateAsync(request.SessionId, cancellationToken);
+
+    // 会话归属校验：dataScope=self 的用户只能在自己创建（或尚无归属）的会话里运行。
+    if (!CanClaimSession(context, entry))
+    {
+        return Results.Json(new { error = "无权访问其他用户的会话。" }, statusCode: 403);
+    }
+
+    StampOwner(context, entry);
+    await entry.Gate.WaitAsync(cancellationToken);
+
+    try
+    {
+        HarnessConfig current = state.Config;
+        context.Response.StatusCode = StatusCodes.Status200OK;
+        context.Response.ContentType = "text/event-stream; charset=utf-8";
+        context.Response.Headers.CacheControl = "no-cache, no-store";
+        context.Response.Headers["X-Accel-Buffering"] = "no";
+        context.Features.Get<IHttpResponseBodyFeature>()?.DisableBuffering();
+
+        string sessionId = entry.Session.SessionId;
+        var sink = new SseEventSink(
+            state.ResolveToolCategory,
+            current.Web.ApprovalTimeoutSeconds,
+            (toolName, category) => state.Approvals.ShouldPrompt(sessionId, toolName, category));
+        IAgentEventSink runSink = state.JournalSink is null
+            ? sink
+            : new CompositeEventSink(sink, state.JournalSink);
+
+        Task writerTask = SseWriter.WriteAsync(context.Response, sink.Reader, cancellationToken);
+        int historyBefore = entry.Session.ChatHistory.Count;
+
+        try
+        {
+            var runOptions = new AgentRunOptions
+            {
+                EventSink = runSink,
+                ApprovalPolicy = state.Approvals,
+                MessageProvider = current.MessageInjection.Enabled ? entry.DrainInjections : null,
+                CheckpointAsync = current.Sessions.CheckpointEachStep
+                    ? (_, ct) => state.Sessions.SaveAsync(entry, ct)
+                    : null,
+            };
+
+            await foreach (AgentResponseUpdate update in entryAgent.Runtime.Agent
+                .RunStreamingAsync([ChatMessage.User(request.Message)], entry.Session, runOptions, cancellationToken)
+                .ConfigureAwait(false))
+            {
+                // 文本增量已通过 TextDeltaEvent 进入 SSE 通道，这里只负责驱动 Agent 循环。
+                _ = update;
+            }
+
+            sink.EmitRaw("done", new
+            {
+                sessionId = entry.Session.SessionId,
+                agent = entryAgent.Profile.Id,
+                ok = true,
+            });
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            sink.EmitRaw("cancelled", new { sessionId = entry.Session.SessionId, message = "已停止本轮运行。" });
+        }
+        catch (Exception ex)
+        {
+            bool modelError = ex.GetType().Name is "ModelHttpException" or "ModelConnectionException";
+            logger.Warn("web", $"运行失败：{ex.Message}", ex);
+            sink.EmitRaw("error", new
+            {
+                message = ex.Message,
+                hint = modelError
+                    ? "请检查模型服务是否启动、HARNESS_BASE_URL / HARNESS_MODEL 是否正确；" +
+                      "Ollama 默认 http://localhost:11434/v1（ollama serve / ollama pull）；" +
+                      "也可用 HARNESS_MODEL_PROVIDER=mock 离线体验。"
+                    : null,
+            });
+        }
+        finally
+        {
+            try
+            {
+                await state.Sessions.SaveAsync(entry, CancellationToken.None).ConfigureAwait(false);
+            }
+            catch (Exception ex)
+            {
+                sink.EmitRaw("warning", new { message = "会话保存失败：" + ex.Message });
+            }
+
+            sink.Complete();
+            try
+            {
+                await writerTask.ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                // 客户端已断开。
+            }
+        }
+
+        return Results.Empty;
+    }
+    finally
+    {
+        entry.Gate.Release();
+    }
+});
+
+app.MapGet("/api/approvals", (HttpContext context) => Results.Ok(state.Approvals
+    .ListPending()
+    .Where(p => CanAccessOwner(context, p.OwnerUserId))
+    .Select(p => new PendingApprovalDto(
+        p.CallId,
+        p.ToolName,
+        p.Category,
+        p.ArgumentsJson,
+        p.SessionId,
+        p.CreatedAt))));
+
+app.MapPost("/api/approvals/{callId}", async (string callId, ApprovalDecisionRequest request, HttpContext context) =>
+{
+    if (string.IsNullOrWhiteSpace(callId) || callId.Length > 128)
+    {
+        return Results.BadRequest(new { error = "非法的审批 ID。" });
+    }
+
+    state.Approvals.TryGetPending(callId, out PendingApproval? pending);
+    if (pending is not null && !CanAccessOwner(context, pending.OwnerUserId))
+    {
+        return Results.Json(new { error = "无权处理其他用户会话的审批。" }, statusCode: 403);
+    }
+    bool accepted = state.Approvals.Decide(callId, request.Approved, request.Scope);
+
+    // scope=always：把“总是允许/总是拒绝”写入数据库（启用时）或规则文件。
+    bool remember = string.Equals(request.Scope, "always", StringComparison.OrdinalIgnoreCase);
+    if (accepted && remember && pending is not null)
+    {
+        await state.RememberRuleAsync(pending.ToolName, request.Approved);
+    }
+
+    return Results.Ok(new
+    {
+        accepted,
+        callId,
+        approved = request.Approved,
+        remembered = remember,
+    });
+});
+
+app.MapPost("/api/approval-mode", (ApprovalModeRequest request) =>
+{
+    if (!state.Approvals.TrySetMode(request.Mode))
+    {
+        return Results.BadRequest(new { error = "未知审批模式，可选：readonly / all / deny。" });
+    }
+
+    return Results.Ok(new { mode = state.Approvals.ModeName });
+});
+
+app.MapGet("/api/approval-rules", () => Results.Ok(new
+{
+    rules = state.Approvals.Rules.Rules.Select(rule => new ApprovalRuleDto(
+        rule.ToolPattern,
+        rule.Category,
+        rule.DecisionName)).ToList(),
+    persisted = state.Config.Approval.PersistRules,
+    storage = state.RuleRepository is null ? "file" : "database",
+    path = state.RuleRepository is null && state.Config.Approval.PersistRules
+        ? state.Config.Approval.RulesPath
+        : null,
+}));
+
+app.MapPost("/api/approval-rules", async (ApprovalRuleRequest request) =>
+{
+    string? tool = string.IsNullOrWhiteSpace(request.Tool) ? null : request.Tool.Trim();
+    string? category = string.IsNullOrWhiteSpace(request.Category) ? null : request.Category.Trim();
+    if (tool is null && category is null)
+    {
+        return Results.BadRequest(new { error = "tool 与 category 至少提供一个。" });
+    }
+
+    bool allow;
+    switch (request.Decision?.Trim().ToLowerInvariant())
+    {
+        case "allow":
+            allow = true;
+            break;
+        case "deny":
+            allow = false;
+            break;
+        default:
+            return Results.BadRequest(new { error = "decision 只能是 allow 或 deny。" });
+    }
+
+    await state.AddRuleAsync(tool, category, allow);
+    return Results.Ok(new { added = true, storage = state.RuleRepository is null ? "file" : "database" });
+});
+
+app.MapDelete("/api/approval-rules", async (string? tool, string? category, string? decision) =>
+{
+    bool removed = await state.RemoveRuleAsync(tool, category, decision);
+    return removed ? Results.Ok(new { removed }) : Results.NotFound(new { error = "未找到匹配规则。" });
+});
+
+// 后台智能体：查询 / 回读 / 取消。任务按所属会话做数据范围隔离。
+app.MapGet("/api/background-tasks", async (HttpContext context, string? session, CancellationToken cancellationToken) =>
+{
+    if (state.BackgroundAgents is null)
+    {
+        return Results.Ok(new { enabled = false, tasks = Array.Empty<object>() });
+    }
+
+    IReadOnlyList<BackgroundTaskInfo> tasks = await VisibleBackgroundTasksAsync(context, state, session, cancellationToken)
+        .ConfigureAwait(false);
+    return Results.Ok(new
+    {
+        enabled = true,
+        maxConcurrent = state.Config.BackgroundAgents.MaxConcurrent,
+        timeoutSeconds = state.Config.BackgroundAgents.TimeoutSeconds,
+        tasks,
+    });
+});
+
+app.MapGet("/api/background-tasks/{taskId}", async (string taskId, HttpContext context, CancellationToken cancellationToken) =>
+{
+    if (state.BackgroundAgents is null)
+    {
+        return Results.NotFound(new { error = "后台智能体未启用。" });
+    }
+
+    BackgroundTaskInfo? task = state.BackgroundAgents.Get(taskId);
+    if (task is null)
+    {
+        return Results.NotFound(new { error = "后台任务不存在。" });
+    }
+
+    bool allowed = await CanAccessBackgroundTaskAsync(context, state, task, cancellationToken).ConfigureAwait(false);
+    return allowed
+        ? Results.Ok(task)
+        : Results.Json(new { error = "无权访问其他用户的后台任务。" }, statusCode: 403);
+});
+
+app.MapPost("/api/background-tasks/{taskId}/cancel", async (string taskId, HttpContext context, CancellationToken cancellationToken) =>
+{
+    if (state.BackgroundAgents is null)
+    {
+        return Results.NotFound(new { error = "后台智能体未启用。" });
+    }
+
+    BackgroundTaskInfo? task = state.BackgroundAgents.Get(taskId);
+    if (task is null)
+    {
+        return Results.NotFound(new { error = "后台任务不存在。" });
+    }
+
+    bool allowed = await CanAccessBackgroundTaskAsync(context, state, task, cancellationToken).ConfigureAwait(false);
+    if (!allowed)
+    {
+        return Results.Json(new { error = "无权操作其他用户的后台任务。" }, statusCode: 403);
+    }
+
+    BackgroundTaskInfo? cancelled = await state.BackgroundAgents.CancelAsync(taskId).ConfigureAwait(false);
+    return Results.Ok(new { cancelled = cancelled is not null, task = cancelled });
+});
+
+app.MapGet("/api/skills/{name}", (string name, string? agent) =>
+{
+    SkillDetailDto? skill = state.FindSkill(name, agent);
+    return skill is null ? Results.NotFound(new { error = "技能不存在。" }) : Results.Ok(skill);
+});
+
+// 技能文件浏览：文件树 + 单文件内容预览。路径严格限制在技能目录内。
+app.MapGet("/api/skills/{name}/tree", (string name, string? agent) =>
+{
+    AgentSkill? skill = state.FindSkillEntity(name, agent);
+    if (skill is null)
+    {
+        return Results.NotFound(new { error = $"技能 '{name}' 不存在或当前智能体不可用。" });
+    }
+
+    try
+    {
+        return Results.Ok(SkillBrowser.BuildTree(skill));
+    }
+    catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+    {
+        return Results.BadRequest(new { error = $"读取技能目录失败：{ex.Message}" });
+    }
+});
+
+app.MapGet("/api/skills/{name}/file", async (string name, string? agent, string? path, CancellationToken cancellationToken) =>
+{
+    AgentSkill? skill = state.FindSkillEntity(name, agent);
+    if (skill is null)
+    {
+        return Results.NotFound(new { error = $"技能 '{name}' 不存在或当前智能体不可用。" });
+    }
+
+    if (string.IsNullOrWhiteSpace(path))
+    {
+        return Results.BadRequest(new { error = "缺少 path 参数。" });
+    }
+
+    try
+    {
+        return Results.Ok(await SkillBrowser.ReadFileAsync(skill, path, cancellationToken: cancellationToken).ConfigureAwait(false));
+    }
+    catch (ArgumentException ex)
+    {
+        return Results.BadRequest(new { error = ex.Message });
+    }
+    catch (FileNotFoundException ex)
+    {
+        return Results.NotFound(new { error = ex.Message });
+    }
+    catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidOperationException)
+    {
+        return Results.BadRequest(new { error = $"读取文件失败：{ex.Message}" });
+    }
+});
+
+app.MapPost("/api/mcp/{server}/call", async (string server, McpCallRequest request, string? agent, CancellationToken cancellationToken) =>
+{
+    if (!state.Config.Web.EnableMcpDebugApi)
+    {
+        return Results.NotFound(new { error = "MCP 调试接口已关闭（web.enableMcpDebugApi=false）。" });
+    }
+
+    if (string.IsNullOrWhiteSpace(request.Tool))
+    {
+        return Results.BadRequest(new { error = "缺少工具名。" });
+    }
+
+    (bool success, string text) = await state.CallMcpAsync(agent, server, request.Tool, request.Arguments, cancellationToken);
+    return Results.Ok(new { ok = success, text });
+});
+
+app.MapPost("/api/mcp/{server}/resource", async (string server, McpResourceRequest request, string? agent, CancellationToken cancellationToken) =>
+{
+    if (!state.Config.Web.EnableMcpDebugApi)
+    {
+        return Results.NotFound(new { error = "MCP 调试接口已关闭（web.enableMcpDebugApi=false）。" });
+    }
+
+    if (string.IsNullOrWhiteSpace(request.Uri))
+    {
+        return Results.BadRequest(new { error = "缺少资源 URI。" });
+    }
+
+    (bool success, string text) = await state.ReadMcpResourceAsync(agent, server, request.Uri, cancellationToken);
+    return Results.Ok(new { ok = success, text });
+});
+
+// SPA 回退：只对非 API 路由返回前端入口；API 未命中时保持 JSON 404。
+app.MapFallback((HttpContext context) =>
+{
+    if (context.Request.Path.StartsWithSegments("/api"))
+    {
+        return Results.NotFound(new { error = "接口不存在。" });
+    }
+
+    string webRoot = app.Environment.WebRootPath ?? Path.Combine(app.Environment.ContentRootPath, "wwwroot");
+    string indexPath = Path.Combine(webRoot, "index.html");
+    return File.Exists(indexPath)
+        ? Results.File(indexPath, "text/html; charset=utf-8")
+        : Results.NotFound("前端尚未构建。请在 frontend 目录执行 npm install && npm run build。");
+});
+
+app.MapPost("/api/mcp/{server}/prompt", async (string server, McpPromptRequest request, string? agent, CancellationToken cancellationToken) =>
+{
+    if (!state.Config.Web.EnableMcpDebugApi)
+    {
+        return Results.NotFound(new { error = "MCP 调试接口已关闭（web.enableMcpDebugApi=false）。" });
+    }
+
+    if (string.IsNullOrWhiteSpace(request.Name))
+    {
+        return Results.BadRequest(new { error = "缺少提示词名称。" });
+    }
+
+    (bool success, string text) = await state.GetMcpPromptAsync(agent, server, request.Name, request.Arguments, cancellationToken);
+    return Results.Ok(new { ok = success, text });
+});
+
+app.Lifetime.ApplicationStarted.Register(() =>
+{
+    string host = config.Web.Host is "0.0.0.0" or "::" ? "localhost" : config.Web.Host;
+    Console.WriteLine();
+    Console.WriteLine("  Agent Harness · Web");
+    Console.WriteLine($"  模型    : {state.DisplayModel}");
+    Console.WriteLine($"  档案    : {string.Join(", ", state.Entries.Select(e => e.Profile.Id))}");
+    Console.WriteLine($"  工具    : {state.Runtime.Tools.Count}   技能: {state.Runtime.Skills.Count}   MCP: {state.Runtime.McpToolsets.Count}");
+    Console.WriteLine($"  数据库  : {(database is null ? "未启用（文件存储）" : $"{database.Provider} · {database.ConnectionDisplay}")}");
+    Console.WriteLine($"  审批    : {state.Approvals.ModeName}（超时 {config.Web.ApprovalTimeoutSeconds}s，规则 {state.Approvals.Rules.Rules.Count} 条）");
+    Console.WriteLine($"  鉴权    : {(auth.Enabled ? "登录 + RBAC" : "未启用（数据库关闭）")}{(string.IsNullOrWhiteSpace(webToken) ? "" : " · 自动化令牌已启用")}");
+    Console.WriteLine($"  日志    : {(logCenter.Enabled ? $"{logCenter.MinimumLevel} · 保留 {config.Logs.RetentionDays} 天 · 队列 {config.Logs.QueueCapacity}" : "未落库（数据库关闭）")}");
+    Console.WriteLine($"  地址    : http://{host}:{config.Web.Port}/");
+    Console.WriteLine();
+});
+
+try
+{
+    await app.RunAsync();
+}
+catch (IOException ex)
+{
+    Console.Error.WriteLine($"启动失败（端口 {config.Web.Port} 可能被占用）：{ex.Message}");
+    return 1;
+}
+finally
+{
+    // 先 drain 日志队列，再释放数据库，避免停机丢失已接受的日志。
+    await logCenter.DisposeAsync();
+    await state.DisposeAsync();
+}
+
+return 0;
+
+static SessionDetailDto BuildSessionDetail(SessionEntry entry)
+{
+    return new SessionDetailDto(
+        entry.Session.SessionId,
+        TimelineBuilder.DeriveTitle(entry.Session),
+        entry.Session.CreatedAt,
+        entry.Session.UpdatedAt,
+        entry.Session.ChatHistory.Count,
+        entry.Session.EstimateTokenCount(),
+        TimelineBuilder.Build(entry.Session));
+}
+
+// ---------------- 会话数据范围（all / self） ----------------
+
+static bool SeesAllSessions(HttpContext context)
+{
+    AuthPrincipal? principal = context.GetPrincipal();
+    return principal is null ||
+           principal.IsAutomation ||
+           string.Equals(principal.User.DataScope, "all", StringComparison.OrdinalIgnoreCase);
+}
+
+static bool CanAccessSession(HttpContext context, SessionEntry entry)
+{
+    if (SeesAllSessions(context))
+    {
+        return true;
+    }
+
+    AuthPrincipal? principal = context.GetPrincipal();
+    string? owner = entry.Session.StateBag.GetValue<string>("web_owner");
+    return principal is not null &&
+           !string.IsNullOrEmpty(owner) &&
+           string.Equals(owner, principal.User.Id, StringComparison.Ordinal);
+}
+
+/// <summary>已有归属的会话必须可访问；尚无归属的新会话允许当前用户认领。</summary>
+static bool CanClaimSession(HttpContext context, SessionEntry entry)
+{
+    string? owner = entry.Session.StateBag.GetValue<string>("web_owner");
+    return string.IsNullOrEmpty(owner) || CanAccessSession(context, entry);
+}
+
+/// <summary>审批按所属会话的 owner 隔离；历史/自动化产生的无归属审批保持可见。</summary>
+static bool CanAccessOwner(HttpContext context, string? owner)
+{
+    if (string.IsNullOrEmpty(owner) || SeesAllSessions(context))
+    {
+        return true;
+    }
+
+    AuthPrincipal? principal = context.GetPrincipal();
+    return principal is not null && string.Equals(owner, principal.User.Id, StringComparison.Ordinal);
+}
+
+static void StampOwner(HttpContext context, SessionEntry entry)
+{
+    AuthPrincipal? principal = context.GetPrincipal();
+    if (principal is null || principal.IsAutomation)
+    {
+        return;
+    }
+
+    if (string.IsNullOrEmpty(entry.Session.StateBag.GetValue<string>("web_owner")))
+    {
+        entry.Session.StateBag.SetValue("web_owner", principal.User.Id);
+    }
+}
+
+// ---------------- 后台任务数据范围 ----------------
+
+static async Task<IReadOnlyList<BackgroundTaskInfo>> VisibleBackgroundTasksAsync(
+    HttpContext context,
+    WebHostState state,
+    string? sessionId,
+    CancellationToken cancellationToken)
+{
+    BackgroundAgentManager? manager = state.BackgroundAgents;
+    if (manager is null)
+    {
+        return [];
+    }
+
+    if (!string.IsNullOrWhiteSpace(sessionId))
+    {
+        SessionEntry? entry = await state.Sessions.FindAsync(sessionId, cancellationToken).ConfigureAwait(false);
+        return entry is not null && CanAccessSession(context, entry)
+            ? manager.List(sessionId)
+            : [];
+    }
+
+    IReadOnlyList<BackgroundTaskInfo> tasks = manager.List();
+    if (SeesAllSessions(context))
+    {
+        return tasks;
+    }
+
+    AuthPrincipal? principal = context.GetPrincipal();
+    if (principal is null)
+    {
+        return [];
+    }
+
+    IReadOnlyList<SessionListItemDto> sessions = await state.Sessions.ListAsync(cancellationToken).ConfigureAwait(false);
+    var ownSessions = new HashSet<string>(
+        sessions.Where(item => string.Equals(item.OwnerUserId, principal.User.Id, StringComparison.Ordinal))
+            .Select(item => item.SessionId),
+        StringComparer.Ordinal);
+    return tasks
+        .Where(task => task.OwnerSessionId is not null && ownSessions.Contains(task.OwnerSessionId))
+        .ToList();
+}
+
+static async Task<bool> CanAccessBackgroundTaskAsync(
+    HttpContext context,
+    WebHostState state,
+    BackgroundTaskInfo task,
+    CancellationToken cancellationToken)
+{
+    if (SeesAllSessions(context))
+    {
+        return true;
+    }
+
+    if (string.IsNullOrWhiteSpace(task.OwnerSessionId))
+    {
+        return false;
+    }
+
+    SessionEntry? entry = await state.Sessions.FindAsync(task.OwnerSessionId, cancellationToken).ConfigureAwait(false);
+    return entry is not null && CanAccessSession(context, entry);
+}

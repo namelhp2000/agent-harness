@@ -1,0 +1,8 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <RootNamespace>AgentHarness.Abstractions</RootNamespace>
+    <Description>与模型供应商无关的智能体抽象层：消息、内容、工具、会话、Agent、上下文提供器。</Description>
+  </PropertyGroup>
+
+</Project>

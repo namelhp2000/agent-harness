@@ -1,0 +1,424 @@
+using System.Text;
+using System.Text.Json;
+using AgentHarness.Abstractions.Chat;
+using AgentHarness.Abstractions.Tools;
+
+namespace AgentHarness.Core.ChatClients;
+
+/// <summary>
+/// 离线 Mock 模型：不访问网络，用确定性规则驱动工具调用，用于演示与自测整个 harness 链路
+/// （模型 -> 工具 -> 结果回填 -> 最终回答）。真实场景请配置 HARNESS_MODEL_PROVIDER=openai。
+/// </summary>
+public sealed class MockChatClient : IChatClient
+{
+    public string ProviderName => "mock(offline)";
+
+    public Task<ChatResponse> GetResponseAsync(
+        IReadOnlyList<ChatMessage> messages,
+        ChatOptions? options = null,
+        CancellationToken cancellationToken = default)
+    {
+        ChatMessage? last = messages.Count > 0 ? messages[^1] : null;
+        string lastUserText = messages.LastOrDefault(m => m.Role == ChatRole.User)?.Text ?? string.Empty;
+
+        // 工具结果回填：决定是继续调用工具，还是给出最终回答。
+        if (last is not null && last.Role == ChatRole.Tool)
+        {
+            FunctionResultContent? result = last.FunctionResults.FirstOrDefault();
+            string previousToolName = FindPreviousCallName(messages, result?.CallId);
+
+            if (previousToolName == "list_skills" && result is not null)
+            {
+                string? firstName = TryGetFirstSkillName(result.Result);
+                if (firstName is not null && FindTool(options, "load_skill") is AITool skillTool)
+                {
+                    return Task.FromResult(ToolCall(skillTool.Name, JsonSerializer.Serialize(new { name = firstName })));
+                }
+            }
+
+            // 离线演示渐进披露的后续步骤：加载技能后按需读取资源、运行脚本。
+            if (result is not null &&
+                previousToolName is "load_skill" or "read_skill_resource" &&
+                Contains(lastUserText, "资源", "脚本", "resource", "script"))
+            {
+                (string? skillName, string? resource, string? script) = ParseSkillTrace(messages, result.Result);
+
+                if (previousToolName == "load_skill" &&
+                    Contains(lastUserText, "资源", "resource") &&
+                    skillName is not null && resource is not null &&
+                    FindTool(options, "read_skill_resource") is AITool readTool)
+                {
+                    return Task.FromResult(ToolCall(
+                        readTool.Name,
+                        JsonSerializer.Serialize(new { skill = skillName, path = resource })));
+                }
+
+                if (Contains(lastUserText, "脚本", "script") &&
+                    skillName is not null && script is not null &&
+                    FindTool(options, "run_skill_script") is AITool scriptTool)
+                {
+                    return Task.FromResult(ToolCall(
+                        scriptTool.Name,
+                        JsonSerializer.Serialize(new { skill = skillName, script, arguments = "--help" })));
+                }
+            }
+
+            if (previousToolName.Contains("background_spawn", StringComparison.OrdinalIgnoreCase) &&
+                result is not null &&
+                TryGetJsonString(result.Result, "taskId") is string taskId &&
+                FindTool(options, "background_result") is AITool backgroundResult)
+            {
+                return Task.FromResult(ToolCall(
+                    backgroundResult.Name,
+                    JsonSerializer.Serialize(new { task_id = taskId, wait_seconds = 10 })));
+            }
+
+            if (previousToolName.Contains("background_result", StringComparison.OrdinalIgnoreCase) && result is not null)
+            {
+                string status = TryGetJsonString(result.Result, "status") ?? "unknown";
+                string content = TryGetJsonString(result.Result, "result") ?? result.Result;
+                return Task.FromResult(new ChatResponse(
+                    ChatMessage.Assistant(
+                        $"（离线 Mock 模型）后台任务状态：{status}\n\n{Truncate(content, 1200)}\n\n" +
+                        "这条链路演示了：父智能体派生后台任务 → 后台并发执行 → 结果回读。"),
+                    ChatFinishReason.Stop));
+            }
+
+            string summary = result is null ? "（没有结果）" : Truncate(result.Result, 1200);
+            return Task.FromResult(new ChatResponse(
+                ChatMessage.Assistant(
+                    $"（离线 Mock 模型）工具 `{previousToolName}` 已执行完毕，结果如下：\n\n{summary}\n\n" +
+                    "这条链路演示了：模型请求工具 → harness 审批/执行 → 结果回填 → 模型总结。配置真实模型后即可获得自然语言推理。"),
+                ChatFinishReason.Stop));
+        }
+
+        // 根据用户意图选择工具。
+        string text = lastUserText;
+
+        if (Contains(text, "时间", "几点", "time", "date", "日期"))
+        {
+            AITool? tool = FindTool(options, "time") ?? FindTool(options, "now");
+            if (tool is not null)
+            {
+                return Task.FromResult(ToolCall(tool.Name, tool.Name.Contains("time", StringComparison.OrdinalIgnoreCase)
+                    ? "{\"timezone\":\"Asia/Shanghai\"}"
+                    : "{}"));
+            }
+        }
+
+        if (Contains(text, "后台任务", "后台智能体", "background agent", "background task"))
+        {
+            AITool? spawnTool = FindTool(options, "background_spawn");
+            if (spawnTool is not null)
+            {
+                return Task.FromResult(ToolCall(spawnTool.Name, JsonSerializer.Serialize(new
+                {
+                    prompt = "用一句话说明你已经完成了这项工作。",
+                    title = "Mock 后台任务",
+                })));
+            }
+        }
+
+        if (Contains(text, "技能", "skill"))
+        {
+            AITool? listTool = FindTool(options, "list_skills");
+            if (listTool is not null)
+            {
+                return Task.FromResult(ToolCall(listTool.Name, "{}"));
+            }
+        }
+
+        if (Contains(text, "待办", "todo", "计划"))
+        {
+            AITool? todoTool = FindTool(options, "todos_add");
+            if (todoTool is not null)
+            {
+                return Task.FromResult(ToolCall(todoTool.Name, JsonSerializer.Serialize(new
+                {
+                    items = new[] { "分析需求", "执行任务" },
+                })));
+            }
+        }
+
+        if (Contains(text, "写文件", "写入文件", "保存文件", "写个文件", "写一个文件", "创建文件", "新建文件", "write file"))
+        {
+            AITool? writeTool = FindTool(options, "write_file");
+            if (writeTool is not null)
+            {
+                return Task.FromResult(ToolCall(writeTool.Name, JsonSerializer.Serialize(new
+                {
+                    path = "mock-demo.txt",
+                    content = $"这是由离线 Mock 模型写入的演示文件。\n时间：{DateTimeOffset.Now:yyyy-MM-dd HH:mm:ss}",
+                })));
+            }
+        }
+
+        if (Contains(text, "单词", "词数", "字数", "word count", "word_count"))
+        {
+            AITool? wordCount = FindTool(options, "word_count");
+            if (wordCount is not null)
+            {
+                return Task.FromResult(ToolCall(wordCount.Name, JsonSerializer.Serialize(new { text })));
+            }
+        }
+
+        if (Contains(text, "目录", "文件", "file", "list", "ls"))
+        {
+            AITool? listDir = FindTool(options, "list_directory");
+            if (listDir is not null)
+            {
+                return Task.FromResult(ToolCall(listDir.Name, "{\"path\":\".\"}"));
+            }
+        }
+
+        if (Contains(text, "mcp", "服务器"))
+        {
+            List<string> mcpTools = (options?.Tools ?? new List<AITool>())
+                .Where(t => t.Category == "mcp")
+                .Select(t => t.Name)
+                .ToList();
+
+            string answer = mcpTools.Count > 0
+                ? "已连接的 MCP 工具：\n" + string.Join("\n", mcpTools.Select(t => "  - " + t))
+                : "当前没有已连接的 MCP 工具。";
+            return Task.FromResult(new ChatResponse(ChatMessage.Assistant(answer), ChatFinishReason.Stop));
+        }
+
+        string toolList = string.Join("\n", (options?.Tools ?? new List<AITool>()).Take(40).Select(t => $"  - {t.Name}: {t.Description}"));
+        string greeting = $"""
+            （离线 Mock 模型）我收到了你的消息："{Truncate(text, 200)}"
+
+            当前可用工具（{options?.Tools.Count ?? 0} 个）：
+            {toolList}
+
+            可以试试这些指令来验证 harness 能力：
+              - "现在几点了"        -> 触发工具调用（MCP/本地时间）
+              - "列出技能"          -> 技能渐进披露：list_skills -> load_skill
+              - "帮我列个待办"      -> TodoProvider 状态注入
+              - "看看工作目录文件"  -> 文件工具
+              - "帮我写个文件"      -> 写文件（触发审批交互）
+              - "有哪些 mcp 工具"   -> MCP 工具发现
+
+            注意：这是离线 Mock，接入真实模型请设置 HARNESS_MODEL_PROVIDER 等环境变量。
+            """;
+
+        return Task.FromResult(new ChatResponse(ChatMessage.Assistant(greeting), ChatFinishReason.Stop));
+    }
+
+    private static bool Contains(string text, params string[] keywords)
+        => keywords.Any(k => text.Contains(k, StringComparison.OrdinalIgnoreCase));
+
+    private static AITool? FindTool(ChatOptions? options, string nameFragment)
+        => (options?.Tools ?? new List<AITool>())
+            .FirstOrDefault(t => t.Name.Contains(nameFragment, StringComparison.OrdinalIgnoreCase));
+
+    private static ChatResponse ToolCall(string name, string argumentsJson)
+    {
+        JsonElement args;
+        try
+        {
+            args = JsonDocument.Parse(argumentsJson).RootElement.Clone();
+        }
+        catch (JsonException)
+        {
+            args = JsonDocument.Parse("{}").RootElement.Clone();
+        }
+
+        var message = new ChatMessage(ChatRole.Assistant);
+        message.Contents.Add(new FunctionCallContent("call_" + Guid.NewGuid().ToString("N")[..8], name, args, argumentsJson));
+        return new ChatResponse(message, ChatFinishReason.ToolCalls);
+    }
+
+    private static string FindPreviousCallName(IReadOnlyList<ChatMessage> messages, string? callId)
+    {
+        for (int i = messages.Count - 1; i >= 0; i--)
+        {
+            foreach (FunctionCallContent call in messages[i].FunctionCalls)
+            {
+                if (callId is null || call.CallId == callId)
+                {
+                    return call.Name;
+                }
+            }
+        }
+
+        return string.Empty;
+    }
+
+    /// <summary>从 load_skill 结果中解析技能名、首个资源与首个脚本，供 Mock 演示资源/脚本链路。</summary>
+    private static (string? Skill, string? Resource, string? Script) ParseSkillTrace(
+        IReadOnlyList<ChatMessage> messages,
+        string current)
+    {
+        string? text = current.Contains("<skill name=", StringComparison.Ordinal) ? current : null;
+        if (text is null)
+        {
+            for (int i = messages.Count - 1; i >= 0 && text is null; i--)
+            {
+                foreach (FunctionResultContent result in messages[i].FunctionResults)
+                {
+                    if (result.Result.Contains("<skill name=", StringComparison.Ordinal))
+                    {
+                        text = result.Result;
+                        break;
+                    }
+                }
+            }
+        }
+
+        if (text is null)
+        {
+            return (null, null, null);
+        }
+
+        int start = text.IndexOf("<skill name=\"", StringComparison.Ordinal);
+        string? skill = null;
+        if (start >= 0)
+        {
+            start += "<skill name=\"".Length;
+            int end = text.IndexOf('"', start);
+            if (end > start)
+            {
+                skill = text[start..end];
+            }
+        }
+
+        return (skill, FirstListValue(text, "资源文件："), FirstListValue(text, "脚本："));
+    }
+
+    private static string? FirstListValue(string text, string label)
+    {
+        int index = text.IndexOf(label, StringComparison.Ordinal);
+        if (index < 0)
+        {
+            return null;
+        }
+
+        string rest = text[(index + label.Length)..];
+        int newline = rest.IndexOf('\n');
+        string line = (newline >= 0 ? rest[..newline] : rest).Trim();
+        string? first = line.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries).FirstOrDefault();
+        return string.IsNullOrWhiteSpace(first) ? null : first;
+    }
+
+    private static string? TryGetFirstSkillName(string json)
+    {
+        try
+        {
+            using JsonDocument document = JsonDocument.Parse(json);
+            JsonElement root = document.RootElement;
+            JsonElement array = root.ValueKind == JsonValueKind.Array
+                ? root
+                : root.TryGetProperty("skills", out JsonElement skills) ? skills : default;
+
+            if (array.ValueKind != JsonValueKind.Array || array.GetArrayLength() == 0)
+            {
+                return null;
+            }
+
+            JsonElement first = array[0];
+            return first.ValueKind == JsonValueKind.String
+                ? first.GetString()
+                : first.TryGetProperty("name", out JsonElement name) ? name.GetString() : null;
+        }
+        catch (JsonException)
+        {
+            return null;
+        }
+    }
+
+    private static string? TryGetJsonString(string json, string property)
+    {
+        try
+        {
+            using JsonDocument document = JsonDocument.Parse(json);
+            return document.RootElement.ValueKind == JsonValueKind.Object &&
+                   document.RootElement.TryGetProperty(property, out JsonElement value) &&
+                   value.ValueKind == JsonValueKind.String
+                ? value.GetString()
+                : null;
+        }
+        catch (JsonException)
+        {
+            return null;
+        }
+    }
+
+    private static string Truncate(string value, int max) => value.Length <= max ? value : value[..max] + "…";
+
+    public void Dispose()
+    {
+    }
+}
+
+/// <summary>脚本化模型：按预设步骤返回响应，用于自测（不依赖任何网络）。</summary>
+public sealed class ScriptedChatClient : IChatClient
+{
+    private readonly Queue<Func<IReadOnlyList<ChatMessage>, ChatOptions?, ChatResponse>> _steps = new();
+
+    public List<IReadOnlyList<ChatMessage>> Requests { get; } = [];
+
+    public string ProviderName => "scripted";
+
+    public ScriptedChatClient Then(Func<IReadOnlyList<ChatMessage>, ChatOptions?, ChatResponse> step)
+    {
+        this._steps.Enqueue(step);
+        return this;
+    }
+
+    public ScriptedChatClient ThenText(string text)
+        => this.Then((_, _) => new ChatResponse(ChatMessage.Assistant(text), ChatFinishReason.Stop));
+
+    public ScriptedChatClient ThenCallTool(string toolName, string argumentsJson = "{}")
+    {
+        return this.Then((_, _) =>
+        {
+            var message = new ChatMessage(ChatRole.Assistant);
+            message.Contents.Add(new FunctionCallContent(
+                "call_" + Guid.NewGuid().ToString("N")[..8],
+                toolName,
+                JsonUtils.ParseSafe(argumentsJson),
+                argumentsJson));
+            return new ChatResponse(message, ChatFinishReason.ToolCalls);
+        });
+    }
+
+    public Task<ChatResponse> GetResponseAsync(
+        IReadOnlyList<ChatMessage> messages,
+        ChatOptions? options = null,
+        CancellationToken cancellationToken = default)
+    {
+        this.Requests.Add(messages.Select(m => m.Clone()).ToList());
+
+        if (this._steps.Count == 0)
+        {
+            throw new InvalidOperationException("ScriptedChatClient 脚本已耗尽，但模型仍被调用。");
+        }
+
+        return Task.FromResult(this._steps.Dequeue()(messages, options));
+    }
+
+    public void Dispose()
+    {
+    }
+}
+
+internal static class JsonUtils
+{
+    public static JsonElement ParseSafe(string? json)
+    {
+        if (string.IsNullOrWhiteSpace(json))
+        {
+            return JsonDocument.Parse("{}").RootElement.Clone();
+        }
+
+        try
+        {
+            return JsonDocument.Parse(json).RootElement.Clone();
+        }
+        catch (JsonException)
+        {
+            return JsonDocument.Parse("{}").RootElement.Clone();
+        }
+    }
+}

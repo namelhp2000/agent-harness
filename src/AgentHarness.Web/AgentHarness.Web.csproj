@@ -1,0 +1,22 @@
+<Project Sdk="Microsoft.NET.Sdk.Web">
+
+  <PropertyGroup>
+    <RootNamespace>AgentHarness.Web</RootNamespace>
+    <AssemblyName>AgentHarness.Web</AssemblyName>
+    <Description>Agent Harness Web 宿主：流式对话、工具/MCP/技能过程展示、会话管理与审批交互。</Description>
+    <InvariantGlobalization>false</InvariantGlobalization>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\AgentHarness.Core\AgentHarness.Core.csproj" />
+    <ProjectReference Include="..\AgentHarness.Data\AgentHarness.Data.csproj" />
+    <ProjectReference Include="..\AgentHarness.Hosting\AgentHarness.Hosting.csproj" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <Content Update="wwwroot/**" CopyToOutputDirectory="PreserveNewest" />
+    <Content Update="appsettings.json" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
+    <Content Update="appsettings.Development.json" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
+  </ItemGroup>
+
+</Project>

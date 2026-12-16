@@ -1,0 +1,12 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <RootNamespace>AgentHarness.Core</RootNamespace>
+    <Description>Harness 运行时：模型接入、工具运行时、上下文提供器、技能、MCP、会话持久化。</Description>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\AgentHarness.Abstractions\AgentHarness.Abstractions.csproj" />
+  </ItemGroup>
+
+</Project>

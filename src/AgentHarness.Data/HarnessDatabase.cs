@@ -1,0 +1,574 @@
+using System.Text.RegularExpressions;
+using SqlSugar;
+
+namespace AgentHarness.Data;
+
+public sealed record DatabaseTableStatus(string Table, string Entity, int Count);
+
+public sealed record DatabaseStatus(
+    bool Enabled,
+    string Provider,
+    string Connection,
+    bool IsSqlite,
+    string? Path,
+    bool AutoMigrate,
+    int SchemaVersion,
+    IReadOnlyList<DatabaseTableStatus> Tables,
+    string? Warning);
+
+public sealed record TransactionProbeResult(bool RolledBack, bool Committed, int RowsAfterRollback, int RowsAfterCommit, string? Error);
+
+/// <summary>
+/// SqlSugar 数据库上下文：负责连接串解析、建库建表、事务与元数据。
+/// 通过 appsettings 的 database 节点配置；默认 SQLite，切换连接串即可使用 MySQL/PostgreSQL。
+/// </summary>
+public sealed class HarnessDatabase : IDisposable
+{
+    public const int SchemaVersion = 9;
+
+    private static readonly Regex PasswordPattern = new(
+        @"(?i)\b(password|pwd)\s*=\s*[^;]*",
+        RegexOptions.Compiled | RegexOptions.CultureInvariant);
+
+    private readonly SqlSugarScope _db;
+    private readonly bool _autoMigrate;
+    private bool _disposed;
+
+    private HarnessDatabase(
+        SqlSugarScope db,
+        string provider,
+        string connectionString,
+        string? sqlitePath,
+        bool autoMigrate,
+        Action<string>? log)
+    {
+        this._db = db;
+        this.Provider = provider;
+        this.ConnectionString = connectionString;
+        this.SqlitePath = sqlitePath;
+        this._autoMigrate = autoMigrate;
+        this.Log = log;
+    }
+
+    public SqlSugarScope Db => this._db;
+
+    /// <summary>规范化后的数据库类型（sqlite/mysql/postgresql/sqlserver/oracle）。</summary>
+    public string Provider { get; }
+
+    public string ConnectionString { get; }
+
+    public string? SqlitePath { get; }
+
+    public bool IsSqlite => string.Equals(this.Provider, "sqlite", StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>脱敏后的连接串（密钥显示为 ***）。</summary>
+    public string ConnectionDisplay => Mask(this.ConnectionString);
+
+    public Action<string>? Log { get; }
+
+    public string? Warning { get; private set; }
+
+    /// <summary>按配置创建数据库上下文；未知 provider 或非法连接串直接抛错，避免静默降级。</summary>
+    public static HarnessDatabase Create(DatabaseOptions options, string baseDirectory, Action<string>? log = null)
+    {
+        ArgumentNullException.ThrowIfNull(options);
+        if (!options.Enabled)
+        {
+            throw new InvalidOperationException("数据库未启用（database.enabled=false）。");
+        }
+
+        (DbType dbType, string connectionString, string provider, string? sqlitePath) =
+            Resolve(options, baseDirectory);
+
+        var scope = new SqlSugarScope(new ConnectionConfig
+        {
+            DbType = dbType,
+            ConnectionString = connectionString,
+            IsAutoCloseConnection = true,
+            InitKeyType = InitKeyType.Attribute,
+            MoreSettings = new ConnMoreSettings
+            {
+                IsAutoRemoveDataCache = true,
+                SqliteCodeFirstEnableDefaultValue = true,
+            },
+        });
+
+        return new HarnessDatabase(scope, provider, connectionString, sqlitePath, options.AutoMigrate, log);
+    }
+
+    /// <summary>建库（尽力而为）+ 建表 + 写入 schema 版本。可重复调用。</summary>
+    public void Initialize()
+    {
+        if (!this._autoMigrate)
+        {
+            return;
+        }
+
+        try
+        {
+            this._db.DbMaintenance.CreateDatabase();
+        }
+        catch (Exception ex)
+        {
+            this.Warning = "自动建库失败（可能已存在或无权限）：" + ex.Message;
+            this.Log?.Invoke(this.Warning);
+        }
+
+        int previousVersion = this.ReadSchemaVersion();
+
+        // 唯一索引上线前先去重关联表，避免历史脏数据导致索引创建失败、启动中断。
+        this.DeduplicateBeforeUniqueIndexes();
+
+        this._db.CodeFirst.InitTables(
+            typeof(AgentConfigEntity),
+            typeof(ModelConfigEntity),
+            typeof(ToolConfigEntity),
+            typeof(McpServerConfigEntity),
+            typeof(SkillConfigEntity),
+            typeof(SessionEntity),
+            typeof(ApprovalRuleEntity),
+            typeof(MetaEntity),
+            typeof(UserEntity),
+            typeof(RoleEntity),
+            typeof(UserRoleEntity),
+            typeof(RolePermissionEntity),
+            typeof(MenuEntity),
+            typeof(RoleMenuEntity),
+            typeof(UserMenuEntity),
+            typeof(RoleParentEntity),
+            typeof(AuthSessionEntity),
+            typeof(AuthAuditEntity),
+            typeof(PasswordHistoryEntity),
+            typeof(ErrorLogEntity),
+            typeof(OperationLogEntity));
+
+        // v5：新增菜单可见/启用/系统标记、角色启用、用户级授权表。旧行需要回填，避免 CodeFirst 加列默认值把既有菜单判为“隐藏/禁用”。
+        if (previousVersion < 5)
+        {
+            this.BackfillVersion5();
+        }
+
+        // v6：认证会话、刷新令牌、失败锁定、密码历史、角色继承与数据范围。
+        if (previousVersion < 6)
+        {
+            this.BackfillVersion6();
+        }
+
+        // v7：配置实体新增 IsSystem 标记（系统内置 / 用户新增），由种子服务在首次运行时回填。
+        if (previousVersion < 7)
+        {
+            this.Log?.Invoke("数据库已升级到 schema v7：配置实体已支持系统内置标记。");
+        }
+
+        // v8：异常日志 / 操作日志表，以及认证审计的失败原因、UA、TraceId 列。
+        if (previousVersion < 8)
+        {
+            this.Log?.Invoke("数据库已升级到 schema v8：异常日志、操作日志与登录日志字段已就绪。");
+        }
+
+        // v9：实体映射补齐（显式列名/类型/可空/默认值）与查询索引；仅新增索引，不改既有列。
+        if (previousVersion < 9)
+        {
+            this.Log?.Invoke("数据库已升级到 schema v9：实体映射与唯一/查询索引已补齐。");
+        }
+
+        this.SetMeta("schema.version", SchemaVersion.ToString());
+    }
+
+    /// <summary>
+    /// 唯一索引上线前的兼容清理：关联表中历史上可能存在重复行（早期实现未加唯一约束）。
+    /// 只删除语义完全重复的多余行（保留最小 Id），不触碰业务数据；表不存在时直接跳过。
+    /// </summary>
+    private void DeduplicateBeforeUniqueIndexes()
+    {
+        try
+        {
+            int removed = 0;
+            removed += this.Deduplicate<UserRoleEntity>(
+                "ah_user_roles", row => row.Id, row => row.UserId + "\u001f" + row.RoleId);
+            removed += this.Deduplicate<RolePermissionEntity>(
+                "ah_role_permissions", row => row.Id, row => row.RoleId + "\u001f" + row.PermissionCode);
+            removed += this.Deduplicate<RoleMenuEntity>(
+                "ah_role_menus", row => row.Id, row => row.RoleId + "\u001f" + row.MenuCode);
+            removed += this.Deduplicate<UserMenuEntity>(
+                "ah_user_menus", row => row.Id, row => row.UserId + "\u001f" + row.MenuCode);
+            removed += this.Deduplicate<RoleParentEntity>(
+                "ah_role_parents", row => row.Id, row => row.RoleId + "\u001f" + row.ParentRoleId);
+
+            if (removed > 0)
+            {
+                this.Log?.Invoke($"唯一索引前清理重复关联行 {removed} 条（保留每组最小 Id）。");
+            }
+        }
+        catch (Exception ex)
+        {
+            this.Warning = "唯一索引前去重失败：" + ex.Message;
+            this.Log?.Invoke(this.Warning);
+        }
+    }
+
+    private int Deduplicate<T>(string table, Func<T, int> id, Func<T, string> key)
+        where T : class, new()
+    {
+        if (!this._db.DbMaintenance.IsAnyTable(table, false))
+        {
+            return 0;
+        }
+
+        List<T> rows = this._db.Queryable<T>().ToList();
+        List<int> duplicates = rows
+            .GroupBy(key)
+            .Where(group => group.Count() > 1)
+            .SelectMany(group => group.OrderBy(id).Skip(1))
+            .Select(id)
+            .ToList();
+        if (duplicates.Count == 0)
+        {
+            return 0;
+        }
+
+        this._db.Deleteable<T>().In(duplicates).ExecuteCommand();
+        return duplicates.Count;
+    }
+
+    /// <summary>读取数据库里已记录的 schema 版本；表不存在（全新库）时返回 0。</summary>
+    private int ReadSchemaVersion()
+    {
+        try
+        {
+            string? value = this._db.Queryable<MetaEntity>()
+                .Where(meta => meta.Key == "schema.version")
+                .First()?.Value;
+            return int.TryParse(value, out int version) ? version : 0;
+        }
+        catch
+        {
+            return 0;
+        }
+    }
+
+    /// <summary>v4 → v5 回填：既有菜单均为系统节点且默认可见/启用，既有角色默认启用。</summary>
+    private void BackfillVersion5()
+    {
+        try
+        {
+            List<MenuEntity> menus = this._db.Queryable<MenuEntity>().ToList();
+            foreach (MenuEntity menu in menus)
+            {
+                menu.Visible = true;
+                menu.Enabled = true;
+                menu.IsSystem = true;
+            }
+
+            if (menus.Count > 0)
+            {
+                this._db.Updateable(menus)
+                    .UpdateColumns(menu => new { menu.Visible, menu.Enabled, menu.IsSystem })
+                    .ExecuteCommand();
+            }
+
+            List<RoleEntity> roles = this._db.Queryable<RoleEntity>().ToList();
+            foreach (RoleEntity role in roles)
+            {
+                role.Enabled = true;
+            }
+
+            if (roles.Count > 0)
+            {
+                this._db.Updateable(roles)
+                    .UpdateColumns(role => new { role.Enabled })
+                    .ExecuteCommand();
+            }
+
+            this.Log?.Invoke($"数据库已升级到 schema v{SchemaVersion}：菜单/角色启用状态已回填。");
+        }
+        catch (Exception ex)
+        {
+            this.Warning = "schema v5 回填失败：" + ex.Message;
+            this.Log?.Invoke(this.Warning);
+        }
+    }
+
+    /// <summary>
+    /// v5 → v6 回填：既有账号失败计数清零/无锁定、改密时间取更新时间；角色默认数据范围 all（保持原有共享视图）；
+    /// 既有会话没有 owner，按“历史共享会话”处理，由数据范围 all 的账号继续可见。
+    /// </summary>
+    private void BackfillVersion6()
+    {
+        try
+        {
+            List<UserEntity> users = this._db.Queryable<UserEntity>().ToList();
+            foreach (UserEntity user in users)
+            {
+                user.FailedCount = 0;
+                user.LockoutUntil = null;
+                user.PasswordChangedAt ??= user.UpdatedAt;
+            }
+
+            if (users.Count > 0)
+            {
+                this._db.Updateable(users)
+                    .UpdateColumns(user => new { user.FailedCount, user.LockoutUntil, user.PasswordChangedAt })
+                    .ExecuteCommand();
+            }
+
+            List<RoleEntity> roles = this._db.Queryable<RoleEntity>().ToList();
+            foreach (RoleEntity role in roles)
+            {
+                if (string.IsNullOrWhiteSpace(role.DataScope))
+                {
+                    role.DataScope = "all";
+                }
+            }
+
+            if (roles.Count > 0)
+            {
+                this._db.Updateable(roles)
+                    .UpdateColumns(role => new { role.DataScope })
+                    .ExecuteCommand();
+            }
+
+            this.Log?.Invoke($"数据库已升级到 schema v{SchemaVersion}：认证会话/审计/密码历史/角色继承表已就绪。");
+        }
+        catch (Exception ex)
+        {
+            this.Warning = "schema v6 回填失败：" + ex.Message;
+            this.Log?.Invoke(this.Warning);
+        }
+    }
+
+    public async Task<DatabaseStatus> GetStatusAsync()
+    {
+        var tables = new List<DatabaseTableStatus>
+        {
+            new("ah_agents", "智能体", await this._db.Queryable<AgentConfigEntity>().CountAsync()),
+            new("ah_models", "模型档案", await this._db.Queryable<ModelConfigEntity>().CountAsync()),
+            new("ah_tools", "工具", await this._db.Queryable<ToolConfigEntity>().CountAsync()),
+            new("ah_mcp_servers", "MCP 服务器", await this._db.Queryable<McpServerConfigEntity>().CountAsync()),
+            new("ah_skills", "技能", await this._db.Queryable<SkillConfigEntity>().CountAsync()),
+            new("ah_sessions", "会话", await this._db.Queryable<SessionEntity>().CountAsync()),
+            new("ah_approval_rules", "审批规则", await this._db.Queryable<ApprovalRuleEntity>().CountAsync()),
+            new("ah_users", "用户", await this._db.Queryable<UserEntity>().CountAsync()),
+            new("ah_roles", "角色", await this._db.Queryable<RoleEntity>().CountAsync()),
+            new("ah_menus", "菜单", await this._db.Queryable<MenuEntity>().CountAsync()),
+            new("ah_role_menus", "角色菜单", await this._db.Queryable<RoleMenuEntity>().CountAsync()),
+            new("ah_user_menus", "用户级授权", await this._db.Queryable<UserMenuEntity>().CountAsync()),
+            new("ah_role_parents", "角色继承", await this._db.Queryable<RoleParentEntity>().CountAsync()),
+            new("ah_auth_sessions", "登录会话", await this._db.Queryable<AuthSessionEntity>().CountAsync()),
+            new("ah_auth_audit", "安全审计", await this._db.Queryable<AuthAuditEntity>().CountAsync()),
+            new("ah_password_history", "密码历史", await this._db.Queryable<PasswordHistoryEntity>().CountAsync()),
+            new("ah_error_logs", "异常日志", await this._db.Queryable<ErrorLogEntity>().CountAsync()),
+            new("ah_operation_logs", "操作日志", await this._db.Queryable<OperationLogEntity>().CountAsync()),
+            new("ah_meta", "元数据", await this._db.Queryable<MetaEntity>().CountAsync()),
+        };
+
+        return new DatabaseStatus(
+            true,
+            this.Provider,
+            this.ConnectionDisplay,
+            this.IsSqlite,
+            this.SqlitePath,
+            this._autoMigrate,
+            SchemaVersion,
+            tables,
+            this.Warning);
+    }
+
+    /// <summary>在一个事务里执行；异常自动回滚。</summary>
+    public async Task<T> InTransactionAsync<T>(Func<Task<T>> action)
+    {
+        await this._db.Ado.BeginTranAsync().ConfigureAwait(false);
+        try
+        {
+            T result = await action().ConfigureAwait(false);
+            await this._db.Ado.CommitTranAsync().ConfigureAwait(false);
+            return result;
+        }
+        catch
+        {
+            await this._db.Ado.RollbackTranAsync().ConfigureAwait(false);
+            throw;
+        }
+    }
+
+    public async Task<string?> GetMetaAsync(string key)
+    {
+        MetaEntity? row = await this._db.Queryable<MetaEntity>()
+            .Where(m => m.Key == key)
+            .FirstAsync()
+            .ConfigureAwait(false);
+        return row?.Value;
+    }
+
+    public void SetMeta(string key, string? value)
+    {
+        MetaEntity entity = new() { Key = key, Value = value, UpdatedAt = DateTime.UtcNow };
+        if (this._db.Queryable<MetaEntity>().Any(m => m.Key == key))
+        {
+            this._db.Updateable(entity).ExecuteCommand();
+        }
+        else
+        {
+            this._db.Insertable(entity).ExecuteCommand();
+        }
+    }
+
+    public async Task<bool> HasMarkerAsync(string key)
+        => await this.GetMetaAsync(key).ConfigureAwait(false) is not null;
+
+    public async Task SetMarkerAsync(string key)
+    {
+        if (await this.HasMarkerAsync(key).ConfigureAwait(false))
+        {
+            this.SetMeta(key, DateTime.UtcNow.ToString("O"));
+            return;
+        }
+
+        await this._db.Insertable(new MetaEntity
+        {
+            Key = key,
+            Value = DateTime.UtcNow.ToString("O"),
+            UpdatedAt = DateTime.UtcNow,
+        }).ExecuteCommandAsync().ConfigureAwait(false);
+    }
+
+    /// <summary>事务自检：先插入后回滚，再插入后提交，验证事务边界真实生效。</summary>
+    public async Task<TransactionProbeResult> RunTransactionProbeAsync()
+    {
+        string rollbackKey = "__probe_rollback__" + Guid.NewGuid().ToString("N")[..8];
+        string commitKey = "__probe_commit__" + Guid.NewGuid().ToString("N")[..8];
+
+        await this._db.Ado.BeginTranAsync().ConfigureAwait(false);
+        try
+        {
+            await this._db.Insertable(new MetaEntity { Key = rollbackKey, Value = "x", UpdatedAt = DateTime.UtcNow })
+                .ExecuteCommandAsync().ConfigureAwait(false);
+            throw new InvalidOperationException("probe rollback");
+        }
+        catch (InvalidOperationException)
+        {
+            await this._db.Ado.RollbackTranAsync().ConfigureAwait(false);
+        }
+
+        bool rollbackRow = await this._db.Queryable<MetaEntity>().AnyAsync(m => m.Key == rollbackKey).ConfigureAwait(false);
+
+        await this._db.Insertable(new MetaEntity { Key = commitKey, Value = "y", UpdatedAt = DateTime.UtcNow })
+            .ExecuteCommandAsync().ConfigureAwait(false);
+        bool commitRow = await this._db.Queryable<MetaEntity>().AnyAsync(m => m.Key == commitKey).ConfigureAwait(false);
+
+        if (commitRow)
+        {
+            await this._db.Deleteable<MetaEntity>().Where(m => m.Key == commitKey).ExecuteCommandAsync().ConfigureAwait(false);
+        }
+
+        return new TransactionProbeResult(
+            RolledBack: !rollbackRow,
+            Committed: commitRow,
+            RowsAfterRollback: rollbackRow ? 1 : 0,
+            RowsAfterCommit: commitRow ? 1 : 0,
+            Error: null);
+    }
+
+    public void Dispose()
+    {
+        if (this._disposed)
+        {
+            return;
+        }
+
+        this._disposed = true;
+        this._db.Dispose();
+    }
+
+    private static (DbType DbType, string ConnectionString, string Provider, string? SqlitePath) Resolve(
+        DatabaseOptions options,
+        string baseDirectory)
+    {
+        string provider = (options.Provider ?? "sqlite").Trim().ToLowerInvariant();
+        switch (provider)
+        {
+            case "sqlite" or "sqlite3":
+            {
+                string connection = ResolveSqlite(options.ConnectionString, baseDirectory, out string path);
+                return (DbType.Sqlite, connection, "sqlite", path);
+            }
+
+            case "mysql" or "mariadb":
+                return (DbType.MySql, options.ConnectionString, "mysql", null);
+
+            case "postgresql" or "postgres" or "pgsql" or "npgsql":
+                return (DbType.PostgreSQL, options.ConnectionString, "postgresql", null);
+
+            case "sqlserver" or "mssql":
+                return (DbType.SqlServer, options.ConnectionString, "sqlserver", null);
+
+            case "oracle":
+                return (DbType.Oracle, options.ConnectionString, "oracle", null);
+
+            default:
+                throw new InvalidOperationException(
+                    $"不支持的数据库类型 '{options.Provider}'；可选 sqlite / mysql / postgresql / sqlserver / oracle。");
+        }
+    }
+
+    /// <summary>SQLite 相对路径以仓库根为基准，并自动创建目录。</summary>
+    private static string ResolveSqlite(string connectionString, string baseDirectory, out string absolutePath)
+    {
+        absolutePath = string.Empty;
+        if (string.IsNullOrWhiteSpace(connectionString))
+        {
+            throw new InvalidOperationException("SQLite 连接串为空（示例：Data Source=.harness/harness.db）。");
+        }
+
+        string[] segments = connectionString.Split(';', StringSplitOptions.RemoveEmptyEntries);
+        var rebuilt = new List<string>();
+        bool found = false;
+
+        foreach (string segment in segments)
+        {
+            int index = segment.IndexOf('=');
+            if (index <= 0)
+            {
+                rebuilt.Add(segment);
+                continue;
+            }
+
+            string key = segment[..index].Trim();
+            string value = segment[(index + 1)..].Trim().Trim('"', '\'');
+            bool isDataSource = key.Equals("Data Source", StringComparison.OrdinalIgnoreCase) ||
+                                key.Equals("DataSource", StringComparison.OrdinalIgnoreCase) ||
+                                key.Equals("Filename", StringComparison.OrdinalIgnoreCase) ||
+                                key.Equals("FileName", StringComparison.OrdinalIgnoreCase);
+
+            if (!isDataSource)
+            {
+                rebuilt.Add(segment);
+                continue;
+            }
+
+            found = true;
+            absolutePath = Path.IsPathRooted(value)
+                ? Path.GetFullPath(value)
+                : Path.GetFullPath(Path.Combine(baseDirectory, value));
+            string? directory = Path.GetDirectoryName(absolutePath);
+            if (!string.IsNullOrWhiteSpace(directory))
+            {
+                Directory.CreateDirectory(directory);
+            }
+
+            rebuilt.Add($"{key}={absolutePath}");
+        }
+
+        if (!found)
+        {
+            absolutePath = Path.GetFullPath(Path.Combine(baseDirectory, ".harness", "harness.db"));
+            Directory.CreateDirectory(Path.GetDirectoryName(absolutePath)!);
+            rebuilt.Add("Data Source=" + absolutePath);
+        }
+
+        return string.Join(';', rebuilt) + ";";
+    }
+
+    private static string Mask(string connectionString)
+        => PasswordPattern.Replace(connectionString, m => m.Groups[1].Value + "=***");
+}

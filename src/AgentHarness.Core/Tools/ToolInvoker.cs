@@ -1,0 +1,195 @@
+using System.Diagnostics;
+using System.Text.Json;
+using AgentHarness.Abstractions.Agent;
+using AgentHarness.Abstractions.Chat;
+using AgentHarness.Abstractions.Tools;
+using AgentHarness.Core.Diagnostics;
+using AgentHarness.Core.Providers;
+
+namespace AgentHarness.Core.Tools;
+
+public sealed class ToolInvokerOptions
+{
+    public TimeSpan Timeout { get; set; } = TimeSpan.FromSeconds(120);
+
+    public int MaxResultChars { get; set; } = 32000;
+
+    public IToolApprovalPolicy? ApprovalPolicy { get; set; }
+}
+
+/// <summary>
+/// 工具执行器：负责工具查找、参数校验、审批、超时、异常捕获与结果截断。
+/// 这是 harness 的“工具运行时”，所有工具调用都必须经过它，保证安全边界统一。
+/// </summary>
+public sealed class ToolInvoker
+{
+    private readonly IHarnessLogger _logger;
+    private readonly ToolInvokerOptions _options;
+
+    public ToolInvoker(IHarnessLogger? logger = null, ToolInvokerOptions? options = null)
+    {
+        this._logger = logger ?? new ConsoleHarnessLogger();
+        this._options = options ?? new ToolInvokerOptions();
+    }
+
+    public async Task<FunctionResultContent> InvokeAsync(
+        FunctionCallContent call,
+        IReadOnlyList<AITool> tools,
+        AgentSession session,
+        IAgentEventSink sink,
+        IToolApprovalPolicy? policyOverride = null,
+        CancellationToken cancellationToken = default)
+    {
+        using Activity? activity = HarnessDiagnostics.Source.StartActivity("tool.call");
+        activity?.SetTag("gen_ai.tool.name", call.Name);
+        activity?.SetTag("gen_ai.tool.call_id", call.CallId);
+
+        AITool? tool = tools.FirstOrDefault(t => string.Equals(t.Name, call.Name, StringComparison.OrdinalIgnoreCase));
+        if (tool is null)
+        {
+            activity?.SetStatus(ActivityStatusCode.Error, "unknown tool");
+            string available = string.Join(", ", tools.Select(t => t.Name).Take(40));
+            return new FunctionResultContent(
+                call.CallId,
+                call.Name,
+                $"错误：不存在名为 '{call.Name}' 的工具。可用工具：{available}",
+                isError: true);
+        }
+
+        if (tool is not AIFunction function)
+        {
+            return new FunctionResultContent(call.CallId, call.Name, $"错误：工具 '{call.Name}' 不支持直接调用。", isError: true);
+        }
+
+        var arguments = new AIFunctionArguments();
+        foreach (KeyValuePair<string, JsonElement> pair in call.ParseArguments())
+        {
+            arguments[pair.Key] = pair.Value;
+        }
+
+        arguments.Raw = call.Arguments;
+
+        // 1. 计划模式：运行时拒绝有副作用的工具，避免模型绕过计划约束。
+        if (tool.RequiresApproval && AgentModeProvider.IsPlanMode(session))
+        {
+            string message = $"错误：当前处于 plan 模式，工具 '{tool.Name}' 会被运行时拒绝。请先完成计划，并取得用户同意后调用 set_agent_mode 切换到 execute。";
+            sink.Emit(new ToolCallStartedEvent(call.CallId, tool.Name, call.RawArguments));
+            sink.Emit(new ToolCallCompletedEvent(call.CallId, tool.Name, true, message, TimeSpan.Zero) { ResultText = message });
+            return new FunctionResultContent(call.CallId, call.Name, message, isError: true);
+        }
+
+        // 2. 审批（写操作 / 命令执行 / 技能脚本默认需要）
+        if (tool.RequiresApproval)
+        {
+            IToolApprovalPolicy policy = policyOverride
+                ?? session.GetService<IToolApprovalPolicy>()
+                ?? this._options.ApprovalPolicy
+                ?? PolicyToolApprovalPolicy.DenyAllTools;
+
+            sink.Emit(new ApprovalRequestedEvent(call.CallId, tool.Name, call.RawArguments));
+            ToolApprovalDecision decision;
+            try
+            {
+                decision = await policy
+                    .EvaluateAsync(new ToolApprovalRequest(call.CallId, tool, arguments, call.RawArguments, session), cancellationToken)
+                    .ConfigureAwait(false);
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                decision = ToolApprovalDecision.Deny;
+                this._logger.Warn("tool", $"审批策略异常，按拒绝处理：{ex.Message}");
+            }
+
+            sink.Emit(new ApprovalDecidedEvent(tool.Name, decision == ToolApprovalDecision.Approve));
+            activity?.SetTag("harness.approval.decision", decision.ToString());
+            if (decision != ToolApprovalDecision.Approve)
+            {
+                activity?.SetStatus(ActivityStatusCode.Error, "approval denied");
+                this._logger.Info("tool", $"工具 {tool.Name} 被审批策略拒绝");
+                return new FunctionResultContent(
+                    call.CallId,
+                    call.Name,
+                    "错误：该工具调用需要用户审批，但被拒绝。请不要重复尝试，改为向用户说明需要授权或选择只读方案。",
+                    isError: true);
+            }
+        }
+
+        // 3. 执行（带超时）
+        sink.Emit(new ToolCallStartedEvent(call.CallId, tool.Name, call.RawArguments));
+        long start = Stopwatch.GetTimestamp();
+
+        using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        timeoutCts.CancelAfter(this._options.Timeout);
+
+        try
+        {
+            object? raw = await function.InvokeAsync(arguments, timeoutCts.Token).ConfigureAwait(false);
+            object? unwrapped = await UnwrapAsync(raw).ConfigureAwait(false);
+            string text = Format(unwrapped);
+
+            bool truncated = false;
+            if (text.Length > this._options.MaxResultChars)
+            {
+                text = text[..this._options.MaxResultChars] +
+                       $"\n\n...[结果被截断，原始长度 {text.Length} 字符；如需完整内容请缩小查询范围]";
+                truncated = true;
+            }
+
+            TimeSpan elapsed = Stopwatch.GetElapsedTime(start);
+            activity?.SetTag("harness.tool.result_chars", text.Length);
+            sink.Emit(new ToolCallCompletedEvent(call.CallId, tool.Name, false, Preview(text), elapsed) { ResultText = text });
+            this._logger.Debug("tool", $"工具 {tool.Name} 成功，耗时 {elapsed.TotalMilliseconds:0}ms，输出 {text.Length} 字符{(truncated ? "（已截断）" : string.Empty)}");
+            return new FunctionResultContent(call.CallId, call.Name, text);
+        }
+        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+        {
+            TimeSpan elapsed = Stopwatch.GetElapsedTime(start);
+            string message = $"错误：工具 '{tool.Name}' 执行超时（{this._options.Timeout.TotalSeconds:0}s）。";
+            sink.Emit(new ToolCallCompletedEvent(call.CallId, tool.Name, true, message, elapsed) { ResultText = message });
+            return new FunctionResultContent(call.CallId, call.Name, message, isError: true);
+        }
+        catch (Exception ex)
+        {
+            TimeSpan elapsed = Stopwatch.GetElapsedTime(start);
+            Exception actual = ex is System.Reflection.TargetInvocationException { InnerException: not null } tie ? tie.InnerException! : ex;
+            string message = $"错误：工具 '{tool.Name}' 执行失败（{actual.GetType().Name}）：{actual.Message}";
+            sink.Emit(new ToolCallCompletedEvent(call.CallId, tool.Name, true, message, elapsed) { ResultText = message });
+            this._logger.Warn("tool", message, actual);
+            return new FunctionResultContent(call.CallId, call.Name, message, isError: true);
+        }
+    }
+
+    private static async Task<object?> UnwrapAsync(object? result)
+    {
+        switch (result)
+        {
+            case null:
+                return null;
+            case Task task:
+                await task.ConfigureAwait(false);
+                return task.GetType().GetProperty("Result")?.GetValue(task);
+            case ValueTask valueTask:
+                await valueTask.ConfigureAwait(false);
+                return null;
+            default:
+                return result;
+        }
+    }
+
+    private static string Format(object? value)
+    {
+        return value switch
+        {
+            null => "(工具执行成功，无返回内容)",
+            string text => text,
+            JsonElement element => element.ValueKind == JsonValueKind.String ? element.GetString() ?? string.Empty : element.GetRawText(),
+            _ => JsonSerializer.Serialize(value, AgentJson.Indented),
+        };
+    }
+
+    private static string Preview(string text)
+    {
+        string singleLine = text.Replace('\r', ' ').Replace('\n', ' ');
+        return singleLine.Length <= 160 ? singleLine : singleLine[..160] + "…";
+    }
+}
