@@ -6,11 +6,11 @@ using AgentHarness.Hosting.Security;
 
 namespace AgentHarness.Hosting.Seed;
 
-/// <summary>种子文件校验失败：消息中包含文件与条目定位，启动时直接阻断。</summary>
+/// <summary>种子校验失败（JSON 文件或代码种子类）：消息中包含文件/类与条目定位，启动时直接阻断。</summary>
 public sealed class SeedValidationException : Exception
 {
     public SeedValidationException(IReadOnlyList<string> errors)
-        : base("种子文件校验失败：" + Environment.NewLine + string.Join(Environment.NewLine, errors.Select(item => "  - " + item)))
+        : base("种子校验失败：" + Environment.NewLine + string.Join(Environment.NewLine, errors.Select(item => "  - " + item)))
     {
         this.Errors = errors;
     }

@@ -1342,7 +1342,7 @@ dotnet run --project src/AgentHarness.Cli --no-build -- --self-test
 将 `seed/platform/10-models.json` 第一个模型的 `provider` 置空后执行 `--seed`：
 
 ```text
-种子文件校验失败：
+种子校验失败：
   - seed/platform/10-models.json: models[0].provider 不能为空
 exit=4
 ```
@@ -1419,3 +1419,84 @@ exit=4
 - SQL Server 文本列升级需要 `ALTER TABLE` 权限；权限不足时启动会明确失败，不会静默使用 text。
 - 跨 provider 不自动迁移数据；从 SQLite 切 SQL Server 需要新库 + seed 或手工迁移。
 - 唯一索引宽度按 900 字节保守限制；若未来使用 SQL Server 2016+ 可放宽到 1700 字节，但当前无需要。
+
+## 27. 代码种子类（ISqlSugarEntitySeedData）与 JSON 统一调度（2026-12-16，最新）
+
+### 27.1 需求与实现
+
+| 需求 | 实现 |
+| --- | --- |
+| `ISqlSugarEntitySeedData<TEntity>` + `HasData()` | `src/AgentHarness.Hosting/Seed/CodeSeed.cs` |
+| `[SeedData(order)]` / 可选 profile | `SeedDataAttribute(int order) { Order; Profile=standard }` |
+| `[IgnoreUpdateSeed]` | 已有数据时永不覆盖（missing-only 与 force 都跳过） |
+| 自动扫描程序集（含插件） | 宿主程序集 + AppDomain 已加载程序集 + `HarnessPluginHost.DiscoverAssemblies`，程序集缓存避免重复加载 |
+| 与 JSON 统一进 SeedService | JSON 层先执行，代码种子按 order 后执行；报告分类带 `source`，层名 `code` |
+| 自然键去重 | Agent `Id`、Model/Tool/Mcp/Skill `Name`、Menu `Code`；同键已存在只跳过 |
+| 归属区分 | 6 个配置实体新增 `SeedSource`（`json` / `code:类名`），schema v10 回填既有系统行 |
+| 启动校验 | 缺 `[SeedData]`、order≤0/冲突、实体类型重复、自然键缺失/为空/重复、profile 非法、无参构造、`HasData()` 异常；消息带类名与 `data[i]` |
+| 示例种子 | `Seed/Samples/CodeSeedSamples.cs`（模型/智能体/MCP/技能，demo）+ 插件 `PluginToolSeedData.cs`（工具） |
+| 文档 | `architecture.md` §16、`configuration.md` §21.5、`data-dictionary.md` 重新生成 |
+
+### 27.2 关键语义
+
+- `force` 只更新 `SeedSource` 与当前代码种子类一致的行；`[IgnoreUpdateSeed]` 即使 force 也计入 `skipped`。
+- 代码种子从不删除；JSON 的 `force` 也只删除 `SeedSource` 为 null/json 的系统行。
+- demo 层改为增量层：`force` 不再删除其他层的系统项，避免演示数据反向清空 platform/content。
+- 同自然键冲突时以先执行者为准（JSON 先于代码），后执行方只跳过，避免重复插入。
+
+### 27.3 实机验证（SQLite，demo profile）
+
+| 场景 | 结果 |
+| --- | --- |
+| 空库 `--seed` | 新增 **133** = JSON 128 + 代码 5；代码层分类 agents/models/mcp/skills/tools 各 1 |
+| `SeedSource` | 代码行分别为 `code:...CodeDemoModelSeedData` 等；插件工具为 `code:...PluginToolSeedData`；其余系统行为 `json` |
+| 重复 `--seed` | 新增 0、跳过 133；代码 5 项全部 `skipped` |
+| 用户修改后 `--seed` | 模型描述、技能正文、智能体名称均保持用户值；新增 0 |
+| `--seed-force` | 代码模型/智能体/MCP 恢复基线；`code-demo-skill` 保留用户正文（`[IgnoreUpdateSeed]`）；5 个代码行仍存在 |
+| force 前后行数 | agents 6 / models 8 / tools 29 / mcp 2 / skills 4 / menus 72 / rules 8，未因跨来源删除而减少 |
+| 插件程序集 | `plugin-demo-tool` 被发现并插入，证明插件 DLL 扫描生效 |
+| 启动校验 | 临时注入坏种子类后启动退出码 4，错误逐条指出类名：order 冲突（两人类名）、实体类型重复（实体名 + 全部类名）、`SessionEntity` 缺自然键、`ToolConfigEntity` 自然键为空 |
+
+校验输出示例：
+
+```text
+种子校验失败：
+  - AgentHarness.SamplePlugin.TempBadSessionSeed: 实体 SessionEntity 未定义自然键/主键，无法幂等 seed。
+  - AgentHarness.SamplePlugin.TempBadEmptyKeySeed: data[0] ToolConfigEntity 的自然键为空。
+  - SeedData order 冲突：900 被多个类使用（...TempBadModelSeedA, ...TempBadModelSeedB）。
+  - 实体类型重复：AgentHarness.Data.ModelConfigEntity 被多个代码种子类声明（...）。
+```
+
+### 27.4 自动化与回归
+
+| 验证 | 结果 |
+| --- | --- |
+| 构建 | 0 警告 / 0 错误 |
+| 离线自测 | **58/58**（新增“代码种子：发现 / 幂等 / force / IgnoreUpdateSeed / 校验”） |
+| 在线回归 | 见 §27.5 |
+| 数据字典 | 重新生成，6 个实体新增 `SeedSource nvarchar(192) NULL` |
+
+### 27.5 在线回归
+
+| 脚本 | 结果 |
+| --- | --- |
+| `auth-flow.sh` | 29/29 |
+| `permission-consistency.sh` | 6/6 |
+| `config-matrix-test.sh` | 175/175 |
+| `rbac-menu-matrix.sh` | 30/30 |
+| `menu-admin-test.sh` | 45/45 |
+| `module-hardening-test.sh` | 20/20 |
+| `security-gap-test.sh` | 55/55 |
+| `new-features-test.sh` | 39/39 |
+| `log-center-test.sh` | 26/26 |
+| `legacy-regression.sh`（5181 + `HARNESS_WEB_TOKEN`） | 31/31 |
+| **合计** | **456/456** |
+
+在线库从 schema v9 自动升级到 v10：6 张配置表新增 `SeedSource`，既有 `IsSystem` 行回填为 `json`，
+用户新增行保持 `NULL`；服务启动、登录、菜单、配置与日志接口均正常。
+
+### 27.6 仍有限制
+
+- 环境无 SQL Server 实例，`SeedSource` 的 SQL Server DDL 仅由映射静态审计覆盖，未做真实连通性验证。
+- 代码种子删除类后不会自动清理既有行；需要手工删除或后续增加“种子回收”能力。
+- 代码种子 `HasData()` 在加载阶段一次性求值，数据量大时会影响启动耗时。

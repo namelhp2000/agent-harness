@@ -103,6 +103,10 @@ public sealed class AgentConfigEntity
     [SugarColumn(ColumnName = nameof(IsSystem), DefaultValue = "0", ColumnDescription = "是否系统内置（force 重置会还原）")]
     public bool IsSystem { get; set; }
 
+    /// <summary>种子来源：json（分层文件）或 code:完整类名；用于 force 时区分归属。</summary>
+    [SugarColumn(ColumnName = nameof(SeedSource), Length = 192, IsNullable = true, ColumnDescription = "种子来源：json / code:类名")]
+    public string? SeedSource { get; set; }
+
     [SugarColumn(ColumnName = nameof(UpdatedAt), ColumnDescription = "更新时间（UTC，应用写入）")]
     public DateTime UpdatedAt { get; set; } = DateTime.UtcNow;
 }
@@ -138,6 +142,10 @@ public sealed class ToolConfigEntity
     /// <summary>系统内置工具：force 重置时还原，用户新增工具不受影响。</summary>
     [SugarColumn(ColumnName = nameof(IsSystem), DefaultValue = "0", ColumnDescription = "是否系统内置")]
     public bool IsSystem { get; set; }
+
+    /// <summary>种子来源：json（分层文件）或 code:完整类名；用于 force 时区分归属。</summary>
+    [SugarColumn(ColumnName = nameof(SeedSource), Length = 192, IsNullable = true, ColumnDescription = "种子来源：json / code:类名")]
+    public string? SeedSource { get; set; }
 
     [SugarColumn(ColumnName = nameof(UpdatedAt), ColumnDescription = "更新时间（UTC，应用写入）")]
     public DateTime UpdatedAt { get; set; } = DateTime.UtcNow;
@@ -198,6 +206,10 @@ public sealed class McpServerConfigEntity
     [SugarColumn(ColumnName = nameof(IsSystem), DefaultValue = "0", ColumnDescription = "是否系统内置")]
     public bool IsSystem { get; set; }
 
+    /// <summary>种子来源：json（分层文件）或 code:完整类名；用于 force 时区分归属。</summary>
+    [SugarColumn(ColumnName = nameof(SeedSource), Length = 192, IsNullable = true, ColumnDescription = "种子来源：json / code:类名")]
+    public string? SeedSource { get; set; }
+
     [SugarColumn(ColumnName = nameof(UpdatedAt), ColumnDescription = "更新时间（UTC，应用写入）")]
     public DateTime UpdatedAt { get; set; } = DateTime.UtcNow;
 }
@@ -231,6 +243,10 @@ public sealed class SkillConfigEntity
     /// <summary>系统内置技能：force 重置时还原，用户新增技能不受影响。</summary>
     [SugarColumn(ColumnName = nameof(IsSystem), DefaultValue = "0", ColumnDescription = "是否系统内置")]
     public bool IsSystem { get; set; }
+
+    /// <summary>种子来源：json（分层文件）或 code:完整类名；用于 force 时区分归属。</summary>
+    [SugarColumn(ColumnName = nameof(SeedSource), Length = 192, IsNullable = true, ColumnDescription = "种子来源：json / code:类名")]
+    public string? SeedSource { get; set; }
 
     [SugarColumn(ColumnName = nameof(UpdatedAt), ColumnDescription = "更新时间（UTC，应用写入）")]
     public DateTime UpdatedAt { get; set; } = DateTime.UtcNow;
@@ -285,6 +301,10 @@ public sealed class ModelConfigEntity
     /// <summary>系统内置模型档案：force 重置时还原，用户新增模型不受影响。</summary>
     [SugarColumn(ColumnName = nameof(IsSystem), DefaultValue = "0", ColumnDescription = "是否系统内置")]
     public bool IsSystem { get; set; }
+
+    /// <summary>种子来源：json（分层文件）或 code:完整类名；用于 force 时区分归属。</summary>
+    [SugarColumn(ColumnName = nameof(SeedSource), Length = 192, IsNullable = true, ColumnDescription = "种子来源：json / code:类名")]
+    public string? SeedSource { get; set; }
 
     [SugarColumn(ColumnName = nameof(UpdatedAt), ColumnDescription = "更新时间（UTC，应用写入）")]
     public DateTime UpdatedAt { get; set; } = DateTime.UtcNow;

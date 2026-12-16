@@ -18,8 +18,11 @@ public sealed class SeedCategoryResult
 {
     public required string Name { get; init; }
 
-    /// <summary>所属层：core / platform / content / demo。</summary>
+    /// <summary>所属层：core / platform / content / demo / code。</summary>
     public string Layer { get; set; } = "core";
+
+    /// <summary>来源：json 或 code:完整类名。</summary>
+    public string Source { get; set; } = "json";
 
     public int Inserted { get; set; }
 
@@ -85,16 +88,17 @@ public sealed class SeedReport
 
     public int MarkedSystem => this.Categories.Sum(item => item.MarkedSystem);
 
-    public SeedCategoryResult Category(string name, string layer = "core")
+    public SeedCategoryResult Category(string name, string layer = "core", string source = "json")
     {
         SeedCategoryResult? existing = this.Categories.FirstOrDefault(item =>
-            string.Equals(item.Name, name, StringComparison.OrdinalIgnoreCase));
+            string.Equals(item.Name, name, StringComparison.OrdinalIgnoreCase) &&
+            string.Equals(item.Source, source, StringComparison.OrdinalIgnoreCase));
         if (existing is not null)
         {
             return existing;
         }
 
-        var created = new SeedCategoryResult { Name = name, Layer = layer };
+        var created = new SeedCategoryResult { Name = name, Layer = layer, Source = source };
         this.Categories.Add(created);
         SeedLayerResult? layerResult = this.Layers.FirstOrDefault(item =>
             string.Equals(item.Name, layer, StringComparison.OrdinalIgnoreCase));

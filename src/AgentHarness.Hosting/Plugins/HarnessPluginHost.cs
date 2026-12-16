@@ -62,6 +62,10 @@ public sealed class HarnessPluginContext
 /// </summary>
 public sealed class HarnessPluginHost
 {
+    private static readonly object AssemblyGate = new();
+    private static readonly Dictionary<string, Assembly> AssemblyCache =
+        new(StringComparer.OrdinalIgnoreCase);
+
     private readonly List<HarnessPluginDescriptor> _plugins = [];
 
     private HarnessPluginHost()
@@ -69,6 +73,118 @@ public sealed class HarnessPluginHost
     }
 
     public IReadOnlyList<HarnessPluginDescriptor> Plugins => this._plugins;
+
+    /// <summary>
+    /// 仅加载插件程序集，不执行 IHarnessPlugin.Configure；供代码种子发现使用。
+    /// 与正式插件加载共享同一份程序集缓存，避免重复 LoadFromAssemblyPath。
+    /// </summary>
+    public static IReadOnlyList<Assembly> DiscoverAssemblies(
+        HarnessConfig config,
+        string repoRoot,
+        IHarnessLogger? logger = null)
+    {
+        var result = new List<Assembly>();
+        PluginsSettings settings = config.Plugins;
+        if (!settings.Enabled)
+        {
+            return result;
+        }
+
+        foreach (string path in EnumerateAssemblyPaths(settings, repoRoot))
+        {
+            try
+            {
+                result.Add(LoadAssemblyCached(path));
+            }
+            catch (Exception ex) when (ex is IOException or BadImageFormatException or FileNotFoundException or FileLoadException)
+            {
+                logger?.Warn("plugin", $"代码种子扫描加载程序集失败（{path}）：{ex.Message}");
+            }
+        }
+
+        return result.Distinct().ToList();
+    }
+
+    private static IEnumerable<string> EnumerateAssemblyPaths(PluginsSettings settings, string repoRoot)
+    {
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (string directory in settings.Directories)
+        {
+            if (string.IsNullOrWhiteSpace(directory))
+            {
+                continue;
+            }
+
+            string fullDirectory = ResolvePath(directory, repoRoot);
+            if (!Directory.Exists(fullDirectory))
+            {
+                continue;
+            }
+
+            foreach (string file in Directory.EnumerateFiles(fullDirectory, "*.dll"))
+            {
+                string full = Path.GetFullPath(file);
+                if (seen.Add(full))
+                {
+                    yield return full;
+                }
+            }
+        }
+
+        foreach (PluginAssemblySettings item in settings.Assemblies.Where(item => item.Enabled))
+        {
+            if (string.IsNullOrWhiteSpace(item.Path))
+            {
+                continue;
+            }
+
+            string full = ResolvePath(item.Path, repoRoot);
+            if (seen.Add(full))
+            {
+                yield return full;
+            }
+        }
+    }
+
+    private static Assembly LoadAssemblyCached(string path)
+    {
+        string full = Path.GetFullPath(path);
+        lock (AssemblyGate)
+        {
+            if (AssemblyCache.TryGetValue(full, out Assembly? cached))
+            {
+                return cached;
+            }
+
+            AssemblyName name = AssemblyName.GetAssemblyName(full);
+            Assembly? loaded = AppDomain.CurrentDomain.GetAssemblies().FirstOrDefault(item =>
+                !item.IsDynamic && AssemblyName.ReferenceMatchesDefinition(item.GetName(), name));
+            if (loaded is not null)
+            {
+                AssemblyCache[full] = loaded;
+                return loaded;
+            }
+
+            try
+            {
+                Assembly assembly = AssemblyLoadContext.Default.LoadFromAssemblyPath(full);
+                AssemblyCache[full] = assembly;
+                return assembly;
+            }
+            catch (FileLoadException)
+            {
+                Assembly? byName = AppDomain.CurrentDomain.GetAssemblies().FirstOrDefault(item =>
+                    !item.IsDynamic && AssemblyName.ReferenceMatchesDefinition(item.GetName(), name));
+                if (byName is not null)
+                {
+                    AssemblyCache[full] = byName;
+                    return byName;
+                }
+
+                throw;
+            }
+        }
+    }
 
     public static HarnessPluginHost Load(HarnessConfig config, string repoRoot, IHarnessLogger logger)
     {
@@ -158,7 +274,7 @@ public sealed class HarnessPluginHost
             return;
         }
 
-        Assembly assembly = AssemblyLoadContext.Default.LoadFromAssemblyPath(Path.GetFullPath(path));
+        Assembly assembly = LoadAssemblyCached(path);
         Type[] candidates;
         try
         {

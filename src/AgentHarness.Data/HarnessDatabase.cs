@@ -24,7 +24,7 @@ public sealed record TransactionProbeResult(bool RolledBack, bool Committed, int
 /// </summary>
 public sealed class HarnessDatabase : IDisposable
 {
-    public const int SchemaVersion = 9;
+    public const int SchemaVersion = 10;
 
     private static readonly Regex PasswordPattern = new(
         @"(?i)\b(password|pwd)\s*=\s*[^;]*",
@@ -173,6 +173,12 @@ public sealed class HarnessDatabase : IDisposable
         if (previousVersion < 9)
         {
             this.Log?.Invoke("数据库已升级到 schema v9：实体映射与唯一/查询索引已补齐。");
+        }
+
+        // v10：种子来源列（json / code:类名），用于区分分层 JSON 与代码种子的归属，force 不再互相误删。
+        if (previousVersion < 10)
+        {
+            this.BackfillVersion10();
         }
 
         this.SetMeta("schema.version", SchemaVersion.ToString());
@@ -407,6 +413,75 @@ public sealed class HarnessDatabase : IDisposable
         catch (Exception ex)
         {
             this.Warning = "schema v6 回填失败：" + ex.Message;
+            this.Log?.Invoke(this.Warning);
+        }
+    }
+
+    /// <summary>v10：既有系统内置项回填 seedSource=json；用户新增项保持 NULL。</summary>
+    private void BackfillVersion10()
+    {
+        try
+        {
+            int rows = 0;
+            List<AgentConfigEntity> agents = this._db.Queryable<AgentConfigEntity>()
+                .Where(item => item.IsSystem && item.SeedSource == null).ToList();
+            agents.ForEach(item => item.SeedSource = "json");
+            if (agents.Count > 0)
+            {
+                this._db.Updateable(agents).UpdateColumns(item => new { item.SeedSource }).ExecuteCommand();
+                rows += agents.Count;
+            }
+
+            List<ModelConfigEntity> models = this._db.Queryable<ModelConfigEntity>()
+                .Where(item => item.IsSystem && item.SeedSource == null).ToList();
+            models.ForEach(item => item.SeedSource = "json");
+            if (models.Count > 0)
+            {
+                this._db.Updateable(models).UpdateColumns(item => new { item.SeedSource }).ExecuteCommand();
+                rows += models.Count;
+            }
+
+            List<ToolConfigEntity> tools = this._db.Queryable<ToolConfigEntity>()
+                .Where(item => item.IsSystem && item.SeedSource == null).ToList();
+            tools.ForEach(item => item.SeedSource = "json");
+            if (tools.Count > 0)
+            {
+                this._db.Updateable(tools).UpdateColumns(item => new { item.SeedSource }).ExecuteCommand();
+                rows += tools.Count;
+            }
+
+            List<McpServerConfigEntity> mcp = this._db.Queryable<McpServerConfigEntity>()
+                .Where(item => item.IsSystem && item.SeedSource == null).ToList();
+            mcp.ForEach(item => item.SeedSource = "json");
+            if (mcp.Count > 0)
+            {
+                this._db.Updateable(mcp).UpdateColumns(item => new { item.SeedSource }).ExecuteCommand();
+                rows += mcp.Count;
+            }
+
+            List<SkillConfigEntity> skills = this._db.Queryable<SkillConfigEntity>()
+                .Where(item => item.IsSystem && item.SeedSource == null).ToList();
+            skills.ForEach(item => item.SeedSource = "json");
+            if (skills.Count > 0)
+            {
+                this._db.Updateable(skills).UpdateColumns(item => new { item.SeedSource }).ExecuteCommand();
+                rows += skills.Count;
+            }
+
+            List<MenuEntity> menus = this._db.Queryable<MenuEntity>()
+                .Where(item => item.IsSystem && item.SeedSource == null).ToList();
+            menus.ForEach(item => item.SeedSource = "json");
+            if (menus.Count > 0)
+            {
+                this._db.Updateable(menus).UpdateColumns(item => new { item.SeedSource }).ExecuteCommand();
+                rows += menus.Count;
+            }
+
+            this.Log?.Invoke($"数据库已升级到 schema v10：{rows} 个系统内置项已回填 seedSource=json。");
+        }
+        catch (Exception ex)
+        {
+            this.Warning = "schema v10 回填失败：" + ex.Message;
             this.Log?.Invoke(this.Warning);
         }
     }

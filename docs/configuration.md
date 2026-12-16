@@ -340,7 +340,7 @@ dotnet run --project src/AgentHarness.Cli -- --prompt "你好"
 
 数据库表共 21 张：配置（`ah_agents`、`ah_models`、`ah_tools`、`ah_mcp_servers`、`ah_skills`、`ah_approval_rules`、`ah_sessions`、`ah_meta`）、
 认证/RBAC（`ah_users`、`ah_roles`、`ah_user_roles`、`ah_role_permissions`、`ah_menus`、`ah_role_menus`、`ah_user_menus`、`ah_role_parents`、`ah_auth_sessions`、`ah_auth_audit`、`ah_password_history`）、
-日志（`ah_error_logs`、`ah_operation_logs`）。完整字段见 [data-dictionary.md](data-dictionary.md)，schema 版本 v9。
+日志（`ah_error_logs`、`ah_operation_logs`）。完整字段见 [data-dictionary.md](data-dictionary.md)，schema 版本 v10。
 
 种子数据已改为分层声明式文件，按 `seed.profile` 选择 core/platform/content/demo；详见第 21 节。
 
@@ -691,50 +691,123 @@ seed/
 ### 21.4 校验与报告
 
 - 启动前加载并校验：manifest 版本/层名/依赖/顺序、菜单父子引用、角色菜单码、管理员字段、
-  模型/工具/MCP/技能字段、智能体模型与 MCP 引用、审批规则重复项。
-- 错误会阻断启动/执行，消息包含文件与条目，例如：
+  模型/工具/MCP/技能字段、智能体模型与 MCP 引用、审批规则重复项；
+  代码种子类还会校验 `[SeedData]`、order 冲突、实体类型重复、自然键为空/重复。
+- 错误会阻断启动/执行，消息包含文件或类名与条目，例如：
 
 ```text
-种子文件校验失败：
+种子校验失败：
   - seed/platform/10-models.json: models[0].provider 不能为空
+  - AgentHarness.SamplePlugin.TempBadSessionSeed: 实体 SessionEntity 未定义自然键/主键，无法幂等 seed。
+  - SeedData order 冲突：900 被多个类使用（Demo.SeedA, Demo.SeedB）。
 ```
 
-- 报告同时包含分类与分层统计：
+- 报告同时包含分类与分层统计；每个分类带 `source`（`json` 或 `code:完整类名`）：
 
 ```json
 {
   "mode": "missing-only",
-  "profile": "standard",
-  "inserted": 124,
+  "profile": "demo",
+  "inserted": 133,
   "updated": 0,
   "skipped": 0,
   "deleted": 0,
   "layers": [
     { "name": "core", "inserted": 76, "skipped": 0 },
     { "name": "platform", "inserted": 39, "skipped": 0 },
-    { "name": "content", "inserted": 9, "skipped": 0 }
+    { "name": "content", "inserted": 9, "skipped": 0 },
+    { "name": "demo", "inserted": 4, "skipped": 0 },
+    { "name": "code", "inserted": 5, "skipped": 0 }
   ],
-  "categories": []
+  "categories": [
+    {
+      "name": "models",
+      "layer": "code",
+      "source": "code:AgentHarness.Hosting.Seed.Samples.CodeDemoModelSeedData",
+      "inserted": 1,
+      "updated": 0,
+      "skipped": 0,
+      "deleted": 0,
+      "markedSystem": 0,
+      "messages": []
+    }
+  ]
 }
 ```
 
 - `IsSystem`：种子插入或匹配基线的行标记为系统项；用户新增行保持 `false`。
   `force` 只更新/删除系统项，**用户新增项与用户数据永不删除**。
+- `SeedSource`：记录归属，JSON 行为 `json`，代码种子行为 `code:完整类名`；
+  JSON 的 `force` 不会删除代码种子行，代码种子也不会删除 JSON 或其他类的行。
 - `force` 会恢复菜单改名/排序/显隐、内置角色授权、模型/智能体/工具/MCP/技能/审批规则；
   **不会重置 admin 密码**，只保证账号启用且具备 admin 角色。
 - `missing-only` 下 admin 角色会补入新增的系统菜单码，避免升级后丢失新功能入口；
   其他内置角色的自定义授权不被覆盖。
+- demo 层是增量层，`force` 也不删除其他层的系统项，避免演示数据反向清空 platform/content。
 
-### 21.5 新增一层或一类数据
+### 21.5 代码种子类（C#）
+
+除 JSON 外，可在任意被扫描的程序集（宿主、已加载程序集、`plugins` 配置的插件 DLL）中声明代码种子类：
+
+```csharp
+using AgentHarness.Data;
+using AgentHarness.Hosting.Seed;
+
+[SeedData(110, Profile = SeedProfiles.Demo)]   // order 越小越先；Profile 缺省 standard
+public sealed class CodeDemoAgentSeedData : ISqlSugarEntitySeedData<AgentConfigEntity>
+{
+    public IEnumerable<AgentConfigEntity> HasData() =>
+    [
+        new()
+        {
+            Id = "code-demo-agent",
+            Name = "代码种子演示助手",
+            Model = "code-demo-model",
+            ToolsJson = """{"include":[],"exclude":[],"excludeCategories":[]}""",
+            SkillsJson = """{"include":[],"exclude":[],"additionalPaths":[]}""",
+            Enabled = true,
+        },
+    ];
+}
+```
+
+| 成员 | 说明 |
+| --- | --- |
+| `ISqlSugarEntitySeedData<TEntity>` | 实现 `IEnumerable<TEntity> HasData()`，返回该类的基线集合 |
+| `[SeedData(order)]` | 必填，执行顺序（>0）；相同 order 视为冲突并阻断启动 |
+| `[SeedData(Profile = ...)]` | 可选，最低 profile：`minimal` / `standard` / `demo`，默认 `standard` |
+| `[IgnoreUpdateSeed]` | 已有数据时永不覆盖；`missing-only` 与 `force` 都只插入缺失项 |
+| 自然键 | 智能体 `Id`、模型/工具/MCP/技能 `Name`、菜单 `Code`；其他实体直接报错 |
+
+执行规则：
+
+1. 扫描去重后发现所有实现类，`HasData()` 在加载阶段求值一次，校验与执行使用同一份数据。
+2. 按 `order` 升序执行；同 order 直接报错（不会靠类名兜底排序）。
+3. 一个 `TEntity` 只允许一个代码种子类；重复声明会报错并列出全部类名。
+4. 自然键为空或同一类内重复、缺少无参构造、`HasData()` 抛异常，都会阻断启动并指出类名与条目索引。
+5. 与 JSON 的关系：JSON 先执行；同自然键已存在时，代码种子只跳过，不重复插入。
+6. 写入行标记 `IsSystem=true` 且 `SeedSource=code:<完整类名>`。
+7. `force` 只更新“同一类创建”的行，且 `[IgnoreUpdateSeed]` 始终跳过；代码种子不执行删除。
+
+示例位置：
+
+- `src/AgentHarness.Hosting/Seed/Samples/CodeSeedSamples.cs`：模型、智能体、MCP、技能四个 demo 种子类。
+- `plugins/AgentHarness.SamplePlugin/PluginToolSeedData.cs`：插件程序集内的工具种子类，演示跨程序集发现。
+
+**什么时候用代码种子**：值来自常量/枚举/计算结果、需要编译期强类型、需要随插件分发、或需要在 `HasData()` 中读取配置生成数据。
+**什么时候用 JSON**：可运营的基线数据、需要按 profile/层组织、希望不编译即可调整、需要文件级审阅与 diff。
+
+### 21.6 新增一层或一类数据
 
 1. 新增一层：在 `seed/` 下建目录与 JSON，在 `manifest.json` 增加 layer，设置 `order`、`profile`、
    `dependsOn` 与 `files`；层内文件可复用现有键。
 2. 新增一类数据：扩展 `SeedCatalog` 的 DTO/校验、`SeedService` 的执行分支与报告分类，
    并在 `seed/manifest.json` 的文件中加入对应键；无代码层的新数据优先复用现有类别。
 3. 调整内容：直接改 JSON；建议用 `seed.profile=minimal` 的独立库验证，再执行 `force` 看基线差异。
-4. 新增后运行 `--seed`（或启动）确认校验、分层报告与幂等。
+4. 新增代码种子：实现 `ISqlSugarEntitySeedData<TEntity>` 并标注 `[SeedData(order)]`；插件内声明时把 DLL 加入 `plugins`。
+5. 新增后运行 `--seed`（或启动）确认校验、分层报告与幂等。
 
-### 21.6 CLI / API
+### 21.7 CLI / API
 
 ```bash
 # 只补缺失，打印 JSON 报告后退出
@@ -750,11 +823,13 @@ HARNESS_SEED_PROFILE=standard dotnet run --project src/AgentHarness.Cli -- --see
 | POST | `/api/admin/seed/run` | `system.reseed` | Body `{ "mode": "missing-only"\|"force", "profile": "demo", "confirm": true, "confirmText": "RESEED" }` |
 
 - 所有重新种子请求必须 `confirm=true`；`force` 还需 `confirmText="RESEED"`。
-- 种子文件校验失败返回 400 `seed_validation_failed`，`errors[]` 包含逐条文件/条目信息。
+- 种子校验失败（JSON 文件或代码种子类）返回 400 `seed_validation_failed`，`errors[]` 包含逐条文件/类与条目信息。
 
-### 21.7 风险与限制
+### 21.8 风险与限制
 
 - `force` 会覆盖系统内置项的用户修改；生产环境建议保持 `missing-only`。
+- 代码种子行只由声明它的类重置；`[IgnoreUpdateSeed]` 标记的种子在 `force` 下也不会覆盖用户修改。
+- 代码种子不支持删除；删除代码种子类后，已写入的行会作为系统项保留，需要手工清理。
 - 初始管理员只在不存在时创建；`force` 不改密码。忘记密码用 `HARNESS_ADMIN_PASSWORD` 重建或管理端重置。
 - `seed.enabled=false` 且空库时不会创建管理员/菜单/角色，Web 登录不可用。
 - 种子不清理会话、审计、用户、角色授权等用户数据，只处理 `IsSystem` 配置项。
@@ -816,7 +891,7 @@ HARNESS_SEED_PROFILE=standard dotnet run --project src/AgentHarness.Cli -- --see
 ## 23. 数据库映射与数据字典
 
 - 实体映射规范、索引策略与升级兼容说明见 `docs/architecture.md` 第 15 节。
-- 完整数据字典（21 张表、210 个字段、49 个索引）见 [data-dictionary.md](data-dictionary.md)。
+- 完整数据字典（21 张表、216 个字段、49 个索引）见 [data-dictionary.md](data-dictionary.md)。
 - 数据字典由实体注解生成，字段/索引变更后执行：
 
 ```bash

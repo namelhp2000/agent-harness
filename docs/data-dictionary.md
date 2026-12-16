@@ -4,7 +4,7 @@
 > 实体是唯一事实来源；新增/调整字段或索引后重新生成本文件即可。
 
 - 表数量：**21**
-- 字段数量：**210**
+- 字段数量：**216**
 - 索引数量：**49**（含唯一约束）
 - 数据库类型以 SQLite / MySQL / PostgreSQL / SQL Server 的公共类型为准；`varchar(n)`、`TEXT`、`integer`、`bigint`、`bit`、`real`、`datetime` 由各 provider 自行映射。
 - 时间字段统一存 UTC；`默认值`列中的 `—（应用写入）` 表示无 DDL 默认值，由仓储写入当前时间。
@@ -13,11 +13,11 @@
 
 | 表名 | 表注释 | 字段数 | 索引数 |
 | --- | --- | ---: | ---: |
-| `ah_agents` | 智能体档案 | 25 | 2 |
-| `ah_tools` | 工具配置 | 8 | 2 |
-| `ah_mcp_servers` | MCP 服务器配置 | 17 | 2 |
-| `ah_skills` | 技能配置 | 8 | 2 |
-| `ah_models` | 模型档案 | 14 | 2 |
+| `ah_agents` | 智能体档案 | 26 | 2 |
+| `ah_tools` | 工具配置 | 9 | 2 |
+| `ah_mcp_servers` | MCP 服务器配置 | 18 | 2 |
+| `ah_skills` | 技能配置 | 9 | 2 |
+| `ah_models` | 模型档案 | 15 | 2 |
 | `ah_sessions` | 会话 | 8 | 2 |
 | `ah_approval_rules` | 审批规则 | 6 | 2 |
 | `ah_meta` | 元数据 | 3 | 0 |
@@ -25,7 +25,7 @@
 | `ah_roles` | 角色 | 9 | 2 |
 | `ah_user_roles` | 用户-角色关联 | 3 | 2 |
 | `ah_role_permissions` | 角色-权限关联 | 3 | 2 |
-| `ah_menus` | 菜单与权限节点 | 13 | 2 |
+| `ah_menus` | 菜单与权限节点 | 14 | 2 |
 | `ah_user_menus` | 用户级菜单授权 | 4 | 2 |
 | `ah_role_menus` | 角色-菜单关联 | 3 | 2 |
 | `ah_role_parents` | 角色继承 | 3 | 2 |
@@ -74,6 +74,7 @@
 | `Enabled` | bit | 否 | 1 | — | 是否启用 | ix_ah_agents_enabled_updated（普通） |
 | `IsDefault` | bit | 否 | 0 | — | 是否默认智能体 | — |
 | `IsSystem` | bit | 否 | 0 | — | 是否系统内置（force 重置会还原） | — |
+| `SeedSource` | varchar(192) | 是 | — | — | 种子来源：json / code:类名 | — |
 | `UpdatedAt` | datetime | 否 | —（应用写入） | — | 更新时间（UTC，应用写入） | ix_ah_agents_enabled_updated（普通） |
 
 ## `ah_tools`
@@ -98,6 +99,7 @@
 | `Description` | varchar(512) | 是 | — | — | 描述 | — |
 | `SettingsJson` | TEXT | 是 | — | — | 工具设置 JSON | — |
 | `IsSystem` | bit | 否 | 0 | — | 是否系统内置 | — |
+| `SeedSource` | varchar(192) | 是 | — | — | 种子来源：json / code:类名 | — |
 | `UpdatedAt` | datetime | 否 | —（应用写入） | — | 更新时间（UTC，应用写入） | — |
 
 ## `ah_mcp_servers`
@@ -131,6 +133,7 @@
 | `ExposeResourcesAsTools` | bit | 否 | 0 | — | 是否把资源暴露为工具 | — |
 | `ExposePromptsAsTools` | bit | 否 | 0 | — | 是否把提示词暴露为工具 | — |
 | `IsSystem` | bit | 否 | 0 | — | 是否系统内置 | — |
+| `SeedSource` | varchar(192) | 是 | — | — | 种子来源：json / code:类名 | — |
 | `UpdatedAt` | datetime | 否 | —（应用写入） | — | 更新时间（UTC，应用写入） | — |
 
 ## `ah_skills`
@@ -155,6 +158,7 @@
 | `Body` | TEXT | 是 | — | — | 内联技能正文 | — |
 | `Enabled` | bit | 否 | 1 | — | 是否启用 | ix_ah_skills_enabled（普通） |
 | `IsSystem` | bit | 否 | 0 | — | 是否系统内置 | — |
+| `SeedSource` | varchar(192) | 是 | — | — | 种子来源：json / code:类名 | — |
 | `UpdatedAt` | datetime | 否 | —（应用写入） | — | 更新时间（UTC，应用写入） | — |
 
 ## `ah_models`
@@ -185,6 +189,7 @@
 | `Enabled` | bit | 否 | 1 | — | 是否启用 | ix_ah_models_enabled（普通） |
 | `IsDefault` | bit | 否 | 0 | — | 是否默认模型 | — |
 | `IsSystem` | bit | 否 | 0 | — | 是否系统内置 | — |
+| `SeedSource` | varchar(192) | 是 | — | — | 种子来源：json / code:类名 | — |
 | `UpdatedAt` | datetime | 否 | —（应用写入） | — | 更新时间（UTC，应用写入） | — |
 
 ## `ah_sessions`
@@ -368,6 +373,7 @@
 | `Visible` | bit | 否 | 1 | — | 是否可见 | — |
 | `Enabled` | bit | 否 | 1 | — | 是否启用 | — |
 | `IsSystem` | bit | 否 | 0 | — | 是否系统内置 | — |
+| `SeedSource` | varchar(192) | 是 | — | — | 种子来源：json / code:类名 | — |
 | `UpdatedAt` | datetime | 否 | —（应用写入） | — | 更新时间（UTC，应用写入） | — |
 
 ## `ah_user_menus`

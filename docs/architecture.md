@@ -591,27 +591,34 @@ Kestrel
 ### 16.1 设计目标
 
 - **声明式**：菜单、角色、模型、智能体、工具、MCP、技能、审批规则全部从代码移到 `seed/` JSON。
+- **代码扩展**：需要强类型、计算值或随插件分发的数据，用 `ISqlSugarEntitySeedData<TEntity>` 代码种子类补充。
 - **分层**：core（安全基线）→ platform（运行能力）→ content（内容与审批）→ demo（演示）。
 - **可选择**：`seed.profile=minimal|standard|demo` 控制加载边界，层通过 `dependsOn` 声明依赖。
-- **可诊断**：加载前统一校验字段、引用与版本，错误包含文件与条目；报告按层/分类输出增删改跳。
+- **可诊断**：加载前统一校验字段、引用、order 与自然键，错误包含文件/类名与条目；报告按来源、层、分类输出增删改跳。
 
 ### 16.2 组件
 
 ```text
-seed/manifest.json
-        │
-        ▼
-SeedCatalog.Load(repoRoot, profile)   ← 选择层、解析文件、校验
-        │
-        ├── MenuCatalog.InitializeFrom(menus, roles)   ← RBAC 运行时目录
-        └── SeedService.SeedLayerAsync(layer, mode)    ← 按层写入数据库
-                    │
-                    └── SeedReport（categories + layers）
+seed/manifest.json                        程序集（宿主 + 插件）
+        │                                        │
+        ▼                                        ▼
+SeedCatalog.Load(repoRoot, profile)      SeedClassCatalog.Load(...)   ← 扫描/校验代码种子类
+        │                                        │
+        └──────────────┬─────────────────────────┘
+                       ▼
+        SeedService.RunAsync(mode)
+          ├── MenuCatalog.InitializeFrom(menus, roles)   ← RBAC 运行时目录
+          ├── SeedLayerAsync(layer, mode)                ← JSON 按层写入
+          └── SeedCodeSeedAsync(descriptor, mode)        ← 代码种子按 order 写入
+                       │
+                       └── SeedReport（categories + layers，含 source）
 ```
 
-- `SeedCatalog`：唯一文件加载入口，负责 manifest、profile、依赖、DTO 与交叉引用校验。
+- `SeedCatalog`：JSON 唯一文件加载入口，负责 manifest、profile、依赖、DTO 与交叉引用校验。
+- `SeedClassCatalog`：扫描宿主程序集、已加载程序集与 `plugins` 程序集，发现 `ISqlSugarEntitySeedData<TEntity>`，
+  校验 `[SeedData]`、order 冲突、实体类型重复、自然键为空/重复、profile 合法；错误信息带完整类名。
 - `MenuCatalog`：不再内联 72 个菜单；初始化时从 core 文件加载，保持原有 `All/Expand/BuildTree` API。
-- `SeedService`：逐层执行，复用原有 `SyncAsync` 语义（missing-only / force / IsSystem）。
+- `SeedService`：先执行 JSON 层，再按 `order` 执行代码种子；复用 `missing-only / force` 语义。
 - `AuthService.InitializeAsync` 仍执行安全兜底：菜单/角色缺失时补齐；数据同样来自 `MenuCatalog`。
 
 ### 16.3 profile 与依赖
@@ -628,16 +635,30 @@ SeedCatalog.Load(repoRoot, profile)   ← 选择层、解析文件、校验
 
 ### 16.4 兼容与幂等
 
-- `IsSystem` 是“系统内置/用户新增”的唯一分界：`force` 只更新或删除系统项。
+- `IsSystem` 区分“系统内置/用户新增”；`SeedSource` 进一步区分归属：`json` 或 `code:完整类名`。
+- `force` 只更新/删除同一来源的系统项：JSON 不删除代码种子行，代码种子也不删除 JSON 或其他类的行。
 - `missing-only` 只插入缺失项；admin 角色额外补齐新增系统菜单码，其他内置角色的自定义授权不覆盖。
+- JSON 先执行、代码种子后执行，两者按实体自然键去重：同键已存在时后执行的一方只跳过，不重复插入。
+- demo 层是增量层，`force` 也不做跨层删除，避免清掉 platform/content 的行。
 - 已有库升级不会重建表；种子只做行级 upsert/delete。
 - 同一 profile 重复执行不新增；切换 profile 不会误删用户数据。
 - 初始管理员只在不存在时创建，`force` 不重置密码。
 
 ### 16.5 扩展方式
 
-- **新增层**：在 `seed/` 建目录与 JSON，在 `manifest.json` 声明 layer；无需改代码即可复用现有类别。
+- **新增 JSON 层**：在 `seed/` 建目录与 JSON，在 `manifest.json` 声明 layer；无需改代码即可复用现有类别。
 - **新增数据类别**：扩展 `SeedCatalog` DTO/校验与 `SeedService` 执行分支，并在报告中使用新的 category。
-- **覆盖基线**：改 JSON 后执行 `--seed-force`；建议先在 `minimal`/独立库验证。
+- **新增代码种子**：实现 `ISqlSugarEntitySeedData<TEntity>` 并标注 `[SeedData(order)]`；插件程序集会被自动扫描。
+- **覆盖基线**：改 JSON 后执行 `--seed-force`；代码种子行只由声明它的类重置，`[IgnoreUpdateSeed]` 永远不覆盖。
 
-详细字段、示例与风险见 `docs/configuration.md` 第 21 节。
+### 16.6 JSON 与代码种子的分工
+
+| 场景 | 选择 | 原因 |
+| --- | --- | --- |
+| 菜单、角色、模型、智能体等可运营基线 | JSON | 不编译即可调整，profile/层/引用校验完整 |
+| 需要随 profile 分层、按文件审阅的数据 | JSON | manifest 声明依赖与顺序，diff 清晰 |
+| 值依赖常量、枚举或计算结果 | 代码 | 强类型、编译期检查，避免 JSON 与代码漂移 |
+| 插件自带默认数据 | 代码 | 随插件程序集分发，宿主无需改 `seed/` |
+| 需要迁移/补算而非固定字面量 | 代码 | `HasData()` 可读取配置或生成数据 |
+
+详细接口、属性、示例与 force 语义见 `docs/configuration.md` 第 21 节。

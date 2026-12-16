@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Reflection;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using AgentHarness.Core.Diagnostics;
@@ -72,9 +73,11 @@ public sealed class SeedService
         }
 
         SeedCatalog catalog;
+        IReadOnlyList<CodeSeedDescriptor> codeSeeds;
         try
         {
             catalog = SeedCatalog.Load(this._repoRoot, profile);
+            codeSeeds = SeedClassCatalog.Load(this._config, this._repoRoot, profile, this._logger);
         }
         catch (SeedValidationException ex)
         {
@@ -90,6 +93,13 @@ public sealed class SeedService
             {
                 cancellationToken.ThrowIfCancellationRequested();
                 await this.SeedLayerAsync(report, layer, effective, cancellationToken).ConfigureAwait(false);
+            }
+
+            // 代码种子在 JSON 分层之后按 order 执行；按实体自然键与既有行（含 JSON 种子）去重。
+            foreach (CodeSeedDescriptor descriptor in codeSeeds)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                await this.SeedCodeSeedAsync(report, descriptor, effective, cancellationToken).ConfigureAwait(false);
             }
 
             stopwatch.Stop();
@@ -216,6 +226,12 @@ public sealed class SeedService
                 category.MarkedSystem++;
             }
 
+            if (!string.Equals(row.SeedSource, "json", StringComparison.OrdinalIgnoreCase))
+            {
+                row.SeedSource = "json";
+                changed = true;
+            }
+
             if (mode == SeedMode.Force)
             {
                 row.Name = definition.Name;
@@ -247,7 +263,8 @@ public sealed class SeedService
         {
             HashSet<string> baseline = layer.Menus.Select(item => item.Code)
                 .ToHashSet(StringComparer.OrdinalIgnoreCase);
-            foreach (MenuEntity row in existing.Where(item => item.IsSystem && !baseline.Contains(item.Code)))
+            foreach (MenuEntity row in existing.Where(item =>
+                         item.IsSystem && IsJsonSeedSource(item) && !baseline.Contains(item.Code)))
             {
                 await repo.DeleteAsync(row.Code).ConfigureAwait(false);
                 category.Deleted++;
@@ -464,6 +481,7 @@ public sealed class SeedService
             Enabled = item.Enabled,
             IsDefault = item.IsDefault,
             IsSystem = true,
+            SeedSource = "json",
             UpdatedAt = DateTime.UtcNow,
         }).ToList();
 
@@ -518,6 +536,7 @@ public sealed class SeedService
             Enabled = item.Enabled,
             IsDefault = item.IsDefault,
             IsSystem = true,
+            SeedSource = "json",
             UpdatedAt = DateTime.UtcNow,
         }).ToList();
 
@@ -564,6 +583,7 @@ public sealed class SeedService
                 ? JsonSerializer.Serialize(settings, JsonOptions)
                 : "{}",
             IsSystem = true,
+            SeedSource = "json",
             UpdatedAt = DateTime.UtcNow,
         }).ToList();
 
@@ -608,6 +628,7 @@ public sealed class SeedService
             ExposeResourcesAsTools = item.ExposeResourcesAsTools,
             ExposePromptsAsTools = item.ExposePromptsAsTools,
             IsSystem = true,
+            SeedSource = "json",
             UpdatedAt = DateTime.UtcNow,
         }).ToList();
 
@@ -643,6 +664,7 @@ public sealed class SeedService
             Body = item.Body,
             Enabled = item.Enabled,
             IsSystem = true,
+            SeedSource = "json",
             UpdatedAt = DateTime.UtcNow,
         }).ToList();
 
@@ -690,19 +712,19 @@ public sealed class SeedService
         SeedCategoryResult category = report.Category("demo", layer.Name);
         if (layer.Demo.Models.Count > 0)
         {
-            await this.SeedModelsAsync(report, layer, mode, cancellationToken, layer.Demo.Models, category)
+            await this.SeedModelsAsync(report, layer, mode, cancellationToken, layer.Demo.Models, category, prune: false)
                 .ConfigureAwait(false);
         }
 
         if (layer.Demo.Agents.Count > 0)
         {
-            await this.SeedAgentsAsync(report, layer, mode, cancellationToken, layer.Demo.Agents, category)
+            await this.SeedAgentsAsync(report, layer, mode, cancellationToken, layer.Demo.Agents, category, prune: false)
                 .ConfigureAwait(false);
         }
 
         if (layer.Demo.Skills.Count > 0)
         {
-            await this.SeedSkillsAsync(report, layer, mode, cancellationToken, layer.Demo.Skills, category)
+            await this.SeedSkillsAsync(report, layer, mode, cancellationToken, layer.Demo.Skills, category, prune: false)
                 .ConfigureAwait(false);
         }
 
@@ -718,7 +740,7 @@ public sealed class SeedService
                 IsSystem = true,
                 CreatedAt = DateTime.UtcNow,
             }).ToList();
-            await SyncRulesAsync(existing, baseline, mode, category, cancellationToken).ConfigureAwait(false);
+            await SyncRulesAsync(existing, baseline, mode, category, cancellationToken, prune: false).ConfigureAwait(false);
         }
     }
 
@@ -728,7 +750,8 @@ public sealed class SeedService
         SeedMode mode,
         CancellationToken cancellationToken,
         IReadOnlyList<SeedModelDefinition> models,
-        SeedCategoryResult category)
+        SeedCategoryResult category,
+        bool prune = true)
     {
         var repo = new ModelConfigRepository(this._database);
         List<ModelConfigEntity> existing = await repo.GetAllAsync().ConfigureAwait(false);
@@ -749,10 +772,11 @@ public sealed class SeedService
             Enabled = item.Enabled,
             IsDefault = item.IsDefault,
             IsSystem = true,
+            SeedSource = "json",
             UpdatedAt = DateTime.UtcNow,
         }).ToList();
         await SyncAsync(existing, baseline, row => row.Name, entity => entity.Name, "model", mode, category,
-            repo.InsertAsync, repo.UpdateAsync, repo.DeleteAsync, cancellationToken).ConfigureAwait(false);
+            repo.InsertAsync, repo.UpdateAsync, repo.DeleteAsync, cancellationToken, prune).ConfigureAwait(false);
     }
 
     private async Task SeedAgentsAsync(
@@ -761,7 +785,8 @@ public sealed class SeedService
         SeedMode mode,
         CancellationToken cancellationToken,
         IReadOnlyList<SeedAgentDefinition> agents,
-        SeedCategoryResult category)
+        SeedCategoryResult category,
+        bool prune = true)
     {
         var repo = new AgentConfigRepository(this._database);
         List<AgentConfigEntity> existing = await repo.GetAllAsync().ConfigureAwait(false);
@@ -793,10 +818,11 @@ public sealed class SeedService
             Enabled = item.Enabled,
             IsDefault = item.IsDefault,
             IsSystem = true,
+            SeedSource = "json",
             UpdatedAt = DateTime.UtcNow,
         }).ToList();
         await SyncAsync(existing, baseline, row => row.Id, entity => entity.Id, "agent", mode, category,
-            repo.InsertAsync, repo.UpdateAsync, repo.DeleteAsync, cancellationToken).ConfigureAwait(false);
+            repo.InsertAsync, repo.UpdateAsync, repo.DeleteAsync, cancellationToken, prune).ConfigureAwait(false);
     }
 
     private async Task SeedSkillsAsync(
@@ -805,7 +831,8 @@ public sealed class SeedService
         SeedMode mode,
         CancellationToken cancellationToken,
         IReadOnlyList<SeedSkillDefinition> skills,
-        SeedCategoryResult category)
+        SeedCategoryResult category,
+        bool prune = true)
     {
         var repo = new SkillConfigRepository(this._database);
         List<SkillConfigEntity> existing = await repo.GetAllAsync().ConfigureAwait(false);
@@ -818,10 +845,11 @@ public sealed class SeedService
             Body = item.Body,
             Enabled = item.Enabled,
             IsSystem = true,
+            SeedSource = "json",
             UpdatedAt = DateTime.UtcNow,
         }).ToList();
         await SyncAsync(existing, baseline, row => row.Name, entity => entity.Name, "skill", mode, category,
-            repo.InsertAsync, repo.UpdateAsync, repo.DeleteAsync, cancellationToken).ConfigureAwait(false);
+            repo.InsertAsync, repo.UpdateAsync, repo.DeleteAsync, cancellationToken, prune).ConfigureAwait(false);
     }
 
     private async Task SyncRulesAsync(
@@ -829,7 +857,8 @@ public sealed class SeedService
         IReadOnlyList<ApprovalRuleEntity> baseline,
         SeedMode mode,
         SeedCategoryResult category,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        bool prune = true)
     {
         foreach (ApprovalRuleEntity entity in baseline)
         {
@@ -870,7 +899,7 @@ public sealed class SeedService
             }
         }
 
-        if (mode == SeedMode.Force)
+        if (mode == SeedMode.Force && prune)
         {
             HashSet<string> keys = baseline.Select(row => RuleKey(row.ToolPattern, row.Category))
                 .ToHashSet(StringComparer.OrdinalIgnoreCase);
@@ -884,7 +913,118 @@ public sealed class SeedService
         }
     }
 
-    /// <summary>按自然键同步：缺失即插入；force 更新系统行；系统行不在基线时删除；用户行永不触碰。</summary>
+    private async Task SeedCodeSeedAsync(
+        SeedReport report,
+        CodeSeedDescriptor descriptor,
+        SeedMode mode,
+        CancellationToken cancellationToken)
+    {
+        MethodInfo method = typeof(SeedService)
+            .GetMethod(nameof(SeedCodeEntitiesAsync), BindingFlags.Instance | BindingFlags.NonPublic)!
+            .MakeGenericMethod(descriptor.EntityType);
+        try
+        {
+            await ((Task)method.Invoke(this, [report, descriptor, mode, cancellationToken])!).ConfigureAwait(false);
+        }
+        catch (TargetInvocationException ex) when (ex.InnerException is not null)
+        {
+            throw new InvalidOperationException(
+                $"代码种子 {descriptor.ClassName} 执行失败：{ex.InnerException.Message}", ex.InnerException);
+        }
+    }
+
+    private async Task SeedCodeEntitiesAsync<TEntity>(
+        SeedReport report,
+        CodeSeedDescriptor descriptor,
+        SeedMode mode,
+        CancellationToken cancellationToken)
+        where TEntity : class, new()
+    {
+        SeedCategoryResult category = report.Category(
+            descriptor.Category,
+            "code",
+            "code:" + descriptor.ClassName);
+        string codeSource = "code:" + descriptor.ClassName;
+
+        List<TEntity> existing = await this._database.Db.Queryable<TEntity>().ToListAsync().ConfigureAwait(false);
+        var byKey = new Dictionary<string, TEntity>(StringComparer.OrdinalIgnoreCase);
+        foreach (TEntity row in existing)
+        {
+            string key = descriptor.KeyOf(row).Trim();
+            if (key.Length > 0)
+            {
+                byKey.TryAdd(key, row);
+            }
+        }
+
+        foreach (object item in descriptor.Data)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var entity = (TEntity)item;
+            string key = descriptor.KeyOf(entity).Trim();
+            if (!byKey.TryGetValue(key, out TEntity? current))
+            {
+                MarkSystem(entity);
+                SetSeedSource(entity, codeSource);
+                await this._database.Db.Insertable(entity).ExecuteCommandAsync().ConfigureAwait(false);
+                byKey[key] = entity;
+                category.Inserted++;
+                continue;
+            }
+
+            // 已存在（JSON 基线、用户新增或其他代码种子）时按自然键去重：
+            // 只有当前类拥有的行才允许在 force 下更新；IgnoreUpdateSeed 始终不覆盖。
+            string? source = GetSeedSource(current);
+            if (string.IsNullOrWhiteSpace(source) ||
+                string.Equals(source, "json", StringComparison.OrdinalIgnoreCase) ||
+                !string.Equals(source, codeSource, StringComparison.OrdinalIgnoreCase))
+            {
+                category.Skipped++;
+                continue;
+            }
+
+            if (mode == SeedMode.Force && !descriptor.IgnoreUpdate)
+            {
+                MarkSystem(entity);
+                SetSeedSource(entity, codeSource);
+                await this._database.Db.Updateable(entity).ExecuteCommandAsync().ConfigureAwait(false);
+                category.Updated++;
+            }
+            else
+            {
+                category.Skipped++;
+            }
+        }
+    }
+
+    private static string? GetSeedSource<TEntity>(TEntity entity)
+    {
+        PropertyInfo? property = typeof(TEntity).GetProperty("SeedSource");
+        return property?.GetValue(entity) as string;
+    }
+
+    private static void SetSeedSource<TEntity>(TEntity entity, string source)
+    {
+        PropertyInfo? property = typeof(TEntity).GetProperty("SeedSource");
+        if (property is { CanWrite: true } && property.PropertyType == typeof(string))
+        {
+            property.SetValue(entity, source);
+        }
+    }
+
+    private static void MarkSystem<TEntity>(TEntity entity)
+    {
+        PropertyInfo? property = typeof(TEntity).GetProperty("IsSystem");
+        if (property is { CanWrite: true } && property.PropertyType == typeof(bool))
+        {
+            property.SetValue(entity, true);
+        }
+    }
+
+    /// <summary>
+    /// 按自然键同步：缺失即插入；force 更新系统行；force 且 prune=true 时删除不在基线的 JSON 系统行；
+    /// 用户行与代码种子行永不在此处删除。demo 层是增量层，prune=false，避免误删其他层数据。
+    /// </summary>
     private static async Task SyncAsync<T>(
         IReadOnlyList<T> existing,
         IReadOnlyList<T> baseline,
@@ -896,7 +1036,8 @@ public sealed class SeedService
         Func<T, Task> insert,
         Func<T, Task> update,
         Func<string, Task> delete,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        bool prune = true)
     {
         var existingByKey = existing.ToDictionary(keyOfExisting, StringComparer.OrdinalIgnoreCase);
         var baselineKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -932,9 +1073,10 @@ public sealed class SeedService
             }
         }
 
-        if (mode == SeedMode.Force)
+        if (mode == SeedMode.Force && prune)
         {
-            foreach (T row in existing.Where(item => TryGetSystemFlag(item) && !baselineKeys.Contains(keyOfExisting(item))))
+            foreach (T row in existing.Where(item =>
+                         TryGetSystemFlag(item) && IsJsonSeedSource(item) && !baselineKeys.Contains(keyOfExisting(item))))
             {
                 await delete(keyOfExisting(row)).ConfigureAwait(false);
                 category.Deleted++;
@@ -952,6 +1094,23 @@ public sealed class SeedService
             SkillConfigEntity row => row.IsSystem,
             _ => false,
         };
+
+    /// <summary>空来源（旧数据）视为 JSON 基线；代码种子行归各自类，force 时不被 JSON 删除。</summary>
+    private static bool IsJsonSeedSource<T>(T entity)
+    {
+        string? source = entity switch
+        {
+            AgentConfigEntity row => row.SeedSource,
+            ModelConfigEntity row => row.SeedSource,
+            ToolConfigEntity row => row.SeedSource,
+            McpServerConfigEntity row => row.SeedSource,
+            SkillConfigEntity row => row.SeedSource,
+            MenuEntity row => row.SeedSource,
+            _ => "json",
+        };
+        return string.IsNullOrWhiteSpace(source) ||
+               string.Equals(source, "json", StringComparison.OrdinalIgnoreCase);
+    }
 
     private static bool TrySetSystemFlag<T>(T entity, bool value)
         => TrySetSystemFlag(entity, value, out _);
@@ -1000,6 +1159,7 @@ public sealed class SeedService
         Visible = true,
         Enabled = true,
         IsSystem = true,
+        SeedSource = "json",
         UpdatedAt = DateTime.UtcNow,
     };
 

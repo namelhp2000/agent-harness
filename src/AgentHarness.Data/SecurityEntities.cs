@@ -178,6 +178,10 @@ public sealed class MenuEntity
     [SugarColumn(ColumnName = nameof(IsSystem), DefaultValue = "0", ColumnDescription = "是否系统内置")]
     public bool IsSystem { get; set; }
 
+    /// <summary>种子来源：json（分层文件）或 code:完整类名；force 时只重置/删除 json 来源。</summary>
+    [SugarColumn(ColumnName = nameof(SeedSource), Length = 192, IsNullable = true, ColumnDescription = "种子来源：json / code:类名")]
+    public string? SeedSource { get; set; }
+
     [SugarColumn(ColumnName = nameof(UpdatedAt), ColumnDescription = "更新时间（UTC，应用写入）")]
     public DateTime UpdatedAt { get; set; } = DateTime.UtcNow;
 }
