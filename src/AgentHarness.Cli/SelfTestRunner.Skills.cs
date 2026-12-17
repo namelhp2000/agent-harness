@@ -191,6 +191,15 @@ internal static partial class SelfTestRunner
             Assert(result.Imported.Contains("flat-skill"), "zip 根目录的 SKILL.md 应被识别");
         }
 
+        // 小写 skill.md 也应被识别（Linux 文件名大小写敏感，zip 可能来自 Windows/macOS 工具）。
+        string lowerDir = Path.Combine(workRoot, "skills-root", "lower-skill");
+        Directory.CreateDirectory(lowerDir);
+        File.WriteAllText(
+            Path.Combine(lowerDir, "skill.md"),
+            "---\nname: lower-skill\ndescription: 小写入口测试\n---\n# Lower\n");
+        AgentSkillsSource lowerSource = AgentSkillsSource.FromDirectories([Path.Combine(workRoot, "skills-root")]);
+        Assert(lowerSource.Find("lower-skill") is not null, "小写 skill.md 也应被扫描发现");
+
         // 没有任何启用目录来源时必须明确报错，而不是写到不会被扫描的位置。
         bool noPathRejected = false;
         try

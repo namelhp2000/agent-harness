@@ -316,7 +316,9 @@ public static class SkillImporter
             }
 
             string directory = pending.Pop();
-            results.AddRange(Directory.EnumerateFiles(directory, "SKILL.md"));
+            results.AddRange(Directory
+                .EnumerateFiles(directory)
+                .Where(path => string.Equals(Path.GetFileName(path), "SKILL.md", StringComparison.OrdinalIgnoreCase)));
             foreach (string child in Directory.EnumerateDirectories(directory))
             {
                 if (string.Equals(Path.GetFileName(child), ".git", StringComparison.OrdinalIgnoreCase))

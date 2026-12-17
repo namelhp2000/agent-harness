@@ -2307,3 +2307,51 @@ HARNESS_MODEL_PROVIDER=mock dotnet run --project src/AgentHarness.Cli -c Debug -
 - 原始 `web-search.zip` 与导入时的 `skills` 目录结构（可用 `find skills -maxdepth 3 -name 'SKILL.md'`）。
 - 导入时配置中心「技能」页中 `skills` 目录行是否启用，以及当前智能体档案的 `skills.include/exclude`。
 - 若 zip 内文件名为 `skill.md`（小写），当前实现会返回 400 而不是成功；如实际是这种包，请提供 zip 以便决定是否兼容大小写。
+
+## 38. 真实 web-search.zip 复现（2026-12-17）
+
+### 38.1 包结构检查
+
+| 项目 | 结果 |
+| --- | --- |
+| 条目 | `web-search/`、`web-search/scripts/`、`web-search/scripts/search.py`(49691B)、`web-search/skill.json`(1286B)、`web-search/SKILL.md`(32090B) |
+| 层级 | zip 根下有一层 `web-search/`，`SKILL.md` 位于技能目录内，符合规范 |
+| 大小写 | `SKILL.md` 为大写；`scripts/search.py`、`skill.json` 正常 |
+| frontmatter | 以 `---` 开头，含 `name: web-search`、`description`、`tags`、`version`、`author`；文件为 CRLF（701 行），解析器已归一化 |
+| 脚本/资源 | 脚本 `scripts/search.py`；资源 `skill.json`；`scripts/` 被正确归类 |
+| 安全 | 无符号链接、无 `../` 路径穿越；条目权限 0666/0777 |
+
+### 38.2 真实导入（修复后服务，`http://localhost:5182`）
+
+| 验证项 | 结果 |
+| --- | --- |
+| `POST /api/admin/skills/import/zip` | ✓ 200，`verified=true`，`imported=["web-search"]`，`directory=skills/imported`，`scanPaths=["/workspace/skills"]` |
+| 磁盘位置 | ✓ `skills/imported/web-search/{SKILL.md,skill.json,scripts/search.py}`，大小与包内一致 |
+| 技能列表 | ✓ `/api/admin/skills` 的 `skills` 目录行 `resolvedSkills=["web-search","workspace-inspector"]`；`/api/meta` 含 `web-search` |
+| 技能详情 | ✓ `GET /api/skills/web-search`：name/description 来自 frontmatter，directory=`skills/imported/web-search`，resources=`["skill.json"]`，scripts=`["scripts/search.py"]`，正文 14306 字符 |
+| 文件树/文件 | ✓ `/tree` 含 `SKILL.md`、`skill.json`、`scripts/search.py`；`/file?path=skill.json` 返回完整 JSON |
+| 智能体过滤 | ✓ `researcher`（`skills.include=["workspace-*"]`）不含 `web-search`，导入结果 `filteredAgents=["只读研究员(researcher)"]`；`default`/`coder`（include 为空=全部）可见 |
+| 对话 `list_skills` | ✓ 返回 `web-search`（source=directory，scripts=`scripts/search.py`） |
+| 对话 `load_skill` | ✓ 用仅包含 `web-search` 的临时档案实测，返回 `<skill name="web-search">` 与 14380 字符正文 |
+| `read_skill_resource` | ✓ 读取 `skill.json` 成功（1088 字符），内容完整 |
+| `run_skill_script` | ✓ 审批通过后实际执行 `python3 scripts/search.py --help`；因系统 Python 缺少 `requests` 返回 exit_code=1 + 明确 `ModuleNotFoundError`；同一脚本在装有 `requests/beautifulsoup4` 的 venv 中 `--help` 正常 |
+
+### 38.3 大小写修复与验证
+
+- 发现 `DirectorySkillSource` 与 `SkillImporter.FindSkillFiles` 使用大小写敏感的文件名匹配，Linux 下 `skill.md` 会被漏掉。
+- 改为枚举后按 `SKILL.md`（忽略大小写）过滤，并新增离线断言。
+- 实测：目录中放 `skill.md` → `/api/meta` 出现 `lower-case-check`；混合大小写 `Skill.md` 的 zip → 导入 200 且 `verified=true`。
+
+### 38.4 三轮验证
+
+1. **离线**：`dotnet build AgentHarness.sln` 0 警告 0 错误；`--self-test` 73/73（含新增大小写断言）；`npm run build` 通过。
+2. **在线 API/SSE**：上述导入、meta、详情、树、`list_skills`、`load_skill`、资源读取、脚本审批执行、过滤提示全部实测；SSE 事件顺序 `run_start → model_request → tool_start/tool_end → approval_required → run_complete → done` 正常。
+3. **浏览器**：在配置中心上传真实 `web-search.zip`，弹窗显示「已导入 1 个技能并生效 · skills/imported」警告态、技能标签与过滤档案；列表目录行显示「2 个已加载」。
+
+证据：[真实包导入](computer:///workspace/screenshots/skill-import-real.png)。
+
+### 38.5 结论与限制
+
+- 真实包结构完全兼容，修复后的服务整条链路可用；用户此前“显示成功但未生效”最可能对应：旧版本未校验运行时、`skills` 目录未启用、或同名技能冲突，现已分别以 400/409/警告明确暴露。
+- 该技能的 `scripts/search.py` 依赖 `requests>=2.28`、`beautifulsoup4>=4.12`（见 `skill.json`），需部署环境预装；harness 不自动安装依赖，失败时会返回脚本 stderr。
+- `researcher` 档案因 `skills.include=["workspace-*"]` 看不到该技能，这是预期的智能体隔离；如需使用，把 `web-search` 加入其 include。

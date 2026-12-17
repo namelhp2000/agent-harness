@@ -1087,3 +1087,11 @@ Approval*Event   ┘      └─ callId → { category, durationMs, status }
 - `skills/imported` 属于运行期数据，不在代码仓库管理范围。容器/发布环境必须把它放在持久化卷中，否则重新部署会丢失。
 - 导入目标固定为**第一个启用的目录扫描路径**；禁用该目录时导入会明确失败，需要先启用或新增目录来源。
 - 校验以运行时实际加载结果为准，不依赖“文件已写入”这一单一条件。
+
+### 23.5 真实包复现与大小写兼容（2026-12-17）
+
+用用户提供的 `web-search.zip`（`web-search/SKILL.md` 32KB、CRLF、`skill.json`、`scripts/search.py`）复现：
+
+- 目录来源与导入器原先都用 `Directory.EnumerateFiles(root, "SKILL.md")`，在 Linux 上区分大小写，`skill.md`/`Skill.md` 会被跳过。
+- 现已改为枚举文件后按 `Path.GetFileName == SKILL.md (OrdinalIgnoreCase)` 过滤，目录扫描与 zip/Git 导入保持一致；新增离线断言，并用混合大小写 zip 实测导入生效。
+- 真实包导入、列表、meta、详情、文件树、`load_skill`、`read_skill_resource` 均正常；`run_skill_script` 能正确执行，但脚本依赖 `requests/beautifulsoup4` 未随包安装，运行返回明确的 `ModuleNotFoundError`。技能依赖需由部署环境预装（或在脚本内自带虚拟环境），harness 不自动 pip 安装。

@@ -115,7 +115,11 @@ public sealed class DirectorySkillSource : ISkillSource
         List<string> files;
         try
         {
-            files = Directory.EnumerateFiles(root, "SKILL.md", SearchOption.AllDirectories).ToList();
+            // Linux 下文件名大小写敏感；按文件名过滤，兼容 skill.md / Skill.md 等写法。
+            files = Directory
+                .EnumerateFiles(root, "*", SearchOption.AllDirectories)
+                .Where(path => string.Equals(Path.GetFileName(path), "SKILL.md", StringComparison.OrdinalIgnoreCase))
+                .ToList();
         }
         catch (IOException ex)
         {
