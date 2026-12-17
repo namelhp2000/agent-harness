@@ -137,20 +137,17 @@ public sealed class AuthService
     private readonly string _repoRoot;
     private readonly ConcurrentDictionary<string, List<DateTimeOffset>> _failures = new(StringComparer.Ordinal);
     private readonly int _tokenHours;
-    private readonly bool _seedSecurity;
     private int _auditSinceTrim;
 
     public AuthService(
         HarnessDatabase? database,
         string repoRoot,
         Action<string>? log = null,
-        string? jwtSecret = null,
-        bool seedSecurity = true)
+        string? jwtSecret = null)
     {
         this._database = database;
         this._repoRoot = repoRoot;
         this._log = log;
-        this._seedSecurity = seedSecurity;
         this._users = database is null ? null : new UserRepository(database);
         this._roles = database is null ? null : new RoleRepository(database);
         this._menus = database is null ? null : new MenuRepository(database);
@@ -171,83 +168,21 @@ public sealed class AuthService
 
     public int TokenHours => this._tokenHours;
 
+    /// <summary>
+    /// 登录/RBAC 初始化：只装配内存菜单目录并迁移旧版权限码。
+    /// 菜单、内置角色与初始管理员统一由 <c>SeedService</c> 的代码种子写入，这里不再重复播种。
+    /// </summary>
     public async Task InitializeAsync()
     {
-        MenuCatalog.Initialize(this._repoRoot);
+        MenuCatalog.Initialize();
         if (!this.Enabled)
         {
             this._log?.Invoke("数据库未启用，Web 登录与 RBAC 将保持关闭。");
             return;
         }
 
-        if (!this._seedSecurity)
-        {
-            this._log?.Invoke("种子已禁用：跳过菜单/角色/初始管理员自动补齐。");
-            return;
-        }
-
-        // 1) 菜单表只补种缺失的系统节点；数据库中的改名、排序、显隐、启停不会被覆盖。
-        await this._menus!.SeedAsync(MenuCatalog.All.Select(item => new MenuEntity
-        {
-            Code = item.Code,
-            Name = item.Name,
-            Type = item.Type,
-            ParentCode = item.ParentCode,
-            Route = item.Route,
-            Component = item.Component,
-            Icon = item.Icon,
-            Sort = item.Sort,
-            Description = item.Description,
-            Visible = true,
-            Enabled = true,
-            IsSystem = true,
-            UpdatedAt = DateTime.UtcNow,
-        }).ToList());
-
-        List<RoleEntity> existingRoles = await this._roles!.GetAllAsync();
-        var seededRoleIds = new HashSet<string>(StringComparer.Ordinal);
-        foreach (MenuCatalog.BuiltinRoleDefinition definition in MenuCatalog.BuiltinRoles)
-        {
-            string name = definition.Name;
-            RoleEntity? role = existingRoles.FirstOrDefault(item =>
-                string.Equals(item.Name, name, StringComparison.OrdinalIgnoreCase));
-            bool created = false;
-            if (role is null)
-            {
-                role = new RoleEntity
-                {
-                    Id = Guid.NewGuid().ToString("N"),
-                    Name = name,
-                    DisplayName = definition.DisplayName,
-                    Description = definition.Description,
-                    IsBuiltin = true,
-                    CreatedAt = DateTime.UtcNow,
-                    UpdatedAt = DateTime.UtcNow,
-                };
-                await this._roles.InsertAsync(role);
-                created = true;
-            }
-            else if (!role.IsBuiltin)
-            {
-                role.IsBuiltin = true;
-                role.UpdatedAt = DateTime.UtcNow;
-                await this._roles.UpdateAsync(role);
-            }
-
-            seededRoleIds.Add(role.Id);
-            IReadOnlyList<string> expected = MenuCatalog.Expand(definition.Menus, out _);
-            List<string> current = await this._roles.GetMenuCodesAsync(role.Id);
-            // 只给新建角色或尚无任何菜单授权的角色写基线；已有角色的自定义授权不被覆盖。
-            if ((created || current.Count == 0) &&
-                !expected.OrderBy(code => code, StringComparer.Ordinal)
-                    .SequenceEqual(current.OrderBy(code => code, StringComparer.Ordinal), StringComparer.OrdinalIgnoreCase))
-            {
-                await this._roles.SetMenuCodesAsync(role.Id, expected);
-            }
-        }
-
-        // 2) 既有自定义角色：没有菜单记录时，从旧版权限码迁移（menu.chat / agents.manage ...）。
-        foreach (RoleEntity role in existingRoles.Where(item => !seededRoleIds.Contains(item.Id)))
+        // 既有自定义角色：没有菜单记录时，从旧版权限码迁移（menu.chat / agents.manage ...）。
+        foreach (RoleEntity role in await this._roles!.GetAllAsync())
         {
             if (role.IsBuiltin)
             {
@@ -278,61 +213,6 @@ public sealed class AuthService
             {
                 await this._roles.SetMenuCodesAsync(role.Id, MenuCatalog.Expand(mapped, out _));
                 this._log?.Invoke($"角色 '{role.Name}' 的旧版权限码已迁移为菜单授权。");
-            }
-        }
-
-        // 3) 首次启动创建默认 admin，并要求首次登录改密。
-        List<UserEntity> users = await this._users!.GetAllAsync();
-        if (users.Count == 0)
-        {
-            RoleEntity adminRole = (await this._roles!.FindByNameAsync("admin"))!;
-            string? configured = Environment.GetEnvironmentVariable("HARNESS_ADMIN_PASSWORD");
-            bool generated = string.IsNullOrWhiteSpace(configured);
-            string password = generated ? PasswordHasher.Generate(16) : configured!;
-            (string hash, string salt, int iterations) = PasswordHasher.Create(password);
-            var admin = new UserEntity
-            {
-                Id = Guid.NewGuid().ToString("N"),
-                Username = "admin",
-                DisplayName = "系统管理员",
-                PasswordHash = hash,
-                PasswordSalt = salt,
-                PasswordIterations = iterations,
-                MustChangePassword = true,
-                Enabled = true,
-                SecurityStamp = Guid.NewGuid().ToString("N"),
-                PasswordChangedAt = DateTime.UtcNow,
-                CreatedAt = DateTime.UtcNow,
-                UpdatedAt = DateTime.UtcNow,
-            };
-            await this._users.InsertAsync(admin);
-            await this._users.SetRolesAsync(admin.Id, [adminRole.Id]);
-            await this.RecordPasswordAsync(admin.Id, hash, salt, iterations);
-
-            if (generated)
-            {
-                string path = Path.Combine(this._repoRoot, ".harness", "initial-admin-password.txt");
-                try
-                {
-                    Directory.CreateDirectory(Path.GetDirectoryName(path)!);
-                    await File.WriteAllTextAsync(path, password);
-                    if (!OperatingSystem.IsWindows())
-                    {
-                        File.SetUnixFileMode(path, UnixFileMode.UserRead | UnixFileMode.UserWrite);
-                    }
-                }
-                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-                {
-                    this._log?.Invoke("初始管理员密码文件写入失败：" + ex.Message);
-                }
-
-                this._log?.Invoke(
-                    $"已创建默认管理员 admin，初始密码见 {path}（首次登录必须修改）。" +
-                    "也可通过 HARNESS_ADMIN_PASSWORD 指定初始密码。");
-            }
-            else
-            {
-                this._log?.Invoke("已使用 HARNESS_ADMIN_PASSWORD 创建默认管理员 admin（首次登录必须修改）。");
             }
         }
     }

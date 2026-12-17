@@ -1,29 +1,9 @@
-using System.IO.Compression;
-using System.Net;
-using System.Net.Sockets;
-using System.Runtime.CompilerServices;
-using System.Reflection;
-using System.Text;
-using System.Text.Json;
-using System.Text.Json.Nodes;
-using SqlSugar;
-using AgentHarness.Abstractions.Agent;
-using AgentHarness.Abstractions.Chat;
-using AgentHarness.Abstractions.Tools;
-using AgentHarness.Cli.ConsoleUi;
-using AgentHarness.Core.Agent;
-using AgentHarness.Core.ChatClients;
 using AgentHarness.Core.Diagnostics;
-using AgentHarness.Core.Mcp;
-using AgentHarness.Core.Providers;
-using AgentHarness.Core.Sessions;
-using AgentHarness.Core.Skills;
-using AgentHarness.Core.Tools;
 using AgentHarness.Data;
 using AgentHarness.Hosting;
-using AgentHarness.Hosting.Logging;
-using AgentHarness.Hosting.Seed;
 using AgentHarness.Hosting.Security;
+using AgentHarness.Hosting.Seed;
+using AgentHarness.Hosting.Seed.Seeds;
 
 namespace AgentHarness.Cli;
 
@@ -52,11 +32,16 @@ internal static partial class SelfTestRunner
             Assert(first.Category("menus").Inserted == MenuCatalog.All.Count, "菜单应全部补齐");
             Assert(first.Category("roles").Inserted == 3, "应补齐 admin/operator/viewer 三个角色");
             Assert(first.Category("admin").Inserted == 1, "应创建初始管理员");
-            Assert(first.Category("models").Inserted >= 6, $"应补齐 default+5 个模型档案，实际 {first.Category("models").Inserted}");
+            Assert(first.Category("models").Inserted == 6, $"应补齐 default+5 个模型档案，实际 {first.Category("models").Inserted}");
             Assert(first.Category("agents").Inserted == 4, "应补齐 default/researcher/coder/planner");
-            Assert(first.Category("tools").Inserted >= 20, "应补齐内置工具");
-            Assert(first.Category("mcp").Inserted >= 1, "应补齐 demo MCP");
-            Assert(first.Category("skills").Inserted >= 2, "应补齐目录与内联技能");
+            Assert(Count(first, "tools") == 28, $"应补齐内置工具，实际 {Count(first, "tools")}");
+            Assert(first.Category("mcp").Inserted == 1, "应补齐 demo MCP");
+            Assert(first.Category("skills").Inserted == 2, "应补齐目录与内联技能");
+            Assert(first.Category("approvalRules").Inserted == 7, "应补齐 7 条审批白名单");
+            Assert(first.Layers.Select(item => item.Name).OrderBy(item => item, StringComparer.Ordinal)
+                    .SequenceEqual(new[] { "content", "core", "platform" }),
+                "standard profile 应包含 core/platform/content 三层：" +
+                string.Join(",", first.Layers.Select(item => item.Name)));
             Assert(!string.IsNullOrWhiteSpace(await database.GetMetaAsync("seed.lastReport")), "种子报告应写入 meta");
 
             // 2) 二次启动：不重复插入。
@@ -92,6 +77,7 @@ internal static partial class SelfTestRunner
                 Model = "mock",
                 Enabled = true,
                 IsSystem = true,
+                SeedSource = "json",
             });
             await models.InsertAsync(new ModelConfigEntity
             {
@@ -153,6 +139,8 @@ internal static partial class SelfTestRunner
                 .Any(row => row.ToolPattern == "mine_tool" && !row.IsSystem), "force 必须保留用户新增审批规则");
             Assert((await new UserRepository(database).FindByUsernameAsync("admin"))!.PasswordHash == hash,
                 "force 不应重置管理员密码");
+            Assert((await agents.FindAsync("default"))!.SeedSource?.StartsWith("code:", StringComparison.Ordinal) == true,
+                "内置行应记录代码种子来源");
 
             // 5) seed.enabled=false：不执行也不改动。
             config.Seed.Enabled = false;
@@ -177,12 +165,13 @@ internal static partial class SelfTestRunner
         }
     }
 
-    /// <summary>种子 profile：minimal / standard / demo 的层选择、重复执行与损坏文件定位。</summary>
+    /// <summary>种子 profile：minimal / standard / demo 的层选择、重复执行与初始密码策略。</summary>
     private static async Task TestSeedProfilesAsync(string workRoot, string repoRoot, IHarnessLogger logger)
     {
         string previousPassword = Environment.GetEnvironmentVariable("HARNESS_ADMIN_PASSWORD")!;
         Environment.SetEnvironmentVariable("HARNESS_ADMIN_PASSWORD", "SeedProfile@123456");
         var created = new List<HarnessDatabase>();
+        string passwordFile = Path.Combine(workRoot, $"admin-password-{Guid.NewGuid():N}.txt");
         try
         {
             HarnessConfig config = ConfigLoader.Load(null, repoRoot, validate: false);
@@ -200,7 +189,7 @@ internal static partial class SelfTestRunner
             }
 
             HarnessDatabase minimalDb = await NewDatabaseAsync("minimal");
-            config.Seed.Profile = "minimal";
+            config.Seed.Profile = SeedProfiles.Minimal;
             SeedReport minimal = await SeedService.RunAsync(minimalDb, config, repoRoot, SeedMode.MissingOnly, logger);
             Assert(minimal.Layers.Count == 1 && minimal.Layers[0].Name == "core", "minimal 只应加载 core 层");
             Assert(minimal.Category("menus").Inserted == MenuCatalog.All.Count, "minimal 应补齐全部菜单");
@@ -208,57 +197,49 @@ internal static partial class SelfTestRunner
             Assert(minimal.Category("admin").Inserted == 1, "minimal 应创建初始管理员");
             Assert(minimal.Category("models").Inserted == 0, "minimal 不应加载平台层模型");
             Assert(minimal.Category("agents").Inserted == 0, "minimal 不应加载平台层智能体");
-            Assert(minimal.Layers.All(item => item.Name != "code"), "minimal 不应加载代码种子层");
 
             HarnessDatabase standardDb = await NewDatabaseAsync("standard");
-            config.Seed.Profile = "standard";
+            config.Seed.Profile = SeedProfiles.Standard;
             SeedReport standard = await SeedService.RunAsync(standardDb, config, repoRoot, SeedMode.MissingOnly, logger);
             Assert(standard.Category("models").Inserted == 6, "standard 应加载 default+5 个模型档案");
             Assert(standard.Category("agents").Inserted == 4, "standard 应加载 4 个智能体");
             Assert(standard.Category("mcp").Inserted == 1, "standard 应加载 demo MCP");
             Assert(standard.Category("skills").Inserted == 2, "standard 应加载目录与内联技能");
             Assert(standard.Category("approvalRules").Inserted == 7, "standard 应加载审批规则");
-            Assert(standard.Category("demo").Inserted == 0, "standard 不应加载演示层");
-            Assert(standard.Layers.All(item => item.Name != "code"), "standard 不应加载仅 demo profile 的代码种子");
+            Assert(standard.Layers.All(item => item.Name != "demo"), "standard 不应加载演示层");
             Assert(standard.Layers.Select(item => item.Name).Contains("platform") &&
                    standard.Layers.Select(item => item.Name).Contains("content"), "standard 应包含平台层与内容层");
 
             HarnessDatabase demoDb = await NewDatabaseAsync("demo");
-            config.Seed.Profile = "demo";
+            config.Seed.Profile = SeedProfiles.Demo;
             SeedReport demo = await SeedService.RunAsync(demoDb, config, repoRoot, SeedMode.MissingOnly, logger);
-            Assert(demo.Category("demo").Inserted == 4, "demo 层应加载 1 模型 / 1 智能体 / 1 技能 / 1 规则");
             Assert(demo.Layers.Any(item => item.Name == "demo"), "demo 报告应包含 demo 层");
-            SeedLayerResult demoCode = demo.Layers.Single(item => item.Name == "code");
-            Assert(demoCode.Inserted == 5, $"demo profile 应执行 5 个代码种子类，实际 {demoCode.Inserted}");
-            Assert(demoCode.Categories.All(item => item.Source.StartsWith("code:", StringComparison.Ordinal)),
-                "代码种子分类的 source 应为 code:类名");
+            SeedLayerResult demoLayer = demo.Layers.Single(item => item.Name == "demo");
+            Assert(Count(demo, "models") == 8, $"demo 应加载 6 平台模型 + demo-echo + 代码示例，实际 {Count(demo, "models")}");
+            Assert(Count(demo, "agents") == 6, $"demo 应加载 4 平台智能体 + 2 演示智能体，实际 {Count(demo, "agents")}");
+            Assert(demoLayer.Categories.All(item => item.Source.StartsWith("code:", StringComparison.Ordinal)),
+                "demo 层分类的 source 应为 code:类名");
+            Assert(demoLayer.Categories.Any(item => item.Name == "approvalRules" && item.Inserted >= 1),
+                "demo 层应包含演示审批规则");
 
             SeedReport repeated = await SeedService.RunAsync(demoDb, config, repoRoot, SeedMode.MissingOnly, logger);
             Assert(repeated.Inserted == 0, "同一 profile 重复执行不应新增");
-            Assert(repeated.Category("demo").Skipped == 4, "demo 层重复执行应全部跳过");
-            Assert(repeated.Layers.Single(item => item.Name == "code").Skipped == 5, "代码种子重复执行应全部跳过");
+            Assert(repeated.Layers.Single(item => item.Name == "demo").Skipped > 0, "demo 层重复执行应跳过");
 
-            // 损坏文件：把模型 provider 置空，错误必须指出文件与条目。
-            string badRepo = Path.Combine(workRoot, $"badseed-{Guid.NewGuid():N}");
-            CopyDirectory(Path.Combine(repoRoot, "seed"), Path.Combine(badRepo, "seed"));
-            string modelFile = Path.Combine(badRepo, "seed/platform/10-models.json");
-            string json = await File.ReadAllTextAsync(modelFile);
-            int index = json.IndexOf("\"provider\": \"openai\"", StringComparison.Ordinal);
-            Assert(index >= 0, "测试前置：模型文件应包含 provider");
-            json = json[..index] + "\"provider\": \"\"" + json[(index + "\"provider\": \"openai\"".Length)..];
-            await File.WriteAllTextAsync(modelFile, json);
-            try
-            {
-                SeedCatalog.Load(badRepo, "standard");
-                Assert(false, "损坏的种子文件应抛出校验异常");
-            }
-            catch (SeedValidationException ex)
-            {
-                Assert(ex.Message.Contains("seed/platform/10-models.json", StringComparison.Ordinal),
-                    "校验错误应指出文件：" + ex.Message);
-                Assert(ex.Message.Contains("models[0].provider", StringComparison.Ordinal),
-                    "校验错误应指出条目：" + ex.Message);
-            }
+            // 未设置 HARNESS_ADMIN_PASSWORD：随机生成并写入 seed.initialPasswordFile，且强制首次改密。
+            Environment.SetEnvironmentVariable("HARNESS_ADMIN_PASSWORD", null);
+            HarnessDatabase generatedDb = await NewDatabaseAsync("generated");
+            config.Seed.Profile = SeedProfiles.Minimal;
+            config.Seed.InitialPasswordFile = passwordFile;
+            SeedReport generated = await SeedService.RunAsync(generatedDb, config, repoRoot, SeedMode.MissingOnly, logger);
+            Assert(generated.Category("admin").Inserted == 1, "未设置环境变量时应随机生成初始密码");
+            Assert(File.Exists(passwordFile), "随机初始密码应写入 seed.initialPasswordFile");
+            string password = (await File.ReadAllTextAsync(passwordFile)).Trim();
+            Assert(password.Length >= 12, "随机初始密码长度应至少 12");
+            UserEntity admin = (await new UserRepository(generatedDb).FindByUsernameAsync("admin"))!;
+            Assert(admin.MustChangePassword, "默认要求首次登录改密");
+            Assert(PasswordHasher.Verify(password, admin.PasswordHash, admin.PasswordSalt, admin.PasswordIterations),
+                "写入文件的初始密码应能验证通过");
         }
         finally
         {
@@ -267,24 +248,22 @@ internal static partial class SelfTestRunner
             {
                 db.Dispose();
             }
-        }
 
-        static void CopyDirectory(string source, string destination)
-        {
-            Directory.CreateDirectory(destination);
-            foreach (string file in Directory.GetFiles(source))
+            try
             {
-                File.Copy(file, Path.Combine(destination, Path.GetFileName(file)), overwrite: true);
+                if (File.Exists(passwordFile))
+                {
+                    File.Delete(passwordFile);
+                }
             }
-
-            foreach (string directory in Directory.GetDirectories(source))
+            catch (IOException)
             {
-                CopyDirectory(directory, Path.Combine(destination, Path.GetFileName(directory)));
+                // 临时文件清理失败不影响测试结论。
             }
         }
     }
 
-    /// <summary>代码种子：程序集/插件发现、幂等、force、IgnoreUpdateSeed 与跨类校验。</summary>
+    /// <summary>代码种子：插件发现、幂等、force、IgnoreUpdateSeed 与跨类校验。</summary>
     private static async Task TestCodeSeedsAsync(string workRoot, string repoRoot, IHarnessLogger logger)
     {
         string previousPassword = Environment.GetEnvironmentVariable("HARNESS_ADMIN_PASSWORD")!;
@@ -294,7 +273,7 @@ internal static partial class SelfTestRunner
         try
         {
             HarnessConfig config = ConfigLoader.Load(null, repoRoot, validate: false);
-            config.Seed.Profile = "demo";
+            config.Seed.Profile = SeedProfiles.Demo;
             database = HarnessDatabase.Create(
                 new DatabaseOptions { Provider = "sqlite", ConnectionString = $"Data Source={dbPath}" },
                 workRoot,
@@ -302,12 +281,10 @@ internal static partial class SelfTestRunner
             database.Initialize();
 
             SeedReport first = await SeedService.RunAsync(database, config, repoRoot, SeedMode.MissingOnly, logger);
-            SeedLayerResult codeLayer = first.Layers.Single(item => item.Name == "code");
-            Assert(codeLayer.Inserted == 5, $"demo 空库应插入 5 个代码种子项，实际 {codeLayer.Inserted}");
-            Assert(codeLayer.Categories.Select(item => item.Name).OrderBy(item => item, StringComparer.Ordinal)
-                    .SequenceEqual(new[] { "agents", "mcp", "models", "skills", "tools" }),
-                "代码种子分类应为 agents/mcp/models/skills/tools");
-            Assert(codeLayer.Categories.All(item => item.Source.StartsWith("code:", StringComparison.Ordinal)),
+            SeedLayerResult demoLayer = first.Layers.Single(item => item.Name == "demo");
+            Assert(demoLayer.Categories.Any(item => item.Name == "models" && item.Inserted >= 1),
+                "demo 层应包含代码示例模型");
+            Assert(demoLayer.Categories.All(item => item.Source.StartsWith("code:", StringComparison.Ordinal)),
                 "分类 source 应带 code:类名");
 
             var models = new ModelConfigRepository(database);
@@ -319,7 +296,6 @@ internal static partial class SelfTestRunner
 
             SeedReport second = await SeedService.RunAsync(database, config, repoRoot, SeedMode.MissingOnly, logger);
             Assert(second.Inserted == 0, $"重复执行不应新增，实际 {second.Inserted}");
-            Assert(second.Layers.Single(item => item.Name == "code").Skipped == 5, "重复执行应跳过 5 个代码种子项");
 
             string baselineDescription = model.Description!;
             model.Description = "用户修改的代码种子模型";
@@ -341,41 +317,37 @@ internal static partial class SelfTestRunner
                 "force 应重置未标记 IgnoreUpdateSeed 的代码种子行");
             Assert((await skills.FindAsync("code-demo-skill"))!.Body == "用户修改的代码种子技能",
                 "force 下 [IgnoreUpdateSeed] 仍不覆盖已有数据");
-            Assert(forced.Layers.Single(item => item.Name == "code").Categories
-                    .Single(item => item.Name == "skills").Skipped == 1,
+            Assert(forced.Layers.Single(item => item.Name == "demo").Categories
+                    .Single(item => item.Name == "skills" &&
+                                    item.Source.Contains("CodeDemoSkillSeedData", StringComparison.Ordinal)).Skipped >= 1,
                 "IgnoreUpdateSeed 在 force 下应计入 skipped");
-            Assert((await models.GetAllAsync()).Count == 8, "force 不应删除代码种子行，也不应级联删除其他层");
+            Assert((await models.GetAllAsync()).Count == 8, "force 不应删除其他层数据");
 
+            // 校验：order 冲突、跨类自然键重复、缺 [SeedData]。
             var errors = new List<string>();
             SeedClassCatalog.ValidateDescriptors(
                 [
-                    new CodeSeedDescriptor
-                    {
-                        ClassType = typeof(object), ClassName = "Demo.SeedA", EntityType = typeof(ModelConfigEntity),
-                        Order = 900, IgnoreUpdate = false, Profile = "standard", Data = [], KeyOf = _ => string.Empty,
-                        Category = "models",
-                    },
-                    new CodeSeedDescriptor
-                    {
-                        ClassType = typeof(object), ClassName = "Demo.SeedB", EntityType = typeof(ModelConfigEntity),
-                        Order = 900, IgnoreUpdate = false, Profile = "standard", Data = [], KeyOf = _ => string.Empty,
-                        Category = "models",
-                    },
+                    Descriptor("Demo.SeedA", typeof(ModelConfigEntity), 900, "dup-key"),
+                    Descriptor("Demo.SeedB", typeof(ModelConfigEntity), 900, "dup-key"),
                 ],
                 errors);
             Assert(errors.Any(item => item.Contains("order 冲突", StringComparison.Ordinal) &&
                                       item.Contains("Demo.SeedA", StringComparison.Ordinal) &&
                                       item.Contains("Demo.SeedB", StringComparison.Ordinal)),
                 "order 冲突错误应包含类名：" + string.Join(" | ", errors));
-            Assert(errors.Any(item => item.Contains("实体类型重复", StringComparison.Ordinal) &&
-                                      item.Contains("ModelConfigEntity", StringComparison.Ordinal)),
-                "实体类型重复错误应指出实体：" + string.Join(" | ", errors));
+            Assert(errors.Any(item => item.Contains("自然键跨类重复", StringComparison.Ordinal) &&
+                                      item.Contains("dup-key", StringComparison.Ordinal)),
+                "跨类自然键重复应报错：" + string.Join(" | ", errors));
 
-            string missingKey = SeedClassCatalog.MissingKeyMessage(typeof(SessionEntity), "Demo.SessionSeed");
-            Assert(missingKey.Contains("Demo.SessionSeed", StringComparison.Ordinal) &&
-                   missingKey.Contains("SessionEntity", StringComparison.Ordinal) &&
-                   missingKey.Contains("自然键", StringComparison.Ordinal),
-                "缺自然键错误应包含类名与实体：" + missingKey);
+            var attributeErrors = new List<string>();
+            SeedClassCatalog.ValidateSeedType(typeof(MissingAttributeSeed), attributeErrors);
+            Assert(attributeErrors.Any(item => item.Contains("缺少 [SeedData", StringComparison.Ordinal)),
+                "缺 [SeedData] 应报错：" + string.Join(" | ", attributeErrors));
+
+            var keyErrors = new List<string>();
+            SeedClassCatalog.ValidateSeedType(typeof(SessionSeedWithoutKey), keyErrors);
+            Assert(keyErrors.Any(item => item.Contains("自然键", StringComparison.Ordinal)),
+                "缺自然键实体应报错：" + string.Join(" | ", keyErrors));
         }
         finally
         {
@@ -393,6 +365,40 @@ internal static partial class SelfTestRunner
                 // 临时文件清理失败不影响测试结论。
             }
         }
+
+        static CodeSeedDescriptor Descriptor(string className, Type entityType, int order, string key) => new()
+        {
+            ClassType = typeof(object),
+            ClassName = className,
+            EntityType = entityType,
+            Instance = new object(),
+            Order = order,
+            IgnoreUpdate = false,
+            PruneOnForce = true,
+            Profile = SeedProfiles.Standard,
+            Layer = SeedLayers.Core,
+            Data = [new ModelConfigEntity { Name = key }],
+            KeyOf = _ => key,
+            Category = "models",
+        };
     }
 
+    /// <summary>按分类名汇总新增数（同一实体可能由多个种子类分层声明）。</summary>
+    private static int Count(SeedReport report, string name)
+        => report.Categories
+            .Where(item => string.Equals(item.Name, name, StringComparison.OrdinalIgnoreCase))
+            .Sum(item => item.Inserted);
+
+    /// <summary>缺少 [SeedData] 的种子类（仅用于校验测试）。</summary>
+    private sealed class MissingAttributeSeed : ISqlSugarEntitySeedData<ModelConfigEntity>
+    {
+        public IEnumerable<ModelConfigEntity> HasData() => [];
+    }
+
+    /// <summary>实体无自然键的种子类（仅用于校验测试）。</summary>
+    [SeedData(999)]
+    private sealed class SessionSeedWithoutKey : ISqlSugarEntitySeedData<SessionEntity>
+    {
+        public IEnumerable<SessionEntity> HasData() => [];
+    }
 }

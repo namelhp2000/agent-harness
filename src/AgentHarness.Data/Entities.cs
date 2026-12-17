@@ -364,6 +364,10 @@ public sealed class ApprovalRuleEntity
     [SugarColumn(ColumnName = nameof(IsSystem), DefaultValue = "0", ColumnDescription = "是否系统内置")]
     public bool IsSystem { get; set; }
 
+    /// <summary>种子来源：code:完整类名；force 只重置/删除同一来源的系统规则。</summary>
+    [SugarColumn(ColumnName = nameof(SeedSource), Length = 192, IsNullable = true, ColumnDescription = "种子来源：code:类名")]
+    public string? SeedSource { get; set; }
+
     [SugarColumn(ColumnName = nameof(CreatedAt), ColumnDescription = "创建时间（UTC，应用写入）")]
     public DateTime CreatedAt { get; set; } = DateTime.UtcNow;
 }

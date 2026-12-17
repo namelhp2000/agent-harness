@@ -43,7 +43,7 @@
 | 可观测 | 事件流、JSONL 审计日志、`ActivitySource` 遥测 | `Core/Diagnostics` |
 | Web 控制台 | 流式对话、工具/技能/MCP 过程卡片、会话管理、审批弹窗、智能体切换、配置中心、运行中插话、登录会话与安全审计 | `src/AgentHarness.Web` |
 | 安全 | 工作区沙箱、命令黑名单、HTTP 主机限制、可选 Bearer Token、调试/配置接口开关、CORS 白名单 | 见架构文档 |
-| 自测 | 42 条离线链路（含菜单/RBAC/改密、模型 Provider/插件加载/技能文件浏览/模型档案入库、数据库建表/CRUD/事务/会话恢复、Ollama 配置归一化），无需密钥 | `src/AgentHarness.Cli/SelfTestRunner.cs` |
+| 自测 | 64 条离线链路（含菜单/RBAC/改密、代码种子/分层/force/校验、模型 Provider/插件加载/技能文件浏览、数据库建表/CRUD/事务/会话恢复、Ollama 配置归一化），无需密钥 | `src/AgentHarness.Cli/SelfTestRunner.cs` |
 
 ## 2. 快速开始
 
@@ -62,7 +62,7 @@ cd frontend && npm install && npm run build && cd ..
 # 2) 离线体验（不需要密钥）
 HARNESS_MODEL_PROVIDER=mock dotnet run --project src/AgentHarness.Cli
 
-# 3) 离线自测（40 项）
+# 3) 离线自测（64 项）
 HARNESS_MODEL_PROVIDER=mock dotnet run --project src/AgentHarness.Cli -- --self-test
 
 # 4) 查看配置解析结果 / 智能体档案
@@ -249,7 +249,7 @@ src/
   AgentHarness.Web/                  # SSE API + 管理 API + 静态托管
     appsettings.json                 #   非敏感配置（不含密钥，唯一权威来源）
     wwwroot/                         #   前端构建产物（Vite 生成）
-seed/                                # 声明式种子：core / platform / content / demo
+src/AgentHarness.Hosting/Seed/Seeds/     # 代码种子：菜单/角色/管理员/模型/智能体/工具/MCP/技能/审批规则
 workspace/                           # 文件工具沙箱
 ```
 
@@ -316,7 +316,7 @@ HARNESS_MODEL_PROVIDER=mock dotnet run --project src/AgentHarness.Cli -- --self-
 HARNESS_MODEL_PROVIDER=mock dotnet run --project src/AgentHarness.Cli -- --eval evals/smoke.json
 ```
 
-测试结果（40 项自测、5 项评测、36 项本轮 API/隔离/技能浏览、9 项 Ollama 链路、14 项 Vue 重构/托管、9 项配置中心视觉/交互、12 项技能导入/隔离验证）见 [docs/test-report.md](docs/test-report.md)。
+测试结果（64 项自测、5 项评测、36 项本轮 API/隔离/技能浏览、9 项 Ollama 链路、14 项 Vue 重构/托管、9 项配置中心视觉/交互、12 项技能导入/隔离验证）见 [docs/test-report.md](docs/test-report.md)。
 
 ## 11. 已知限制
 

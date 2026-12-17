@@ -618,7 +618,9 @@ OTLP 导出为批量的 `POST {endpoint}/v1/traces`（JSON），span 来源为 `
 
 ## 21. 种子数据（seed）
 
-种子数据已从代码抽离为声明式 JSON，按层组织；启动时校验、按 profile 选择并幂等执行。
+种子数据统一为 **C# 代码种子类**（`ISqlSugarEntitySeedData<TEntity>`），启动时发现、校验并按
+`order` + `profile` 幂等执行。原 `seed/*.json` 分层文件与 JSON 加载路径已移除，避免“JSON 与代码两套调度”
+在归属、force 与校验上产生分叉。
 
 ### 21.1 配置项
 
@@ -627,7 +629,10 @@ OTLP 导出为批量的 `POST {endpoint}/v1/traces`（JSON），span 来源为 `
   "seed": {
     "enabled": true,
     "mode": "missing-only",
-    "profile": "standard"
+    "profile": "standard",
+    "adminPasswordEnv": "HARNESS_ADMIN_PASSWORD",
+    "adminMustChangePassword": true,
+    "initialPasswordFile": ".harness/initial-admin-password.txt"
   }
 }
 ```
@@ -636,140 +641,110 @@ OTLP 导出为批量的 `POST {endpoint}/v1/traces`（JSON），span 来源为 `
 | --- | --- | --- |
 | `seed.enabled` | `true` | 是否自动种子；关闭后不会创建管理员/菜单/角色/基线配置 |
 | `seed.mode` | `missing-only` | `missing-only` 只补缺失；`force` 重置系统内置项 |
-| `seed.profile` | `standard` | `minimal` / `standard` / `demo`，决定加载到哪一层 |
+| `seed.profile` | `standard` | `minimal` / `standard` / `demo`，决定加载范围 |
+| `seed.adminPasswordEnv` | `HARNESS_ADMIN_PASSWORD` | 初始管理员密码来源环境变量名 |
+| `seed.adminMustChangePassword` | `true` | 初始管理员是否必须首次登录改密 |
+| `seed.initialPasswordFile` | `.harness/initial-admin-password.txt` | 未设置密码时随机生成并写入的位置（相对仓库根，权限 0600） |
 
-- 环境变量：`HARNESS_SEED_ENABLED`、`HARNESS_SEED_MODE`、`HARNESS_SEED_PROFILE`。
+- 环境变量：`HARNESS_SEED_ENABLED`、`HARNESS_SEED_MODE`、`HARNESS_SEED_PROFILE`；初始密码用 `HARNESS_ADMIN_PASSWORD`。
 - 兼容：`database.seedFromConfig=false` 等价于关闭种子。
-- profile 层级：
 
-| profile | 加载层 | 内容 |
-| --- | --- | --- |
-| `minimal` | core | 菜单/权限（72）、内置角色（admin/operator/viewer）、初始管理员 |
-| `standard` | core + platform + content | 追加模型档案、智能体、工具、MCP、技能、审批规则 |
-| `demo` | 全部 | 追加演示模型/智能体/技能/审批规则 |
+### 21.2 内置种子类清单
 
-### 21.2 目录结构
+| 类别 | 种子类 | order | profile / layer | 自然键 | 基线数量 |
+| --- | --- | --- | --- | --- | --- |
+| 菜单/权限 | `CoreMenuSeed` | 10 | minimal / core | `Code` | 72 |
+| 内置角色 | `CoreRoleSeed` | 20 | minimal / core | `Name` | 3（admin/operator/viewer） |
+| 初始管理员 | `CoreAdminSeed` | 30 | minimal / core | `Username` | 1（admin） |
+| 模型档案 | `PlatformModelSeed` | 210 | standard / platform | `Name` | 6 |
+| 智能体档案 | `PlatformAgentSeed` | 220 | standard / platform | `Id` | 4 |
+| 工具 | `PlatformToolSeed` | 230 | standard / platform | `Name` | 28 |
+| MCP | `PlatformMcpSeed` | 240 | standard / platform | `Name` | 1 |
+| 技能 | `ContentSkillSeed` | 250 | standard / content | `Name` | 2 |
+| 审批规则 | `ContentApprovalRuleSeed` | 260 | standard / content | `tool\|category` | 7 |
+| 演示模型/智能体/技能/规则 | `Demo*Seed` | 410-440 | demo / demo | 同上 | 各 1 |
+| 代码种子示例 | `Samples/CodeSeedSamples.cs` | 100-130 | demo / demo | 同上 | 4 |
+| 插件示例 | `PluginToolSeedData` | 200 | demo / demo | `Name` | 1 |
 
-```text
-seed/
-  manifest.json                     # 版本、层、profile、依赖、文件清单
-  core/
-    10-menus.json                   # 菜单/权限树
-    20-roles.json                   # 内置角色与菜单授权
-    30-admin.json                   # 初始管理员
-  platform/
-    10-models.json                  # 模型档案
-    20-agents.json                  # 智能体档案
-    30-tools.json                   # 工具/模块配置
-    40-mcp.json                     # MCP 服务器
-  content/
-    10-skills.json                  # 目录/内联技能
-    20-approval-rules.json          # 默认审批规则
-  demo/
-    10-demo.json                    # 可选演示数据
-```
+角色授权（`ah_role_menus`）由 `CoreRoleSeed` 实现 `ISeedRoleMenus` 提供“角色 → 菜单码”，
+执行器写入关联表；菜单码在执行前经 `MenuCatalog.Expand` 自动补齐祖先与读取码。
 
-`manifest.json` 示例：
+### 21.3 profile、顺序与校验
 
-```json
-{
-  "version": 1,
-  "layers": [
-    { "name": "core", "profile": "minimal", "order": 10, "dependsOn": [], "files": ["core/10-menus.json"] },
-    { "name": "platform", "profile": "standard", "order": 20, "dependsOn": ["core"], "files": ["platform/10-models.json"] },
-    { "name": "demo", "profile": "demo", "order": 40, "dependsOn": ["content"], "files": ["demo/10-demo.json"] }
-  ]
-}
-```
+| profile | 加载范围 |
+| --- | --- |
+| `minimal` | core：菜单、内置角色、初始管理员 |
+| `standard` | minimal + platform + content：模型、智能体、工具、MCP、技能、审批规则 |
+| `demo` | 全部：追加演示数据与代码种子示例/插件种子 |
 
-- `order` 决定加载顺序，必须大于所依赖层；`dependsOn` 支持多级，加载时自动补齐依赖层。
-- `profile` 是该层的最低 profile；`minimal < standard < demo`。
-- `version` 当前只支持 `1`，用于后续结构升级。
-
-### 21.3 文件结构
-
-每个文件都是对象，按数据类别使用一个或多个键：
-
-| 键 | 类别 | 关键字段 |
-| --- | --- | --- |
-| `menus` | 菜单/权限 | `code / name / type / parentCode / route / component / icon / sort / description` |
-| `roles` | 内置角色 | `name / displayName / description / menus[]` |
-| `admin` | 初始管理员 | `username / displayName / passwordEnv / mustChangePassword / enabled` |
-| `models` | 模型档案 | `name / provider / model / baseUrl / apiKeyEnv / enabled / isDefault` |
-| `agents` | 智能体 | `id / name / model / instructions / tools / skills / mcpServers / enable*` |
-| `tools` | 工具 | `name / kind(module\|tool) / category / enabled / settings` |
-| `mcpServers` | MCP | `name / transport(stdio\|http) / command\|url / args / env / timeoutSeconds` |
-| `skills` | 技能 | `name / kind(directory\|inline) / path\|body / enabled` |
-| `rules` | 审批规则 | `tool / category / decision(allow\|deny)` |
-
-`demo` 层的文件可以包含 `models / agents / skills / rules`，执行后统一计入 `demo` 类别。
-
-### 21.4 校验与报告
-
-- 启动前加载并校验：manifest 版本/层名/依赖/顺序、菜单父子引用、角色菜单码、管理员字段、
-  模型/工具/MCP/技能字段、智能体模型与 MCP 引用、审批规则重复项；
-  代码种子类还会校验 `[SeedData]`、order 冲突、实体类型重复、自然键为空/重复。
-- 错误会阻断启动/执行，消息包含文件或类名与条目，例如：
+- 依赖由 `order` 保证：菜单(10) → 角色(20) → 管理员(30) → 模型/智能体/工具/MCP(210-240) → 技能/规则(250-260) → demo(410+)。
+- 同一 `order` 被多个类使用视为冲突并阻断启动；同一实体允许按 profile 分层由多个类声明，但**自然键不能跨类重复**。
+- 加载前交叉校验：菜单父子引用、页面路由/组件、角色引用的菜单码、admin 角色必须覆盖全部菜单、
+  智能体引用的模型与 MCP 必须存在、目录技能路径必须存在、审批规则 `tool|category` 不可重复、管理员用户名/显示名。
+- 错误阻断启动，消息含类名与 `data[i]`，例如：
 
 ```text
 种子校验失败：
-  - seed/platform/10-models.json: models[0].provider 不能为空
-  - AgentHarness.SamplePlugin.TempBadSessionSeed: 实体 SessionEntity 未定义自然键/主键，无法幂等 seed。
+  - AgentHarness.Hosting.Seed.Seeds.PlatformModelSeed: data[0] ModelConfigEntity 的自然键为空。
+  - roles[1] 'operator': 引用了不存在的菜单 'config.unknown'。
   - SeedData order 冲突：900 被多个类使用（Demo.SeedA, Demo.SeedB）。
 ```
 
-- 报告同时包含分类与分层统计；每个分类带 `source`（`json` 或 `code:完整类名`）：
+### 21.4 幂等、force 与归属
 
-```json
-{
-  "mode": "missing-only",
-  "profile": "demo",
-  "inserted": 133,
-  "updated": 0,
-  "skipped": 0,
-  "deleted": 0,
-  "layers": [
-    { "name": "core", "inserted": 76, "skipped": 0 },
-    { "name": "platform", "inserted": 39, "skipped": 0 },
-    { "name": "content", "inserted": 9, "skipped": 0 },
-    { "name": "demo", "inserted": 4, "skipped": 0 },
-    { "name": "code", "inserted": 5, "skipped": 0 }
-  ],
-  "categories": [
-    {
-      "name": "models",
-      "layer": "code",
-      "source": "code:AgentHarness.Hosting.Seed.Samples.CodeDemoModelSeedData",
-      "inserted": 1,
-      "updated": 0,
-      "skipped": 0,
-      "deleted": 0,
-      "markedSystem": 0,
-      "messages": []
-    }
-  ]
-}
+- `IsSystem` 区分“系统内置/用户新增”；`SeedSource` 记录归属：`code:完整类名`。
+- `missing-only`：只插入缺失项；已有行只补 `IsSystem`/`SeedSource`（接管旧 JSON 基线），不覆盖内容；
+  admin 角色额外补齐新增菜单码，其他内置角色的自定义授权不覆盖。
+- `force`：把**同一来源**的系统行重置为基线；`[IgnoreUpdateSeed]` 类始终跳过；
+  并删除“本类基线之外、由本类或旧 JSON（来源为 `null`/`json`）创建”的系统行。
+- 用户新增行（`IsSystem=false` 或来源属于其他代码种子类）永远不会被覆盖或删除。
+- 旧库升级：既有 `seedSource=json` 的行按自然键被对应代码种子类接管，`force` 首次执行后来源变为 `code:类名`。
+- `PruneOnForce=false` 可关闭某类的删除行为（初始管理员即如此，只修复启用状态与 admin 角色）。
+- 切换 profile 不会删除其他层数据；同一 profile 重复执行不新增。
+
+### 21.5 初始管理员密码
+
+创建时机：`ah_users` 为空且 `seed.enabled=true` 时，由 `CoreAdminSeed` 创建 `admin`。
+
+密码来源优先级：
+
+1. `seed.adminPasswordEnv` 指向的环境变量（默认 `HARNESS_ADMIN_PASSWORD`）有值 → 直接使用，不写文件；
+2. 未设置 → 随机生成 16 位，写入 `seed.initialPasswordFile`（默认 `.harness/initial-admin-password.txt`，权限 0600）；
+3. 两种情况下 `MustChangePassword` 都取 `seed.adminMustChangePassword`（默认 `true`，首次登录必须先改密）。
+
+三种重置方式：
+
+```bash
+# 1) 环境变量（首次种子 / 重建库时）
+HARNESS_ADMIN_PASSWORD='Admin@123456' dotnet run --project src/AgentHarness.Web
+
+# 2) CLI 重置（HARNESS_ADMIN_PASSWORD 优先；未设置则随机生成并写入初始密码文件）
+HARNESS_ADMIN_PASSWORD='NewPass@123456' dotnet run --project src/AgentHarness.Cli -- --reset-admin-password
+dotnet run --project src/AgentHarness.Cli -- --reset-admin-password   # 随机密码 → .harness/initial-admin-password.txt
 ```
 
-- `IsSystem`：种子插入或匹配基线的行标记为系统项；用户新增行保持 `false`。
-  `force` 只更新/删除系统项，**用户新增项与用户数据永不删除**。
-- `SeedSource`：记录归属，JSON 行为 `json`，代码种子行为 `code:完整类名`；
-  JSON 的 `force` 不会删除代码种子行，代码种子也不会删除 JSON 或其他类的行。
-- `force` 会恢复菜单改名/排序/显隐、内置角色授权、模型/智能体/工具/MCP/技能/审批规则；
-  **不会重置 admin 密码**，只保证账号启用且具备 admin 角色。
-- `missing-only` 下 admin 角色会补入新增的系统菜单码，避免升级后丢失新功能入口；
-  其他内置角色的自定义授权不被覆盖。
-- demo 层是增量层，`force` 也不删除其他层的系统项，避免演示数据反向清空 platform/content。
+```bash
+# 3) 管理端重置：先登录拿 token，再调用户重置接口（newPassword 省略/null 表示服务端生成临时密码）
+TOKEN=$(curl -s -X POST http://localhost:5170/api/auth/login -H 'Content-Type: application/json' \
+  -d '{"username":"admin","password":"当前密码"}' | jq -r .token)
+curl -s -X POST http://localhost:5170/api/admin/users/<userId>/reset-password \
+  -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+  -d '{"newPassword":null}'
+```
 
-### 21.5 代码种子类（C#）
+- 管理端接口权限：`users.reset`；重置后 `mustChangePassword=true`，下次登录必须先改密。
+- 已知旧密码时也可用 `POST /api/auth/change-password`（Body：`currentPassword` / `newPassword`）。
+- `force` 种子不会重置密码，只保证管理员启用且具备 admin 角色。
 
-除 JSON 外，可在任意被扫描的程序集（宿主、已加载程序集、`plugins` 配置的插件 DLL）中声明代码种子类：
+### 21.6 编写代码种子类
+
+可在任意被扫描的程序集（宿主、已加载程序集、`plugins` 配置的插件 DLL）中声明：
 
 ```csharp
 using AgentHarness.Data;
 using AgentHarness.Hosting.Seed;
 
-[SeedData(110, Profile = SeedProfiles.Demo)]   // order 越小越先；Profile 缺省 standard
+[SeedData(220, Profile = SeedProfiles.Demo, Layer = SeedLayers.Demo)]  // order 越小越先
 public sealed class CodeDemoAgentSeedData : ISqlSugarEntitySeedData<AgentConfigEntity>
 {
     public IEnumerable<AgentConfigEntity> HasData() =>
@@ -789,41 +764,38 @@ public sealed class CodeDemoAgentSeedData : ISqlSugarEntitySeedData<AgentConfigE
 
 | 成员 | 说明 |
 | --- | --- |
-| `ISqlSugarEntitySeedData<TEntity>` | 实现 `IEnumerable<TEntity> HasData()`，返回该类的基线集合 |
-| `[SeedData(order)]` | 必填，执行顺序（>0）；相同 order 视为冲突并阻断启动 |
-| `[SeedData(Profile = ...)]` | 可选，最低 profile：`minimal` / `standard` / `demo`，默认 `standard` |
-| `[IgnoreUpdateSeed]` | 已有数据时永不覆盖；`missing-only` 与 `force` 都只插入缺失项 |
-| 自然键 | 智能体 `Id`、模型/工具/MCP/技能 `Name`、菜单 `Code`；其他实体直接报错 |
+| `ISqlSugarEntitySeedData<TEntity>` | `IEnumerable<TEntity> HasData()` 返回基线集合 |
+| `[SeedData(order)]` | 必填，执行顺序（>0）；相同 order 冲突并阻断启动 |
+| `[SeedData(Profile = ...)]` | 最低 profile：`minimal` / `standard` / `demo`，默认 `standard` |
+| `[SeedData(Layer = ...)]` | 报告分层：`core` / `platform` / `content` / `demo`；缺省按 profile 推导 |
+| `[SeedData(PruneOnForce = false)]` | force 时不删除本类基线之外的系统行 |
+| `[IgnoreUpdateSeed]` | 已有数据时永不覆盖；只插入缺失项 |
+| `ISeedRoleMenus` | 角色种子类提供“角色名 → 菜单码”，执行器写入 `ah_role_menus` |
+| `ISeedEntityHooks<TEntity>` | 可选：插入前加工（如密码哈希）、插入后写关联表、自定义已存在行处理 |
+| 自然键 | 菜单 `Code`；角色 `Name`；用户 `Username`；智能体 `Id`；模型/工具/MCP/技能 `Name`；审批规则 `tool\|category` |
 
 执行规则：
 
 1. 扫描去重后发现所有实现类，`HasData()` 在加载阶段求值一次，校验与执行使用同一份数据。
-2. 按 `order` 升序执行；同 order 直接报错（不会靠类名兜底排序）。
-3. 一个 `TEntity` 只允许一个代码种子类；重复声明会报错并列出全部类名。
-4. 自然键为空或同一类内重复、缺少无参构造、`HasData()` 抛异常，都会阻断启动并指出类名与条目索引。
-5. 与 JSON 的关系：JSON 先执行；同自然键已存在时，代码种子只跳过，不重复插入。
-6. 写入行标记 `IsSystem=true` 且 `SeedSource=code:<完整类名>`。
-7. `force` 只更新“同一类创建”的行，且 `[IgnoreUpdateSeed]` 始终跳过；代码种子不执行删除。
+2. 按 `order` 升序执行；同 order 直接报错；同实体多类允许，但自然键不可跨类重复。
+3. 写入行标记 `IsSystem=true` 且 `SeedSource=code:<完整类名>`。
+4. `force` 只重置同一来源的行；`[IgnoreUpdateSeed]` 始终跳过；`PruneOnForce` 控制是否删除过期系统行。
+5. 缺少无参构造、`HasData()` 返回 null/抛异常、自然键为空或类内重复，都会阻断启动并指出类名与索引。
 
 示例位置：
 
 - `src/AgentHarness.Hosting/Seed/Samples/CodeSeedSamples.cs`：模型、智能体、MCP、技能四个 demo 种子类。
 - `plugins/AgentHarness.SamplePlugin/PluginToolSeedData.cs`：插件程序集内的工具种子类，演示跨程序集发现。
 
-**什么时候用代码种子**：值来自常量/枚举/计算结果、需要编译期强类型、需要随插件分发、或需要在 `HasData()` 中读取配置生成数据。
-**什么时候用 JSON**：可运营的基线数据、需要按 profile/层组织、希望不编译即可调整、需要文件级审阅与 diff。
+### 21.7 新增或调整基线
 
-### 21.6 新增一层或一类数据
+1. 修改 `src/AgentHarness.Hosting/Seed/Seeds/` 下对应种子类的 `HasData()`；分层拆到新类时使用新的 `order` 与不重复的自然键。
+2. 本地验证：`HARNESS_SEED_PROFILE=minimal dotnet run --project src/AgentHarness.Cli -- --seed`，检查报告计数。
+3. 重置已有库的基线：`--seed-force`（会覆盖系统内置项的用户修改，生产环境慎用）。
+4. 插件种子：实现接口并标注 `[SeedData(order)]`，把 DLL 加入 `plugins.assemblies` 或 `plugins.directories`。
+5. 新增实体类别时，在 `SeedClassCatalog.Keys` 注册自然键与报告分类，并在 `SeedService` 中确认可写入（必要时实现钩子）。
 
-1. 新增一层：在 `seed/` 下建目录与 JSON，在 `manifest.json` 增加 layer，设置 `order`、`profile`、
-   `dependsOn` 与 `files`；层内文件可复用现有键。
-2. 新增一类数据：扩展 `SeedCatalog` 的 DTO/校验、`SeedService` 的执行分支与报告分类，
-   并在 `seed/manifest.json` 的文件中加入对应键；无代码层的新数据优先复用现有类别。
-3. 调整内容：直接改 JSON；建议用 `seed.profile=minimal` 的独立库验证，再执行 `force` 看基线差异。
-4. 新增代码种子：实现 `ISqlSugarEntitySeedData<TEntity>` 并标注 `[SeedData(order)]`；插件内声明时把 DLL 加入 `plugins`。
-5. 新增后运行 `--seed`（或启动）确认校验、分层报告与幂等。
-
-### 21.7 CLI / API
+### 21.8 CLI / API
 
 ```bash
 # 只补缺失，打印 JSON 报告后退出
@@ -831,24 +803,27 @@ HARNESS_SEED_PROFILE=standard dotnet run --project src/AgentHarness.Cli -- --see
 
 # 重置系统内置项（保留用户新增项）
 HARNESS_SEED_PROFILE=standard dotnet run --project src/AgentHarness.Cli -- --seed-force
+
+# 重置内置 admin 密码
+HARNESS_ADMIN_PASSWORD='NewPass@123456' dotnet run --project src/AgentHarness.Cli -- --reset-admin-password
 ```
 
 | 方法 | 路径 | 权限 | 说明 |
 | --- | --- | --- | --- |
 | GET | `/api/admin/seed` | `system.reseed` | 返回 `enabled / mode / profile / lastRun` |
 | POST | `/api/admin/seed/run` | `system.reseed` | Body `{ "mode": "missing-only"\|"force", "profile": "demo", "confirm": true, "confirmText": "RESEED" }` |
+| POST | `/api/admin/database/reseed-force` | `system.reseed` | 强制 force 重跑（同样需要 `RESEED`） |
+| POST | `/api/admin/users/{id}/reset-password` | `users.reset` | Body `{ "newPassword": "..." \| null }` |
 
 - 所有重新种子请求必须 `confirm=true`；`force` 还需 `confirmText="RESEED"`。
-- 种子校验失败（JSON 文件或代码种子类）返回 400 `seed_validation_failed`，`errors[]` 包含逐条文件/类与条目信息。
+- 种子校验失败返回 400 `seed_validation_failed`，`errors[]` 逐条包含类名与条目。
 
-### 21.8 风险与限制
+### 21.9 风险与限制
 
-- `force` 会覆盖系统内置项的用户修改；生产环境建议保持 `missing-only`。
-- 代码种子行只由声明它的类重置；`[IgnoreUpdateSeed]` 标记的种子在 `force` 下也不会覆盖用户修改。
-- 代码种子不支持删除；删除代码种子类后，已写入的行会作为系统项保留，需要手工清理。
-- 初始管理员只在不存在时创建；`force` 不改密码。忘记密码用 `HARNESS_ADMIN_PASSWORD` 重建或管理端重置。
+- `force` 会覆盖系统内置项的用户修改，并删除本类已下线的系统行；生产环境建议保持 `missing-only`。
+- 用户新增项（`IsSystem=false`）、用户/角色授权、会话与审计数据不会被种子修改或删除。
+- 初始管理员只在不存在时创建；`force` 不改密码。忘记密码用 `--reset-admin-password` 或管理端重置。
 - `seed.enabled=false` 且空库时不会创建管理员/菜单/角色，Web 登录不可用。
-- 种子不清理会话、审计、用户、角色授权等用户数据，只处理 `IsSystem` 配置项。
 - 多实例同时启动会各自执行；建议由部署流程指定单实例初始化。
 
 ## 22. 日志中心 `logs`

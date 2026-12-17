@@ -1,0 +1,478 @@
+using AgentHarness.Core.Diagnostics;
+using AgentHarness.Data;
+using AgentHarness.Hosting.Security;
+
+namespace AgentHarness.Hosting.Seed.Seeds;
+
+/// <summary>
+/// 核心层：菜单/权限树（profile=minimal，layer=core）。
+/// 菜单即权限：目录分组、页面控制路由入口、按钮控制具体操作；Code 是稳定主键与自然键。
+/// 这是后端唯一的菜单定义源，<see cref="MenuCatalog"/> 也从这里装配。
+/// </summary>
+[SeedData(10, Profile = SeedProfiles.Minimal, Layer = SeedLayers.Core)]
+public sealed class CoreMenuSeed : ISqlSugarEntitySeedData<MenuEntity>
+{
+    public IEnumerable<MenuEntity> HasData() => Create();
+
+    /// <summary>每次返回一份新的基线，避免执行期修改污染静态数据。</summary>
+    public static IReadOnlyList<MenuEntity> Create() =>
+    [
+        Menu("chat", "对话工作台", MenuTypes.Page, route: "/chat", component: "chat", icon: "ChatDotRound", sort: 10,
+            description: "进入对话、会话与审批界面"),
+        Menu("chat.use", "使用对话", MenuTypes.Button, "chat", sort: 0,
+            description: "创建会话、发送消息、读取历史、插话"),
+        Menu("chat.approve", "处理审批", MenuTypes.Button, "chat", sort: 2,
+            description: "允许或拒绝工具调用审批"),
+        Menu("approval.mode", "切换审批模式", MenuTypes.Button, "chat", sort: 3,
+            description: "切换 readonly / all / deny 审批模式"),
+        Menu("approval.rules", "维护审批规则", MenuTypes.Button, "chat", sort: 4,
+            description: "新增或删除审批白/黑名单规则"),
+
+        Menu("config", "配置中心", MenuTypes.Directory, icon: "Setting", sort: 20,
+            description: "智能体、模型、工具、MCP 与技能配置"),
+        Menu("config.agents", "智能体", MenuTypes.Page, "config", route: "/config/agents", component: "config",
+            icon: "Cpu", sort: 21, description: "为每个智能体绑定模型、指令与能力范围"),
+        Menu("agents.view", "查看智能体", MenuTypes.Button, "config.agents", sort: 0,
+            description: "读取智能体列表与详情（进入页面）"),
+        Menu("agents.create", "新增智能体", MenuTypes.Button, "config.agents", sort: 1, description: "创建智能体档案"),
+        Menu("agents.edit", "编辑智能体", MenuTypes.Button, "config.agents", sort: 2,
+            description: "修改智能体档案并保存"),
+        Menu("agents.delete", "删除智能体", MenuTypes.Button, "config.agents", sort: 3, description: "删除智能体档案"),
+        Menu("agents.toggle", "启停智能体", MenuTypes.Button, "config.agents", sort: 4, description: "启用或禁用智能体"),
+        Menu("agents.default", "设置默认智能体", MenuTypes.Button, "config.agents", sort: 5,
+            description: "把某个智能体设为默认档案"),
+
+        Menu("config.models", "模型", MenuTypes.Page, "config", route: "/config/models", component: "config",
+            icon: "Coin", sort: 22, description: "模型厂商、endpoint 与密钥环境变量"),
+        Menu("models.view", "查看模型", MenuTypes.Button, "config.models", sort: 0,
+            description: "读取模型档案列表（进入页面）"),
+        Menu("models.create", "新增模型", MenuTypes.Button, "config.models", sort: 1, description: "创建模型档案"),
+        Menu("models.edit", "编辑模型", MenuTypes.Button, "config.models", sort: 2, description: "修改模型档案并保存"),
+        Menu("models.delete", "删除模型", MenuTypes.Button, "config.models", sort: 3, description: "删除模型档案"),
+        Menu("models.toggle", "启停模型", MenuTypes.Button, "config.models", sort: 4, description: "启用或禁用模型"),
+        Menu("models.default", "设置默认模型", MenuTypes.Button, "config.models", sort: 5,
+            description: "把某个模型设为默认模型"),
+
+        Menu("config.tools", "工具", MenuTypes.Page, "config", route: "/config/tools", component: "config",
+            icon: "Tools", sort: 23, description: "内置模块参数与工具级开关"),
+        Menu("tools.view", "查看工具", MenuTypes.Button, "config.tools", sort: 0,
+            description: "读取工具配置列表（进入页面）"),
+        Menu("tools.create", "新增工具", MenuTypes.Button, "config.tools", sort: 1, description: "创建工具配置"),
+        Menu("tools.edit", "编辑工具", MenuTypes.Button, "config.tools", sort: 2, description: "修改工具配置并保存"),
+        Menu("tools.delete", "删除工具", MenuTypes.Button, "config.tools", sort: 3, description: "删除自定义工具配置"),
+        Menu("tools.toggle", "启停工具", MenuTypes.Button, "config.tools", sort: 4, description: "启用或禁用工具"),
+
+        Menu("config.mcp", "MCP", MenuTypes.Page, "config", route: "/config/mcp", component: "config",
+            icon: "Connection", sort: 24, description: "stdio / HTTP 服务器连接"),
+        Menu("mcp.view", "查看 MCP", MenuTypes.Button, "config.mcp", sort: 0,
+            description: "读取 MCP 服务器列表（进入页面）"),
+        Menu("mcp.create", "新增 MCP", MenuTypes.Button, "config.mcp", sort: 1, description: "创建 MCP 服务器配置"),
+        Menu("mcp.edit", "编辑 MCP", MenuTypes.Button, "config.mcp", sort: 2, description: "修改 MCP 服务器配置"),
+        Menu("mcp.delete", "删除 MCP", MenuTypes.Button, "config.mcp", sort: 3, description: "删除 MCP 服务器配置"),
+        Menu("mcp.toggle", "启停 MCP", MenuTypes.Button, "config.mcp", sort: 4, description: "启用或禁用 MCP 服务器"),
+        Menu("mcp.debug", "调试 MCP", MenuTypes.Button, "config.mcp", sort: 5,
+            description: "直接调用 MCP 工具、资源与提示词"),
+
+        Menu("config.skills", "技能", MenuTypes.Page, "config", route: "/config/skills", component: "config",
+            icon: "MagicStick", sort: 25, description: "目录来源、文件浏览与内联技能"),
+        Menu("skills.view", "查看技能", MenuTypes.Button, "config.skills", sort: 0,
+            description: "读取技能配置列表（进入页面）"),
+        Menu("skills.create", "新增技能", MenuTypes.Button, "config.skills", sort: 1, description: "创建技能配置"),
+        Menu("skills.edit", "编辑技能", MenuTypes.Button, "config.skills", sort: 2, description: "修改技能配置并保存"),
+        Menu("skills.delete", "删除技能", MenuTypes.Button, "config.skills", sort: 3, description: "删除技能配置"),
+        Menu("skills.toggle", "启停技能", MenuTypes.Button, "config.skills", sort: 4, description: "启用或禁用技能"),
+        Menu("skills.import", "导入技能", MenuTypes.Button, "config.skills", sort: 5,
+            description: "从 zip 包或 Git 仓库导入技能"),
+        Menu("skills.browse", "浏览技能文件", MenuTypes.Button, "config.skills", sort: 6,
+            description: "查看技能目录树与文件内容"),
+
+        Menu("system", "系统管理", MenuTypes.Directory, icon: "Setting", sort: 30, description: "用户、角色与系统维护"),
+        Menu("system.users", "用户管理", MenuTypes.Page, "system", route: "/system/users", component: "users",
+            icon: "User", sort: 31, description: "本地账号、重置密码与启停"),
+        Menu("users.view", "查看用户", MenuTypes.Button, "system.users", sort: 0,
+            description: "读取用户列表（进入页面）"),
+        Menu("users.create", "新建用户", MenuTypes.Button, "system.users", sort: 1, description: "创建本地账号"),
+        Menu("users.edit", "编辑用户", MenuTypes.Button, "system.users", sort: 2,
+            description: "修改显示名、角色与启用状态"),
+        Menu("users.reset", "重置密码", MenuTypes.Button, "system.users", sort: 3,
+            description: "重置用户密码并强制下次改密"),
+        Menu("users.toggle", "启停用户", MenuTypes.Button, "system.users", sort: 4, description: "启用或禁用账号"),
+        Menu("users.grant", "用户级授权", MenuTypes.Button, "system.users", sort: 5,
+            description: "在角色之外为用户单独追加或排除菜单/按钮"),
+
+        Menu("system.menus", "菜单管理", MenuTypes.Page, "system", route: "/system/menus", component: "menus",
+            icon: "Menu", sort: 32,
+            description: "目录/页面/按钮三级菜单的增删改、排序、图标、路由、显隐与启停"),
+        Menu("menus.view", "查看菜单", MenuTypes.Button, "system.menus", sort: 0,
+            description: "读取菜单树与管理列表（进入页面）"),
+        Menu("menus.create", "新增菜单", MenuTypes.Button, "system.menus", sort: 1,
+            description: "新增目录、页面或按钮节点"),
+        Menu("menus.edit", "编辑菜单", MenuTypes.Button, "system.menus", sort: 2,
+            description: "修改名称、排序、图标、路由、权限码与显隐/启停"),
+        Menu("menus.delete", "删除菜单", MenuTypes.Button, "system.menus", sort: 3,
+            description: "删除自定义菜单（系统节点与有引用时禁止）"),
+
+        Menu("system.roles", "角色管理", MenuTypes.Page, "system", route: "/system/roles", component: "roles",
+            icon: "UserFilled", sort: 33, description: "角色、菜单权限树与权限预览"),
+        Menu("roles.view", "查看角色", MenuTypes.Button, "system.roles", sort: 0,
+            description: "读取角色列表与权限树（进入页面）"),
+        Menu("roles.create", "新建角色", MenuTypes.Button, "system.roles", sort: 1, description: "创建自定义角色"),
+        Menu("roles.edit", "编辑角色", MenuTypes.Button, "system.roles", sort: 2, description: "修改角色并分配菜单/按钮"),
+        Menu("roles.delete", "删除角色", MenuTypes.Button, "system.roles", sort: 3, description: "删除自定义角色"),
+        Menu("roles.copy", "复制角色", MenuTypes.Button, "system.roles", sort: 4,
+            description: "以现有角色的权限复制出新角色"),
+        Menu("roles.toggle", "启停角色", MenuTypes.Button, "system.roles", sort: 5,
+            description: "启用或禁用角色（内置 admin 角色不可禁用）"),
+
+        Menu("system.maintenance", "系统维护", MenuTypes.Page, "system", route: "/system/maintenance",
+            component: "maintenance", icon: "Monitor", sort: 34, description: "数据库诊断、重载配置与重新导入"),
+        Menu("system.database", "查看数据库", MenuTypes.Button, "system.maintenance", sort: 1,
+            description: "查看数据库状态与表统计"),
+        Menu("system.database.probe", "事务自检", MenuTypes.Button, "system.maintenance", sort: 2,
+            description: "执行事务回滚/提交探针"),
+        Menu("system.reseed", "重新导入配置", MenuTypes.Button, "system.maintenance", sort: 3,
+            description: "按当前 profile 重新执行代码种子"),
+        Menu("system.reload", "重载配置", MenuTypes.Button, "system.maintenance", sort: 4,
+            description: "重新加载配置并热更新运行时"),
+        Menu("system.audit", "查看安全审计", MenuTypes.Button, "system.maintenance", sort: 5,
+            description: "查询登录、锁定、登出、刷新与权限变更审计"),
+
+        Menu("system.logs", "日志中心", MenuTypes.Page, "system", route: "/system/logs", component: "logs",
+            icon: "Document", sort: 35, description: "异常、操作与登录日志的检索、详情、导出与清理"),
+        Menu("logs.view", "查看日志", MenuTypes.Button, "system.logs", sort: 0,
+            description: "按时间/级别/用户/模块/动作/结果/TraceId 查询日志"),
+        Menu("logs.export", "导出日志", MenuTypes.Button, "system.logs", sort: 1,
+            description: "按当前筛选条件导出 CSV（有行数上限）"),
+        Menu("logs.clean", "清理日志", MenuTypes.Button, "system.logs", sort: 2,
+            description: "按截止时间清理历史日志，需要二次确认"),
+
+        Menu("profile", "个人中心", MenuTypes.Page, route: "/profile", component: "profile", icon: "User", sort: 90,
+            description: "查看资料、角色与修改密码"),
+    ];
+
+    private static MenuEntity Menu(
+        string code,
+        string name,
+        string type,
+        string? parent = null,
+        string? route = null,
+        string? component = null,
+        string? icon = null,
+        int sort = 0,
+        string? description = null) => new()
+    {
+        Code = code,
+        Name = name,
+        Type = type,
+        ParentCode = parent,
+        Route = route,
+        Component = component,
+        Icon = icon,
+        Sort = sort,
+        Description = description ?? string.Empty,
+        Visible = true,
+        Enabled = true,
+        IsSystem = true,
+        UpdatedAt = DateTime.UtcNow,
+    };
+}
+
+/// <summary>内置角色定义（角色行 + 菜单授权清单）。</summary>
+public sealed record BuiltinRoleSeed(
+    string Name,
+    string DisplayName,
+    string Description,
+    IReadOnlyList<string> Menus);
+
+/// <summary>
+/// 核心层：内置角色 admin / operator / viewer（profile=minimal，layer=core）。
+/// 角色行按 Name 幂等；菜单授权写 ah_role_menus，missing-only 不覆盖管理员改动。
+/// </summary>
+[SeedData(20, Profile = SeedProfiles.Minimal, Layer = SeedLayers.Core)]
+public sealed class CoreRoleSeed : ISqlSugarEntitySeedData<RoleEntity>, ISeedRoleMenus, ISeedEntityHooks<RoleEntity>
+{
+    private static readonly string[] ConfigPages =
+        ["config", "config.agents", "config.models", "config.tools", "config.mcp", "config.skills"];
+
+    private static readonly string[] AllMenuCodes = CoreMenuSeed.Create().Select(item => item.Code).ToArray();
+
+    public static IReadOnlyList<BuiltinRoleSeed> Definitions { get; } = BuildDefinitions();
+
+    public IEnumerable<RoleEntity> HasData() => Create();
+
+    public static IReadOnlyList<RoleEntity> Create() => Definitions
+        .Select(item => new RoleEntity
+        {
+            Name = item.Name,
+            DisplayName = item.DisplayName,
+            Description = item.Description,
+            IsBuiltin = true,
+            Enabled = true,
+            DataScope = "all",
+            CreatedAt = DateTime.UtcNow,
+            UpdatedAt = DateTime.UtcNow,
+        })
+        .ToList();
+
+    public IReadOnlyList<string> MenusFor(string roleName)
+        => Definitions.FirstOrDefault(item => string.Equals(item.Name, roleName, StringComparison.OrdinalIgnoreCase))
+            ?.Menus ?? [];
+
+    public Task<RoleEntity?> PrepareInsertAsync(
+        RoleEntity baseline,
+        SeedContext context,
+        CancellationToken cancellationToken)
+    {
+        baseline.IsBuiltin = true;
+        baseline.Enabled = true;
+        baseline.DataScope = "all";
+        baseline.CreatedAt = DateTime.UtcNow;
+        baseline.UpdatedAt = DateTime.UtcNow;
+        return Task.FromResult<RoleEntity?>(baseline);
+    }
+
+    public async Task AfterInsertAsync(RoleEntity inserted, SeedContext context, CancellationToken cancellationToken)
+        => await new RoleRepository(context.Database)
+            .SetMenuCodesAsync(inserted.Id, MenuCatalog.Expand(MenusFor(inserted.Name), out _))
+            .ConfigureAwait(false);
+
+    public async Task<SeedExistingOutcome?> OnExistingAsync(
+        RoleEntity existing,
+        RoleEntity baseline,
+        SeedContext context,
+        CancellationToken cancellationToken)
+    {
+        var repository = new RoleRepository(context.Database);
+        bool changed = false;
+        bool markedSystem = false;
+        if (!existing.IsBuiltin)
+        {
+            existing.IsBuiltin = true;
+            markedSystem = true;
+        }
+
+        IReadOnlyList<string> expected = MenuCatalog.Expand(MenusFor(existing.Name), out _);
+        if (context.Mode == SeedMode.Force)
+        {
+            existing.DisplayName = baseline.DisplayName;
+            existing.Description = baseline.Description;
+            existing.Enabled = true;
+            existing.DataScope = "all";
+            changed = true;
+            await repository.SetMenuCodesAsync(existing.Id, expected).ConfigureAwait(false);
+        }
+        else if (string.Equals(existing.Name, "admin", StringComparison.OrdinalIgnoreCase))
+        {
+            // missing-only 不覆盖管理员对内置角色的任何修改；
+            // 但 admin 是超级角色：新增的系统菜单必须补齐，否则升级后管理员会失去新功能入口。
+            List<string> current = await repository.GetMenuCodesAsync(existing.Id).ConfigureAwait(false);
+            List<string> missing = expected.Except(current, StringComparer.OrdinalIgnoreCase).ToList();
+            if (missing.Count > 0)
+            {
+                await repository.SetMenuCodesAsync(existing.Id, [.. current, .. missing]).ConfigureAwait(false);
+                changed = true;
+            }
+        }
+
+        if (!changed && !markedSystem)
+        {
+            return SeedExistingOutcome.Skipped;
+        }
+
+        if (changed)
+        {
+            existing.UpdatedAt = DateTime.UtcNow;
+            await repository.UpdateAsync(existing).ConfigureAwait(false);
+        }
+
+        return markedSystem && !changed ? SeedExistingOutcome.MarkedSystem : SeedExistingOutcome.Updated;
+    }
+
+    private static IReadOnlyList<BuiltinRoleSeed> BuildDefinitions()
+    {
+        var adminMenus = AllMenuCodes.ToList();
+        var operatorMenus = new List<string>
+        {
+            "chat", "chat.use", "chat.approve", "approval.mode", "approval.rules", "profile",
+            "config", "config.agents", "config.models", "config.tools", "config.mcp", "config.skills",
+            "agents.view", "agents.create", "agents.edit", "agents.delete", "agents.toggle", "agents.default",
+            "models.view", "models.create", "models.edit", "models.delete", "models.toggle", "models.default",
+            "tools.view", "tools.create", "tools.edit", "tools.delete", "tools.toggle",
+            "mcp.view", "mcp.create", "mcp.edit", "mcp.delete", "mcp.toggle", "mcp.debug",
+            "skills.view", "skills.create", "skills.edit", "skills.delete", "skills.toggle", "skills.import",
+            "skills.browse",
+        };
+
+        var viewerMenus = new List<string>
+        {
+            "chat", "chat.use", "profile",
+            "config", "config.agents", "config.models", "config.tools", "config.mcp", "config.skills",
+            "agents.view", "models.view", "tools.view", "mcp.view", "skills.view", "skills.browse",
+        };
+
+        return
+        [
+            new BuiltinRoleSeed(
+                "admin",
+                "系统管理员",
+                "拥有全部菜单与按钮权限，可管理用户与角色",
+                adminMenus),
+            new BuiltinRoleSeed(
+                "operator",
+                "运维操作员",
+                "可维护智能体、模型、工具、MCP 与技能，不含用户/角色/系统维护",
+                operatorMenus),
+            new BuiltinRoleSeed(
+                "viewer",
+                "只读观察员",
+                "可对话、查看配置与技能文件，不能修改任何配置",
+                viewerMenus),
+        ];
+    }
+
+    /// <summary>兼容旧代码引用的配置页常量列表。</summary>
+    internal static IReadOnlyList<string> ConfigPageCodes => ConfigPages;
+}
+
+/// <summary>
+/// 核心层：初始管理员（profile=minimal，layer=core）。
+/// 密码来源优先级：seed.adminPasswordEnv 指向的环境变量（默认 HARNESS_ADMIN_PASSWORD）→ 随机生成并写入
+/// seed.initialPasswordFile；两种情况下都按 seed.adminMustChangePassword 决定是否强制首次登录改密。
+/// force 不会重置密码，也不会禁用管理员，只保证账号可用且具备 admin 角色。
+/// </summary>
+[SeedData(30, Profile = SeedProfiles.Minimal, Layer = SeedLayers.Core, PruneOnForce = false)]
+public sealed class CoreAdminSeed : ISqlSugarEntitySeedData<UserEntity>, ISeedEntityHooks<UserEntity>
+{
+    private string? _generatedPassword;
+
+    public IEnumerable<UserEntity> HasData() =>
+    [
+        new()
+        {
+            Username = "admin",
+            DisplayName = "系统管理员",
+            Enabled = true,
+            MustChangePassword = true,
+        },
+    ];
+
+    public async Task<UserEntity?> PrepareInsertAsync(
+        UserEntity baseline,
+        SeedContext context,
+        CancellationToken cancellationToken)
+    {
+        SeedSettings settings = context.Config.Seed;
+        string envName = string.IsNullOrWhiteSpace(settings.AdminPasswordEnv)
+            ? "HARNESS_ADMIN_PASSWORD"
+            : settings.AdminPasswordEnv.Trim();
+        string? configured = Environment.GetEnvironmentVariable(envName);
+        bool generated = string.IsNullOrWhiteSpace(configured);
+        string password = generated ? PasswordHasher.Generate(16) : configured!.Trim();
+        if (PasswordHasher.Validate(password, baseline.Username).Count > 0)
+        {
+            context.Logger.Warn(
+                "seed",
+                $"{envName} 提供的初始管理员密码不符合密码策略（长度/字符要求），仍按配置写入，请首次登录后立即修改。");
+        }
+
+        (string hash, string salt, int iterations) = PasswordHasher.Create(password);
+        baseline.Id = Guid.NewGuid().ToString("N");
+        baseline.PasswordHash = hash;
+        baseline.PasswordSalt = salt;
+        baseline.PasswordIterations = iterations;
+        baseline.MustChangePassword = settings.AdminMustChangePassword;
+        baseline.Enabled = true;
+        baseline.SecurityStamp = Guid.NewGuid().ToString("N");
+        baseline.PasswordChangedAt = DateTime.UtcNow;
+        baseline.CreatedAt = DateTime.UtcNow;
+        baseline.UpdatedAt = DateTime.UtcNow;
+        this._generatedPassword = generated ? password : null;
+        return await Task.FromResult<UserEntity?>(baseline).ConfigureAwait(false);
+    }
+
+    public async Task AfterInsertAsync(UserEntity inserted, SeedContext context, CancellationToken cancellationToken)
+    {
+        var roles = new RoleRepository(context.Database);
+        RoleEntity adminRole = await roles.FindByNameAsync("admin").ConfigureAwait(false)
+            ?? throw new InvalidOperationException("admin 角色缺失，无法创建初始管理员。");
+
+        await new UserRepository(context.Database).SetRolesAsync(inserted.Id, [adminRole.Id]).ConfigureAwait(false);
+        await new PasswordHistoryRepository(context.Database).InsertAsync(new PasswordHistoryEntity
+        {
+            UserId = inserted.Id,
+            PasswordHash = inserted.PasswordHash,
+            PasswordSalt = inserted.PasswordSalt,
+            PasswordIterations = inserted.PasswordIterations,
+            CreatedAt = DateTime.UtcNow,
+        }).ConfigureAwait(false);
+
+        if (this._generatedPassword is not null)
+        {
+            string path = Path.Combine(
+                context.RepoRoot,
+                (string.IsNullOrWhiteSpace(context.Config.Seed.InitialPasswordFile)
+                    ? ".harness/initial-admin-password.txt"
+                    : context.Config.Seed.InitialPasswordFile).Replace('/', Path.DirectorySeparatorChar));
+            try
+            {
+                Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+                await File.WriteAllTextAsync(path, this._generatedPassword, cancellationToken).ConfigureAwait(false);
+                if (!OperatingSystem.IsWindows())
+                {
+                    File.SetUnixFileMode(path, UnixFileMode.UserRead | UnixFileMode.UserWrite);
+                }
+
+                context.Logger.Info(
+                    "seed",
+                    $"已创建默认管理员 {inserted.Username}，随机初始密码见 {path}" +
+                    (inserted.MustChangePassword ? "（首次登录必须修改）。" : "。"));
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                context.Logger.Warn("seed", "初始管理员密码文件写入失败：" + ex.Message);
+            }
+
+            this._generatedPassword = null;
+        }
+    }
+
+    public async Task<SeedExistingOutcome?> OnExistingAsync(
+        UserEntity existing,
+        UserEntity baseline,
+        SeedContext context,
+        CancellationToken cancellationToken)
+    {
+        // force 只保证内置管理员可用与角色正确，不重置密码（避免把现有管理员锁在门外）。
+        if (context.Mode != SeedMode.Force)
+        {
+            return SeedExistingOutcome.Skipped;
+        }
+
+        var roles = new RoleRepository(context.Database);
+        RoleEntity adminRole = await roles.FindByNameAsync("admin").ConfigureAwait(false)
+            ?? throw new InvalidOperationException("admin 角色缺失，无法修复初始管理员。");
+        var users = new UserRepository(context.Database);
+        List<string> roleIds = await users.GetRoleIdsAsync(existing.Id).ConfigureAwait(false);
+        bool changed = false;
+        if (!existing.Enabled)
+        {
+            existing.Enabled = true;
+            changed = true;
+        }
+
+        if (!roleIds.Contains(adminRole.Id, StringComparer.OrdinalIgnoreCase))
+        {
+            await users.SetRolesAsync(existing.Id, [.. roleIds, adminRole.Id]).ConfigureAwait(false);
+            changed = true;
+        }
+
+        if (!changed)
+        {
+            return SeedExistingOutcome.Skipped;
+        }
+
+        existing.UpdatedAt = DateTime.UtcNow;
+        await users.UpdateAsync(existing).ConfigureAwait(false);
+        return SeedExistingOutcome.Updated;
+    }
+}

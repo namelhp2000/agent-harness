@@ -29,7 +29,7 @@ namespace AgentHarness.Cli;
 
 internal static partial class SelfTestRunner
 {
-    private static async Task TestAuthAsync(string workRoot)
+    private static async Task TestAuthAsync(string workRoot, string repoRoot)
     {
         const string initialPassword = "InitPass123";
         string? previous = Environment.GetEnvironmentVariable("HARNESS_ADMIN_PASSWORD");
@@ -49,6 +49,11 @@ internal static partial class SelfTestRunner
 
         try
         {
+            // 菜单/角色/初始管理员统一由代码种子创建，再初始化登录服务。
+            HarnessConfig config = ConfigLoader.Load(null, repoRoot, validate: false);
+            config.Seed.Profile = SeedProfiles.Minimal;
+            await SeedService.RunAsync(database, config, repoRoot, SeedMode.MissingOnly);
+
             var auth = new AuthService(database, workRoot);
             await auth.InitializeAsync();
 

@@ -594,82 +594,81 @@ Kestrel
 - 验证：静态审计 + SQLite 全量回归 + SQL Server 在线回归；
   审计用例覆盖 TEXT 默认值、TEXT 索引、唯一索引宽度、默认值引号、`ah_*` 表名/约束名与保留字。
 
-## 16. 种子数据分层
+## 16. 种子数据（代码种子统一调度）
 
 ### 16.1 设计目标
 
-- **声明式**：菜单、角色、模型、智能体、工具、MCP、技能、审批规则全部从代码移到 `seed/` JSON。
-- **代码扩展**：需要强类型、计算值或随插件分发的数据，用 `ISqlSugarEntitySeedData<TEntity>` 代码种子类补充。
+- **单一来源**：菜单/权限、内置角色、初始管理员、模型、智能体、工具、MCP、技能、审批规则全部由
+  `ISqlSugarEntitySeedData<TEntity>` 代码种子类声明，JSON 分层文件与 `SeedCatalog` 已移除。
 - **分层**：core（安全基线）→ platform（运行能力）→ content（内容与审批）→ demo（演示）。
-- **可选择**：`seed.profile=minimal|standard|demo` 控制加载边界，层通过 `dependsOn` 声明依赖。
-- **可诊断**：加载前统一校验字段、引用、order 与自然键，错误包含文件/类名与条目；报告按来源、层、分类输出增删改跳。
+- **可选择**：`seed.profile=minimal|standard|demo` 决定加载范围；同类实体允许按层拆成多个种子类。
+- **可诊断**：加载前统一校验字段、跨实体引用、order 冲突与跨类自然键，错误带类名与条目索引。
+- **可扩展**：插件程序集内的种子类会被自动发现，与内置种子共用同一套校验与执行语义。
 
 ### 16.2 组件
 
 ```text
-seed/manifest.json                        程序集（宿主 + 插件）
-        │                                        │
-        ▼                                        ▼
-SeedCatalog.Load(repoRoot, profile)      SeedClassCatalog.Load(...)   ← 扫描/校验代码种子类
-        │                                        │
-        └──────────────┬─────────────────────────┘
-                       ▼
-        SeedService.RunAsync(mode)
-          ├── MenuCatalog.InitializeFrom(menus, roles)   ← RBAC 运行时目录
-          ├── SeedLayerAsync(layer, mode)                ← JSON 按层写入
-          └── SeedCodeSeedAsync(descriptor, mode)        ← 代码种子按 order 写入
-                       │
-                       └── SeedReport（categories + layers，含 source）
+程序集（宿主 + 已加载 + plugins）
+        │
+        ▼
+SeedClassCatalog.Load(config, repoRoot, profile)   ← 发现 + 校验 + 按 order 排序
+        │
+        ▼
+SeedService.RunAsync(mode)
+  ├── MenuCatalog.Initialize()                     ← 菜单/角色运行时目录（同一份种子数据）
+  ├── SeedEntitiesAsync(descriptor, mode)          ← 按自然键插入/接管/重置（必要时调用种子类钩子）
+  └── SeedReport（categories + layers，source=code:类名）
 ```
 
-- `SeedCatalog`：JSON 唯一文件加载入口，负责 manifest、profile、依赖、DTO 与交叉引用校验。
-- `SeedClassCatalog`：扫描宿主程序集、已加载程序集与 `plugins` 程序集，发现 `ISqlSugarEntitySeedData<TEntity>`，
-  校验 `[SeedData]`、order 冲突、实体类型重复、自然键为空/重复、profile 合法；错误信息带完整类名。
-- `MenuCatalog`：不再内联 72 个菜单；初始化时从 core 文件加载，保持原有 `All/Expand/BuildTree` API。
-- `SeedService`：先执行 JSON 层，再按 `order` 执行代码种子；复用 `missing-only / force` 语义。
-- `AuthService.InitializeAsync` 仍执行安全兜底：菜单/角色缺失时补齐；数据同样来自 `MenuCatalog`。
+- `SeedClassCatalog`：扫描可见类型，校验 `[SeedData]`、order 冲突、profile/layer 合法、自然键为空/类内重复，
+  以及菜单父子引用、角色菜单码、admin 角色覆盖全部菜单、智能体模型/MCP 引用、目录技能存在、规则唯一。
+- `MenuCatalog`：不再读取 JSON，直接从 `CoreMenuSeed` / `CoreRoleSeed` 装配；`All/Expand/BuildTree` API 不变。
+- `SeedService`：唯一调度器；按 order 执行，负责自然键幂等、系统标记、来源归属、force 重置与删除。
+- `AuthService.InitializeAsync`：只装配菜单目录并迁移旧版权限码，不再重复播种菜单/角色/管理员。
+- `DatabaseConfigStore`：只做“数据库 → 配置覆盖”，不再从 appsettings 首次播种。
 
 ### 16.3 profile 与依赖
 
-| profile | 选择规则 |
+| profile | 加载范围 |
 | --- | --- |
-| `minimal` | 只加载 `profile=minimal` 的层（core） |
-| `standard` | 加载 `minimal` + `standard` 层（core/platform/content） |
-| `demo` | 加载全部层（追加 demo） |
+| `minimal` | core：菜单、内置角色、初始管理员 |
+| `standard` | minimal + platform + content：模型、智能体、工具、MCP、技能、审批规则 |
+| `demo` | 全部：追加演示模型/智能体/技能/规则、代码种子示例与插件种子 |
 
-- 选择层后递归补齐 `dependsOn`，按 `order` 升序执行。
-- manifest 校验：版本=1、层名唯一、profile 合法、order 唯一且大于依赖层、路径不越界。
-- 文件校验：字段必填/枚举/范围、菜单父子引用、角色权限码、智能体模型/MCP 引用、规则重复。
+- 依赖由 `order` 表达：菜单 10 → 角色 20 → 管理员 30 → 模型/智能体/工具/MCP 210-240 →
+  技能/规则 250-260 → demo 410+；同 order 冲突即阻断。
+- 报告分层由 `[SeedData(Layer=...)]` 指定，缺省按 profile 推导（minimal→core、standard→platform、demo→demo）。
 
-### 16.4 兼容与幂等
+### 16.4 幂等、force 与归属
 
-- `IsSystem` 区分“系统内置/用户新增”；`SeedSource` 进一步区分归属：`json` 或 `code:完整类名`。
-- `force` 只更新/删除同一来源的系统项：JSON 不删除代码种子行，代码种子也不删除 JSON 或其他类的行。
-- `missing-only` 只插入缺失项；admin 角色额外补齐新增系统菜单码，其他内置角色的自定义授权不覆盖。
-- JSON 先执行、代码种子后执行，两者按实体自然键去重：同键已存在时后执行的一方只跳过，不重复插入。
-- demo 层是增量层，`force` 也不做跨层删除，避免清掉 platform/content 的行。
-- 已有库升级不会重建表；种子只做行级 upsert/delete。
-- 同一 profile 重复执行不新增；切换 profile 不会误删用户数据。
-- 初始管理员只在不存在时创建，`force` 不重置密码。
+- `IsSystem` 区分系统内置/用户新增；`SeedSource=code:完整类名` 记录归属。
+- `missing-only`：只插入缺失项；已有行只补系统标记与来源（接管旧 JSON 基线），不覆盖内容；
+  admin 角色额外补齐新增菜单码，其他内置角色授权不被覆盖。
+- `force`：把同一来源的系统行重置为基线；`[IgnoreUpdateSeed]` 跳过；
+  删除本类基线之外、由本类或旧 JSON（来源 `null`/`json`）创建的系统行；`PruneOnForce=false` 可关闭删除。
+- 用户新增行、其他代码种子类拥有的行、用户/角色授权、会话与审计数据永不删除。
+- 旧库升级：`seedSource=json` 的历史行按自然键被对应类接管，首次 `force` 后来源变为 `code:类名`。
+- 初始管理员只在不存在时创建；`force` 不重置密码，只保证启用且具备 admin 角色。
 
-### 16.5 扩展方式
+### 16.5 初始管理员密码
 
-- **新增 JSON 层**：在 `seed/` 建目录与 JSON，在 `manifest.json` 声明 layer；无需改代码即可复用现有类别。
-- **新增数据类别**：扩展 `SeedCatalog` DTO/校验与 `SeedService` 执行分支，并在报告中使用新的 category。
-- **新增代码种子**：实现 `ISqlSugarEntitySeedData<TEntity>` 并标注 `[SeedData(order)]`；插件程序集会被自动扫描。
-- **覆盖基线**：改 JSON 后执行 `--seed-force`；代码种子行只由声明它的类重置，`[IgnoreUpdateSeed]` 永远不覆盖。
+- 密码来源：`seed.adminPasswordEnv`（默认 `HARNESS_ADMIN_PASSWORD`）→ 未设置时随机生成 16 位并写入
+  `seed.initialPasswordFile`（默认 `.harness/initial-admin-password.txt`，权限 0600）。
+- 是否强制首次登录改密：`seed.adminMustChangePassword`（默认 true）。
+- 三种重置方式：环境变量重建、`--reset-admin-password` CLI、管理端 `POST /api/admin/users/{id}/reset-password`；
+  命令与示例见 [configuration.md](configuration.md#215-初始管理员密码)。
 
-### 16.6 JSON 与代码种子的分工
+### 16.6 扩展方式
 
-| 场景 | 选择 | 原因 |
-| --- | --- | --- |
-| 菜单、角色、模型、智能体等可运营基线 | JSON | 不编译即可调整，profile/层/引用校验完整 |
-| 需要随 profile 分层、按文件审阅的数据 | JSON | manifest 声明依赖与顺序，diff 清晰 |
-| 值依赖常量、枚举或计算结果 | 代码 | 强类型、编译期检查，避免 JSON 与代码漂移 |
-| 插件自带默认数据 | 代码 | 随插件程序集分发，宿主无需改 `seed/` |
-| 需要迁移/补算而非固定字面量 | 代码 | `HasData()` 可读取配置或生成数据 |
+| 场景 | 做法 |
+| --- | --- |
+| 调整基线内容 | 修改 `Hosting/Seed/Seeds/` 对应类的 `HasData()`；执行 `--seed` 校验、`--seed-force` 重置 |
+| 新增分层数据 | 新建种子类，设置新的 `order`、`Profile`、`Layer`，自然键不得与既有类重复 |
+| 新增实体类别 | 在 `SeedClassCatalog.Keys` 注册自然键与报告分类；需要关联表时实现 `ISeedEntityHooks<TEntity>` |
+| 角色授权 | 角色种子类实现 `ISeedRoleMenus`，执行器写入 `ah_role_menus`（菜单码自动补祖先与读取码） |
+| 插件自带默认数据 | 在插件程序集声明 `[SeedData]` 类并加入 `plugins`，宿主启动时自动发现 |
 
-详细接口、属性、示例与 force 语义见 `docs/configuration.md` 第 21 节。
+详细字段、示例与 API 见 `docs/configuration.md` 第 21 节。
 
 ## 17. 健康检查、优雅停机与高可用边界（2026-12-16）
 
@@ -802,7 +801,7 @@ WebHostState（运行时资产）
 | `SelfTestRunner.Database.cs` | 数据库 CRUD、会话 store、SQL Server 静态审计 |
 | `SelfTestRunner.Security.cs` | 认证、强制改密、令牌失效、RBAC |
 | `SelfTestRunner.Observability.cs` | 遥测、日志脱敏、日志中心 |
-| `SelfTestRunner.Seed.cs` | JSON 分层种子、profile、代码种子 |
+| `SelfTestRunner.Seed.cs` | 代码种子：profile、幂等、force、校验、初始密码 |
 | `SelfTestRunner.Helpers.cs` | 跨领域测试辅助（工具调用、JSON 读取、端口/路径） |
 | `SelfTestRunner.TestDoubles.cs` | 模拟客户端、后台智能体、类技能/插件、流式替身 |
 

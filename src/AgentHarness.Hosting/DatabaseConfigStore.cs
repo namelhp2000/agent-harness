@@ -7,9 +7,9 @@ using AgentHarness.Hosting.Seed;
 namespace AgentHarness.Hosting;
 
 /// <summary>
-/// 数据库与 appsettings 的桥接：
-/// 1) 首次启动把 appsettings 中的智能体/工具/MCP/技能/审批规则写入数据库（seed，只做一次）；
-/// 2) 之后以数据库为准覆盖 appsettings 的同名配置，形成“appsettings 提供默认值、数据库可编辑”的优先级。
+/// 数据库与 appsettings 的桥接：以数据库为准覆盖 appsettings 的同名配置，
+/// 形成“appsettings 提供默认值、数据库可编辑”的优先级。
+/// 基线数据只由 <see cref="SeedService"/> 的代码种子写入，这里不再做任何首次播种。
 /// 所有路径类字段在数据库中保存为相对仓库根的路径，读取时再解析为绝对路径。
 /// </summary>
 public static class DatabaseConfigStore
@@ -21,24 +21,6 @@ public static class DatabaseConfigStore
         DefaultIgnoreCondition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull,
     };
 
-    private static readonly (string Name, string Category, string Description)[] CoreTools =
-    [
-        ("read_file", "file", "读取工作区文本文件"),
-        ("list_directory", "file", "列出工作区目录"),
-        ("search_files", "file", "按文件名搜索"),
-        ("grep", "file", "按内容搜索"),
-        ("write_file", "file", "写入文本文件"),
-        ("create_directory", "file", "创建目录"),
-        ("delete_file", "file", "删除文件"),
-        ("run_command", "shell", "执行受限 shell 命令"),
-        ("http_get", "http", "抓取 HTTP 页面"),
-        ("now", "time", "获取当前时间"),
-        ("list_skills", "skill", "列出可用技能"),
-        ("load_skill", "skill", "加载技能正文"),
-        ("run_skill_script", "skill", "运行技能脚本"),
-        ("get_agent_mode", "system", "读取计划/执行模式"),
-        ("set_agent_mode", "system", "切换计划/执行模式"),
-    ];
 
     /// <summary>执行种子（默认按 seed.mode）；返回可查询的新增/更新/跳过/删除统计。</summary>
     public static Task<SeedReport> SeedAsync(
@@ -55,217 +37,10 @@ public static class DatabaseConfigStore
         await ApplyAgentsAsync(database, config).ConfigureAwait(false);
         await ApplyModelsAsync(database, config).ConfigureAwait(false);
         await ApplyToolsAsync(database, config).ConfigureAwait(false);
-        await ApplyMcpAsync(database, config).ConfigureAwait(false);
+        await ApplyMcpAsync(database, config, repoRoot).ConfigureAwait(false);
         await ApplySkillsAsync(database, config, repoRoot).ConfigureAwait(false);
     }
 
-    private static async Task SeedAgentsAsync(HarnessDatabase database, HarnessConfig config)
-    {
-        if (await database.HasMarkerAsync("seed.agents").ConfigureAwait(false))
-        {
-            return;
-        }
-
-        var rows = new List<AgentConfigEntity>();
-        foreach (string id in AgentProfileResolver.GetProfileIds(config))
-        {
-            ResolvedProfile profile = AgentProfileResolver.Resolve(config, id);
-            rows.Add(ToEntity(profile, string.Equals(id, config.DefaultAgent, StringComparison.OrdinalIgnoreCase)));
-        }
-
-        await new AgentConfigRepository(database).ReplaceAllAsync(rows).ConfigureAwait(false);
-        await database.SetMarkerAsync("seed.agents").ConfigureAwait(false);
-    }
-
-    private static async Task SeedModelsAsync(HarnessDatabase database, HarnessConfig config)
-    {
-        if (await database.HasMarkerAsync("seed.models").ConfigureAwait(false))
-        {
-            return;
-        }
-
-        var rows = new List<ModelConfigEntity>
-        {
-            ToEntity("default", config.Model, isDefault: true),
-        };
-
-        foreach ((string name, ModelSettings settings) in config.Models)
-        {
-            if (string.IsNullOrWhiteSpace(name) || name.Equals("default", StringComparison.OrdinalIgnoreCase))
-            {
-                continue;
-            }
-
-            rows.Add(ToEntity(name, settings, isDefault: false));
-        }
-
-        await new ModelConfigRepository(database).ReplaceAllAsync(rows).ConfigureAwait(false);
-        await database.SetMarkerAsync("seed.models").ConfigureAwait(false);
-    }
-
-    private static async Task SeedToolsAsync(HarnessDatabase database, HarnessConfig config)
-    {
-        if (await database.HasMarkerAsync("seed.tools").ConfigureAwait(false))
-        {
-            return;
-        }
-
-        ToolsSettings tools = config.Tools;
-        var rows = new List<ToolConfigEntity>
-        {
-            new()
-            {
-                Name = "file",
-                Kind = "module",
-                Category = "file",
-                Enabled = tools.EnableFileTools && tools.File.Enabled,
-                Description = "文件工具：读/写/删除/搜索",
-                SettingsJson = JsonSerializer.Serialize(new
-                {
-                    enableWrite = tools.File.EnableWrite,
-                    enableDelete = tools.File.EnableDelete,
-                    maxReadBytes = tools.File.MaxReadBytes,
-                    maxSearchResults = tools.File.MaxSearchResults,
-                }, JsonOptions),
-            },
-            new()
-            {
-                Name = "shell",
-                Kind = "module",
-                Category = "shell",
-                Enabled = tools.EnableShellTool || tools.Shell.Enabled,
-                Description = "命令工具：受黑名单与超时约束",
-                SettingsJson = JsonSerializer.Serialize(new
-                {
-                    timeoutSeconds = tools.Shell.TimeoutSeconds,
-                    maxOutputChars = tools.Shell.MaxOutputChars,
-                }, JsonOptions),
-            },
-            new()
-            {
-                Name = "http",
-                Kind = "module",
-                Category = "http",
-                Enabled = tools.EnableHttpTool && tools.Http.Enabled,
-                Description = "网络抓取工具：可限制字符数与主机",
-                SettingsJson = JsonSerializer.Serialize(new
-                {
-                    maxChars = tools.Http.MaxChars,
-                    timeoutSeconds = tools.Http.TimeoutSeconds,
-                }, JsonOptions),
-            },
-            new()
-            {
-                Name = "time",
-                Kind = "module",
-                Category = "time",
-                Enabled = tools.Time.Enabled,
-                Description = "时间工具：返回指定时区的当前时间",
-                SettingsJson = JsonSerializer.Serialize(new { defaultTimezone = tools.Time.DefaultTimezone }, JsonOptions),
-            },
-            new()
-            {
-                Name = "todo",
-                Kind = "module",
-                Category = "todo",
-                Enabled = tools.EnableTodo,
-                Description = "待办上下文提供器（计划跟踪）",
-                SettingsJson = "{}",
-            },
-        };
-
-        rows.AddRange(CoreTools.Select(tool => new ToolConfigEntity
-        {
-            Name = tool.Name,
-            Kind = "tool",
-            Category = tool.Category,
-            Enabled = true,
-            Description = tool.Description,
-            SettingsJson = "{}",
-        }));
-
-        await new ToolConfigRepository(database).ReplaceAllAsync(rows).ConfigureAwait(false);
-        await database.SetMarkerAsync("seed.tools").ConfigureAwait(false);
-    }
-
-    private static async Task SeedMcpAsync(HarnessDatabase database, HarnessConfig config)
-    {
-        if (await database.HasMarkerAsync("seed.mcp").ConfigureAwait(false))
-        {
-            return;
-        }
-
-        var rows = config.McpServers
-            .Where(server => !string.IsNullOrWhiteSpace(server.Name))
-            .GroupBy(server => server.Name, StringComparer.OrdinalIgnoreCase)
-            .Select(group => ToEntity(group.First()))
-            .ToList();
-
-        await new McpServerConfigRepository(database).ReplaceAllAsync(rows).ConfigureAwait(false);
-        await database.SetMarkerAsync("seed.mcp").ConfigureAwait(false);
-    }
-
-    private static async Task SeedSkillsAsync(HarnessDatabase database, HarnessConfig config, string repoRoot)
-    {
-        if (await database.HasMarkerAsync("seed.skills").ConfigureAwait(false))
-        {
-            return;
-        }
-
-        var rows = new List<SkillConfigEntity>();
-        var names = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-
-        foreach (string path in config.Skills.Paths.Distinct(StringComparer.OrdinalIgnoreCase))
-        {
-            string name = DirectoryName(repoRoot, path, names);
-            rows.Add(new SkillConfigEntity
-            {
-                Name = name,
-                Kind = "directory",
-                Path = RelativePath(repoRoot, path),
-                Description = "技能目录",
-                Enabled = true,
-            });
-        }
-
-        foreach (InlineSkillSettings inline in config.Skills.Inline)
-        {
-            if (string.IsNullOrWhiteSpace(inline.Name) || !names.Add(inline.Name))
-            {
-                continue;
-            }
-
-            rows.Add(new SkillConfigEntity
-            {
-                Name = inline.Name,
-                Kind = "inline",
-                Description = inline.Description,
-                Body = inline.Body,
-                Enabled = inline.Enabled,
-            });
-        }
-
-        await new SkillConfigRepository(database).ReplaceAllAsync(rows).ConfigureAwait(false);
-        await database.SetMarkerAsync("seed.skills").ConfigureAwait(false);
-    }
-
-    private static async Task SeedApprovalRulesAsync(HarnessDatabase database, HarnessConfig config)
-    {
-        if (await database.HasMarkerAsync("seed.approvalRules").ConfigureAwait(false))
-        {
-            return;
-        }
-
-        List<AgentHarness.Abstractions.Tools.ApprovalRule> rules = config.Approval.Rules
-            .Select(rule => new AgentHarness.Abstractions.Tools.ApprovalRule(
-                string.IsNullOrWhiteSpace(rule.Tool) ? null : rule.Tool,
-                string.IsNullOrWhiteSpace(rule.Category) ? null : rule.Category,
-                !string.Equals(rule.Decision, "deny", StringComparison.OrdinalIgnoreCase)))
-            .ToList();
-
-        await new ApprovalRuleRepository(database).ReplaceAllAsync(rules).ConfigureAwait(false);
-        await database.SetMarkerAsync("seed.approvalRules").ConfigureAwait(false);
-    }
 
     private static async Task ApplyAgentsAsync(HarnessDatabase database, HarnessConfig config)
     {
@@ -366,25 +141,6 @@ public static class DatabaseConfigStore
         }
     }
 
-    internal static ModelConfigEntity ToEntity(string name, ModelSettings settings, bool isDefault) => new()
-    {
-        Name = name,
-        Provider = settings.Provider,
-        Model = settings.Model,
-        BaseUrl = settings.BaseUrl,
-        ApiVersion = settings.ApiVersion,
-        TimeoutSeconds = settings.TimeoutSeconds,
-        MaxRetries = settings.MaxRetries,
-        ApiKeyEnv = settings.ApiKeyEnv,
-        ExtraHeadersJson = settings.ExtraHeaders.Count == 0
-            ? null
-            : JsonSerializer.Serialize(settings.ExtraHeaders, JsonOptions),
-        Description = settings.Description,
-        Enabled = true,
-        IsDefault = isDefault,
-        UpdatedAt = DateTime.UtcNow,
-    };
-
     private static ModelSettings ToModelSettings(ModelConfigEntity row) => new()
     {
         Provider = row.Provider,
@@ -470,7 +226,7 @@ public static class DatabaseConfigStore
         }
     }
 
-    private static async Task ApplyMcpAsync(HarnessDatabase database, HarnessConfig config)
+    private static async Task ApplyMcpAsync(HarnessDatabase database, HarnessConfig config, string repoRoot)
     {
         List<McpServerConfigEntity> rows = await new McpServerConfigRepository(database).GetAllAsync().ConfigureAwait(false);
         bool seeded = await database.HasMarkerAsync("seed.mcp").ConfigureAwait(false);
@@ -479,7 +235,15 @@ public static class DatabaseConfigStore
             return;
         }
 
-        config.McpServers = rows.Select(ToServer).ToList();
+        // 种子里的示例服务器用仓库相对路径保存；运行期解析为绝对路径（含 Debug/Release 兜底）。
+        config.McpServers = rows.Select(row =>
+        {
+            McpServerConfig server = ToServer(row);
+            server.Args = server.Args
+                .Select(argument => ConfigLoader.ResolveMcpArgument(repoRoot, argument))
+                .ToList();
+            return server;
+        }).ToList();
     }
 
     private static async Task ApplySkillsAsync(HarnessDatabase database, HarnessConfig config, string repoRoot)
@@ -522,54 +286,6 @@ public static class DatabaseConfigStore
             })
             .ToList();
     }
-
-    internal static AgentConfigEntity ToEntity(ResolvedProfile profile, bool isDefault) => new()
-    {
-        Id = profile.Id,
-        Name = profile.Name,
-        Description = profile.Description,
-        Model = profile.Agent.Model,
-        Instructions = profile.Agent.Instructions,
-        Mode = profile.Agent.Mode,
-        MaxIterations = profile.Agent.MaxIterations,
-        MaxToolCalls = profile.Agent.MaxToolCalls,
-        MaxToolResultChars = profile.Agent.MaxToolResultChars,
-        ToolTimeoutSeconds = profile.Agent.ToolTimeoutSeconds,
-        Temperature = profile.Agent.Temperature,
-        MaxOutputTokens = profile.Agent.MaxOutputTokens,
-        CompactionTokenBudget = profile.Agent.CompactionTokenBudget,
-        EnableAgentMode = profile.Agent.EnableAgentMode,
-        EnableTodo = profile.Agent.EnableTodo,
-        EnableMemory = profile.Agent.EnableMemory,
-        EnableSkills = profile.Agent.EnableSkills,
-        EnableCompaction = profile.Agent.EnableCompaction,
-        ToolsJson = JsonSerializer.Serialize(profile.Agent.Tools, JsonOptions),
-        SkillsJson = JsonSerializer.Serialize(profile.Agent.Skills, JsonOptions),
-        McpServersJson = JsonSerializer.Serialize(profile.Agent.McpServers, JsonOptions),
-        Enabled = true,
-        IsDefault = isDefault,
-        UpdatedAt = DateTime.UtcNow,
-    };
-
-    internal static McpServerConfigEntity ToEntity(McpServerConfig server) => new()
-    {
-        Name = server.Name,
-        Transport = server.Transport,
-        Command = server.Command,
-        ArgsJson = JsonSerializer.Serialize(server.Args, JsonOptions),
-        EnvJson = JsonSerializer.Serialize(server.Env, JsonOptions),
-        Url = server.Url,
-        HeadersJson = JsonSerializer.Serialize(server.Headers, JsonOptions),
-        Enabled = server.Enabled,
-        RequireApproval = server.RequireApproval,
-        Required = server.Required,
-        TimeoutSeconds = server.TimeoutSeconds,
-        ToolAllowJson = JsonSerializer.Serialize(server.ToolAllow, JsonOptions),
-        ToolDenyJson = JsonSerializer.Serialize(server.ToolDeny, JsonOptions),
-        ExposeResourcesAsTools = server.ExposeResourcesAsTools,
-        ExposePromptsAsTools = server.ExposePromptsAsTools,
-        UpdatedAt = DateTime.UtcNow,
-    };
 
     private static McpServerConfig ToServer(McpServerConfigEntity row) => new()
     {

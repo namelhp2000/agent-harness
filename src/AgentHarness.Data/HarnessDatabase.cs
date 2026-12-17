@@ -24,7 +24,7 @@ public sealed record TransactionProbeResult(bool RolledBack, bool Committed, int
 /// </summary>
 public sealed class HarnessDatabase : IDisposable
 {
-    public const int SchemaVersion = 10;
+    public const int SchemaVersion = 11;
 
     private static readonly Regex PasswordPattern = new(
         @"(?i)\b(password|pwd)\s*=\s*[^;]*",
@@ -207,6 +207,13 @@ public sealed class HarnessDatabase : IDisposable
         if (previousVersion < 10)
         {
             this.BackfillVersion10();
+        }
+
+        // v11：审批规则也记录 seedSource；统一为代码种子后 force 只重置同一来源的系统规则。
+        if (previousVersion is >= 10 and < 11)
+        {
+            this.BackfillVersion10();
+            this.Log?.Invoke("数据库已升级到 schema v11：审批规则已补齐 seedSource。");
         }
 
         this.SetMeta("schema.version", SchemaVersion.ToString());
@@ -450,7 +457,7 @@ public sealed class HarnessDatabase : IDisposable
         }
     }
 
-    /// <summary>v10：既有系统内置项回填 seedSource=json；用户新增项保持 NULL。</summary>
+    /// <summary>v10：既有系统内置项回填 seedSource=json；用户新增项保持 NULL。v11 复用该回填补齐审批规则。</summary>
     private void BackfillVersion10()
     {
         try
@@ -508,6 +515,15 @@ public sealed class HarnessDatabase : IDisposable
             {
                 this._db.Updateable(menus).UpdateColumns(item => new { item.SeedSource }).ExecuteCommand();
                 rows += menus.Count;
+            }
+
+            List<ApprovalRuleEntity> rules = this._db.Queryable<ApprovalRuleEntity>()
+                .Where(item => item.IsSystem && item.SeedSource == null).ToList();
+            rules.ForEach(item => item.SeedSource = "json");
+            if (rules.Count > 0)
+            {
+                this._db.Updateable(rules).UpdateColumns(item => new { item.SeedSource }).ExecuteCommand();
+                rows += rules.Count;
             }
 
             this.Log?.Invoke($"数据库已升级到 schema v10：{rows} 个系统内置项已回填 seedSource=json。");

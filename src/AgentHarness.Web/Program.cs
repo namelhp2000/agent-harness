@@ -137,8 +137,7 @@ string? webToken = Environment.GetEnvironmentVariable("HARNESS_WEB_TOKEN");
 var auth = new AuthService(
     database,
     repoRoot,
-    message => logger.Info("auth", message),
-    seedSecurity: config.Seed.Enabled);
+    message => logger.Info("auth", message));
 await auth.InitializeAsync();
 
 // 日志中心：异常/操作日志异步落库；数据库关闭时自动降级为仅控制台。

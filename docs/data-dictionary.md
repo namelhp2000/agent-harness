@@ -4,7 +4,7 @@
 > 实体是唯一事实来源；新增/调整字段或索引后重新生成本文件即可。
 
 - 表数量：**21**
-- 字段数量：**216**
+- 字段数量：**217**
 - 索引数量：**49**（含唯一约束）
 - 数据库类型以 SQLite / MySQL / PostgreSQL / SQL Server 的公共类型为准；`varchar(n)`、`TEXT`、`integer`、`bigint`、`bit`、`real`、`datetime` 由各 provider 自行映射。
   SQL Server 下字符串列为 `nvarchar(n)`，`TEXT` 列由启动时的 `ApplySqlServerTextCompatibility()` 升级为 `nvarchar(max)`；
@@ -21,7 +21,7 @@
 | `ah_skills` | 技能配置 | 9 | 2 |
 | `ah_models` | 模型档案 | 15 | 2 |
 | `ah_sessions` | 会话 | 8 | 2 |
-| `ah_approval_rules` | 审批规则 | 6 | 2 |
+| `ah_approval_rules` | 审批规则 | 7 | 2 |
 | `ah_meta` | 元数据 | 3 | 0 |
 | `ah_users` | 本地账号 | 15 | 2 |
 | `ah_roles` | 角色 | 9 | 2 |
@@ -238,6 +238,7 @@
 | `Category` | varchar(32) | 是 | — | — | 工具分类 | ix_ah_approval_rules_category（普通） |
 | `Decision` | varchar(16) | 否 | 'allow' | — | allow/deny | — |
 | `IsSystem` | bit | 否 | 0 | — | 是否系统内置 | — |
+| `SeedSource` | varchar(192) | 是 | — | — | 种子来源：code:类名 | — |
 | `CreatedAt` | datetime | 否 | —（应用写入） | — | 创建时间（UTC，应用写入） | — |
 
 ## `ah_meta`

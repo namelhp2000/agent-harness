@@ -4,16 +4,16 @@ using System.Text.Json;
 using System.Text.Json.Serialization;
 using AgentHarness.Core.Diagnostics;
 using AgentHarness.Data;
+using AgentHarness.Hosting.Seed.Seeds;
 using AgentHarness.Hosting.Security;
 
 namespace AgentHarness.Hosting.Seed;
 
 /// <summary>
-/// 分层、声明式种子服务：
-/// - 数据来自 seed/ 下的 JSON 文件，按 core / platform / content / demo 分层；
-/// - seed.profile 选择加载到哪一层，manifest 声明依赖与顺序；
-/// - missing-only 只补缺失，force 只重置系统内置项，用户新增项始终保留；
-/// - 执行前统一校验字段、引用与版本，错误包含文件名与条目位置。
+/// 唯一的种子调度器：所有类别都来自 <see cref="ISqlSugarEntitySeedData{TEntity}"/> 代码种子类。
+/// - 按 [SeedData(order)] 顺序执行，profile（minimal/standard/demo）决定加载范围；
+/// - 自然键幂等：missing-only 只补缺失，force 只重置系统内置项，用户新增项始终保留；
+/// - 执行前统一校验字段、引用与跨类自然键，错误包含类名与条目索引，并阻断启动。
 /// </summary>
 public sealed class SeedService
 {
@@ -24,6 +24,8 @@ public sealed class SeedService
         DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull,
         Converters = { new JsonStringEnumConverter(JsonNamingPolicy.CamelCase) },
     };
+
+    private static readonly Dictionary<Type, PropertyInfo?> PrimaryKeyCache = [];
 
     private readonly HarnessDatabase _database;
     private readonly HarnessConfig _config;
@@ -72,12 +74,10 @@ public sealed class SeedService
             return report;
         }
 
-        SeedCatalog catalog;
-        IReadOnlyList<CodeSeedDescriptor> codeSeeds;
+        IReadOnlyList<CodeSeedDescriptor> seeds;
         try
         {
-            catalog = SeedCatalog.Load(this._repoRoot, profile);
-            codeSeeds = SeedClassCatalog.Load(this._config, this._repoRoot, profile, this._logger);
+            seeds = SeedClassCatalog.Load(this._config, this._repoRoot, profile, this._logger);
         }
         catch (SeedValidationException ex)
         {
@@ -85,21 +85,16 @@ public sealed class SeedService
             throw;
         }
 
-        MenuCatalog.InitializeFrom(catalog.Menus, catalog.Roles);
+        // 菜单/角色目录与种子同源，角色授权展开（自动补祖先与读取码）依赖它。
+        MenuCatalog.Initialize();
+
         var stopwatch = Stopwatch.StartNew();
         try
         {
-            foreach (SeedLayer layer in catalog.Layers)
+            foreach (CodeSeedDescriptor descriptor in seeds)
             {
                 cancellationToken.ThrowIfCancellationRequested();
-                await this.SeedLayerAsync(report, layer, effective, cancellationToken).ConfigureAwait(false);
-            }
-
-            // 代码种子在 JSON 分层之后按 order 执行；按实体自然键与既有行（含 JSON 种子）去重。
-            foreach (CodeSeedDescriptor descriptor in codeSeeds)
-            {
-                cancellationToken.ThrowIfCancellationRequested();
-                await this.SeedCodeSeedAsync(report, descriptor, effective, cancellationToken).ConfigureAwait(false);
+                await this.SeedDescriptorAsync(report, descriptor, effective, cancellationToken).ConfigureAwait(false);
             }
 
             stopwatch.Stop();
@@ -130,797 +125,14 @@ public sealed class SeedService
         }
     }
 
-    private async Task SeedLayerAsync(
-        SeedReport report,
-        SeedLayer layer,
-        SeedMode mode,
-        CancellationToken cancellationToken)
-    {
-        if (layer.Menus.Count > 0)
-        {
-            await this.SeedMenusAsync(report, layer, mode, cancellationToken).ConfigureAwait(false);
-        }
-
-        if (layer.Roles.Count > 0)
-        {
-            await this.SeedRolesAsync(report, layer, mode, cancellationToken).ConfigureAwait(false);
-        }
-
-        if (layer.Admin is not null)
-        {
-            await this.SeedAdminAsync(report, layer, mode, cancellationToken).ConfigureAwait(false);
-        }
-
-        if (layer.Models.Count > 0)
-        {
-            await this.SeedModelsAsync(report, layer, mode, cancellationToken).ConfigureAwait(false);
-        }
-
-        if (layer.Agents.Count > 0)
-        {
-            await this.SeedAgentsAsync(report, layer, mode, cancellationToken).ConfigureAwait(false);
-        }
-
-        if (layer.Tools.Count > 0)
-        {
-            await this.SeedToolsAsync(report, layer, mode, cancellationToken).ConfigureAwait(false);
-        }
-
-        if (layer.McpServers.Count > 0)
-        {
-            await this.SeedMcpAsync(report, layer, mode, cancellationToken).ConfigureAwait(false);
-        }
-
-        if (layer.Skills.Count > 0)
-        {
-            await this.SeedSkillsAsync(report, layer, mode, cancellationToken).ConfigureAwait(false);
-        }
-
-        if (layer.Rules.Count > 0)
-        {
-            await this.SeedApprovalRulesAsync(report, layer, mode, cancellationToken).ConfigureAwait(false);
-        }
-
-        if (layer.Demo.Models.Count > 0 || layer.Demo.Agents.Count > 0 ||
-            layer.Demo.Skills.Count > 0 || layer.Demo.Rules.Count > 0)
-        {
-            await this.SeedDemoAsync(report, layer, mode, cancellationToken).ConfigureAwait(false);
-        }
-
-        if (layer.Menus.Count == 0 && layer.Roles.Count == 0 && layer.Admin is null &&
-            layer.Models.Count == 0 && layer.Agents.Count == 0 && layer.Tools.Count == 0 &&
-            layer.McpServers.Count == 0 && layer.Skills.Count == 0 && layer.Rules.Count == 0 &&
-            layer.Demo.Models.Count == 0 && layer.Demo.Agents.Count == 0 &&
-            layer.Demo.Skills.Count == 0 && layer.Demo.Rules.Count == 0)
-        {
-            report.Category("empty", layer.Name).Messages.Add("该层没有可执行的数据");
-        }
-    }
-
-    private async Task SeedMenusAsync(
-        SeedReport report,
-        SeedLayer layer,
-        SeedMode mode,
-        CancellationToken cancellationToken)
-    {
-        SeedCategoryResult category = report.Category("menus", layer.Name);
-        var repo = new MenuRepository(this._database);
-        List<MenuEntity> existing = await repo.GetAllAsync().ConfigureAwait(false);
-        Dictionary<string, MenuEntity> byCode = existing.ToDictionary(item => item.Code, StringComparer.OrdinalIgnoreCase);
-
-        foreach (MenuDefinition definition in layer.Menus)
-        {
-            cancellationToken.ThrowIfCancellationRequested();
-            if (!byCode.TryGetValue(definition.Code, out MenuEntity? row))
-            {
-                await repo.InsertAsync(ToMenuEntity(definition)).ConfigureAwait(false);
-                category.Inserted++;
-                continue;
-            }
-
-            bool changed = false;
-            if (!row.IsSystem)
-            {
-                row.IsSystem = true;
-                changed = true;
-                category.MarkedSystem++;
-            }
-
-            if (!string.Equals(row.SeedSource, "json", StringComparison.OrdinalIgnoreCase))
-            {
-                row.SeedSource = "json";
-                changed = true;
-            }
-
-            if (mode == SeedMode.Force)
-            {
-                row.Name = definition.Name;
-                row.Type = definition.Type;
-                row.ParentCode = definition.ParentCode;
-                row.Route = definition.Route;
-                row.Component = definition.Component;
-                row.Icon = definition.Icon;
-                row.Sort = definition.Sort;
-                row.Description = definition.Description;
-                row.Visible = true;
-                row.Enabled = true;
-                changed = true;
-                category.Updated++;
-            }
-            else
-            {
-                category.Skipped++;
-            }
-
-            if (changed)
-            {
-                row.UpdatedAt = DateTime.UtcNow;
-                await repo.UpdateAsync(row).ConfigureAwait(false);
-            }
-        }
-
-        if (mode == SeedMode.Force)
-        {
-            HashSet<string> baseline = layer.Menus.Select(item => item.Code)
-                .ToHashSet(StringComparer.OrdinalIgnoreCase);
-            foreach (MenuEntity row in existing.Where(item =>
-                         item.IsSystem && IsJsonSeedSource(item) && !baseline.Contains(item.Code)))
-            {
-                await repo.DeleteAsync(row.Code).ConfigureAwait(false);
-                category.Deleted++;
-            }
-        }
-    }
-
-    private async Task SeedRolesAsync(
-        SeedReport report,
-        SeedLayer layer,
-        SeedMode mode,
-        CancellationToken cancellationToken)
-    {
-        SeedCategoryResult category = report.Category("roles", layer.Name);
-        var repo = new RoleRepository(this._database);
-        List<RoleEntity> existing = await repo.GetAllAsync().ConfigureAwait(false);
-
-        foreach (SeedRoleDefinition definition in layer.Roles)
-        {
-            cancellationToken.ThrowIfCancellationRequested();
-            RoleEntity? role = existing.FirstOrDefault(item =>
-                string.Equals(item.Name, definition.Name, StringComparison.OrdinalIgnoreCase));
-            IReadOnlyList<string> expected = MenuCatalog.Expand(definition.Menus, out _);
-
-            if (role is null)
-            {
-                role = new RoleEntity
-                {
-                    Id = Guid.NewGuid().ToString("N"),
-                    Name = definition.Name,
-                    DisplayName = definition.DisplayName,
-                    Description = definition.Description,
-                    IsBuiltin = true,
-                    Enabled = true,
-                    DataScope = "all",
-                    CreatedAt = DateTime.UtcNow,
-                    UpdatedAt = DateTime.UtcNow,
-                };
-                await repo.InsertAsync(role).ConfigureAwait(false);
-                await repo.SetMenuCodesAsync(role.Id, expected).ConfigureAwait(false);
-                category.Inserted++;
-                continue;
-            }
-
-            bool changed = false;
-            if (!role.IsBuiltin)
-            {
-                role.IsBuiltin = true;
-                changed = true;
-                category.MarkedSystem++;
-            }
-
-            if (mode == SeedMode.Force)
-            {
-                role.DisplayName = definition.DisplayName;
-                role.Description = definition.Description;
-                role.Enabled = true;
-                role.DataScope = "all";
-                changed = true;
-                await repo.SetMenuCodesAsync(role.Id, expected).ConfigureAwait(false);
-                category.Updated++;
-            }
-            else
-            {
-                // missing-only 不覆盖管理员对内置角色权限/名称的任何修改；
-                // 但 admin 是超级角色：新增的系统菜单必须补齐，否则升级后管理员会失去新功能入口。
-                if (string.Equals(role.Name, "admin", StringComparison.OrdinalIgnoreCase))
-                {
-                    List<string> current = await repo.GetMenuCodesAsync(role.Id).ConfigureAwait(false);
-                    List<string> missing = expected
-                        .Except(current, StringComparer.OrdinalIgnoreCase)
-                        .ToList();
-                    if (missing.Count > 0)
-                    {
-                        await repo.SetMenuCodesAsync(role.Id, [.. current, .. missing]).ConfigureAwait(false);
-                        category.Updated++;
-                        changed = true;
-                    }
-                    else
-                    {
-                        category.Skipped++;
-                    }
-                }
-                else
-                {
-                    category.Skipped++;
-                }
-            }
-
-            if (changed)
-            {
-                role.UpdatedAt = DateTime.UtcNow;
-                await repo.UpdateAsync(role).ConfigureAwait(false);
-            }
-        }
-    }
-
-    private async Task SeedAdminAsync(
-        SeedReport report,
-        SeedLayer layer,
-        SeedMode mode,
-        CancellationToken cancellationToken)
-    {
-        SeedCategoryResult category = report.Category("admin", layer.Name);
-        SeedAdminDefinition definition = layer.Admin!;
-        var users = new UserRepository(this._database);
-        var roles = new RoleRepository(this._database);
-        UserEntity? admin = await users.FindByUsernameAsync(definition.Username).ConfigureAwait(false);
-        RoleEntity adminRole = await roles.FindByNameAsync("admin").ConfigureAwait(false)
-            ?? throw new InvalidOperationException("admin 角色缺失，无法创建初始管理员。");
-
-        if (admin is null)
-        {
-            cancellationToken.ThrowIfCancellationRequested();
-            string? configured = string.IsNullOrWhiteSpace(definition.PasswordEnv)
-                ? null
-                : Environment.GetEnvironmentVariable(definition.PasswordEnv);
-            bool generated = string.IsNullOrWhiteSpace(configured);
-            string password = generated ? PasswordHasher.Generate(16) : configured!;
-            (string hash, string salt, int iterations) = PasswordHasher.Create(password);
-            admin = new UserEntity
-            {
-                Id = Guid.NewGuid().ToString("N"),
-                Username = definition.Username,
-                DisplayName = definition.DisplayName,
-                PasswordHash = hash,
-                PasswordSalt = salt,
-                PasswordIterations = iterations,
-                MustChangePassword = definition.MustChangePassword,
-                Enabled = definition.Enabled,
-                SecurityStamp = Guid.NewGuid().ToString("N"),
-                PasswordChangedAt = DateTime.UtcNow,
-                CreatedAt = DateTime.UtcNow,
-                UpdatedAt = DateTime.UtcNow,
-            };
-
-            await users.InsertAsync(admin).ConfigureAwait(false);
-            await users.SetRolesAsync(admin.Id, [adminRole.Id]).ConfigureAwait(false);
-            await new PasswordHistoryRepository(this._database).InsertAsync(new PasswordHistoryEntity
-            {
-                UserId = admin.Id,
-                PasswordHash = hash,
-                PasswordSalt = salt,
-                PasswordIterations = iterations,
-                CreatedAt = DateTime.UtcNow,
-            }).ConfigureAwait(false);
-
-            if (generated)
-            {
-                await this.WriteInitialPasswordAsync(password).ConfigureAwait(false);
-            }
-
-            category.Inserted++;
-            return;
-        }
-
-        // force 只保证内置管理员可用与角色正确，不重置密码（避免把现有管理员锁在门外）。
-        if (mode == SeedMode.Force)
-        {
-            List<string> roleIds = await users.GetRoleIdsAsync(admin.Id).ConfigureAwait(false);
-            bool changed = false;
-            if (admin.Enabled != definition.Enabled)
-            {
-                admin.Enabled = definition.Enabled;
-                changed = true;
-            }
-
-            if (!roleIds.Contains(adminRole.Id, StringComparer.OrdinalIgnoreCase))
-            {
-                await users.SetRolesAsync(admin.Id, [.. roleIds, adminRole.Id]).ConfigureAwait(false);
-                changed = true;
-            }
-
-            if (changed)
-            {
-                admin.UpdatedAt = DateTime.UtcNow;
-                await users.UpdateAsync(admin).ConfigureAwait(false);
-                category.Updated++;
-            }
-            else
-            {
-                category.Skipped++;
-            }
-        }
-        else
-        {
-            category.Skipped++;
-        }
-    }
-
-    private async Task SeedModelsAsync(
-        SeedReport report,
-        SeedLayer layer,
-        SeedMode mode,
-        CancellationToken cancellationToken)
-    {
-        SeedCategoryResult category = report.Category("models", layer.Name);
-        var repo = new ModelConfigRepository(this._database);
-        List<ModelConfigEntity> existing = await repo.GetAllAsync().ConfigureAwait(false);
-        List<ModelConfigEntity> baseline = layer.Models.Select(item => new ModelConfigEntity
-        {
-            Name = item.Name,
-            Provider = item.Provider,
-            Model = item.Model,
-            BaseUrl = item.BaseUrl,
-            ApiVersion = item.ApiVersion,
-            TimeoutSeconds = item.TimeoutSeconds,
-            MaxRetries = item.MaxRetries,
-            ApiKeyEnv = item.ApiKeyEnv,
-            ExtraHeadersJson = item.ExtraHeaders is { Count: > 0 }
-                ? JsonSerializer.Serialize(item.ExtraHeaders, JsonOptions)
-                : null,
-            Description = item.Description,
-            Enabled = item.Enabled,
-            IsDefault = item.IsDefault,
-            IsSystem = true,
-            SeedSource = "json",
-            UpdatedAt = DateTime.UtcNow,
-        }).ToList();
-
-        await SyncAsync(
-            existing,
-            baseline,
-            row => row.Name,
-            entity => entity.Name,
-            "model",
-            mode,
-            category,
-            repo.InsertAsync,
-            repo.UpdateAsync,
-            repo.DeleteAsync,
-            cancellationToken).ConfigureAwait(false);
-    }
-
-    private async Task SeedAgentsAsync(
-        SeedReport report,
-        SeedLayer layer,
-        SeedMode mode,
-        CancellationToken cancellationToken)
-    {
-        SeedCategoryResult category = report.Category("agents", layer.Name);
-        var repo = new AgentConfigRepository(this._database);
-        List<AgentConfigEntity> existing = await repo.GetAllAsync().ConfigureAwait(false);
-        List<AgentConfigEntity> baseline = layer.Agents.Select(item => new AgentConfigEntity
-        {
-            Id = item.Id,
-            Name = item.Name,
-            Description = item.Description,
-            Model = item.Model,
-            Instructions = item.Instructions,
-            Mode = item.Mode,
-            MaxIterations = item.MaxIterations,
-            MaxToolCalls = item.MaxToolCalls,
-            MaxToolResultChars = item.MaxToolResultChars,
-            ToolTimeoutSeconds = item.ToolTimeoutSeconds,
-            Temperature = item.Temperature,
-            MaxOutputTokens = item.MaxOutputTokens,
-            CompactionTokenBudget = item.CompactionTokenBudget,
-            EnableAgentMode = item.EnableAgentMode,
-            EnableTodo = item.EnableTodo,
-            EnableMemory = item.EnableMemory,
-            EnableSkills = item.EnableSkills,
-            EnableCompaction = item.EnableCompaction,
-            ToolsJson = item.Tools is { } tools ? JsonSerializer.Serialize(tools, JsonOptions) : null,
-            SkillsJson = item.Skills is { } skills ? JsonSerializer.Serialize(skills, JsonOptions) : null,
-            McpServersJson = item.McpServers is { Count: > 0 }
-                ? JsonSerializer.Serialize(item.McpServers, JsonOptions)
-                : null,
-            Enabled = item.Enabled,
-            IsDefault = item.IsDefault,
-            IsSystem = true,
-            SeedSource = "json",
-            UpdatedAt = DateTime.UtcNow,
-        }).ToList();
-
-        await SyncAsync(
-            existing,
-            baseline,
-            row => row.Id,
-            entity => entity.Id,
-            "agent",
-            mode,
-            category,
-            repo.InsertAsync,
-            repo.UpdateAsync,
-            repo.DeleteAsync,
-            cancellationToken).ConfigureAwait(false);
-
-        if (mode == SeedMode.Force)
-        {
-            AgentConfigEntity? defaultAgent = baseline.FirstOrDefault(item => item.IsDefault) ?? baseline.FirstOrDefault();
-            if (defaultAgent is not null)
-            {
-                await repo.SetDefaultAsync(defaultAgent.Id).ConfigureAwait(false);
-            }
-        }
-    }
-
-    private async Task SeedToolsAsync(
-        SeedReport report,
-        SeedLayer layer,
-        SeedMode mode,
-        CancellationToken cancellationToken)
-    {
-        SeedCategoryResult category = report.Category("tools", layer.Name);
-        var repo = new ToolConfigRepository(this._database);
-        List<ToolConfigEntity> existing = await repo.GetAllAsync().ConfigureAwait(false);
-        List<ToolConfigEntity> baseline = layer.Tools.Select(item => new ToolConfigEntity
-        {
-            Name = item.Name,
-            Kind = item.Kind,
-            Category = item.Category,
-            Enabled = item.Enabled,
-            Description = item.Description,
-            SettingsJson = item.Settings is { } settings
-                ? JsonSerializer.Serialize(settings, JsonOptions)
-                : "{}",
-            IsSystem = true,
-            SeedSource = "json",
-            UpdatedAt = DateTime.UtcNow,
-        }).ToList();
-
-        await SyncAsync(
-            existing,
-            baseline,
-            row => row.Name,
-            entity => entity.Name,
-            "tool",
-            mode,
-            category,
-            repo.InsertAsync,
-            repo.UpdateAsync,
-            repo.DeleteAsync,
-            cancellationToken).ConfigureAwait(false);
-    }
-
-    private async Task SeedMcpAsync(
-        SeedReport report,
-        SeedLayer layer,
-        SeedMode mode,
-        CancellationToken cancellationToken)
-    {
-        SeedCategoryResult category = report.Category("mcp", layer.Name);
-        var repo = new McpServerConfigRepository(this._database);
-        List<McpServerConfigEntity> existing = await repo.GetAllAsync().ConfigureAwait(false);
-        List<McpServerConfigEntity> baseline = layer.McpServers.Select(item => new McpServerConfigEntity
-        {
-            Name = item.Name,
-            Transport = item.Transport,
-            Command = item.Command,
-            ArgsJson = item.Args.Count > 0 ? JsonSerializer.Serialize(item.Args, JsonOptions) : null,
-            EnvJson = item.Env.Count > 0 ? JsonSerializer.Serialize(item.Env, JsonOptions) : null,
-            Url = item.Url,
-            HeadersJson = item.Headers.Count > 0 ? JsonSerializer.Serialize(item.Headers, JsonOptions) : null,
-            Enabled = item.Enabled,
-            RequireApproval = item.RequireApproval,
-            Required = item.Required,
-            TimeoutSeconds = item.TimeoutSeconds,
-            ToolAllowJson = item.ToolAllow.Count > 0 ? JsonSerializer.Serialize(item.ToolAllow, JsonOptions) : null,
-            ToolDenyJson = item.ToolDeny.Count > 0 ? JsonSerializer.Serialize(item.ToolDeny, JsonOptions) : null,
-            ExposeResourcesAsTools = item.ExposeResourcesAsTools,
-            ExposePromptsAsTools = item.ExposePromptsAsTools,
-            IsSystem = true,
-            SeedSource = "json",
-            UpdatedAt = DateTime.UtcNow,
-        }).ToList();
-
-        await SyncAsync(
-            existing,
-            baseline,
-            row => row.Name,
-            entity => entity.Name,
-            "mcp",
-            mode,
-            category,
-            repo.InsertAsync,
-            repo.UpdateAsync,
-            repo.DeleteAsync,
-            cancellationToken).ConfigureAwait(false);
-    }
-
-    private async Task SeedSkillsAsync(
-        SeedReport report,
-        SeedLayer layer,
-        SeedMode mode,
-        CancellationToken cancellationToken)
-    {
-        SeedCategoryResult category = report.Category("skills", layer.Name);
-        var repo = new SkillConfigRepository(this._database);
-        List<SkillConfigEntity> existing = await repo.GetAllAsync().ConfigureAwait(false);
-        List<SkillConfigEntity> baseline = layer.Skills.Select(item => new SkillConfigEntity
-        {
-            Name = item.Name,
-            Kind = item.Kind,
-            Path = item.Path,
-            Description = item.Description,
-            Body = item.Body,
-            Enabled = item.Enabled,
-            IsSystem = true,
-            SeedSource = "json",
-            UpdatedAt = DateTime.UtcNow,
-        }).ToList();
-
-        await SyncAsync(
-            existing,
-            baseline,
-            row => row.Name,
-            entity => entity.Name,
-            "skill",
-            mode,
-            category,
-            repo.InsertAsync,
-            repo.UpdateAsync,
-            repo.DeleteAsync,
-            cancellationToken).ConfigureAwait(false);
-    }
-
-    private async Task SeedApprovalRulesAsync(
-        SeedReport report,
-        SeedLayer layer,
-        SeedMode mode,
-        CancellationToken cancellationToken)
-    {
-        SeedCategoryResult category = report.Category("approvalRules", layer.Name);
-        var repo = new ApprovalRuleRepository(this._database);
-        List<ApprovalRuleEntity> existing = await repo.GetAllAsync().ConfigureAwait(false);
-        List<ApprovalRuleEntity> baseline = layer.Rules.Select(item => new ApprovalRuleEntity
-        {
-            ToolPattern = string.IsNullOrWhiteSpace(item.Tool) ? null : item.Tool,
-            Category = string.IsNullOrWhiteSpace(item.Category) ? null : item.Category,
-            Decision = string.Equals(item.Decision, "deny", StringComparison.OrdinalIgnoreCase) ? "deny" : "allow",
-            IsSystem = true,
-            CreatedAt = DateTime.UtcNow,
-        }).ToList();
-
-        await SyncRulesAsync(existing, baseline, mode, category, cancellationToken).ConfigureAwait(false);
-    }
-
-    private async Task SeedDemoAsync(
-        SeedReport report,
-        SeedLayer layer,
-        SeedMode mode,
-        CancellationToken cancellationToken)
-    {
-        SeedCategoryResult category = report.Category("demo", layer.Name);
-        if (layer.Demo.Models.Count > 0)
-        {
-            await this.SeedModelsAsync(report, layer, mode, cancellationToken, layer.Demo.Models, category, prune: false)
-                .ConfigureAwait(false);
-        }
-
-        if (layer.Demo.Agents.Count > 0)
-        {
-            await this.SeedAgentsAsync(report, layer, mode, cancellationToken, layer.Demo.Agents, category, prune: false)
-                .ConfigureAwait(false);
-        }
-
-        if (layer.Demo.Skills.Count > 0)
-        {
-            await this.SeedSkillsAsync(report, layer, mode, cancellationToken, layer.Demo.Skills, category, prune: false)
-                .ConfigureAwait(false);
-        }
-
-        if (layer.Demo.Rules.Count > 0)
-        {
-            var repo = new ApprovalRuleRepository(this._database);
-            List<ApprovalRuleEntity> existing = await repo.GetAllAsync().ConfigureAwait(false);
-            List<ApprovalRuleEntity> baseline = layer.Demo.Rules.Select(item => new ApprovalRuleEntity
-            {
-                ToolPattern = string.IsNullOrWhiteSpace(item.Tool) ? null : item.Tool,
-                Category = string.IsNullOrWhiteSpace(item.Category) ? null : item.Category,
-                Decision = string.Equals(item.Decision, "deny", StringComparison.OrdinalIgnoreCase) ? "deny" : "allow",
-                IsSystem = true,
-                CreatedAt = DateTime.UtcNow,
-            }).ToList();
-            await SyncRulesAsync(existing, baseline, mode, category, cancellationToken, prune: false).ConfigureAwait(false);
-        }
-    }
-
-    private async Task SeedModelsAsync(
-        SeedReport report,
-        SeedLayer layer,
-        SeedMode mode,
-        CancellationToken cancellationToken,
-        IReadOnlyList<SeedModelDefinition> models,
-        SeedCategoryResult category,
-        bool prune = true)
-    {
-        var repo = new ModelConfigRepository(this._database);
-        List<ModelConfigEntity> existing = await repo.GetAllAsync().ConfigureAwait(false);
-        List<ModelConfigEntity> baseline = models.Select(item => new ModelConfigEntity
-        {
-            Name = item.Name,
-            Provider = item.Provider,
-            Model = item.Model,
-            BaseUrl = item.BaseUrl,
-            ApiVersion = item.ApiVersion,
-            TimeoutSeconds = item.TimeoutSeconds,
-            MaxRetries = item.MaxRetries,
-            ApiKeyEnv = item.ApiKeyEnv,
-            ExtraHeadersJson = item.ExtraHeaders is { Count: > 0 }
-                ? JsonSerializer.Serialize(item.ExtraHeaders, JsonOptions)
-                : null,
-            Description = item.Description,
-            Enabled = item.Enabled,
-            IsDefault = item.IsDefault,
-            IsSystem = true,
-            SeedSource = "json",
-            UpdatedAt = DateTime.UtcNow,
-        }).ToList();
-        await SyncAsync(existing, baseline, row => row.Name, entity => entity.Name, "model", mode, category,
-            repo.InsertAsync, repo.UpdateAsync, repo.DeleteAsync, cancellationToken, prune).ConfigureAwait(false);
-    }
-
-    private async Task SeedAgentsAsync(
-        SeedReport report,
-        SeedLayer layer,
-        SeedMode mode,
-        CancellationToken cancellationToken,
-        IReadOnlyList<SeedAgentDefinition> agents,
-        SeedCategoryResult category,
-        bool prune = true)
-    {
-        var repo = new AgentConfigRepository(this._database);
-        List<AgentConfigEntity> existing = await repo.GetAllAsync().ConfigureAwait(false);
-        List<AgentConfigEntity> baseline = agents.Select(item => new AgentConfigEntity
-        {
-            Id = item.Id,
-            Name = item.Name,
-            Description = item.Description,
-            Model = item.Model,
-            Instructions = item.Instructions,
-            Mode = item.Mode,
-            MaxIterations = item.MaxIterations,
-            MaxToolCalls = item.MaxToolCalls,
-            MaxToolResultChars = item.MaxToolResultChars,
-            ToolTimeoutSeconds = item.ToolTimeoutSeconds,
-            Temperature = item.Temperature,
-            MaxOutputTokens = item.MaxOutputTokens,
-            CompactionTokenBudget = item.CompactionTokenBudget,
-            EnableAgentMode = item.EnableAgentMode,
-            EnableTodo = item.EnableTodo,
-            EnableMemory = item.EnableMemory,
-            EnableSkills = item.EnableSkills,
-            EnableCompaction = item.EnableCompaction,
-            ToolsJson = item.Tools is { } tools ? JsonSerializer.Serialize(tools, JsonOptions) : null,
-            SkillsJson = item.Skills is { } skills ? JsonSerializer.Serialize(skills, JsonOptions) : null,
-            McpServersJson = item.McpServers is { Count: > 0 }
-                ? JsonSerializer.Serialize(item.McpServers, JsonOptions)
-                : null,
-            Enabled = item.Enabled,
-            IsDefault = item.IsDefault,
-            IsSystem = true,
-            SeedSource = "json",
-            UpdatedAt = DateTime.UtcNow,
-        }).ToList();
-        await SyncAsync(existing, baseline, row => row.Id, entity => entity.Id, "agent", mode, category,
-            repo.InsertAsync, repo.UpdateAsync, repo.DeleteAsync, cancellationToken, prune).ConfigureAwait(false);
-    }
-
-    private async Task SeedSkillsAsync(
-        SeedReport report,
-        SeedLayer layer,
-        SeedMode mode,
-        CancellationToken cancellationToken,
-        IReadOnlyList<SeedSkillDefinition> skills,
-        SeedCategoryResult category,
-        bool prune = true)
-    {
-        var repo = new SkillConfigRepository(this._database);
-        List<SkillConfigEntity> existing = await repo.GetAllAsync().ConfigureAwait(false);
-        List<SkillConfigEntity> baseline = skills.Select(item => new SkillConfigEntity
-        {
-            Name = item.Name,
-            Kind = item.Kind,
-            Path = item.Path,
-            Description = item.Description,
-            Body = item.Body,
-            Enabled = item.Enabled,
-            IsSystem = true,
-            SeedSource = "json",
-            UpdatedAt = DateTime.UtcNow,
-        }).ToList();
-        await SyncAsync(existing, baseline, row => row.Name, entity => entity.Name, "skill", mode, category,
-            repo.InsertAsync, repo.UpdateAsync, repo.DeleteAsync, cancellationToken, prune).ConfigureAwait(false);
-    }
-
-    private async Task SyncRulesAsync(
-        IReadOnlyList<ApprovalRuleEntity> existing,
-        IReadOnlyList<ApprovalRuleEntity> baseline,
-        SeedMode mode,
-        SeedCategoryResult category,
-        CancellationToken cancellationToken,
-        bool prune = true)
-    {
-        foreach (ApprovalRuleEntity entity in baseline)
-        {
-            cancellationToken.ThrowIfCancellationRequested();
-            ApprovalRuleEntity? row = existing.FirstOrDefault(item =>
-                string.Equals(item.ToolPattern, entity.ToolPattern, StringComparison.OrdinalIgnoreCase) &&
-                string.Equals(item.Category, entity.Category, StringComparison.OrdinalIgnoreCase));
-            if (row is null)
-            {
-                await this._database.Db.Insertable(entity).ExecuteCommandAsync().ConfigureAwait(false);
-                category.Inserted++;
-                continue;
-            }
-
-            bool changed = false;
-            if (!row.IsSystem)
-            {
-                row.IsSystem = true;
-                changed = true;
-                category.MarkedSystem++;
-            }
-
-            if (mode == SeedMode.Force &&
-                !string.Equals(row.Decision, entity.Decision, StringComparison.OrdinalIgnoreCase))
-            {
-                row.Decision = entity.Decision;
-                changed = true;
-                category.Updated++;
-            }
-            else
-            {
-                category.Skipped++;
-            }
-
-            if (changed)
-            {
-                await this._database.Db.Updateable(row).ExecuteCommandAsync().ConfigureAwait(false);
-            }
-        }
-
-        if (mode == SeedMode.Force && prune)
-        {
-            HashSet<string> keys = baseline.Select(row => RuleKey(row.ToolPattern, row.Category))
-                .ToHashSet(StringComparer.OrdinalIgnoreCase);
-            foreach (ApprovalRuleEntity row in existing.Where(item =>
-                         item.IsSystem && !keys.Contains(RuleKey(item.ToolPattern, item.Category))))
-            {
-                await this._database.Db.Deleteable<ApprovalRuleEntity>().In(row.Id)
-                    .ExecuteCommandAsync().ConfigureAwait(false);
-                category.Deleted++;
-            }
-        }
-    }
-
-    private async Task SeedCodeSeedAsync(
+    private async Task SeedDescriptorAsync(
         SeedReport report,
         CodeSeedDescriptor descriptor,
         SeedMode mode,
         CancellationToken cancellationToken)
     {
         MethodInfo method = typeof(SeedService)
-            .GetMethod(nameof(SeedCodeEntitiesAsync), BindingFlags.Instance | BindingFlags.NonPublic)!
+            .GetMethod(nameof(SeedEntitiesAsync), BindingFlags.Instance | BindingFlags.NonPublic)!
             .MakeGenericMethod(descriptor.EntityType);
         try
         {
@@ -933,7 +145,12 @@ public sealed class SeedService
         }
     }
 
-    private async Task SeedCodeEntitiesAsync<TEntity>(
+    /// <summary>
+    /// 单个种子类的通用执行器：按自然键插入缺失行；已存在时交给种子类钩子，
+    /// 否则按 missing-only（只补系统标记与来源）/ force（重置为基线）处理；
+    /// force 且 PruneOnForce 时删除本类基线之外、由本类或旧 JSON 基线创建的系统行。
+    /// </summary>
+    private async Task SeedEntitiesAsync<TEntity>(
         SeedReport report,
         CodeSeedDescriptor descriptor,
         SeedMode mode,
@@ -942,9 +159,21 @@ public sealed class SeedService
     {
         SeedCategoryResult category = report.Category(
             descriptor.Category,
-            "code",
+            descriptor.Layer,
             "code:" + descriptor.ClassName);
-        string codeSource = "code:" + descriptor.ClassName;
+        string source = "code:" + descriptor.ClassName;
+        var context = new SeedContext
+        {
+            Database = this._database,
+            Config = this._config,
+            RepoRoot = this._repoRoot,
+            Logger = this._logger,
+            ClassName = descriptor.ClassName,
+            Source = source,
+            Mode = mode,
+            Profile = report.Profile,
+        };
+        var hooks = descriptor.Instance as ISeedEntityHooks<TEntity>;
 
         List<TEntity> existing = await this._database.Db.Queryable<TEntity>().ToListAsync().ConfigureAwait(false);
         var byKey = new Dictionary<string, TEntity>(StringComparer.OrdinalIgnoreCase);
@@ -957,211 +186,247 @@ public sealed class SeedService
             }
         }
 
+        var baselineKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         foreach (object item in descriptor.Data)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            var entity = (TEntity)item;
-            string key = descriptor.KeyOf(entity).Trim();
+            var baseline = (TEntity)item;
+            string key = descriptor.KeyOf(baseline).Trim();
+            baselineKeys.Add(key);
             if (!byKey.TryGetValue(key, out TEntity? current))
             {
-                MarkSystem(entity);
-                SetSeedSource(entity, codeSource);
-                await this._database.Db.Insertable(entity).ExecuteCommandAsync().ConfigureAwait(false);
-                byKey[key] = entity;
+                TEntity? toInsert = hooks is null
+                    ? baseline
+                    : await hooks.PrepareInsertAsync(baseline, context, cancellationToken).ConfigureAwait(false);
+                if (toInsert is null)
+                {
+                    category.Skipped++;
+                    continue;
+                }
+
+                FillPrimaryKey(toInsert, existing: null);
+                MarkSystem(toInsert);
+                SetSeedSource(toInsert, source);
+                await this._database.Db.Insertable(toInsert).ExecuteCommandAsync().ConfigureAwait(false);
+                if (hooks is not null)
+                {
+                    await hooks.AfterInsertAsync(toInsert, context, cancellationToken).ConfigureAwait(false);
+                }
+
+                byKey[key] = toInsert;
                 category.Inserted++;
                 continue;
             }
 
-            // 已存在（JSON 基线、用户新增或其他代码种子）时按自然键去重：
-            // 只有当前类拥有的行才允许在 force 下更新；IgnoreUpdateSeed 始终不覆盖。
-            string? source = GetSeedSource(current);
-            if (string.IsNullOrWhiteSpace(source) ||
-                string.Equals(source, "json", StringComparison.OrdinalIgnoreCase) ||
-                !string.Equals(source, codeSource, StringComparison.OrdinalIgnoreCase))
+            if (hooks is not null)
             {
+                SeedExistingOutcome? outcome = await hooks
+                    .OnExistingAsync(current, baseline, context, cancellationToken)
+                    .ConfigureAwait(false);
+                if (outcome is not null)
+                {
+                    CountOutcome(category, outcome.Value);
+                    continue;
+                }
+            }
+
+            // 旧 JSON 基线与空来源视为“历史内置行”：只补标记与来源，不覆盖内容。
+            bool changed = AdoptLegacyRow(current, source, category);
+            if (descriptor.IgnoreUpdate || mode != SeedMode.Force)
+            {
+                if (changed)
+                {
+                    await this._database.Db.Updateable(current).ExecuteCommandAsync().ConfigureAwait(false);
+                }
+
                 category.Skipped++;
                 continue;
             }
 
-            if (mode == SeedMode.Force && !descriptor.IgnoreUpdate)
+            FillPrimaryKey(baseline, current);
+            MarkSystem(baseline);
+            SetSeedSource(baseline, source);
+            await this._database.Db.Updateable(baseline).ExecuteCommandAsync().ConfigureAwait(false);
+            byKey[key] = baseline;
+            category.Updated++;
+        }
+
+        if (mode != SeedMode.Force || !descriptor.PruneOnForce)
+        {
+            return;
+        }
+
+        foreach (TEntity row in existing.Where(item =>
+                     !baselineKeys.Contains(descriptor.KeyOf(item)) &&
+                     IsPrunable(item, source)))
+        {
+            object? primaryKey = PrimaryKeyValue(row);
+            if (primaryKey is null)
             {
-                MarkSystem(entity);
-                SetSeedSource(entity, codeSource);
-                await this._database.Db.Updateable(entity).ExecuteCommandAsync().ConfigureAwait(false);
+                continue;
+            }
+
+            await this._database.Db.Deleteable<TEntity>().In(primaryKey).ExecuteCommandAsync().ConfigureAwait(false);
+            category.Deleted++;
+        }
+    }
+
+    private static void CountOutcome(SeedCategoryResult category, SeedExistingOutcome outcome)
+    {
+        switch (outcome)
+        {
+            case SeedExistingOutcome.Updated:
                 category.Updated++;
-            }
-            else
-            {
+                break;
+            case SeedExistingOutcome.MarkedSystem:
+                category.MarkedSystem++;
+                break;
+            default:
                 category.Skipped++;
+                break;
+        }
+    }
+
+    /// <summary>把历史（JSON/空来源）系统行标记为本类所有；返回是否写入了变更。</summary>
+    private static bool AdoptLegacyRow<TEntity>(TEntity row, string source, SeedCategoryResult category)
+    {
+        bool changed = false;
+        if (TrySetSystemFlag(row, true, out bool newlyMarked))
+        {
+            changed = true;
+            if (newlyMarked)
+            {
+                category.MarkedSystem++;
             }
+        }
+
+        // 只接管历史来源，绝不改写其他代码种子类拥有的行。
+        string? current = GetSeedSource(row);
+        if (!string.IsNullOrWhiteSpace(current) &&
+            !string.Equals(current, "json", StringComparison.OrdinalIgnoreCase) &&
+            !string.Equals(current, source, StringComparison.OrdinalIgnoreCase))
+        {
+            return changed;
+        }
+
+        return TrySetSeedSource(row, source, out _) || changed;
+    }
+
+    /// <summary>本类或旧 JSON 来源的系统行才允许在 force 下删除；用户新增行永不删除。</summary>
+    private static bool IsPrunable<TEntity>(TEntity row, string source)
+    {
+        if (!TryGetSystemFlag(row))
+        {
+            return false;
+        }
+
+        string? current = GetSeedSource(row);
+        return string.IsNullOrWhiteSpace(current) ||
+               string.Equals(current, "json", StringComparison.OrdinalIgnoreCase) ||
+               string.Equals(current, source, StringComparison.OrdinalIgnoreCase);
+    }
+
+    /// <summary>补齐主键：字符串主键为空时生成 Guid；自增主键沿用已存在行的值。</summary>
+    private static void FillPrimaryKey<TEntity>(TEntity entity, TEntity? existing)
+        where TEntity : class
+    {
+        PropertyInfo? primaryKey = PrimaryKeyProperty(typeof(TEntity));
+        if (primaryKey is null)
+        {
+            return;
+        }
+
+        object? existingValue = existing is null ? null : primaryKey.GetValue(existing);
+        object? value = primaryKey.GetValue(entity);
+        if (primaryKey.PropertyType == typeof(string))
+        {
+            if (string.IsNullOrWhiteSpace(value as string))
+            {
+                primaryKey.SetValue(entity, existingValue as string is { Length: > 0 } reused
+                    ? reused
+                    : Guid.NewGuid().ToString("N"));
+            }
+        }
+        else if (existingValue is not null && value is null or 0)
+        {
+            primaryKey.SetValue(entity, existingValue);
+        }
+    }
+
+    private static object? PrimaryKeyValue<TEntity>(TEntity entity)
+        => PrimaryKeyProperty(typeof(TEntity))?.GetValue(entity);
+
+    private static PropertyInfo? PrimaryKeyProperty(Type type)
+    {
+        lock (PrimaryKeyCache)
+        {
+            if (PrimaryKeyCache.TryGetValue(type, out PropertyInfo? cached))
+            {
+                return cached;
+            }
+
+            // 主键由 SqlSugar 的 [SugarColumn(IsPrimaryKey = true)] 声明；按特性名反射，避免宿主层直接依赖 SqlSugar。
+            PropertyInfo? property = type.GetProperties().FirstOrDefault(item =>
+                item.GetCustomAttributes().Any(attribute =>
+                    string.Equals(attribute.GetType().Name, "SugarColumnAttribute", StringComparison.Ordinal) &&
+                    attribute.GetType().GetProperty("IsPrimaryKey")?.GetValue(attribute) is true))
+                ?? type.GetProperty("Id")
+                ?? type.GetProperty("Code")
+                ?? type.GetProperty("Name");
+            PrimaryKeyCache[type] = property;
+            return property;
         }
     }
 
     private static string? GetSeedSource<TEntity>(TEntity entity)
+        => typeof(TEntity).GetProperty("SeedSource")?.GetValue(entity) as string;
+
+    private static bool TrySetSeedSource<TEntity>(TEntity entity, string source, out bool changed)
     {
+        changed = false;
         PropertyInfo? property = typeof(TEntity).GetProperty("SeedSource");
-        return property?.GetValue(entity) as string;
+        if (property is not { CanWrite: true } || property.PropertyType != typeof(string))
+        {
+            return false;
+        }
+
+        if (string.Equals(property.GetValue(entity) as string, source, StringComparison.Ordinal))
+        {
+            return false;
+        }
+
+        property.SetValue(entity, source);
+        changed = true;
+        return true;
     }
 
     private static void SetSeedSource<TEntity>(TEntity entity, string source)
-    {
-        PropertyInfo? property = typeof(TEntity).GetProperty("SeedSource");
-        if (property is { CanWrite: true } && property.PropertyType == typeof(string))
-        {
-            property.SetValue(entity, source);
-        }
-    }
+        => TrySetSeedSource(entity, source, out _);
 
     private static void MarkSystem<TEntity>(TEntity entity)
-    {
-        PropertyInfo? property = typeof(TEntity).GetProperty("IsSystem");
-        if (property is { CanWrite: true } && property.PropertyType == typeof(bool))
-        {
-            property.SetValue(entity, true);
-        }
-    }
+        => TrySetSystemFlag(entity, true, out _);
 
-    /// <summary>
-    /// 按自然键同步：缺失即插入；force 更新系统行；force 且 prune=true 时删除不在基线的 JSON 系统行；
-    /// 用户行与代码种子行永不在此处删除。demo 层是增量层，prune=false，避免误删其他层数据。
-    /// </summary>
-    private static async Task SyncAsync<T>(
-        IReadOnlyList<T> existing,
-        IReadOnlyList<T> baseline,
-        Func<T, string> keyOfExisting,
-        Func<T, string> keyOfBaseline,
-        string label,
-        SeedMode mode,
-        SeedCategoryResult category,
-        Func<T, Task> insert,
-        Func<T, Task> update,
-        Func<string, Task> delete,
-        CancellationToken cancellationToken,
-        bool prune = true)
-    {
-        var existingByKey = existing.ToDictionary(keyOfExisting, StringComparer.OrdinalIgnoreCase);
-        var baselineKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        foreach (T entity in baseline)
-        {
-            cancellationToken.ThrowIfCancellationRequested();
-            string key = keyOfBaseline(entity);
-            baselineKeys.Add(key);
-            if (!existingByKey.TryGetValue(key, out T? row))
-            {
-                await insert(entity).ConfigureAwait(false);
-                category.Inserted++;
-                continue;
-            }
+    private static bool TryGetSystemFlag<TEntity>(TEntity entity)
+        => typeof(TEntity).GetProperty("IsSystem")?.GetValue(entity) is true;
 
-            if (mode == SeedMode.Force)
-            {
-                await update(entity).ConfigureAwait(false);
-                category.Updated++;
-            }
-            else
-            {
-                if (TrySetSystemFlag(row, true, out bool newlyMarked))
-                {
-                    await update(row).ConfigureAwait(false);
-                    if (newlyMarked)
-                    {
-                        category.MarkedSystem++;
-                    }
-                }
-
-                category.Skipped++;
-            }
-        }
-
-        if (mode == SeedMode.Force && prune)
-        {
-            foreach (T row in existing.Where(item =>
-                         TryGetSystemFlag(item) && IsJsonSeedSource(item) && !baselineKeys.Contains(keyOfExisting(item))))
-            {
-                await delete(keyOfExisting(row)).ConfigureAwait(false);
-                category.Deleted++;
-            }
-        }
-    }
-
-    private static bool TryGetSystemFlag<T>(T entity)
-        => entity switch
-        {
-            AgentConfigEntity row => row.IsSystem,
-            ModelConfigEntity row => row.IsSystem,
-            ToolConfigEntity row => row.IsSystem,
-            McpServerConfigEntity row => row.IsSystem,
-            SkillConfigEntity row => row.IsSystem,
-            _ => false,
-        };
-
-    /// <summary>空来源（旧数据）视为 JSON 基线；代码种子行归各自类，force 时不被 JSON 删除。</summary>
-    private static bool IsJsonSeedSource<T>(T entity)
-    {
-        string? source = entity switch
-        {
-            AgentConfigEntity row => row.SeedSource,
-            ModelConfigEntity row => row.SeedSource,
-            ToolConfigEntity row => row.SeedSource,
-            McpServerConfigEntity row => row.SeedSource,
-            SkillConfigEntity row => row.SeedSource,
-            MenuEntity row => row.SeedSource,
-            _ => "json",
-        };
-        return string.IsNullOrWhiteSpace(source) ||
-               string.Equals(source, "json", StringComparison.OrdinalIgnoreCase);
-    }
-
-    private static bool TrySetSystemFlag<T>(T entity, bool value)
-        => TrySetSystemFlag(entity, value, out _);
-
-    private static bool TrySetSystemFlag<T>(T entity, bool value, out bool changed)
+    private static bool TrySetSystemFlag<TEntity>(TEntity entity, bool value, out bool changed)
     {
         changed = false;
-        switch (entity)
+        PropertyInfo? property = typeof(TEntity).GetProperty("IsSystem");
+        if (property is not { CanWrite: true } || property.PropertyType != typeof(bool))
         {
-            case AgentConfigEntity row when row.IsSystem != value:
-                row.IsSystem = value;
-                changed = true;
-                return true;
-            case ModelConfigEntity row when row.IsSystem != value:
-                row.IsSystem = value;
-                changed = true;
-                return true;
-            case ToolConfigEntity row when row.IsSystem != value:
-                row.IsSystem = value;
-                changed = true;
-                return true;
-            case McpServerConfigEntity row when row.IsSystem != value:
-                row.IsSystem = value;
-                changed = true;
-                return true;
-            case SkillConfigEntity row when row.IsSystem != value:
-                row.IsSystem = value;
-                changed = true;
-                return true;
-            default:
-                return false;
+            return false;
         }
-    }
 
-    private static MenuEntity ToMenuEntity(MenuDefinition definition) => new()
-    {
-        Code = definition.Code,
-        Name = definition.Name,
-        Type = definition.Type,
-        ParentCode = definition.ParentCode,
-        Route = definition.Route,
-        Component = definition.Component,
-        Icon = definition.Icon,
-        Sort = definition.Sort,
-        Description = definition.Description,
-        Visible = true,
-        Enabled = true,
-        IsSystem = true,
-        SeedSource = "json",
-        UpdatedAt = DateTime.UtcNow,
-    };
+        if (property.GetValue(entity) is true == value)
+        {
+            return false;
+        }
+
+        property.SetValue(entity, value);
+        changed = true;
+        return true;
+    }
 
     private async Task SaveReportAsync(SeedReport report)
     {
@@ -1185,27 +450,4 @@ public sealed class SeedService
             this._logger.Warn("seed", "种子结果写入 meta 失败：" + ex.Message);
         }
     }
-
-    private async Task WriteInitialPasswordAsync(string password)
-    {
-        string path = Path.Combine(this._repoRoot, ".harness", "initial-admin-password.txt");
-        try
-        {
-            Directory.CreateDirectory(Path.GetDirectoryName(path)!);
-            await File.WriteAllTextAsync(path, password).ConfigureAwait(false);
-            if (!OperatingSystem.IsWindows())
-            {
-                File.SetUnixFileMode(path, UnixFileMode.UserRead | UnixFileMode.UserWrite);
-            }
-
-            this._logger.Info("seed", $"已创建默认管理员 admin，初始密码见 {path}（首次登录必须修改）。");
-        }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-        {
-            this._logger.Warn("seed", "初始管理员密码文件写入失败：" + ex.Message);
-        }
-    }
-
-    private static string RuleKey(string? tool, string? category)
-        => $"{tool ?? "*"}|{category ?? "*"}";
 }

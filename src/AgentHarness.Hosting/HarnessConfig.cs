@@ -117,6 +117,15 @@ public sealed class SeedSettings
     /// <summary>种子 profile：minimal（核心）/ standard（核心+平台+内容）/ demo（全部含演示数据）。</summary>
     public string Profile { get; set; } = "standard";
 
+    /// <summary>初始管理员密码来源环境变量名；未设置该变量时随机生成并写入 InitialPasswordFile。</summary>
+    public string AdminPasswordEnv { get; set; } = "HARNESS_ADMIN_PASSWORD";
+
+    /// <summary>初始管理员是否必须首次登录改密（默认 true）。</summary>
+    public bool AdminMustChangePassword { get; set; } = true;
+
+    /// <summary>随机生成初始密码时的写入位置（相对仓库根；仅权限受限账号可读）。</summary>
+    public string InitialPasswordFile { get; set; } = ".harness/initial-admin-password.txt";
+
     public bool IsForce => string.Equals(this.Mode, "force", StringComparison.OrdinalIgnoreCase);
 
     public AgentHarness.Hosting.Seed.SeedMode ToMode()
@@ -1416,7 +1425,8 @@ public static class ConfigLoader
         }
     }
 
-    private static string ResolveMcpArgument(string repoRoot, string argument)
+    /// <summary>解析 MCP 参数中的相对 .dll 路径；数据库覆盖层（DatabaseConfigStore）也复用此逻辑。</summary>
+    internal static string ResolveMcpArgument(string repoRoot, string argument)
     {
         if (!argument.EndsWith(".dll", StringComparison.OrdinalIgnoreCase) || Path.IsPathRooted(argument))
         {
@@ -1680,6 +1690,16 @@ public static class ConfigValidator
         if (seedProfile is not ("minimal" or "standard" or "demo"))
         {
             result.Errors.Add($"seed.profile 非法：'{config.Seed.Profile}'（可选 minimal / standard / demo）。");
+        }
+
+        if (string.IsNullOrWhiteSpace(config.Seed.AdminPasswordEnv))
+        {
+            result.Errors.Add("seed.adminPasswordEnv 不能为空（默认 HARNESS_ADMIN_PASSWORD）。");
+        }
+
+        if (string.IsNullOrWhiteSpace(config.Seed.InitialPasswordFile))
+        {
+            result.Errors.Add("seed.initialPasswordFile 不能为空（默认 .harness/initial-admin-password.txt）。");
         }
 
         if (config.Seed.Enabled && !config.Database.Enabled)

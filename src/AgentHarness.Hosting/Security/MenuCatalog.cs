@@ -1,5 +1,6 @@
 using AgentHarness.Data;
 using AgentHarness.Hosting.Seed;
+using AgentHarness.Hosting.Seed.Seeds;
 
 namespace AgentHarness.Hosting.Security;
 
@@ -61,8 +62,11 @@ public static class MenuCatalog
         new(StringComparer.OrdinalIgnoreCase);
     private static bool _initialized;
 
-    /// <summary>从 seed/core 加载菜单与内置角色；可由启动入口显式调用，也可在首次访问时自动定位仓库根。</summary>
-    public static void Initialize(string repoRoot)
+    /// <summary>
+    /// 从核心层代码种子（<see cref="CoreMenuSeed"/> / <see cref="CoreRoleSeed"/>）装配菜单与内置角色。
+    /// 菜单/角色只有这一份定义源，种子执行器与登录初始化都调用它。
+    /// </summary>
+    public static void Initialize()
     {
         lock (Gate)
         {
@@ -71,15 +75,14 @@ public static class MenuCatalog
                 return;
             }
 
-            SeedCatalog core = SeedCatalog.Load(repoRoot, SeedProfiles.Minimal);
-            Apply(core.Menus, core.Roles);
+            Apply(CoreMenuSeed.Create(), CoreRoleSeed.Definitions);
         }
     }
 
-    /// <summary>使用已加载的种子目录装配菜单目录，避免重复解析文件。</summary>
+    /// <summary>使用已加载的代码种子数据装配菜单目录，避免重复构造。</summary>
     public static void InitializeFrom(
-        IReadOnlyList<MenuDefinition> menus,
-        IReadOnlyList<SeedRoleDefinition> roles)
+        IReadOnlyList<MenuEntity> menus,
+        IReadOnlyList<BuiltinRoleSeed> roles)
     {
         lock (Gate)
         {
@@ -88,10 +91,20 @@ public static class MenuCatalog
     }
 
     private static void Apply(
-        IReadOnlyList<MenuDefinition> menus,
-        IReadOnlyList<SeedRoleDefinition> roles)
+        IReadOnlyList<MenuEntity> menus,
+        IReadOnlyList<BuiltinRoleSeed> roles)
     {
         _all = menus
+            .Select(item => new MenuDefinition(
+                item.Code,
+                item.Name,
+                item.Type,
+                item.ParentCode,
+                item.Route,
+                item.Component,
+                item.Icon,
+                item.Sort,
+                item.Description ?? string.Empty))
             .OrderBy(item => item.Sort)
             .ThenBy(item => item.Code, StringComparer.Ordinal)
             .ToList();
@@ -113,27 +126,7 @@ public static class MenuCatalog
             return;
         }
 
-        Initialize(FindRepoRoot());
-    }
-
-    private static string FindRepoRoot()
-    {
-        foreach (string start in new[] { AppContext.BaseDirectory, Directory.GetCurrentDirectory() })
-        {
-            string? current = start;
-            while (!string.IsNullOrWhiteSpace(current))
-            {
-                if (File.Exists(Path.Combine(current, "seed", "manifest.json")))
-                {
-                    return current;
-                }
-
-                current = Directory.GetParent(current)?.FullName;
-            }
-        }
-
-        throw new InvalidOperationException(
-            "找不到 seed/manifest.json；请在仓库根启动，或先把 seed 目录复制到应用目录。");
+        Initialize();
     }
 
     public static IReadOnlyList<MenuDefinition> All

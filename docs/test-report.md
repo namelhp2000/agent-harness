@@ -1968,3 +1968,76 @@ BASE=http://localhost:5170 ./scripts/audit/health-ha-test.sh
 - 首次构建后后台并发用例出现过一次“新任务应排队，实际 Running”的时序抖动；已放宽为“排队/运行态”，三轮正式回归均通过。
 - `legacy-regression.sh` 的审计日志断言改为“日志包含本次 SID”，避免此前测试清理日志导致总数下降的误报；调整后复跑 31/31。
 - `maxParallelToolCalls` / `toolMaxRetries` 为全局 `agent` 字段，档案级覆盖需要数据库 schema 扩展，本轮未改 schema。
+
+## 34. 种子体系统一为 ISqlSugarEntitySeedData（2026-12-17，最新）
+
+### 34.1 改造结论
+
+- 删除 `seed/*.json`（manifest + core/platform/content/demo 共 11 个文件）与 `SeedCatalog` 全部 JSON 加载/校验代码。
+- 全部类别改为代码种子类（`src/AgentHarness.Hosting/Seed/Seeds/`），`SeedService` 成为唯一调度器：
+  按 `order` 执行、按自然键幂等、按 `SeedSource` 归属执行 missing-only / force。
+- `MenuCatalog` 直接从 `CoreMenuSeed` / `CoreRoleSeed` 装配；`AuthService.InitializeAsync` 不再重复播种。
+- `DatabaseConfigStore` 不再从 appsettings 首次播种，只保留“数据库 → 配置覆盖”的职责。
+- `ah_approval_rules` 新增 `SeedSource` 列（schema v11），使审批规则也能按来源重置且不互相误删。
+
+### 34.2 种子类别清单
+
+| 类别 | 类 | order | profile / layer | 自然键 | 数量 |
+| --- | --- | --- | --- | --- | ---: |
+| 菜单/权限 | `CoreMenuSeed` | 10 | minimal / core | Code | 72 |
+| 内置角色 | `CoreRoleSeed` | 20 | minimal / core | Name | 3 |
+| 初始管理员 | `CoreAdminSeed` | 30 | minimal / core | Username | 1 |
+| 模型 | `PlatformModelSeed` | 210 | standard / platform | Name | 6 |
+| 智能体 | `PlatformAgentSeed` | 220 | standard / platform | Id | 4 |
+| 工具 | `PlatformToolSeed` | 230 | standard / platform | Name | 28 |
+| MCP | `PlatformMcpSeed` | 240 | standard / platform | Name | 1 |
+| 技能 | `ContentSkillSeed` | 250 | standard / content | Name | 2 |
+| 审批规则 | `ContentApprovalRuleSeed` | 260 | standard / content | tool\|category | 7 |
+| 演示数据 | `Demo*Seed` | 410-440 | demo / demo | 同上 | 4 |
+| 代码种子示例 / 插件 | `CodeDemo*SeedData` / `PluginToolSeedData` | 100-130 / 200 | demo / demo | 同上 | 5 |
+
+### 34.3 初始管理员密码规则
+
+- 来源：`seed.adminPasswordEnv`（默认 `HARNESS_ADMIN_PASSWORD`）→ 未设置时随机 16 位并写入
+  `seed.initialPasswordFile`（默认 `.harness/initial-admin-password.txt`，权限 0600）。
+- 首次登录强制改密：`seed.adminMustChangePassword`（默认 true）；实际登录返回
+  `password_change_required`，改密后才放行业务 API。
+- `force` 不重置密码，只保证账号启用且具备 admin 角色。
+- 重置途径：CLI `--reset-admin-password`、环境变量重建、管理端 `POST /api/admin/users/{id}/reset-password`。
+
+### 34.4 三轮测试
+
+第一轮：离线自测 `HARNESS_MODEL_PROVIDER=mock dotnet run --project src/AgentHarness.Cli -- --self-test` → **64/64 通过**。
+覆盖：空库计数（124 条：菜单 72 / 角色 3 / 管理员 1 / 模型 6 / 智能体 4 / 工具 28 / MCP 1 / 技能 2 / 规则 7）、
+二次幂等、用户改名与授权保留、force 重置与删除 `stale-system`、用户新增行保留、admin 密码哈希不变、
+`seed.enabled=false` 跳过、minimal/standard/demo 分层、随机初始密码落盘与可验证、
+`[IgnoreUpdateSeed]`、插件种子发现、order 冲突、跨类自然键重复、缺 `[SeedData]`、缺自然键报错。
+
+第二轮：在线 API 回归（新构建 + 全新库，端口 5172）：
+
+| 检查 | 结果 |
+| --- | --- |
+| 启动种子（standard） | 新增 124，分层 core/platform/content |
+| `/api/health` | 200 |
+| `POST /api/auth/login`（环境变量密码） | 200，返回 `password_change_required` |
+| `POST /api/auth/change-password` | 200，新令牌可用 |
+| `/api/agents` / `/api/admin/users` / `/api/admin/database` | 200 |
+| 表计数 | agents 4 / models 6 / tools 28 / mcp 1 / skills 2 / rules 7 / users 1 / roles 3 / menus 72 / role_menus 129 |
+| 管理端创建用户 + 重置密码 | 200，`mustChangePassword=true` |
+| `POST /api/admin/database/reseed-force` | 更新 123，跳过 1（admin），删除 0 |
+
+第三轮：浏览器与管理端（`http://127.0.0.1:5172/`，admin / AdminPass1234）：
+
+- 登录后进入 `#/chat` 对话工作台，无红色报错；
+- 消息输入框与“发送”按钮存在；
+- 顶栏智能体选择器显示 `HarnessAgent (default)`，可切换 coder / planner / researcher。
+
+CLI 附加验证：`--reset-admin-password` 未设置环境变量时生成 16 位随机密码写入
+`.harness/initial-admin-password.txt`（0600），并提示强制下次改密。
+
+### 34.5 兼容与注意事项
+
+- 旧库 `seedSource=json` 的系统行按自然键被代码种子类接管；首次 `force` 后来源变为 `code:类名`。
+- 审批规则新增列由 CodeFirst 自动补齐，schema 版本记为 v11；旧系统规则回填 `seedSource=json` 后被接管。
+- 删除 JSON 后，`seed/` 目录不再需要随发布包分发；插件种子仍通过 `plugins` 配置发现。
+- 前端与 HTTP 契约未变化；`/api/admin/seed` 报告结构不变（source 统一为 `code:类名`，层名不再出现 `code`）。

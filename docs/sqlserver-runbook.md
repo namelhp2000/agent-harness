@@ -121,7 +121,7 @@ dotnet src/AgentHarness.Web/bin/Debug/net11.0/AgentHarness.Web.dll
 1. 读取 `schema.version`（表不存在返回 0）；
 2. CodeFirst 建 21 张 `ah_*` 表、主键、默认值、索引、表/字段描述；
 3. `ApplySqlServerTextCompatibility()` 将 15 个大文本列升级为 `nvarchar(max)`；
-4. 执行 JSON 分层种子与代码种子；
+4. 执行代码种子（菜单/角色/管理员/平台/内容/演示）；
 5. 创建初始管理员（`HARNESS_ADMIN_PASSWORD`，未设置时随机生成并写入 `.harness/initial-admin-password.txt`）。
 
 > 默认值在 SQL Server 建表前由 `NormalizeSqlServerColumnDefault()` 剥掉一层引号，

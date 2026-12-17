@@ -92,7 +92,7 @@ internal static partial class SelfTestRunner
             await RunTestAsync("抽象契约：GetService / RunContext / 会话版本 / 状态键冲突", () => TestAgentContractsAsync(workRoot, logger));
             await RunTestAsync("压缩策略：上下文窗口钳制 + pipeline 组合", TestCompactionPipelineAsync);
             await RunTestAsync("遥测：OTLP/HTTP 批量导出 span", TestOtlpExportAsync);
-            await RunTestAsync("认证与 RBAC：默认 admin / 强制改密 / 令牌失效 / 角色权限", () => TestAuthAsync(workRoot));
+            await RunTestAsync("认证与 RBAC：默认 admin / 强制改密 / 令牌失效 / 角色权限", () => TestAuthAsync(workRoot, repoRoot));
             await RunTestAsync("后台智能体：派生 / 并发 / 超时 / 取消 / 深度限制", () => TestBackgroundAgentsAsync(logger));
             await RunTestAsync("MCP 技能源：列表 / 正文 / 资源 / 脚本 / 降级", () => TestMcpSkillSourceAsync(repoRoot, logger));
             await RunTestAsync("类技能：注册 / 发现 / 插件程序集 / 审批一致", () => TestClassSkillsAsync(repoRoot, logger));

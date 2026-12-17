@@ -2,6 +2,37 @@ using System.Text.Json.Serialization;
 
 namespace AgentHarness.Hosting.Seed;
 
+/// <summary>种子校验失败（代码种子类）：消息中包含类名与条目定位，启动时直接阻断。</summary>
+public sealed class SeedValidationException : Exception
+{
+    public SeedValidationException(IReadOnlyList<string> errors)
+        : base("种子校验失败：" + Environment.NewLine + string.Join(Environment.NewLine, errors.Select(item => "  - " + item)))
+    {
+        this.Errors = errors;
+    }
+
+    public IReadOnlyList<string> Errors { get; }
+}
+
+/// <summary>种子 profile：决定加载到哪一层（minimal ⊂ standard ⊂ demo）。</summary>
+public static class SeedProfiles
+{
+    public const string Minimal = "minimal";
+    public const string Standard = "standard";
+    public const string Demo = "demo";
+
+    public static int Rank(string? profile) => (profile ?? string.Empty).Trim().ToLowerInvariant() switch
+    {
+        Minimal => 1,
+        Standard => 2,
+        Demo => 3,
+        _ => 2,
+    };
+
+    public static bool IsValid(string? profile)
+        => profile is not null && (profile.Trim().ToLowerInvariant() is Minimal or Standard or Demo);
+}
+
 /// <summary>种子执行模式。</summary>
 [JsonConverter(typeof(JsonStringEnumConverter<SeedMode>))]
 public enum SeedMode
@@ -88,23 +119,35 @@ public sealed class SeedReport
 
     public int MarkedSystem => this.Categories.Sum(item => item.MarkedSystem);
 
-    public SeedCategoryResult Category(string name, string layer = "core", string source = "json")
+    /// <summary>
+    /// 取或创建分类结果：layer/source 为空时按名称匹配已有分类（便于调用方只关心类别），
+    /// 两者都给定时按名称 + 来源精确定位（同一实体类型可由多个种子类分层声明）。
+    /// </summary>
+    public SeedCategoryResult Category(string name, string? layer = null, string? source = null)
     {
         SeedCategoryResult? existing = this.Categories.FirstOrDefault(item =>
             string.Equals(item.Name, name, StringComparison.OrdinalIgnoreCase) &&
-            string.Equals(item.Source, source, StringComparison.OrdinalIgnoreCase));
+            (source is null || string.Equals(item.Source, source, StringComparison.OrdinalIgnoreCase)) &&
+            (layer is null || string.Equals(item.Layer, layer, StringComparison.OrdinalIgnoreCase)));
         if (existing is not null)
         {
             return existing;
         }
 
-        var created = new SeedCategoryResult { Name = name, Layer = layer, Source = source };
+        string effectiveLayer = layer ?? "core";
+        string effectiveSource = source ?? "unknown";
+        var created = new SeedCategoryResult
+        {
+            Name = name,
+            Layer = effectiveLayer,
+            Source = effectiveSource,
+        };
         this.Categories.Add(created);
         SeedLayerResult? layerResult = this.Layers.FirstOrDefault(item =>
-            string.Equals(item.Name, layer, StringComparison.OrdinalIgnoreCase));
+            string.Equals(item.Name, effectiveLayer, StringComparison.OrdinalIgnoreCase));
         if (layerResult is null)
         {
-            layerResult = new SeedLayerResult { Name = layer };
+            layerResult = new SeedLayerResult { Name = effectiveLayer };
             this.Layers.Add(layerResult);
         }
 

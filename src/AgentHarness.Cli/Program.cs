@@ -7,6 +7,7 @@ using AgentHarness.Core.Diagnostics;
 using AgentHarness.Core.Sessions;
 using AgentHarness.Data;
 using AgentHarness.Hosting;
+using AgentHarness.Hosting.Security;
 using AgentHarness.Hosting.Seed;
 
 namespace AgentHarness.Cli;
@@ -41,6 +42,9 @@ internal sealed record CliArguments
     /// <summary>--seed-force：重置系统内置项后退出。</summary>
     public bool SeedForce { get; init; }
 
+    /// <summary>--reset-admin-password：重置内置管理员密码后退出。</summary>
+    public bool ResetAdminPassword { get; init; }
+
     public static CliArguments Parse(string[] args)
     {
         string? configPath = null;
@@ -56,6 +60,7 @@ internal sealed record CliArguments
         bool help = false;
         bool seed = false;
         bool seedForce = false;
+        bool resetAdminPassword = false;
 
         for (int i = 0; i < args.Length; i++)
         {
@@ -84,6 +89,9 @@ internal sealed record CliArguments
                     break;
                 case "--seed-force":
                     seedForce = true;
+                    break;
+                case "--reset-admin-password":
+                    resetAdminPassword = true;
                     break;
                 case "--list-agents":
                     listAgents = true;
@@ -125,6 +133,7 @@ internal sealed record CliArguments
             ShowHelp = help,
             Seed = seed,
             SeedForce = seedForce,
+            ResetAdminPassword = resetAdminPassword,
         };
     }
 
@@ -198,6 +207,17 @@ internal static class Program
         {
             Console.Error.WriteLine(ex.Message);
             return 2;
+        }
+
+        if (cli.ResetAdminPassword)
+        {
+            if (database is null)
+            {
+                Console.Error.WriteLine("数据库未启用，无法重置管理员密码。");
+                return 2;
+            }
+
+            return await ResetAdminPasswordAsync(database, config, repoRoot, logger).ConfigureAwait(false);
         }
 
         if (cliSeedMode is not null)
@@ -394,6 +414,78 @@ internal static class Program
         Console.WriteLine($"  审批规则      : {string.Join(", ", config.Approval.Rules.Select(r => $"{r.Tool ?? r.Category}={r.Decision}"))}");
     }
 
+    /// <summary>重置内置 admin 密码：环境变量优先，未设置时随机生成并写入初始密码文件。</summary>
+    private static async Task<int> ResetAdminPasswordAsync(
+        HarnessDatabase database,
+        HarnessConfig config,
+        string repoRoot,
+        IHarnessLogger logger)
+    {
+        var users = new UserRepository(database);
+        UserEntity? admin = await users.FindByUsernameAsync("admin").ConfigureAwait(false);
+        if (admin is null)
+        {
+            Console.Error.WriteLine("未找到内置 admin 账号：请先执行 --seed 初始化数据。");
+            return 2;
+        }
+
+        string envName = string.IsNullOrWhiteSpace(config.Seed.AdminPasswordEnv)
+            ? "HARNESS_ADMIN_PASSWORD"
+            : config.Seed.AdminPasswordEnv.Trim();
+        string? configured = Environment.GetEnvironmentVariable(envName);
+        bool generated = string.IsNullOrWhiteSpace(configured);
+        string password = generated ? PasswordHasher.Generate(16) : configured!.Trim();
+        (string hash, string salt, int iterations) = PasswordHasher.Create(password);
+
+        admin.PasswordHash = hash;
+        admin.PasswordSalt = salt;
+        admin.PasswordIterations = iterations;
+        admin.MustChangePassword = config.Seed.AdminMustChangePassword;
+        admin.Enabled = true;
+        admin.FailedCount = 0;
+        admin.LockoutUntil = null;
+        admin.SecurityStamp = Guid.NewGuid().ToString("N");
+        admin.PasswordChangedAt = DateTime.UtcNow;
+        admin.UpdatedAt = DateTime.UtcNow;
+        await users.UpdateAsync(admin).ConfigureAwait(false);
+        await new PasswordHistoryRepository(database).InsertAsync(new PasswordHistoryEntity
+        {
+            UserId = admin.Id,
+            PasswordHash = hash,
+            PasswordSalt = salt,
+            PasswordIterations = iterations,
+            CreatedAt = DateTime.UtcNow,
+        }).ConfigureAwait(false);
+
+        if (generated)
+        {
+            string relative = string.IsNullOrWhiteSpace(config.Seed.InitialPasswordFile)
+                ? ".harness/initial-admin-password.txt"
+                : config.Seed.InitialPasswordFile;
+            string path = Path.Combine(repoRoot, relative.Replace('/', Path.DirectorySeparatorChar));
+            Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+            await File.WriteAllTextAsync(path, password).ConfigureAwait(false);
+            if (!OperatingSystem.IsWindows())
+            {
+                File.SetUnixFileMode(path, UnixFileMode.UserRead | UnixFileMode.UserWrite);
+            }
+
+            Console.WriteLine($"已重置 admin 密码，随机初始密码见 {path}");
+        }
+        else
+        {
+            Console.WriteLine($"已重置 admin 密码，使用 {envName} 提供的值。");
+        }
+
+        if (admin.MustChangePassword)
+        {
+            Console.WriteLine("下次登录强制修改密码（seed.adminMustChangePassword=true）。");
+        }
+
+        logger.Info("auth", "内置 admin 密码已通过 CLI 重置。");
+        return 0;
+    }
+
     private static void PrintHelp()
     {
         Console.WriteLine("""
@@ -413,6 +505,8 @@ internal static class Program
               --print-config         打印生效配置与解析后的档案（密钥只显示是否注入）
               --seed                 只补缺失的系统内置数据，打印种子报告后退出
               --seed-force           把系统内置数据重置为基线（保留用户新增项），打印报告后退出
+              --reset-admin-password 重置内置 admin 密码（取 HARNESS_ADMIN_PASSWORD，未设置则随机生成并写入
+                                     seed.initialPasswordFile），重置后强制下次登录改密
               -y, --yes              自动批准所有需要审批的工具
               -v, --verbose          输出详细日志
               -h, --help             显示帮助
@@ -431,7 +525,12 @@ internal static class Program
               HARNESS_ENABLE_SHELL / HARNESS_ENABLE_HTTP / HARNESS_ENABLE_TODO / HARNESS_ENABLE_AGENT_MODE
               HARNESS_ENABLE_COMPACTION / HARNESS_COMPACTION_STRATEGY / HARNESS_CHECKPOINT
               HARNESS_ENABLE_MESSAGE_INJECTION / HARNESS_JOURNAL_PATH / HARNESS_WEB_TOKEN
-              HARNESS_SEED_ENABLED / HARNESS_SEED_MODE（missing-only | force）
+              HARNESS_SEED_ENABLED / HARNESS_SEED_MODE（missing-only | force）/ HARNESS_SEED_PROFILE
+
+            初始管理员密码：
+              优先读取 seed.adminPasswordEnv（默认 HARNESS_ADMIN_PASSWORD）；未设置时随机生成 16 位并写入
+              seed.initialPasswordFile（默认 .harness/initial-admin-password.txt）。
+              是否强制首次登录改密由 seed.adminMustChangePassword 控制（默认 true）。
 
             示例：
               HARNESS_MODEL_PROVIDER=mock dotnet run --project src/AgentHarness.Cli
