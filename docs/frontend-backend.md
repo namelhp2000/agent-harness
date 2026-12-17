@@ -542,3 +542,24 @@ pnpm run build
 - 技能页顶部合并了统计、搜索、来源筛选、刷新、导入与新增来源；来源配置单独成表，不再与技能混排。
 - 列表加载失败、详情读取失败均展示原因与「重试」；空状态区分“未配置扫描目录”和“目录内没有 SKILL.md”。
 - 目录类技能的展示以磁盘扫描为准：磁盘上已删除的技能不会因为运行时旧快照继续出现在列表里。
+
+### 5.13 布局与溢出约束（2026-12-17）
+
+配置中心四个页签、技能详情侧滑与技能文件弹窗共用一套布局约束，规则集中在 `frontend/src/styles.css` 顶部的「布局加固」块，组件内不再各写一份。
+
+| 约束 | 实现 | 作用范围 |
+| --- | --- | --- |
+| 盒模型统一 | `* { box-sizing: border-box }` | 全局 |
+| flex/grid 子项可收缩 | 关键容器统一 `min-width: 0`（`.app-shell`、`.workspace`、`.sidebar`、`.chat-panel`、`.config-body`、`.config-toolbar`、`.toolbar-actions`、`.drawer-shell/body/foot`、`.skill-page/toolbar/tools`、`.skill-browser`、`.browser-preview`、`.preview-body`、`.transfer-col`、`.drawer-head > div` 等） | 主区、抽屉、弹窗 |
+| 网格列可收缩 | 双栏用 `minmax(0, 1fr)`（技能双栏、技能文件浏览、表单栅格、详情元信息） | 配置中心 |
+| 弹窗宽度 | `.el-dialog { max-width: calc(100vw - 24px) }`，配置中心 `width: min(1180px, 96vw)`，文件浏览 `min(1000px, 96vw)` | 全部弹窗 |
+| 抽屉宽度 | 桌面 600/760px，`≤820px` 用 `100%`；`.el-drawer { max-width: 100vw }` | 表单/技能详情 |
+| 工具栏换行 | `.config-toolbar`、`.toolbar-actions`、`.skill-toolbar`、`.skill-tools` 均 `flex-wrap: wrap`，窄屏搜索框独占一行 | 四个页签 + 技能页 |
+| 宽表滚动 | 表格固定在各页签容器内，`el-table` 内层 `.el-scrollbar__wrap` 横向滚动；页面不产生横向滚动 | agents/models/tools/mcp/skills |
+| 长文本截断 | 单元格 `.cell-code` / `.cell-ellipsis` 使用 `nowrap + ellipsis`，并在 `title` 中给出完整路径/描述；正文用 `pre-wrap + overflow-wrap:anywhere` | 表格与详情 |
+| 弹窗高度 | `.skill-browser` 固定 `height: clamp(300px, 56vh, 560px)` + `grid-template-rows: minmax(0,1fr)`，左右两栏各自滚动 | 技能文件浏览 |
+| 抽屉标题收缩 | `.drawer-head > div { min-width: 0 }`、首列 `flex: 1`、标题 `overflow-wrap: anywhere` | 技能详情/表单抽屉 |
+| 窄屏页签 | `≤480px` 压缩页签内边距、隐藏计数徽标，五个页签在 390px 内完整显示 | 配置中心 |
+
+只给容器 `max-height` 不会约束自动网格行：`.skill-browser` 旧写法 `min-height:420px; max-height:62vh` 会让行按内容撑高，长 `SKILL.md` 把弹窗顶出视口。改为固定 `height` + `minmax(0,1fr)` 行后，`.preview-body` 才真正成为滚动容器。
+

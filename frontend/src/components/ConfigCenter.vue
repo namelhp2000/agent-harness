@@ -1900,12 +1900,12 @@ function emptyDescription(kind: TabName) {
           <el-table-column label="厂商 / 模型" min-width="180">
             <template #default="{ row }">
               <el-tag size="small" effect="plain">{{ row.provider }}</el-tag>
-              <span class="cell-code" style="margin-left: 6px">{{ row.model }}</span>
+              <span class="cell-code" style="margin-left: 6px" :title="row.model">{{ row.model }}</span>
             </template>
           </el-table-column>
           <el-table-column label="Endpoint" min-width="220" show-overflow-tooltip>
             <template #default="{ row }">
-              <code class="cell-code">{{ row.baseUrl || '厂商默认' }}</code>
+              <code class="cell-code" :title="row.baseUrl || '厂商默认'">{{ row.baseUrl || '厂商默认' }}</code>
             </template>
           </el-table-column>
           <el-table-column label="密钥来源" width="190">
@@ -1963,7 +1963,7 @@ function emptyDescription(kind: TabName) {
           </el-table-column>
           <el-table-column label="参数" min-width="200">
             <template #default="{ row }">
-              <code class="cell-code">{{ JSON.stringify(row.settings) }}</code>
+              <code class="cell-code" :title="JSON.stringify(row.settings)">{{ JSON.stringify(row.settings) }}</code>
             </template>
           </el-table-column>
           <el-table-column label="启用" width="78" align="center">
@@ -2004,7 +2004,7 @@ function emptyDescription(kind: TabName) {
           </el-table-column>
           <el-table-column label="连接目标" min-width="250">
             <template #default="{ row }">
-              <code class="cell-code">{{ row.transport === 'http' ? row.url : [row.command, ...(row.args || [])].join(' ') }}</code>
+              <code class="cell-code" :title="row.transport === 'http' ? row.url || '' : [row.command, ...(row.args || [])].join(' ')">{{ row.transport === 'http' ? row.url : [row.command, ...(row.args || [])].join(' ') }}</code>
             </template>
           </el-table-column>
           <el-table-column label="审批 / 必需" width="130">
@@ -2108,8 +2108,8 @@ function emptyDescription(kind: TabName) {
         >
           <el-table-column label="技能" min-width="200">
             <template #default="{ row }">
-              <div class="cell-main">{{ row.name }}</div>
-              <div class="cell-sub cell-ellipsis">{{ row.description || '（无描述）' }}</div>
+              <div class="cell-main" :title="row.name">{{ row.name }}</div>
+              <div class="cell-sub cell-ellipsis" :title="row.description || '（无描述）'">{{ row.description || '（无描述）' }}</div>
             </template>
           </el-table-column>
           <el-table-column label="来源" width="132">
@@ -2132,7 +2132,7 @@ function emptyDescription(kind: TabName) {
           </el-table-column>
           <el-table-column label="路径" min-width="180">
             <template #default="{ row }">
-              <code class="cell-code cell-ellipsis">{{ row.path }}</code>
+              <code class="cell-code cell-ellipsis" :title="row.path">{{ row.path }}</code>
             </template>
           </el-table-column>
           <el-table-column label="操作" width="96" align="right">
@@ -2166,7 +2166,7 @@ function emptyDescription(kind: TabName) {
         >
           <el-table-column label="来源" min-width="170">
             <template #default="{ row }">
-              <div class="cell-main">{{ row.name }}</div>
+              <div class="cell-main" :title="row.name">{{ row.name }}</div>
               <div class="cell-sub">
                 <el-tag size="small" effect="plain">{{ row.kind === 'inline' ? '内联' : '目录' }}</el-tag>
                 <el-tag v-if="row.pathExists === false" size="small" type="danger" effect="plain">目录不存在</el-tag>
@@ -2176,7 +2176,7 @@ function emptyDescription(kind: TabName) {
           </el-table-column>
           <el-table-column label="路径 / 正文" min-width="240">
             <template #default="{ row }">
-              <code class="cell-code cell-ellipsis">{{ row.kind === 'directory' ? row.path : row.body }}</code>
+              <code class="cell-code cell-ellipsis" :title="row.kind === 'directory' ? row.path || '' : row.body || ''">{{ row.kind === 'directory' ? row.path : row.body }}</code>
             </template>
           </el-table-column>
           <el-table-column label="已加载技能" min-width="150">
