@@ -200,6 +200,28 @@ internal static partial class SelfTestRunner
         AgentSkillsSource lowerSource = AgentSkillsSource.FromDirectories([Path.Combine(workRoot, "skills-root")]);
         Assert(lowerSource.Find("lower-skill") is not null, "小写 skill.md 也应被扫描发现");
 
+        // 缺少 SKILL.md 时要指出包内顶层结构，便于用户定位层级/文件名问题。
+        string noSkillRoot = Path.Combine(workRoot, "no-skill-src");
+        Directory.CreateDirectory(Path.Combine(noSkillRoot, "scripts"));
+        File.WriteAllText(Path.Combine(noSkillRoot, "README.md"), "# 没有技能入口\n");
+        string noSkillZip = Path.Combine(workRoot, "no-skill.zip");
+        ZipFile.CreateFromDirectory(noSkillRoot, noSkillZip, CompressionLevel.Fastest, includeBaseDirectory: false);
+        string noSkillMessage = string.Empty;
+        try
+        {
+            using FileStream stream = File.OpenRead(noSkillZip);
+            SkillImporter.ImportZip(stream, workRoot, config);
+        }
+        catch (InvalidOperationException ex)
+        {
+            noSkillMessage = ex.Message;
+        }
+
+        Assert(
+            noSkillMessage.Contains("顶层条目", StringComparison.Ordinal) &&
+            noSkillMessage.Contains("SKILL.md", StringComparison.Ordinal),
+            $"缺少 SKILL.md 时应给出层级定位，实际：{noSkillMessage}");
+
         // 没有任何启用目录来源时必须明确报错，而不是写到不会被扫描的位置。
         bool noPathRejected = false;
         try

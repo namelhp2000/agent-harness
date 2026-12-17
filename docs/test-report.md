@@ -2355,3 +2355,51 @@ HARNESS_MODEL_PROVIDER=mock dotnet run --project src/AgentHarness.Cli -c Debug -
 - 真实包结构完全兼容，修复后的服务整条链路可用；用户此前“显示成功但未生效”最可能对应：旧版本未校验运行时、`skills` 目录未启用、或同名技能冲突，现已分别以 400/409/警告明确暴露。
 - 该技能的 `scripts/search.py` 依赖 `requests>=2.28`、`beautifulsoup4>=4.12`（见 `skill.json`），需部署环境预装；harness 不自动安装依赖，失败时会返回脚本 stderr。
 - `researcher` 档案因 `skills.include=["workspace-*"]` 看不到该技能，这是预期的智能体隔离；如需使用，把 `web-search` 加入其 include。
+
+## 39. 用户技能导入“报错”截图复核（2026-12-17）
+
+### 39.1 截图原文与状态判定
+
+| 项目 | 内容 |
+| --- | --- |
+| 弹窗标题 | `已导入 1 个技能并生效 · skills/imported` |
+| 技能标签 | `web-search` |
+| 警告行 | `以下智能体的技能过滤规则未包含：只读研究员(researcher)` |
+| 底部提示 | `关闭后可在技能列表的目录行「已加载技能」中查看；文件位于 skills/imported。` |
+| 顶栏档案 | `只读研究员(researcher)` |
+| HTTP 状态 | 200（`verified=true`，无 error 字段） |
+| 对应分支 | 非失败分支：`filteredAgents`（智能体技能 include/exclude 过滤） |
+
+结论：截图不是导入失败，而是“全局导入成功、但当前 `researcher` 档案看不到”的警告。`researcher` 的技能 include 为 `["workspace-*"]`，`web-search` 不匹配，因此对话与 `/api/meta` 中不会出现。
+
+### 39.2 本地复现
+
+- 使用上一轮用户提供的真实 `web-search.zip`，配置中心上传：200，`verified=true`，`filteredAgents=["只读研究员(researcher)"]`，与截图一致。
+- 另构造缺失 SKILL.md 的等价 zip（`web-search/README.md + scripts/a.sh`）复现 400；构造 `skills/web-search` 同名目录复现 409；均验证了新的可执行提示。
+
+### 39.3 本轮修复
+
+1. 成功但有过滤档案时，标题改为「已导入 N 个技能，但部分智能体看不到」，正文给出处理步骤：配置中心 → 智能体 → 技能 include 加入技能名，或切换到 default 等未过滤档案。
+2. 弹窗底部新增「配置相关智能体」按钮，关闭弹窗并跳转 `#/config/agents`。
+3. 后端成功消息同步包含处理步骤；409 增加“删除或重命名同名技能”；400 缺少 SKILL.md 时列出 zip/仓库顶层条目；损坏 zip 提示重新打包。
+4. 新增离线断言：缺少 SKILL.md 的错误必须包含“顶层条目”和“SKILL.md”。
+
+### 39.4 三轮验证
+
+| 轮次 | 结果 |
+| --- | --- |
+| 离线 | `dotnet build` 0 警告 0 错误；自测 73/73（含新增缺 SKILL.md 断言）；`npm run build` 通过 |
+| 在线 API | 正常导入 200，message 含 include 处理路径；同名冲突 409「请删除或重命名同名技能后重试」；缺失 SKILL.md 400「包内顶层条目：web-search…」；损坏 zip、目录未启用分支保持明确错误 |
+| 浏览器 | 真实 zip 导入后标题为「已导入 1 个技能，但部分智能体看不到」，正文含处理方式，底部出现「配置相关智能体」；点击后路由到 `#/config/agents` |
+
+证据：[过滤提示与操作按钮](computer:///workspace/screenshots/skill-import-filtered.png)。
+
+### 39.5 回归
+
+- 目录技能、zip 导入、内联技能、MCP 技能、类技能与档案隔离均未改动；`researcher` 仍然只看到 `workspace-*`，`default`/`coder` 能看到 `web-search`。
+- 重复导入同一包为覆盖更新，返回 200；与其它来源同名时才返回 409。
+
+### 39.6 仍需用户确认
+
+- 若希望 `researcher` 使用该技能，需要把 `web-search` 加入其 `skills.include`（当前为 `workspace-*`）；这是预期隔离，不是导入缺陷。
+- 若截图对应的实际 HTTP 状态不是 200（例如 409/400），请提供浏览器 Network 响应或弹窗完整截图，以便定位到具体分支。

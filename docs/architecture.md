@@ -1095,3 +1095,9 @@ Approval*Event   ┘      └─ callId → { category, durationMs, status }
 - 目录来源与导入器原先都用 `Directory.EnumerateFiles(root, "SKILL.md")`，在 Linux 上区分大小写，`skill.md`/`Skill.md` 会被跳过。
 - 现已改为枚举文件后按 `Path.GetFileName == SKILL.md (OrdinalIgnoreCase)` 过滤，目录扫描与 zip/Git 导入保持一致；新增离线断言，并用混合大小写 zip 实测导入生效。
 - 真实包导入、列表、meta、详情、文件树、`load_skill`、`read_skill_resource` 均正常；`run_skill_script` 能正确执行，但脚本依赖 `requests/beautifulsoup4` 未随包安装，运行返回明确的 `ModuleNotFoundError`。技能依赖需由部署环境预装（或在脚本内自带虚拟环境），harness 不自动 pip 安装。
+
+### 23.6 导入提示可执行化（2026-12-17）
+
+- 用户截图中的琥珀色提示并非失败：HTTP 200、`verified=true`，只是 `filteredAgents` 命中了当前使用的 `researcher` 档案。
+- 前端标题改为「已导入 N 个技能，但部分智能体看不到」，正文给出「配置中心 → 智能体 → 技能 include 加入技能名，或切换到其他档案」的具体路径，并提供「配置相关智能体」按钮直达 `#/config/agents`。
+- 后端成功消息同步给出处理步骤；缺失 SKILL.md 的 400 错误会列出 zip/仓库顶层条目，帮助判断是层级问题还是文件名问题；同名冲突 409 会提示删除或重命名；损坏 zip 会提示重新打包为标准 zip。

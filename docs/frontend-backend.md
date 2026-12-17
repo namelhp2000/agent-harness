@@ -427,3 +427,8 @@ set HARNESS_API_TARGET=http://localhost:5180&& npm run dev     # Windows CMD
 - 导入结果 alert 按 `applied/verified/filteredAgents/conflicts` 选择 success/warning/error 类型。
 - 目录类型技能行首列显示「N 个已加载」，并在导入结果中提示到「目录行 → 已加载技能」查看。
 - 导入后仍调用 `loadAll()` 刷新 `/api/admin/skills`，并 emit `changed` 让外层刷新 `/api/meta`。
+
+补充（2026-12-17）：
+
+- `filteredAgents` 非空时，导入成功提示的标题为「已导入 N 个技能，但部分智能体看不到」，正文包含技能名、被过滤档案与「技能 include」处理路径；弹窗底部新增「配置相关智能体」按钮，跳转 `#/config/agents`。
+- 400（缺少 SKILL.md）错误会附带包内顶层条目；409（同名冲突）会提示删除/重命名同名技能；损坏 zip 会提示重新打包。

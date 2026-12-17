@@ -524,8 +524,13 @@ function onImportFileRemove() {
   importFileName.value = ''
 }
 
-async function submitImport() {
-  if (importMode.value === 'zip' && !importFile.value) {
+/** 跳转到智能体配置，便于把导入的技能加入 include。 */
+function configureFilteredAgents() {
+  importVisible.value = false
+  location.hash = '#/config/agents'
+}
+
+async function submitImport() {  if (importMode.value === 'zip' && !importFile.value) {
     ElMessage.warning('请选择要导入的 zip 文件')
     return
   }
@@ -1961,14 +1966,19 @@ function emptyDescription(kind: TabName) {
             ? `已写入 ${importResult.imported.length} 个技能，但运行期应用失败`
             : importResult.verified === false
               ? `已写入 ${importResult.imported.length} 个技能，但未生效`
-              : `已导入 ${importResult.imported.length} 个技能并生效${importResult.directory ? ` · ${importResult.directory}` : ''}`"
+              : importResult.filteredAgents?.length
+                ? `已导入 ${importResult.imported.length} 个技能，但部分智能体看不到`
+                : `已导入 ${importResult.imported.length} 个技能并生效${importResult.directory ? ` · ${importResult.directory}` : ''}`"
         >
           <div class="import-list">
             <el-tag v-for="name in importResult.imported" :key="name" size="small" effect="plain">{{ name }}</el-tag>
             <span v-if="importResult.skipped.length" class="cell-sub">跳过：{{ importResult.skipped.join('；') }}</span>
           </div>
           <div v-if="importResult.filteredAgents?.length" class="import-warn">
-            以下智能体的技能过滤规则未包含：{{ importResult.filteredAgents.join('、') }}
+            运行时已加载，但以下智能体的技能过滤规则未包含：{{ importResult.filteredAgents.join('、') }}。
+            <br />
+            处理方式：到「配置中心 → 智能体」选择对应智能体，在「技能 include」中加入
+            {{ importResult.imported.join('、') }}；或切换到 default 等未过滤的档案后使用。
           </div>
           <div v-if="importResult.conflicts?.length" class="import-warn">
             同名冲突：{{ importResult.conflicts.join('；') }}
@@ -1980,6 +1990,7 @@ function emptyDescription(kind: TabName) {
       </div>
 
       <template #footer>
+        <el-button v-if="importResult?.filteredAgents?.length" @click="configureFilteredAgents">配置相关智能体</el-button>
         <el-button @click="importVisible = false">关闭</el-button>
         <PermissionButton code="skills.import" type="primary" :loading="importing" @click="submitImport">开始导入</PermissionButton>
       </template>

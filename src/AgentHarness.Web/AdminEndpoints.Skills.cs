@@ -159,7 +159,7 @@ public static partial class AdminApi
             }
             catch (InvalidDataException)
             {
-                return Invalid("zip 文件损坏或格式不受支持。");
+                return Invalid("zip 文件损坏或格式不受支持。请重新打包为标准 zip（不支持分卷或加密压缩包）后重试。");
             }
             catch (InvalidOperationException ex)
             {
@@ -218,10 +218,11 @@ public static partial class AdminApi
             }, statusCode: StatusCodes.Status409Conflict);
         }
 
-        string message = $"已导入 {result.Imported.Count} 个技能并生效";
+        string message = $"已导入 {result.Imported.Count} 个技能，运行时已加载";
         if (verification.FilteredAgents.Count > 0)
         {
-            message += $"；以下智能体的技能过滤规则未包含：{string.Join("、", verification.FilteredAgents)}";
+            message += $"；但 {string.Join("、", verification.FilteredAgents)} 的技能过滤规则未包含这些技能。" +
+                       "可在「配置中心 → 智能体」中把技能名加入该智能体的技能 include，或切换到其他档案后使用。";
         }
 
         return Results.Ok(new AdminMutationResult(true, true, true, message, entity));
@@ -302,16 +303,18 @@ public static partial class AdminApi
         string reason;
         if (!covered)
         {
-            reason = "导入目录不在当前启用的技能扫描路径内（检查目录来源是否启用）";
+            reason = "导入目录不在当前启用的技能扫描路径内。请到「配置中心 → 技能」启用或新增目录来源后重试";
         }
         else if (missing.Any(conflicts.ContainsKey))
         {
             reason = "同名技能已存在且优先加载：" +
-                     string.Join("；", missing.Where(conflicts.ContainsKey).Select(name => conflicts[name]));
+                     string.Join("；", missing.Where(conflicts.ContainsKey).Select(name => conflicts[name])) +
+                     "。请删除或重命名同名技能后重试";
         }
         else
         {
-            reason = "运行时未加载到该技能（检查 SKILL.md 格式、目录读权限与全局 skills.include/exclude）";
+            reason = "运行时未加载到该技能。请检查 SKILL.md 是否包含合法 frontmatter、文件是否可读，" +
+                     "以及全局 skills.include/exclude 是否排除了该技能";
         }
 
         return new ImportVerification(

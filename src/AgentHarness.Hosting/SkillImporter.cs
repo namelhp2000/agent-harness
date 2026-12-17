@@ -88,7 +88,10 @@ public static class SkillImporter
             SkillImportResult result = CopySkills(extracted, importRoot, repoRoot);
             if (result.Imported.Count == 0)
             {
-                throw new InvalidOperationException("zip 包中未找到 SKILL.md（需为 Agent Skills 目录格式）。");
+                throw new InvalidOperationException(
+                    "zip 包中未找到 SKILL.md（Agent Skills 目录格式要求技能目录内包含 SKILL.md）。" +
+                    $"包内顶层条目：{DescribeTopLevel(extracted)}。" +
+                    "请确认 SKILL.md 位于技能目录内（文件名大小写已兼容），重新打包后重试。");
             }
 
             return result;
@@ -142,7 +145,10 @@ public static class SkillImporter
             SkillImportResult result = CopySkills(searchRoot, importRoot, repoRoot);
             if (result.Imported.Count == 0)
             {
-                throw new InvalidOperationException("仓库中未找到 SKILL.md（可用 path 指定技能子目录）。");
+                throw new InvalidOperationException(
+                    "仓库中未找到 SKILL.md（Agent Skills 目录格式要求技能目录内包含 SKILL.md）。" +
+                    $"当前扫描目录顶层条目：{DescribeTopLevel(searchRoot)}。" +
+                    "可用 path 指定技能子目录（如 skills/pdf），或调整仓库结构后重试。");
             }
 
             return result;
@@ -298,6 +304,26 @@ public static class SkillImporter
         result.Imported.Sort(StringComparer.OrdinalIgnoreCase);
         result.Skipped.Sort(StringComparer.OrdinalIgnoreCase);
         return result;
+    }
+
+    /// <summary>列出目录顶层条目，帮助用户定位“SKILL.md 不在期望层级”的问题。</summary>
+    private static string DescribeTopLevel(string root)
+    {
+        try
+        {
+            List<string> names = Directory
+                .EnumerateFileSystemEntries(root)
+                .Select(Path.GetFileName)
+                .Where(name => !string.IsNullOrWhiteSpace(name))
+                .OrderBy(name => name, StringComparer.OrdinalIgnoreCase)
+                .Take(8)
+                .ToList()!;
+            return names.Count == 0 ? "（空）" : string.Join("、", names);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return "（无法读取目录）";
+        }
     }
 
     /// <summary>安全扫描 SKILL.md：跳过符号链接目录与 .git，避免遍历到宿主机其他位置。</summary>
