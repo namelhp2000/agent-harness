@@ -488,3 +488,29 @@ pnpm run build
 - 抽屉头部「预览生效配置」直接复用 `GET /api/admin/agents/{id}/effective`，保存前即可核对合并结果。
 
 如仍被拦截，可执行 `pnpm approve-builds` 并勾选 `esbuild`。使用 npm 时保持原流程：`npm install && npm run build`。
+
+### 5.10 技能来源分类与展示（2026-12-17）
+
+链路分析、开源对照与缺陷清单见 [skills-pipeline.md](skills-pipeline.md)。接口变化均为**追加字段**：
+
+| 变化 | 位置 | 兼容性 |
+| --- | --- | --- |
+| `skills[]` 项新增 `origin` | `GET /api/meta`（`SkillInfoDto`） | 追加在末尾，默认 `external` |
+| 响应新增 `catalog` / `conflicts` / `builtinVisibleToAgents` / `scanPaths` | `GET /api/admin/skills` | 追加字段；`skills[]` 原结构与含义保留 |
+| `skills[]` 项新增 `pathExists` | `GET /api/admin/skills` | 追加可空布尔；仅目录来源有意义 |
+| `skills.mcpSources` 含 `none` 与其他值 | `POST/PUT /api/admin/agents` | 返回 400：`none 必须单独使用` |
+| `skills.builtinVisibleToAgents` | `appsettings` / `HARNESS_CFG__Skills__BuiltinVisibleToAgents` | 新增标量，默认 true |
+
+`catalog[]` 结构：`{ name, description, origin, sourceType, path, resources[], scripts[], agents[] }`：
+- `origin`：`builtin | imported | external | inline | mcp | class`；
+- `path`：文件系统技能为相对路径，MCP/类技能保留 `mcp://` / `class://` URI；
+- `agents`：当前运行时里能看到该技能的档案 ID（用于“被档案过滤”判断）；
+- `conflicts[]`：`{ name, keptOrigin, keptPath, ignoredOrigin, ignoredPath }`。
+
+前端行为：
+
+- 配置中心「技能」页顶部新增「已加载技能」面板，按 origin 分组卡片展示名称、`sourceType`、路径、可见档案数、脚本数；同名冲突用警告横幅列出“生效 / 被覆盖”及各自路径；统计标签改为按实际出现的来源生成（避免“内置 0”）。
+- 来源配置表保留原有增删改/启停/浏览，行内新增「目录不存在」标记；`resolvedSkills` 改为全量目录视角，不再受默认档案过滤影响。
+- 智能体 → 能力范围 → 技能：选项改为**真实技能名**（此前误用来源配置名），按 origin 分组并可搜索；选项右侧标注来源与路径，被当前表单 include/exclude 过滤的技能追加「当前档案过滤」；下方实时显示「全局 N 个 · 当前档案可见 M 个 · 被过滤 K 个」，并说明内置技能默认可见规则。
+- 搜索框同时过滤技能目录面板与来源表。
+

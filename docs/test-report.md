@@ -2582,3 +2582,50 @@ pnpm run dev        # http://localhost:5173
 - 模型 tools / reasoning 能力仍无真实探测，UI 只标注“跟随运行时”，不伪造徽标。
 - 差异摘要为字段级，未提供完整 JSON diff；指令只比较字符数。
 - 指令模板固定为 4 个内置项，不支持用户自定义与持久化。
+
+## 43. 技能来源分类与展示验证（2026-12-17）
+
+链路分析见 [skills-pipeline.md](skills-pipeline.md)。测试实例：5183（SQLite `/tmp/agentux.db`，模型缺密钥回退 Mock），外部目录 `/tmp/extskills`（含 `imported/workspace-inspector` 同名副本与 `team-notes`）。
+
+### 43.1 第一轮：构建与离线自测
+
+| 项 | 命令 | 结果 |
+| --- | --- | --- |
+| 后端构建 | `dotnet build AgentHarness.sln -c Debug` | 0 警告 0 错误 |
+| 前端构建 | `pnpm install && pnpm run build`（含 `vue-tsc -b`） | 通过，产物 `index-DxdSrYCQ.js` |
+| 离线自测 | `--self-test`（mock） | 73/73；新增同名优先级与通配断言 |
+
+### 43.2 第二轮：在线 API 与对话工具链
+
+| 场景 | 操作 | 结果 |
+| --- | --- | --- |
+| 来源分类 | `GET /api/admin/skills` | `workspace-inspector=builtin`、`web-search=imported`、`answer-format=inline`、`demo-mcp-skill=mcp`、`release-notes=class`；`builtinVisibleToAgents=true`、`scanPaths=["/workspace/skills"]` |
+| 冲突检测 | 注册 `/tmp/extskills` 后再次 GET | `catalog` 中 `workspace-inspector` 变为 `imported`（`/tmp/extskills/imported/...`）；`conflicts=[{keptOrigin:imported, ignoredOrigin:builtin, ignoredPath:/workspace/skills/workspace-inspector}]` |
+| 生效版本 | 同一份 GET 的 `skills[].resolvedSkills` | 内置来源只剩 `web-search`，外部来源含 `team-notes` 与生效的 `workspace-inspector` |
+| meta 来源 | `GET /api/meta?agent=default` | 每项带 `origin`；MCP/类技能路径为 `mcp://` / `class://` |
+| include 通配 | 档案 `include=["workspace-*"]` | meta 只剩 `workspace-inspector` |
+| `none` 语义 | `include=["none"]` | meta 技能数 0 |
+| 留空继承 | `include=[]` | meta 返回全部 6 个技能 |
+| `mcpSources` 互斥 | `["none","demo"]` | 400：`skills.mcpSources 中的 'none' 必须单独使用。` |
+| 内置可见性开关 | `HARNESS_CFG__Skills__BuiltinVisibleToAgents=false` 重启 | 全局接口返回 `false`；include 为空的 default 档案不再包含 `builtin` 技能；显式 `workspace-*` 的档案仍可选到内置技能 |
+| 对话全链路 | `POST /api/chat` 消息“列出技能，读取资源并运行脚本”（agent=skillchain） | SSE 依次出现 `list_skills → load_skill → read_skill_resource → run_skill_script`；资源返回 `references/checklist.md`；审批模式 all 时脚本输出 `exit_code=0` |
+
+### 43.3 第三轮：浏览器配置与回归
+
+| 场景 | 结果 |
+| --- | --- |
+| 技能页分组 | 「已加载技能」面板显示 `共 6` 与按来源统计；分组：导入技能 2 / 类技能 1 / 内联技能 1 / 外部来源技能 1 / MCP 技能 1 |
+| 冲突提示 | 横幅列出 `workspace-inspector` 生效：导入技能 `/tmp/extskills/imported/...`；被覆盖：内置系统技能 `/workspace/skills/...` |
+| 卡片信息 | 名称、sourceType、相对路径/URI、可见档案数、脚本数；无档案可见时显示黄色提示 |
+| 搜索 | 输入 `team` 后只剩 `team-notes` 与「外部来源技能 1」 |
+| 智能体技能多选 | 选项为真实技能名，按来源分组；researcher（include=`workspace-*`）下仅 `workspace-inspector` 无「当前档案过滤」标记，其余 5 个均标注 |
+| 可见性摘要 | `全局 6 个技能 · 当前档案可见 1 个 · 被过滤 5 个`，并说明内置技能默认可见规则 |
+| 窄屏 390px | 横向溢出 0，卡片单列/两列自适应 |
+| 回归 | 智能体/模型/工具/MCP 页签正常；对话页 SSE 正常；无 JS 错误 |
+
+### 43.4 仍有限制
+
+- 冲突只在“同时加载”的范围内检测；被所有档案过滤掉的技能仍会出现在全量目录里（这是预期，便于发现）。
+- MCP 技能不在全局扫描阶段加载（需要活连接），其冲突只能来自各档案运行时并集。
+- `builtinVisibleToAgents` 只能通过配置文件/环境变量调整，尚未做配置中心开关。
+- 技能卡片暂不支持就地重命名/删除冲突副本，需要走文件系统或导入流程。

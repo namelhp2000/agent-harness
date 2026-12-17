@@ -130,7 +130,27 @@ public sealed record AdminSkillDto(
     bool Enabled,
     IReadOnlyList<string> ResolvedSkills,
     DateTime UpdatedAt,
-    bool IsSystem = false);
+    bool IsSystem = false,
+    bool? PathExists = null);
+
+/// <summary>全量已发现技能（不做档案过滤），用于配置页按来源分组与冲突展示。</summary>
+public sealed record SkillCatalogDto(
+    string Name,
+    string Description,
+    string Origin,
+    string SourceType,
+    string Path,
+    IReadOnlyList<string> Resources,
+    IReadOnlyList<string> Scripts,
+    IReadOnlyList<string> Agents);
+
+/// <summary>同名技能冲突：Kept* 为实际生效版本，Ignored* 为被覆盖版本。</summary>
+public sealed record SkillConflictDto(
+    string Name,
+    string KeptOrigin,
+    string KeptPath,
+    string IgnoredOrigin,
+    string IgnoredPath);
 
 public sealed record SkillUpsertRequest(
     string? Name,

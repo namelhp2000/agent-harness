@@ -35,7 +35,10 @@ internal static partial class SelfTestRunner
         AgentSkillsSource source = AgentSkillsSource.FromDirectories([skillsRoot], logger);
         Assert(source.Skills.Count > 0, $"未在 {skillsRoot} 发现技能");
 
-        AgentSkill skill = source.Skills[0];
+        // 目录扫描结果已按路径排序：显式挑选仓库内置技能，避免把导入技能（可能依赖外部环境）当作用例。
+        AgentSkill skill = source.Skills.FirstOrDefault(item =>
+                                item.Name.Equals("workspace-inspector", StringComparison.OrdinalIgnoreCase))
+                            ?? source.Skills.First(item => item.Scripts.Count > 0 && item.Resources.Count > 0);
         var provider = new AgentSkillsProvider(source, new AgentSkillsProviderOptions { EnableScripts = true }, logger);
         var dummyAgent = new ChatClientAgent(new MockChatClient());
         var session = new AgentSession();
@@ -69,6 +72,34 @@ internal static partial class SelfTestRunner
             Assert(!script.IsError, $"技能脚本执行失败：{script.Result}");
             Assert(script.Result.Contains("exit_code=0", StringComparison.Ordinal), $"脚本应成功退出：{script.Result}");
         }
+
+        // 来源归类与重名优先级：imported 覆盖 builtin，被覆盖方进入冲突列表而不是静默消失。
+        static AgentSkill Fake(string name, string origin, string directory) => new()
+        {
+            Name = name,
+            Description = string.Empty,
+            Body = string.Empty,
+            DirectoryPath = directory,
+            SkillFilePath = Path.Combine(directory, "SKILL.md"),
+            SourceType = "directory",
+            Origin = origin,
+        };
+
+        var merged = new AgentSkillsSource();
+        merged.Add(Fake("dup-skill", "builtin", "/tmp/skills/dup-skill"));
+        merged.Add(Fake("dup-skill", "imported", "/tmp/skills/imported/dup-skill"));
+        Assert(string.Equals(merged.Skills.Single().Origin, "imported", StringComparison.Ordinal),
+            "同名技能应由 imported 覆盖 builtin");
+        Assert(merged.Conflicts.Count == 1 &&
+               string.Equals(merged.Conflicts[0].IgnoredOrigin, "builtin", StringComparison.Ordinal),
+            "应记录被覆盖的技能来源");
+
+        merged.Add(Fake("dup-skill", "external", "/tmp/extra/dup-skill"));
+        Assert(string.Equals(merged.Skills.Single().Origin, "imported", StringComparison.Ordinal),
+            "external 不应覆盖 imported");
+
+        Assert(AgentSkillsSource.GlobMatch("web-search", "web-*"), "include 通配应匹配前缀");
+        Assert(!AgentSkillsSource.GlobMatch("answer-format", "web-*"), "include 通配不应误匹配");
     }
 
     private static async Task TestInlineSkillsAsync(string workRoot, IHarnessLogger logger)

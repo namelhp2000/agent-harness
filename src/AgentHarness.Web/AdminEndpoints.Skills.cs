@@ -12,18 +12,63 @@ public static partial class AdminApi
 {
     private static void MapSkills(WebApplication app, WebHostState state)
     {
-        app.MapGet("/api/admin/skills", async () =>
+        app.MapGet("/api/admin/skills", async (CancellationToken cancellationToken) =>
         {
+            List<string> scanPaths = state.Config.Skills.Paths
+                .Where(path => !string.IsNullOrWhiteSpace(path))
+                .Select(Path.GetFullPath)
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .ToList();
+
             if (state.Database is null)
             {
-                return Results.Ok(new { enabled = false, skills = Array.Empty<AdminSkillDto>() });
+                return Results.Ok(new
+                {
+                    enabled = false,
+                    skills = Array.Empty<AdminSkillDto>(),
+                    catalog = Array.Empty<SkillCatalogDto>(),
+                    conflicts = Array.Empty<SkillConflictDto>(),
+                    builtinVisibleToAgents = state.Config.Skills.BuiltinVisibleToAgents,
+                    scanPaths,
+                });
             }
 
             List<SkillConfigEntity> rows = await new SkillConfigRepository(state.Database).GetAllAsync();
+            (IReadOnlyList<AgentSkill> catalogSkills, IReadOnlyList<SkillConflict> conflicts) =
+                await state.BuildSkillCatalogAsync(cancellationToken);
+
+            List<SkillCatalogDto> catalog = catalogSkills
+                .Select(skill => new SkillCatalogDto(
+                    skill.Name,
+                    skill.Description,
+                    skill.Origin,
+                    skill.SourceType,
+                    skill.DirectoryPath.Contains("://", StringComparison.Ordinal)
+                        ? skill.DirectoryPath
+                        : state.RelativePath(skill.DirectoryPath),
+                    skill.Resources.ToList(),
+                    skill.Scripts.ToList(),
+                    state.Entries
+                        .Where(entry => entry.Runtime.Skills.Any(item =>
+                            string.Equals(item.Name, skill.Name, StringComparison.OrdinalIgnoreCase)))
+                        .Select(entry => entry.Profile.Id)
+                        .OrderBy(id => id, StringComparer.OrdinalIgnoreCase)
+                        .ToList()))
+                .OrderBy(item => item.Origin, StringComparer.OrdinalIgnoreCase)
+                .ThenBy(item => item.Name, StringComparer.OrdinalIgnoreCase)
+                .ToList();
+
             return Results.Ok(new
             {
                 enabled = true,
-                skills = rows.Select(row => ToDto(row, state)).ToList(),
+                skills = rows.Select(row => ToDto(row, state, catalogSkills)).ToList(),
+                catalog,
+                conflicts = conflicts
+                    .Select(item => new SkillConflictDto(
+                        item.Name, item.KeptOrigin, item.KeptPath, item.IgnoredOrigin, item.IgnoredPath))
+                    .ToList(),
+                builtinVisibleToAgents = state.Config.Skills.BuiltinVisibleToAgents,
+                scanPaths,
             });
         });
 
@@ -376,19 +421,26 @@ public static partial class AdminApi
         UpdatedAt = DateTime.UtcNow,
     };
 
-    private static AdminSkillDto ToDto(SkillConfigEntity entity, WebHostState state) => new(
+    private static AdminSkillDto ToDto(
+        SkillConfigEntity entity,
+        WebHostState state,
+        IReadOnlyList<AgentSkill>? catalog = null) => new(
         entity.Name,
         entity.Kind,
         entity.Path,
         entity.Description,
         entity.Body,
         entity.Enabled,
-        ResolveSkills(state, entity),
+        ResolveSkills(state, entity, catalog),
         entity.UpdatedAt,
-        entity.IsSystem);
+        entity.IsSystem,
+        ResolvePathExists(state, entity));
 
     /// <summary>目录来源下实际加载到的技能名，方便在配置页核对“目录 → 技能”的映射。</summary>
-    private static IReadOnlyList<string> ResolveSkills(WebHostState state, SkillConfigEntity entity)
+    private static IReadOnlyList<string> ResolveSkills(
+        WebHostState state,
+        SkillConfigEntity entity,
+        IReadOnlyList<AgentSkill>? catalog = null)
     {
         if (!string.Equals(entity.Kind, "directory", StringComparison.OrdinalIgnoreCase) ||
             string.IsNullOrWhiteSpace(entity.Path))
@@ -400,7 +452,11 @@ public static partial class AdminApi
             ? Path.GetFullPath(entity.Path)
             : Path.GetFullPath(Path.Combine(state.RepoRoot, entity.Path));
         string prefix = root.TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar;
-        return state.Runtime.Skills
+
+        // 目录 → 技能的映射必须基于全量目录，而不是默认档案的过滤结果，
+        // 否则某个档案加了 include 后，技能页会误报“0 个已加载”。
+        IReadOnlyList<AgentSkill> skills = catalog ?? state.Runtime.Skills;
+        return skills
             .Where(skill =>
             {
                 string directory = Path.GetFullPath(skill.DirectoryPath);
@@ -411,6 +467,20 @@ public static partial class AdminApi
             .Distinct(StringComparer.OrdinalIgnoreCase)
             .OrderBy(name => name, StringComparer.OrdinalIgnoreCase)
             .ToList();
+    }
+
+    private static bool? ResolvePathExists(WebHostState state, SkillConfigEntity entity)
+    {
+        if (!string.Equals(entity.Kind, "directory", StringComparison.OrdinalIgnoreCase) ||
+            string.IsNullOrWhiteSpace(entity.Path))
+        {
+            return null;
+        }
+
+        string absolute = Path.IsPathRooted(entity.Path)
+            ? Path.GetFullPath(entity.Path)
+            : Path.GetFullPath(Path.Combine(state.RepoRoot, entity.Path));
+        return Directory.Exists(absolute);
     }
 
 }

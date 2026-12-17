@@ -22,6 +22,8 @@ export interface SkillInfo {
   resources: string[]
   scripts: string[]
   sourceType: string
+  /** builtin | imported | external | inline | mcp | class */
+  origin?: string
 }
 
 export interface BackgroundTask {
@@ -263,6 +265,32 @@ export interface AdminSkill {
   enabled: boolean
   resolvedSkills: string[]
   updatedAt: string
+  isSystem?: boolean
+  /** 目录来源是否存在；null/不适用表示内联技能。 */
+  pathExists?: boolean | null
+}
+
+/** 全量已发现技能（不做档案过滤），用于按来源分组与冲突展示。 */
+export interface SkillCatalogItem {
+  name: string
+  description: string
+  /** builtin | imported | external | inline | mcp | class */
+  origin: string
+  sourceType: string
+  path: string
+  resources: string[]
+  scripts: string[]
+  /** 当前能看到该技能的智能体档案 ID。 */
+  agents: string[]
+}
+
+/** 同名技能冲突：kept* 为实际生效版本，ignored* 为被覆盖版本。 */
+export interface SkillConflict {
+  name: string
+  keptOrigin: string
+  keptPath: string
+  ignoredOrigin: string
+  ignoredPath: string
 }
 
 export interface AdminModelProvider {

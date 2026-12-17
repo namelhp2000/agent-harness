@@ -120,6 +120,12 @@ public sealed class HarnessOptions
 
     public bool EnableSkills { get; set; } = true;
 
+    /// <summary>内置技能是否默认对档案可见；false 时 include 为空的档案不再自动获得内置技能。</summary>
+    public bool BuiltinSkillsVisibleToAgents { get; set; } = true;
+
+    /// <summary>仓库内置技能根目录（由宿主按配置识别，通常为名为 skills 的目录）。</summary>
+    public List<string> BuiltinSkillRoots { get; } = [];
+
     public List<string> SkillPaths { get; } = [];
 
     public List<InlineSkillDefinition> InlineSkills { get; } = [];
@@ -178,6 +184,9 @@ public sealed class HarnessRuntime : IAsyncDisposable
 
     public required IReadOnlyList<AgentSkill> Skills { get; init; }
 
+    /// <summary>加载时的同名冲突记录（谁生效、谁被忽略），用于配置页诊断。</summary>
+    public IReadOnlyList<SkillConflict> SkillConflicts { get; init; } = [];
+
     public required IReadOnlyList<McpToolset> McpToolsets { get; init; }
 
     /// <summary>运行时 MCP 连接表（含仅为技能源建立的连接）；技能来源与诊断使用。</summary>
@@ -227,11 +236,59 @@ public static class HarnessAgentFactory
         - 不确定的信息要明确说明不确定性。
         """;
 
+    /// <summary>
+    /// 判断目录是否属于仓库内置技能目录。宿主传入的 builtinRoots 优先；
+    /// 兼容旧调用时回退到「工作区/skills」与「进程当前目录/skills」。
+    /// </summary>
+    public static bool IsBuiltinSkillDirectory(string directory, IEnumerable<string> builtinRoots)
+    {
+        string full;
+        try
+        {
+            full = Path.GetFullPath(directory);
+        }
+        catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException)
+        {
+            return false;
+        }
+
+        char separator = Path.DirectorySeparatorChar;
+        foreach (string root in builtinRoots.Where(root => !string.IsNullOrWhiteSpace(root)))
+        {
+            string normalized;
+            try
+            {
+                normalized = Path.GetFullPath(root).TrimEnd(separator, Path.AltDirectorySeparatorChar);
+            }
+            catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException)
+            {
+                continue;
+            }
+
+            if (full.Equals(normalized, StringComparison.OrdinalIgnoreCase) ||
+                full.StartsWith(normalized + separator, StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static IEnumerable<string> BuiltinRoots(HarnessOptions options)
+    {
+        yield return Path.Combine(options.WorkspaceRoot, "skills");
+        yield return "skills";
+        foreach (string root in options.BuiltinSkillRoots)
+        {
+            yield return root;
+        }
+    }
+
     public static async Task<HarnessRuntime> CreateAsync(
         IChatClient chatClient,
         HarnessOptions options,
-        IHarnessLogger? logger = null,
-        CancellationToken cancellationToken = default)
+        IHarnessLogger? logger = null,        CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(chatClient);
         ArgumentNullException.ThrowIfNull(options);
@@ -343,13 +400,24 @@ public static class HarnessAgentFactory
         }
 
         IReadOnlyList<AgentSkill> skills = [];
+        IReadOnlyList<SkillConflict> skillConflicts = [];
         if (options.EnableSkills)
         {
             List<string> directories = options.SkillPaths.Count > 0
                 ? options.SkillPaths
                 : [Path.Combine(options.WorkspaceRoot, "skills"), "skills"];
 
-            var requests = directories.Select(SkillSourceRequest.Directory).ToList();
+            var requests = directories
+                .Select(directory => new SkillSourceRequest
+                {
+                    Type = "directory",
+                    Root = directory,
+                    Options = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+                    {
+                        ["origin"] = IsBuiltinSkillDirectory(directory, BuiltinRoots(options)) ? "builtin" : "external",
+                    },
+                })
+                .ToList();
             requests.AddRange(options.SkillSources);
 
             AgentSkillsSource source = await AgentSkillsSource
@@ -367,7 +435,15 @@ public static class HarnessAgentFactory
             }
 
             source = source.Filter(options.SkillInclude, options.SkillExclude);
+
+            // 内置技能默认全量可见；关闭后，include 为空的档案不再自动获得仓库内置技能。
+            if (!options.BuiltinSkillsVisibleToAgents && options.SkillInclude.Count == 0)
+            {
+                source = source.WithoutOrigin("builtin");
+            }
+
             skills = source.Skills;
+            skillConflicts = source.Conflicts;
 
             if (source.Skills.Count > 0)
             {
@@ -462,6 +538,7 @@ public static class HarnessAgentFactory
             Tools = effectiveTools,
             ContextProviders = providers,
             Skills = skills,
+            SkillConflicts = skillConflicts,
             McpToolsets = toolsets,
             McpClients = mcpClients,
             BackgroundAgents = options.BackgroundAgentHost,

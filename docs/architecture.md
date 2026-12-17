@@ -99,7 +99,16 @@ CLI 与 Web 共用同一条装配链：
 4. 上下文提供器：Todo、AgentMode、FileMemory、Skills（文件 + 内联，白/黑名单过滤）。
 5. 核心 `ChatClientAgent`：合并指令/消息/工具，去重后交给模型。
 6. 装饰器：`LoggingAgent`；可选 `LoopAgent`（评测循环，失败重试）。
-7. 返回 `HarnessRuntime`（含工具表、技能、MCP 连接，供宿主展示与释放）。
+7. 返回 `HarnessRuntime`（含工具表、技能、MCP 连接、技能冲突记录，供宿主展示与释放）。
+
+### 3.1 技能装配
+
+- 目录来源（`skills.paths` / `sources[type=directory]`）先按完整路径排序，再递归扫描 `**/SKILL.md`，避免文件系统枚举顺序导致同名结果漂移。
+- 每个技能带 `origin`：`imported/` 子目录 → `imported`；内置 `skills` 根 → `builtin`；其余目录 → `external`；内联/MCP/类技能各有独立值。
+- 同名技能按 `inline > imported > external > builtin > mcp > class` 保留一个生效版本，被覆盖方写入 `AgentSkillsSource.Conflicts`，随 `HarnessRuntime.SkillConflicts` 暴露给配置页。
+- `skills.builtinVisibleToAgents=false` 时，`include` 为空的档案会剔除 `builtin` 技能（显式 include 不受影响）。
+- 各档案运行时各自持有过滤后的技能表；`/api/meta` 与 `list_skills` 读同一份，配置页的“全量目录”是独立扫描 + 各运行时并集，二者不会互相污染。
+
 
 ## 4. 配置体系
 

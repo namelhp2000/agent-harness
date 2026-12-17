@@ -257,6 +257,17 @@ public static partial class AdminApi
             }
         }
 
+        IReadOnlyList<string>? mcpSkillSources = request.Skills?.McpSources;
+        if (mcpSkillSources is { Count: > 0 })
+        {
+            bool noMcpSkills = mcpSkillSources.Any(item =>
+                item.Equals(AgentProfileResolver.NoMcp, StringComparison.OrdinalIgnoreCase));
+            if (noMcpSkills && mcpSkillSources.Count > 1)
+            {
+                errors.Add($"skills.mcpSources 中的 '{AgentProfileResolver.NoMcp}' 必须单独使用。");
+            }
+        }
+
         _ = id;
         return errors;
     }

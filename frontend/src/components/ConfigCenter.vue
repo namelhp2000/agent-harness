@@ -9,7 +9,7 @@ import { api, ApiError } from '../api'
 import { can } from '../auth'
 import type {
   AdminAgent, AdminDatabase, AdminMcp, AdminModel, AdminModelProvider, AdminPlugins,
-  AdminSkill, AdminTool, MutationResult, SkillFileContent, SkillTreeNode,
+  AdminSkill, AdminTool, MutationResult, SkillCatalogItem, SkillConflict, SkillFileContent, SkillTreeNode,
 } from '../types'
 import PermissionButton from './PermissionButton.vue'
 
@@ -79,6 +79,11 @@ const tools = ref<AdminTool[]>([])
 const modules = ref<string[]>([])
 const mcps = ref<AdminMcp[]>([])
 const skills = ref<AdminSkill[]>([])
+/** 全量已发现技能（不过滤档案），用于来源分组与冲突展示。 */
+const skillCatalog = ref<SkillCatalogItem[]>([])
+const skillConflicts = ref<SkillConflict[]>([])
+const skillScanPaths = ref<string[]>([])
+const builtinVisibleToAgents = ref(true)
 const enabled = ref<Record<TabName, boolean>>({ agents: true, models: true, tools: true, mcp: true, skills: true })
 const switching = reactive(new Set<string>())
 
@@ -211,10 +216,11 @@ const toolChoiceGroups = computed(() => groupChoices(tools.value.map((tool) => (
 const toolCategoryChoices = computed(() => Array.from(new Set(
   tools.value.map((tool) => tool.category).filter((value): value is string => Boolean(value)),
 )).sort())
-const skillChoiceGroups = computed(() => groupChoices(skills.value.map((skill) => ({
+const skillChoiceGroups = computed(() => groupChoices(skillCatalog.value.map((skill) => ({
   value: skill.name,
-  hint: skill.description || skill.path || '',
-  group: skill.kind === 'inline' ? '内联技能' : '目录技能',
+  hint: [originLabel(skill.origin), skill.path, skillVisibleInForm(skill) ? '' : '当前档案过滤']
+    .filter(Boolean).join(' · '),
+  group: originLabel(skill.origin),
 }))))
 const mcpChoiceGroups = computed(() => groupChoices(mcps.value.map((server) => ({
   value: server.name,
@@ -288,6 +294,98 @@ function scopeLabel(values: string[]): string {
   if (values.includes('none')) return '显式关闭'
   return `${values.length} 项`
 }
+
+/* ---------------- 技能来源分组与档案可见性预览 ---------------- */
+const ORIGIN_LABELS: Record<string, string> = {
+  builtin: '内置系统技能',
+  imported: '导入技能',
+  external: '外部来源技能',
+  inline: '内联技能',
+  mcp: 'MCP 技能',
+  class: '类技能',
+}
+
+function originLabel(origin?: string | null): string {
+  return ORIGIN_LABELS[(origin || '').toLowerCase()] || '外部来源技能'
+}
+
+function originTagType(origin?: string | null): 'success' | 'warning' | 'info' | 'danger' {
+  switch ((origin || '').toLowerCase()) {
+    case 'builtin': return 'info'
+    case 'imported': return 'success'
+    case 'inline': return 'warning'
+    default: return 'info'
+  }
+}
+
+/** 与后端 AgentSkillsSource.GlobMatch 保持一致的通配匹配（大小写不敏感）。 */
+function globMatch(value: string, pattern: string): boolean {
+  if (!pattern) return false
+  if (pattern === '*') return true
+  const parts = pattern.split('*')
+  let index = 0
+  for (let i = 0; i < parts.length; i += 1) {
+    const part = parts[i]
+    if (!part) continue
+    const found = value.toLowerCase().indexOf(part.toLowerCase(), index)
+    if (found < 0) return false
+    if (i === 0 && !pattern.startsWith('*') && found !== 0) return false
+    index = found + part.length
+  }
+  return pattern.endsWith('*') || index === value.length
+}
+
+/** 按当前表单的 include/exclude + 内置可见性规则，判断某技能是否会被该档案看到。 */
+function skillVisibleInForm(skill: SkillCatalogItem): boolean {
+  const include = skillIncludeValues.value
+  const exclude = skillExcludeValues.value
+  if (exclude.some((pattern) => globMatch(skill.name, pattern))) return false
+  if (include.length > 0) return include.some((pattern) => globMatch(skill.name, pattern))
+  if (!builtinVisibleToAgents.value && (skill.origin || '').toLowerCase() === 'builtin') return false
+  return true
+}
+
+const skillCatalogGroups = computed(() => {
+  const groups = new Map<string, SkillCatalogItem[]>()
+  filteredCatalog.value.forEach((skill) => {
+    const key = originLabel(skill.origin)
+    const items = groups.get(key) || []
+    items.push(skill)
+    groups.set(key, items)
+  })
+  return Array.from(groups, ([label, items]) => ({
+    label,
+    items: items.sort((a, b) => a.name.localeCompare(b.name)),
+  })).sort((a, b) => a.label.localeCompare(b.label))
+})
+
+const filteredCatalog = computed(() => {
+  const keywordValue = normalizedKeyword.value
+  if (!keywordValue) return skillCatalog.value
+  return skillCatalog.value.filter((skill) =>
+    [skill.name, skill.path, skill.description, skill.origin ?? '']
+      .filter(Boolean).join(' ').toLowerCase().includes(keywordValue))
+})
+
+const skillCatalogStats = computed(() => {
+  const stats: Record<string, number> = {}
+  skillCatalog.value.forEach((skill) => {
+    const key = (skill.origin || 'external').toLowerCase()
+    stats[key] = (stats[key] || 0) + 1
+  })
+  return stats
+})
+
+/** 按实际出现的来源生成统计标签，避免出现「内置 0」这类误导性计数。 */
+const skillOriginStats = computed(() => ['builtin', 'imported', 'external', 'inline', 'mcp', 'class']
+  .map((key) => ({ key, label: ORIGIN_LABELS[key], count: skillCatalogStats.value[key] || 0 }))
+  .filter((item) => item.count > 0))
+
+const skillVisibilityPreview = computed(() => {
+  const total = skillCatalog.value.length
+  const visible = skillCatalog.value.filter((skill) => skillVisibleInForm(skill)).length
+  return { total, visible, filtered: total - visible }
+})
 
 function visionLabel(model: AdminModel): string {
   if (model.supportsVision === true) return '支持图片输入'
@@ -373,6 +471,10 @@ async function loadAll() {
     if (skillRes.status === 'fulfilled') {
       skills.value = skillRes.value.skills
       enabled.value.skills = skillRes.value.enabled
+      skillCatalog.value = skillRes.value.catalog || []
+      skillConflicts.value = skillRes.value.conflicts || []
+      skillScanPaths.value = skillRes.value.scanPaths || []
+      builtinVisibleToAgents.value = skillRes.value.builtinVisibleToAgents !== false
     }
     plugins.value = pluginRes.status === 'fulfilled' ? pluginRes.value : null
     database.value = dbRes.status === 'fulfilled' ? dbRes.value : null
@@ -1639,6 +1741,60 @@ function emptyDescription(kind: TabName) {
       </div>
 
       <div v-else>
+        <div class="skill-catalog">
+          <div class="skill-catalog-head">
+            <div>
+              <b>已加载技能</b>
+              <span class="cell-sub">全量扫描结果，不受智能体档案过滤影响</span>
+            </div>
+            <div class="skill-catalog-stats">
+              <el-tag size="small" effect="plain">共 {{ skillCatalog.length }}</el-tag>
+              <el-tag
+                v-for="item in skillOriginStats" :key="item.key"
+                size="small" :type="originTagType(item.key)" effect="plain"
+              >{{ item.label }} {{ item.count }}</el-tag>
+            </div>
+          </div>
+
+          <el-alert
+            v-if="skillConflicts.length" type="warning" :closable="false" show-icon class="skill-conflict-alert"
+            :title="`检测到 ${skillConflicts.length} 个同名技能：按「内联 > 导入 > 外部 > 内置 > MCP > 类技能」只保留优先级最高者`"
+          >
+            <div v-for="conflict in skillConflicts" :key="`${conflict.name}-${conflict.ignoredPath}`" class="skill-conflict-row">
+              <b>{{ conflict.name }}</b>
+              <span>生效：{{ originLabel(conflict.keptOrigin) }} · <code>{{ conflict.keptPath }}</code></span>
+              <span>被覆盖：{{ originLabel(conflict.ignoredOrigin) }} · <code>{{ conflict.ignoredPath }}</code></span>
+            </div>
+          </el-alert>
+
+          <div v-if="!filteredCatalog.length" class="skill-catalog-empty">
+            未发现技能。扫描路径：{{ skillScanPaths.join('、') || '未配置' }}
+          </div>
+
+          <div v-for="group in skillCatalogGroups" :key="group.label" class="skill-origin-group">
+            <div class="skill-origin-title">{{ group.label }}<span>{{ group.items.length }}</span></div>
+            <div class="skill-chip-grid">
+              <div v-for="skill in group.items" :key="skill.name" class="skill-chip">
+                <div class="skill-chip-head">
+                  <b>{{ skill.name }}</b>
+                  <el-tag size="small" :type="originTagType(skill.origin)" effect="plain">{{ skill.sourceType }}</el-tag>
+                </div>
+                <div class="skill-chip-path" :title="skill.path">{{ skill.path }}</div>
+                <div class="skill-chip-foot">
+                  <span v-if="skill.agents.length" class="cell-sub">{{ skill.agents.length }} 个档案可见</span>
+                  <span v-else class="skill-chip-warn">无档案可见（被过滤）</span>
+                  <span v-if="skill.scripts.length" class="cell-sub">{{ skill.scripts.length }} 个脚本</span>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <p class="field-hint">
+            内置技能{{ builtinVisibleToAgents ? '默认随全局可见' : '默认不自动可见，需在档案 include 中显式选择' }}；
+            同名冲突时只保留一个生效版本，被覆盖的版本仍保留在磁盘上，可改名后重载。
+          </p>
+        </div>
+
         <el-table
           v-loading="loading" element-loading-text="正在加载技能配置…" :data="filteredSkills"
           row-key="name" size="small" class="config-table" max-height="460"
@@ -1648,6 +1804,7 @@ function emptyDescription(kind: TabName) {
               <div class="cell-main">{{ row.name }}</div>
               <div class="cell-sub">
                 <el-tag size="small" effect="plain">{{ row.kind === 'inline' ? '内联' : '目录' }}</el-tag>
+                <el-tag v-if="row.pathExists === false" size="small" type="danger" effect="plain">目录不存在</el-tag>
                 <span v-if="row.kind === 'directory'">{{ row.resolvedSkills.length }} 个已加载</span>
               </div>
             </template>
@@ -1875,6 +2032,14 @@ function emptyDescription(kind: TabName) {
                         <el-button size="small" @click="agentForm.skillsInclude = 'none'">显式关闭技能</el-button>
                         <span class="field-hint">额外目录与 MCP 技能源在「高级选项」中。</span>
                       </div>
+                      <p class="field-hint skill-visibility">
+                        全局 {{ skillVisibilityPreview.total }} 个技能 · 当前档案可见
+                        <b>{{ skillVisibilityPreview.visible }}</b> 个
+                        <template v-if="skillVisibilityPreview.filtered">
+                          · 被过滤 <b>{{ skillVisibilityPreview.filtered }}</b> 个（选项后标注「当前档案过滤」）
+                        </template>
+                        ；内置技能{{ builtinVisibleToAgents ? '默认随全局可见' : '默认不自动可见，需显式 include' }}。
+                      </p>
                     </el-form-item>
                   </el-tab-pane>
 

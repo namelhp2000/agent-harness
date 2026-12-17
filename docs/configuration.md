@@ -207,9 +207,10 @@ dotnet run --project src/AgentHarness.Cli -- --prompt "你好"
 
 | 字段 | 说明 |
 | --- | --- |
-| `include` | 技能名白名单（`*` 通配） |
-| `exclude` | 技能名黑名单 |
-| `additionalPaths` | 档案额外追加的技能目录（相对仓库根） |
+| `include` | 技能名白名单（`*` 通配）。留空 = 继承全局；非空 = 只暴露匹配项（覆盖全局白名单）；`["none"]` = 显式关闭（匹配不到任何技能） |
+| `exclude` | 技能名黑名单，始终与全局 `exclude` 取并集，优先于 `include` |
+| `additionalPaths` | 档案额外追加的技能目录（相对仓库根），与全局 `paths` 取并集 |
+| `mcpSources` | 该档案可用的 MCP 技能服务器；留空继承全局，`["none"]` 显式清空；`none` 必须单独使用（服务端校验） |
 | `enableScripts` | 覆盖全局脚本开关（可空） |
 
 ## 4. 智能体档案 `agents`
@@ -298,10 +299,32 @@ dotnet run --project src/AgentHarness.Cli -- --prompt "你好"
 | `sources` | `[]` | `[{ "type": "directory", "path": "skills", "enabled": true }]`；`type` 可来自插件注册的技能来源，`options` 传入自定义参数 |
 | `inline` | `[]` | 内联技能：`{ name, description, body, enabled }` |
 | `include` / `exclude` | `[]` | 全局技能名白/黑名单 |
+| `builtinVisibleToAgents` | `true` | 内置技能是否默认对每个档案可见；`false` 时技能 include 为空的档案不再自动获得 `builtin` 技能（必须显式 include）。环境变量：`HARNESS_CFG__Skills__BuiltinVisibleToAgents=false` |
 | `enableScripts` | `true` | 是否允许执行 `scripts/` |
 | `requireApprovalForScripts` | `true` | 脚本执行是否需要审批 |
 | `maxBodyChars` | `24000` | 单技能正文上限 |
 | `scriptTimeoutSeconds` | `60` | 脚本超时 |
+
+### 来源归类与重名优先级
+
+技能按来源归类（`AgentSkill.Origin`）：
+
+| origin | 判定方式 |
+| --- | --- |
+| `builtin` | 位于名为 `skills` 的内置扫描目录下（不含 `imported/`） |
+| `imported` | 位于扫描目录的 `imported/` 子目录（zip / Git 导入的落地位置） |
+| `external` | 档案 `additionalPaths` 或额外目录来源 |
+| `inline` | 配置中心内联技能 |
+| `mcp` | MCP 技能源 |
+| `class` | C# 类技能 |
+
+同名技能按固定优先级只保留一个生效版本：
+
+```
+inline (0) > imported (1) > external (2) > builtin (3) > mcp (4) > class (5)
+```
+
+被覆盖的版本不会删除，加载时会记录冲突（配置中心技能页展示“生效 / 被覆盖”），导入接口也会在返回结果里给出 `conflicts`。目录扫描已按路径排序，同一目录内的重名结果稳定。
 
 ### 开源技能导入（SKILL.md / zip / Git）
 

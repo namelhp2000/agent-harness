@@ -164,6 +164,7 @@ public static class ClassSkillRegistry
             DirectoryPath = $"class://{name}",
             SkillFilePath = $"class://{name}/SKILL.md",
             SourceType = "class",
+            Origin = "class",
             ContentProvider = new ClassSkillContentProvider(skill),
             Frontmatter = new SkillFrontmatter
             {

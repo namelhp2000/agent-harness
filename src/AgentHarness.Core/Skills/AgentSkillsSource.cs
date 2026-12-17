@@ -37,6 +37,12 @@ public sealed class AgentSkill
     /// <summary>来源类型（directory / inline / 插件自定义）。</summary>
     public string SourceType { get; init; } = "directory";
 
+    /// <summary>
+    /// 来源归类：builtin（仓库内置）/ imported（zip/Git 导入）/ external（额外目录、插件）/
+    /// inline（配置内联）/ mcp / class。用于列表分组与重名优先级。
+    /// </summary>
+    public string Origin { get; init; } = "external";
+
     /// <summary>内联技能没有真实目录，浏览时只展示 SKILL.md 虚拟文件。</summary>
     public bool IsInline => string.Equals(this.SourceType, "inline", StringComparison.OrdinalIgnoreCase);
 
@@ -65,23 +71,93 @@ public sealed class InlineSkillDefinition
     public string Body { get; set; } = string.Empty;
 }
 
+/// <summary>同名技能冲突：记录最终生效的版本与被忽略的版本，避免静默覆盖。</summary>
+public sealed class SkillConflict
+{
+    public required string Name { get; init; }
+
+    public required string KeptOrigin { get; init; }
+
+    public required string KeptPath { get; init; }
+
+    public required string IgnoredOrigin { get; init; }
+
+    public required string IgnoredPath { get; init; }
+}
+
 /// <summary>
 /// 技能来源：从文件系统扫描 SKILL.md。实现“渐进披露”的第一层（只暴露 name/description）。
 /// </summary>
 public sealed class AgentSkillsSource
 {
     private readonly List<AgentSkill> _skills = [];
+    private readonly List<SkillConflict> _conflicts = [];
 
     public IReadOnlyList<AgentSkill> Skills => this._skills;
 
+    /// <summary>加载过程中被同名技能覆盖的记录（用于配置页与导入结果提示）。</summary>
+    public IReadOnlyList<SkillConflict> Conflicts => this._conflicts;
+
+    /// <summary>
+    /// 重名优先级：数字越小越优先。显式配置 &gt; 用户导入 &gt; 额外目录 &gt; 仓库内置 &gt; MCP &gt; 类技能。
+    /// </summary>
+    public static int OriginRank(string? origin) => origin?.Trim().ToLowerInvariant() switch
+    {
+        "inline" => 0,
+        "imported" => 1,
+        "external" => 2,
+        "builtin" => 3,
+        "mcp" => 4,
+        "class" => 5,
+        _ => 6,
+    };
+
     public void Add(AgentSkill skill)
     {
-        if (this._skills.Any(s => string.Equals(s.Name, skill.Name, StringComparison.OrdinalIgnoreCase)))
+        int index = this._skills.FindIndex(item =>
+            string.Equals(item.Name, skill.Name, StringComparison.OrdinalIgnoreCase));
+        if (index < 0)
         {
+            this._skills.Add(skill);
             return;
         }
 
-        this._skills.Add(skill);
+        AgentSkill existing = this._skills[index];
+        bool sameLocation = string.Equals(existing.DirectoryPath, skill.DirectoryPath, StringComparison.OrdinalIgnoreCase) &&
+                            string.Equals(existing.Origin, skill.Origin, StringComparison.OrdinalIgnoreCase);
+        if (sameLocation)
+        {
+            // 多档案共用同一份扫描结果时会出现完全相同的一条，重复加入不算冲突。
+            return;
+        }
+
+        int newRank = OriginRank(skill.Origin);
+        int oldRank = OriginRank(existing.Origin);
+        bool replace = newRank < oldRank ||
+                       (newRank == oldRank && string.Compare(
+                           skill.DirectoryPath, existing.DirectoryPath, StringComparison.OrdinalIgnoreCase) < 0);
+        if (replace)
+        {
+            this._skills[index] = skill;
+            this._conflicts.Add(new SkillConflict
+            {
+                Name = skill.Name,
+                KeptOrigin = skill.Origin,
+                KeptPath = skill.DirectoryPath,
+                IgnoredOrigin = existing.Origin,
+                IgnoredPath = existing.DirectoryPath,
+            });
+            return;
+        }
+
+        this._conflicts.Add(new SkillConflict
+        {
+            Name = skill.Name,
+            KeptOrigin = existing.Origin,
+            KeptPath = existing.DirectoryPath,
+            IgnoredOrigin = skill.Origin,
+            IgnoredPath = skill.DirectoryPath,
+        });
     }
 
     public AgentSkill? Find(string name)
@@ -149,6 +225,7 @@ public sealed class AgentSkillsSource
             DirectoryPath = directory,
             SkillFilePath = Path.Combine(directory, "SKILL.md"),
             SourceType = "inline",
+            Origin = "inline",
             Frontmatter = new SkillFrontmatter
             {
                 Name = name,
@@ -255,10 +332,25 @@ public sealed class AgentSkillsSource
             filtered.Add(skill);
         }
 
+        filtered._conflicts.AddRange(this._conflicts);
         return filtered;
     }
 
-    public static AgentSkill LoadSkill(string skillFilePath)
+    /// <summary>剔除某个来源归类的技能（用于“内置技能默认不可见”的规则）。</summary>
+    public AgentSkillsSource WithoutOrigin(string origin)
+    {
+        var filtered = new AgentSkillsSource();
+        foreach (AgentSkill skill in this._skills.Where(s =>
+                     !string.Equals(s.Origin, origin, StringComparison.OrdinalIgnoreCase)))
+        {
+            filtered.Add(skill);
+        }
+
+        filtered._conflicts.AddRange(this._conflicts);
+        return filtered;
+    }
+
+    public static AgentSkill LoadSkill(string skillFilePath, string? origin = null)
     {
         string fullPath = Path.GetFullPath(skillFilePath);
         string content = File.ReadAllText(fullPath);
@@ -276,6 +368,7 @@ public sealed class AgentSkillsSource
             Body = body,
             DirectoryPath = directory,
             SkillFilePath = fullPath,
+            Origin = string.IsNullOrWhiteSpace(origin) ? "external" : origin,
             Frontmatter = frontmatter,
         };
 

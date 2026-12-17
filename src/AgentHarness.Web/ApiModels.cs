@@ -105,7 +105,8 @@ public sealed record SkillInfoDto(
     string Directory,
     IReadOnlyList<string> Resources,
     IReadOnlyList<string> Scripts,
-    string SourceType = "directory");
+    string SourceType = "directory",
+    string Origin = "external");
 
 public sealed record SkillDetailDto(
     string Name,

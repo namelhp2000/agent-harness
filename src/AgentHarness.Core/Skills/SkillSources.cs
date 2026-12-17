@@ -116,9 +116,11 @@ public sealed class DirectorySkillSource : ISkillSource
         try
         {
             // Linux 下文件名大小写敏感；按文件名过滤，兼容 skill.md / Skill.md 等写法。
+            // 排序保证同一目录内重名技能的结果稳定，不受文件系统枚举顺序影响。
             files = Directory
                 .EnumerateFiles(root, "*", SearchOption.AllDirectories)
                 .Where(path => string.Equals(Path.GetFileName(path), "SKILL.md", StringComparison.OrdinalIgnoreCase))
+                .OrderBy(path => path, StringComparer.OrdinalIgnoreCase)
                 .ToList();
         }
         catch (IOException ex)
@@ -127,14 +129,24 @@ public sealed class DirectorySkillSource : ISkillSource
             return Task.FromResult<IReadOnlyList<AgentSkill>>(skills);
         }
 
+        string configuredOrigin = context.Request.Options.TryGetValue("origin", out string? origin) &&
+                                  !string.IsNullOrWhiteSpace(origin)
+            ? origin.Trim()
+            : "external";
+
         foreach (string file in files)
         {
             cancellationToken.ThrowIfCancellationRequested();
             try
             {
-                AgentSkill skill = AgentSkillsSource.LoadSkill(file);
+                string relative = Path.GetRelativePath(root, file).Replace('\\', '/');
+                string skillOrigin = relative.StartsWith("imported/", StringComparison.OrdinalIgnoreCase) ||
+                                     relative.Contains("/imported/", StringComparison.OrdinalIgnoreCase)
+                    ? "imported"
+                    : configuredOrigin;
+                AgentSkill skill = AgentSkillsSource.LoadSkill(file, skillOrigin);
                 skills.Add(skill);
-                context.Logger.Debug("skills", $"加载技能 {skill.Name}（{file}）");
+                context.Logger.Debug("skills", $"加载技能 {skill.Name}（{skillOrigin}：{file}）");
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or FormatException)
             {

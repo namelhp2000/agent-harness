@@ -68,6 +68,7 @@ public static class HarnessRuntimeBuilder
             EnableMemory = config.Memory.Enabled && agent.EnableMemory,
             MemoryDirectory = config.Memory.Directory,
             EnableSkills = config.Skills.Enabled && agent.EnableSkills,
+            BuiltinSkillsVisibleToAgents = config.Skills.BuiltinVisibleToAgents,
             EnableSkillScripts = config.Skills.EnableScripts && (agent.Skills.EnableScripts ?? true),
             RequireApprovalForSkillScripts = config.Skills.RequireApprovalForScripts,
             EnableBackgroundAgents = config.BackgroundAgents.Enabled && agent.EnableBackgroundAgents,
@@ -92,6 +93,13 @@ public static class HarnessRuntimeBuilder
         options.CompactionPipeline.AddRange(config.Compaction.Pipeline);
         options.HttpAllowedHosts.AddRange(config.Tools.Http.AllowedHosts);
         options.SkillPaths.AddRange(profile.SkillPaths);
+        // 仓库内置技能根目录：配置里名为 skills 的目录（宿主不依赖当前工作目录判断）。
+        options.BuiltinSkillRoots.AddRange(config.Skills.Paths
+            .Where(path => !string.IsNullOrWhiteSpace(path) &&
+                           Path.GetFileName(path.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar))
+                               .Equals("skills", StringComparison.OrdinalIgnoreCase))
+            .Select(Path.GetFullPath)
+            .Distinct(StringComparer.OrdinalIgnoreCase));
         options.AllMcpServers.AddRange(config.McpServers.Where(server => server.Enabled));
         options.BackgroundAgentOptions.MaxConcurrent = config.BackgroundAgents.MaxConcurrent;
         options.BackgroundAgentOptions.TimeoutSeconds = config.BackgroundAgents.TimeoutSeconds;

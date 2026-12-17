@@ -509,6 +509,12 @@ public sealed class SkillsSettings
 
     public bool RequireApprovalForScripts { get; set; } = true;
 
+    /// <summary>
+    /// 内置技能是否默认对每个智能体档案可见。默认 true（继承全局）；
+    /// 设为 false 后，技能 include 为空的档案不再自动获得 builtin 技能，必须显式 include。
+    /// </summary>
+    public bool BuiltinVisibleToAgents { get; set; } = true;
+
     public int MaxBodyChars { get; set; } = 24000;
 
     public int ScriptTimeoutSeconds { get; set; } = 60;

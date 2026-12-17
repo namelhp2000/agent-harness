@@ -111,6 +111,7 @@ public sealed class McpSkillSource : ISkillSource
                 DirectoryPath = $"mcp://{server}/{name}",
                 SkillFilePath = $"mcp://{server}/{name}/SKILL.md",
                 SourceType = "mcp",
+                Origin = "mcp",
                 ContentProvider = new McpSkillContentProvider(client, server, name, resourceTool, scriptTool),
                 Frontmatter = new SkillFrontmatter
                 {
@@ -216,6 +217,7 @@ public sealed class McpSkillSource : ISkillSource
                 DirectoryPath = $"mcp://{server}/{name}",
                 SkillFilePath = entry.Value.Uri,
                 SourceType = "mcp",
+                Origin = "mcp",
                 ContentProvider = new McpSkillContentProvider(client, server, name, resourceTool: null, scriptTool: null),
                 Frontmatter = new SkillFrontmatter { Name = name, Description = description ?? string.Empty },
             };

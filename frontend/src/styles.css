@@ -469,7 +469,55 @@ button, input, textarea { font-family: inherit; }
 
 .drawer-head-actions { display: flex; align-items: center; gap: 6px; flex-shrink: 0; }
 
-/* 保存前差异摘要 */
+/* 技能来源分组 */
+.skill-catalog {
+  border: 1px solid var(--line); border-radius: 14px;
+  padding: 14px 16px; margin-bottom: 14px;
+  background: rgba(148, 163, 184, 0.03);
+}
+.skill-catalog-head {
+  display: flex; align-items: center; justify-content: space-between;
+  gap: 12px; flex-wrap: wrap; margin-bottom: 10px;
+}
+.skill-catalog-head b { font-size: 13px; margin-right: 8px; }
+.skill-catalog-stats { display: flex; gap: 6px; flex-wrap: wrap; }
+.skill-conflict-alert { margin-bottom: 10px; }
+.skill-conflict-row {
+  display: flex; flex-direction: column; gap: 2px;
+  font-size: 11.5px; color: var(--muted); margin-top: 6px;
+}
+.skill-conflict-row b { color: var(--text); font-size: 12px; }
+.skill-conflict-row code { font-family: var(--mono); font-size: 11px; }
+.skill-catalog-empty { font-size: 12px; color: var(--muted); padding: 6px 0; }
+.skill-origin-group { margin-bottom: 12px; }
+.skill-origin-title {
+  display: flex; align-items: center; gap: 8px;
+  font-size: 11px; letter-spacing: 0.6px; text-transform: uppercase;
+  color: #a5b4fc; margin-bottom: 8px;
+}
+.skill-origin-title span {
+  font-size: 10px; padding: 1px 7px; border-radius: 999px;
+  background: rgba(148, 163, 184, 0.14); color: var(--muted);
+}
+.skill-chip-grid {
+  display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
+  gap: 8px;
+}
+.skill-chip {
+  border: 1px solid var(--line); border-radius: 10px;
+  padding: 8px 10px; min-width: 0;
+  background: rgba(15, 23, 42, 0.5);
+}
+.skill-chip-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.skill-chip-head b { font-size: 12.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.skill-chip-path {
+  font-family: var(--mono); font-size: 10.5px; color: var(--muted);
+  margin: 4px 0 6px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.skill-chip-foot { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.skill-chip-warn { font-size: 10.5px; color: var(--warn); }
+.skill-visibility b { color: #c7d3ea; }
+
 .diff-dialog { border-radius: 16px; border: 1px solid var(--line-strong); background: #0d1526; }
 .diff-intro { margin: 0 0 12px; font-size: 12.5px; color: var(--muted); }
 .diff-table { --el-table-border-color: var(--line); }

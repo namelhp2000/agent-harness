@@ -141,6 +141,87 @@ public sealed class WebHostState : IAsyncDisposable
 
     public IReadOnlyList<AgentRuntimeEntry> Entries => this._entries.Values.ToList();
 
+    /// <summary>
+    /// 全量技能目录：按全局配置扫描目录/内联/类技能，再并入各档案运行时加载到的技能
+    /// （补齐 MCP 等需要活连接的来源）。不做档案过滤，用于配置页展示“全局可用”清单与冲突。
+    /// </summary>
+    public async Task<(IReadOnlyList<AgentSkill> Skills, IReadOnlyList<SkillConflict> Conflicts)> BuildSkillCatalogAsync(
+        CancellationToken cancellationToken = default)
+    {
+        var requests = new List<SkillSourceRequest>();
+        string[] builtinRoots = BuiltinSkillRoots();
+        foreach (string path in this.Config.Skills.Paths.Where(path => !string.IsNullOrWhiteSpace(path)))
+        {
+            requests.Add(new SkillSourceRequest
+            {
+                Type = "directory",
+                Root = path,
+                Options = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+                {
+                    ["origin"] = HarnessAgentFactory.IsBuiltinSkillDirectory(path, builtinRoots)
+                        ? "builtin"
+                        : "external",
+                },
+            });
+        }
+
+        // MCP 来源需要活连接，目录扫描阶段跳过，由下方各档案运行时补齐。
+        foreach (SkillSourceSettings source in this.Config.Skills.Sources.Where(source =>
+                     source.Enabled &&
+                     !source.Type.Equals("directory", StringComparison.OrdinalIgnoreCase) &&
+                     !source.Type.Equals("mcp", StringComparison.OrdinalIgnoreCase)))
+        {
+            requests.Add(new SkillSourceRequest
+            {
+                Type = source.Type,
+                Root = source.Path,
+                Options = new Dictionary<string, string>(source.Options, StringComparer.OrdinalIgnoreCase),
+            });
+        }
+
+        foreach (InlineSkillSettings inline in this.Config.Skills.Inline.Where(item => item.Enabled))
+        {
+            if (string.IsNullOrWhiteSpace(inline.Name) || string.IsNullOrWhiteSpace(inline.Body))
+            {
+                continue;
+            }
+
+            requests.Add(new SkillSourceRequest
+            {
+                Type = "inline",
+                Options = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+                {
+                    ["name"] = inline.Name,
+                    ["description"] = inline.Description ?? string.Empty,
+                    ["body"] = inline.Body,
+                },
+            });
+        }
+
+        AgentSkillsSource catalog = await AgentSkillsSource
+            .BuildFromRequestsAsync(requests, this.Logger, cancellationToken)
+            .ConfigureAwait(false);
+
+        foreach (AgentRuntimeEntry entry in this.Entries)
+        {
+            foreach (AgentSkill skill in entry.Runtime.Skills)
+            {
+                catalog.Add(skill);
+            }
+        }
+
+        return (catalog.Skills, catalog.Conflicts);
+    }
+
+    /// <summary>仓库内置技能根目录：配置里名为 skills 的目录，按实际路径识别。</summary>
+    private string[] BuiltinSkillRoots() => this.Config.Skills.Paths
+        .Where(path => !string.IsNullOrWhiteSpace(path) &&
+                       Path.GetFileName(path.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar))
+                           .Equals("skills", StringComparison.OrdinalIgnoreCase))
+        .Select(Path.GetFullPath)
+        .Distinct(StringComparer.OrdinalIgnoreCase)
+        .ToArray();
+
     public string DisplayModel => this._defaultEntry.Profile.DisplayModel;
 
     public static async Task<WebHostState> CreateAsync(
@@ -428,10 +509,13 @@ public sealed class WebHostState : IAsyncDisposable
                 .Select(skill => new SkillInfoDto(
                     skill.Name,
                     skill.Description,
-                    this.RelativePath(skill.DirectoryPath),
+                    skill.DirectoryPath.Contains("://", StringComparison.Ordinal)
+                        ? skill.DirectoryPath
+                        : this.RelativePath(skill.DirectoryPath),
                     skill.Resources.ToList(),
                     skill.Scripts.ToList(),
-                    skill.SourceType))
+                    skill.SourceType,
+                    skill.Origin))
                 .ToList();
 
             var mcp = new List<McpServerInfoDto>();

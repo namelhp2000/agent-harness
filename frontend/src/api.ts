@@ -1,7 +1,8 @@
 import type {
   AdminAgent, AdminDatabase, AdminMcp, AdminModel, AdminModelProvider, AdminPlugins, AdminRole, AdminSkill, AdminTool,
   AdminUser, AgentProfile, AuthAuditEntry, AuthLoginSession, AuthMe, AuthSession, BackgroundTask, MenuCatalogResponse,
-  MenuNode, Meta, MutationResult, PermissionDef, RolePreview, SessionDetail, SessionSummary, SkillFileContent, SkillTreeNode,
+  MenuNode, Meta, MutationResult, PermissionDef, RolePreview, SessionDetail, SessionSummary, SkillCatalogItem,
+  SkillConflict, SkillFileContent, SkillTreeNode,
   LogPage, ErrorLogEntry, OperationLogEntry, LogCenterStats,
 } from './types'
 import { clearToken, getRefreshToken, getToken, setRefreshToken, setToken } from './token'
@@ -237,7 +238,14 @@ export const api = {
   toggleMcp: (name: string, enabled: boolean) =>
     request<MutationResult>(`/api/admin/mcp-servers/${encodeURIComponent(name)}/toggle`, json({ enabled })),
 
-  adminSkills: () => request<{ enabled: boolean; skills: AdminSkill[] }>('/api/admin/skills'),
+  adminSkills: () => request<{
+    enabled: boolean
+    skills: AdminSkill[]
+    catalog?: SkillCatalogItem[]
+    conflicts?: SkillConflict[]
+    builtinVisibleToAgents?: boolean
+    scanPaths?: string[]
+  }>('/api/admin/skills'),
   createSkill: (body: unknown) => request<MutationResult>('/api/admin/skills', json(body)),
   updateSkill: (name: string, body: unknown) => request<MutationResult>(`/api/admin/skills/${encodeURIComponent(name)}`, put(body)),
   deleteSkill: (name: string) => request<MutationResult>(`/api/admin/skills/${encodeURIComponent(name)}`, { method: 'DELETE' }),
