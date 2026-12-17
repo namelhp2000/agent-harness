@@ -5,6 +5,7 @@ using AgentHarness.Abstractions.Agent;
 using AgentHarness.Abstractions.Chat;
 using AgentHarness.Abstractions.Tools;
 using AgentHarness.Core.Diagnostics;
+using AgentHarness.Core.Hooks;
 using AgentHarness.Core.Providers;
 using AgentHarness.Core.Tools;
 
@@ -78,6 +79,12 @@ public sealed class ChatClientAgentOptions
     public string InitialMode { get; set; } = AgentModeProvider.ExecuteMode;
 
     public IToolApprovalPolicy? ApprovalPolicy { get; set; }
+
+    /// <summary>运行/工具扩展点（默认关闭，由宿主配置显式启用）。</summary>
+    public HookRunner? Hooks { get; set; }
+
+    /// <summary>文件快照跟踪器兜底（Web 宿主按会话注入，CLI 可直接设置）。</summary>
+    public IFileChangeTracker? FileChangeTracker { get; set; }
 }
 
 /// <summary>
@@ -107,6 +114,8 @@ public sealed class ChatClientAgent : AIAgent
             MaxResultChars = this._options.MaxToolResultChars,
             MaxRetries = this._options.ToolMaxRetries,
             ApprovalPolicy = this._options.ApprovalPolicy,
+            Hooks = this._options.Hooks,
+            FileChangeTracker = this._options.FileChangeTracker,
         });
         ValidateProviderStateKeys(this._options.ContextProviders);
 
@@ -407,6 +416,29 @@ public sealed class ChatClientAgent : AIAgent
         var stopwatch = Stopwatch.StartNew();
         sink.Emit(new RunStartedEvent(this.Id, actualSession.SessionId, actualSession.ChatHistory.Count));
 
+        // run_start hook：失败策略为 abort 时直接终止本次运行（默认 ignore，仅审计）。
+        if (this._options.Hooks is { Enabled: true } startHooks)
+        {
+            try
+            {
+                await startHooks.RunAsync(
+                        "run_start",
+                        new Dictionary<string, string?>(StringComparer.OrdinalIgnoreCase)
+                        {
+                            ["agent"] = this.Id,
+                            ["session_id"] = actualSession.SessionId,
+                            ["history"] = actualSession.ChatHistory.Count.ToString(),
+                        },
+                        cancellationToken)
+                    .ConfigureAwait(false);
+            }
+            catch (HookAbortedException ex)
+            {
+                sink.Emit(new WarningEvent(ex.Message));
+                throw new InvalidOperationException(ex.Message, ex);
+            }
+        }
+
         List<ChatMessage> inputMessages = messages.Select(m => m.Clone()).ToList();
 
         // 输入消息立即进入会话历史：即使本轮异常/取消，用户输入也不会丢，且支持逐步持久化。
@@ -681,6 +713,30 @@ public sealed class ChatClientAgent : AIAgent
         }
 
         await this.CheckpointAsync(state, cancellationToken).ConfigureAwait(false);
+
+        // run_end hook：运行已结束，失败只记录审计，不再影响结果。
+        if (this._options.Hooks is { Enabled: true } endHooks)
+        {
+            try
+            {
+                await endHooks.RunAsync(
+                        "run_end",
+                        new Dictionary<string, string?>(StringComparer.OrdinalIgnoreCase)
+                        {
+                            ["agent"] = this.Id,
+                            ["session_id"] = state.Session.SessionId,
+                            ["iterations"] = state.Iterations.ToString(),
+                            ["tool_calls"] = state.ToolCallCount.ToString(),
+                            ["ok"] = "true",
+                        },
+                        cancellationToken)
+                    .ConfigureAwait(false);
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                state.Sink.Emit(new WarningEvent($"run_end hook 执行失败：{ex.Message}"));
+            }
+        }
 
         state.Sink.Emit(new RunCompletedEvent(
             this.Id,

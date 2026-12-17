@@ -418,6 +418,16 @@ public static class RbacMiddleware
             return Any(read ? "chat.use" : "chat.approve");
         }
 
+        if (value.StartsWith("/api/commands", StringComparison.OrdinalIgnoreCase))
+        {
+            return Any("chat.use");
+        }
+
+        if (value.StartsWith("/api/hooks", StringComparison.OrdinalIgnoreCase))
+        {
+            return Any(ConfigViews);
+        }
+
         if (value.StartsWith("/api/skills", StringComparison.OrdinalIgnoreCase))
         {
             return Any("skills.browse");

@@ -632,3 +632,43 @@ pnpm run build
 
 - Web 宿主通过静态 Web 资产清单提供 `wwwroot`，`dotnet build` 会把前端产物同步到 `bin/.../wwwroot`。
 - 正确顺序：`cd frontend && npm run build` → `dotnet build src/AgentHarness.Web` → 重启服务；只重建前端而不重建 Web 时，浏览器可能仍拿到旧 `index-*.js`。
+
+## 9. 增量契约：命令、hooks、仓库地图与文件回退（2026-12-18）
+
+### 9.1 新接口
+
+| 方法 | 路径 | 权限 | 说明 |
+| --- | --- | --- | --- |
+| `GET` | `/api/commands` | `chat.use` | `{enabled, items:[{name,description,template,allowArguments}]}`；关闭时 `items=[]` |
+| `GET` | `/api/hooks` | 配置查看权限 | `{enabled,count,events[]}`；**不返回命令正文** |
+
+### 9.2 `/api/meta` 新增字段（只增）
+
+| 字段 | 类型 | 说明 |
+| --- | --- | --- |
+| `repoMap` | `{files,directories,truncated,chars,builtAt,languages,topDirectories}?` | 仓库地图统计（TTL 缓存） |
+| `hooks` | `{enabled,count,events[]}?` | hooks 状态，与 `/api/hooks` 一致 |
+
+### 9.3 SSE `command` 事件
+
+```json
+{ "name": "review", "arguments": "并发安全", "description": "审查改动风险" }
+```
+
+- 仅在输入被识别为已配置命令时发送；随后正常进入 `run_start` / `model_request` 流程。
+- 前端可忽略（未知事件兼容）；当前用于输入选择的反馈与排障。
+
+### 9.4 回退响应与语义
+
+- `POST /api/sessions/{id}/rollback` 仍返回 `SessionDetailDto`，新增可选 `rollback`：
+  `{ restored, skipped, items:[{path,restored,reason}] }`。
+- 行为变化：现在会**同时还原本步骤被工具修改的文件**；默认跳过被外部修改的文件（原因逐条返回）。
+  前端确认文案与成功提示已同步；旧客户端忽略 `rollback` 字段即可。
+- 文件快照缺失/超大/工具中断时 `skipped` 计数并附原因，不会静默吞掉。
+
+### 9.5 前端交互
+
+- 输入框以 `/` 开头且无空格时显示命令菜单（名称 + 描述），↑/↓ 选择、Enter 回填、Esc 关闭；
+  参数直接写在命令后，由服务端展开。
+- 输入区提示：命令数量、仓库地图文件数、hooks 是否启用。
+- 回退确认文案更新为「同时恢复文件，外部修改默认跳过」；成功后提示恢复/跳过数量。

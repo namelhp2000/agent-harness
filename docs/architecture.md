@@ -1206,3 +1206,53 @@ python3 /tmp/e2e/matrix.py mcp       # stdio + HTTP MCP 连通与调用
 
 - `AgentModeProvider` 新增 `readonly`：与 `plan` 一样，`ToolInvoker` 在运行时拒绝所有 `RequiresApproval` 工具；区别在提示语（readonly 不要求输出计划）。
 - 初始模式由档案 `mode` 配置，仅在新会话（无模式状态）上生效；运行中切换仍由 `set_agent_mode` 或前端控制。
+
+## 26. P2 能力：命令、hooks、仓库地图、文件级回退（2026-12-18）
+
+### 26.1 自定义斜杠命令
+
+- 配置 `commands.items[]`（名称、描述、模板、是否允许参数）；`GET /api/commands` 只返回启用项。
+- `/api/chat` 在入口处用 `CommandCatalog.TryMatch` 匹配「第一段与命令名完全一致」的输入，
+  展开后作为用户消息进入会话；SSE 额外发 `command` 事件（名称/参数/描述）。
+- 未知命令与以 `/` 开头的路径保持原样，不误判；命令只做提示词展开，**不执行任何外部命令**。
+- 权限：`GET /api/commands` 与对话同属 `chat.use`。
+
+### 26.2 hooks（固定扩展点）
+
+- 扩展点：`run_start` / `run_end` / `pre_tool` / `post_tool`；工具事件支持工具名通配 `match`。
+- 执行位置：`ChatClientAgent` 运行前后、`ToolInvoker` 审批通过后与工具执行后（唯一工具执行入口）。
+- 安全边界：
+  - 默认 `hooks.enabled=false`，必须由管理员在配置中显式开启；
+  - 命令来自配置而非模型；通过 `/bin/sh -c` 在工作区目录执行；
+  - 单次超时 1–120s、输出上限、`ignore`/`abort` 失败策略；
+  - 每次执行写审计日志（模块 `hook`：事件、命令、退出码、耗时、截断输出）；
+  - `run_end`/`post_tool` 已无法回滚，`abort` 只记录；`run_start`/`pre_tool` 的 `abort` 会终止本次运行/工具。
+- payload 通过 `HARNESS_*` 环境变量传递（agent/session/tool/args/result/ok），不在命令行拼接用户输入。
+
+### 26.3 仓库地图
+
+- `RepoMapProvider` 惰性扫描工作区：目录、文件类型分布、主要目录、关键文件（README/工程文件/解决方案）。
+- 限制：`maxDepth`、`maxEntries`、`maxChars`；按 `refreshSeconds` 缓存，避免每次请求/启动全量扫描。
+- 注入为上下文指令（与项目规则同层），`/api/meta.repoMap` 只回传统计，不返回正文。
+- 定位是「轻量导航」，不做语法解析与符号图；精确内容仍用 `list_directory`/`search_files`/`grep`。
+
+### 26.4 文件级回退
+
+- `ToolInvoker` 在写/编辑/删除工具执行前后调用 `IFileChangeTracker`（由 `/api/chat` 按会话注入），
+  记录 before/after（Base64，单文件上限 `sessions.maxSnapshotBytes`）。
+- 快照随步骤检查点落盘（`{checkpointId}.files.json`），保留数量与历史检查点一致。
+- 回退：先恢复会话历史与提供器状态，再按快照逆序还原文件：
+  - 新建文件 → 删除；已存在文件 → 写回 before；
+  - 若当前内容 ≠ 工具写后内容（用户已手工修改），默认**跳过**并报告；
+    只有 `sessions.rollbackOverwriteExternal=true` 才强制覆盖；
+  - 超过大小上限/工具执行中断的文件标记为不可回退，接口逐条返回原因。
+- **边界**：只覆盖 write_file / edit_file / delete_file；`run_command` 等任意副作用不在快照范围。
+
+### 26.5 OS 级沙箱（阻塞）
+
+- 当前边界：工作区路径约束、命令黑名单/白名单、审批与超时；**不是** OS 沙箱。
+- 若接入容器/命名空间运行时，建议在 `ToolInvoker` 执行层前增加统一接口：
+  `ISandboxRunner.RunAsync(SandboxRequest{ Command, Workspace, Network, ReadOnly, Timeout })`，
+  由 `tools.shell.sandbox` 配置选择实现；未配置时保持现有进程执行。
+- 阻塞原因：本环境无 Docker/容器运行时与内核隔离能力，无法做真实逃逸验证；
+  不以路径校验冒充沙箱，文档与 UI 不宣称已隔离。

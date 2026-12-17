@@ -1162,3 +1162,95 @@ export HARNESS_CFG__WEB__CHAT__COLLAPSETOOLDETAILS=false
 ### 26.5 审批规则清理
 
 - 管理端“总是允许”会写入 `ah_approval_rules`；排查“为什么没有弹审批”时先查 `/api/meta` 的 `approvalRules`，并用 `DELETE /api/approval-rules?tool=…` 清理。
+
+## 27. 命令、hooks、仓库地图与文件快照（2026-12-18）
+
+### 27.1 斜杠命令 `commands`
+
+```json
+{
+  "commands": {
+    "enabled": true,
+    "items": [
+      {
+        "name": "review",
+        "description": "审查改动风险",
+        "template": "请审查以下范围：{args}",
+        "enabled": true,
+        "allowArguments": true
+      }
+    ]
+  }
+}
+```
+
+| 字段 | 说明 |
+| --- | --- |
+| `enabled` | 总开关；关闭时不返回命令，输入按普通消息处理 |
+| `name` | 命令名（不含 `/`），大小写不敏感；重复/含空白/含斜杠会在启动期报错 |
+| `template` | 提示词模板，`{args}` 替换为参数；不含占位符时参数追加到末尾 |
+| `allowArguments` | false 时带参数会返回 400 |
+| `enabled`（条目） | 单条命令开关 |
+
+- 只在「第一段命令名与配置完全一致」时展开；`/usr/bin/ls`、未知命令按普通文本发送。
+- 命令不会执行外部命令，因此不需要审批；权限码复用 `chat.use`。
+
+### 27.2 hooks `hooks`
+
+```json
+{
+  "hooks": {
+    "enabled": false,
+    "maxOutputChars": 4000,
+    "items": [
+      { "event": "pre_tool", "command": "echo $HARNESS_TOOL", "match": "write_file",
+        "timeoutSeconds": 10, "failurePolicy": "ignore" }
+    ]
+  }
+}
+```
+
+| 字段 | 说明 |
+| --- | --- |
+| `enabled` | **默认 false**；开启后才会执行任何 hook |
+| `event` | `run_start` / `run_end` / `pre_tool` / `post_tool` |
+| `match` | 工具名通配（仅工具事件生效，默认 `*`） |
+| `timeoutSeconds` | 1–120s，超时会终止子进程 |
+| `failurePolicy` | `ignore`（默认，仅审计）/ `abort`（pre_tool/run_start 中止运行） |
+
+- 环境变量：`HARNESS_EVENT`、`HARNESS_AGENT`、`HARNESS_SESSION_ID`、`HARNESS_TOOL`、`HARNESS_ARGS`、
+  `HARNESS_RESULT`、`HARNESS_OK` 等；工作目录为 `tools.workspaceRoot`。
+- 审计：日志中心模块 `hook`，记录命令、退出码、耗时与截断输出；`GET /api/hooks` 只返回开关/数量/扩展点。
+- 安全：命令仅来自管理员配置；不要在这里拼接不可信输入（payload 用环境变量传入）。
+- 兼容：默认关闭，不配置 `hooks` 时行为与旧版本完全一致。
+
+### 27.3 仓库地图 `repoMap`
+
+```json
+{ "repoMap": { "enabled": true, "maxDepth": 3, "maxEntries": 400, "maxChars": 6000, "refreshSeconds": 60 } }
+```
+
+- 惰性构建 + TTL 缓存；`maxEntries` 触顶会标注「结果已截断」，`maxChars` 触顶会追加截断说明。
+- `/api/meta.repoMap` 返回文件/目录数、语言分布、主要目录、生成时间与字符数。
+- 关闭后不扫描、不注入；旧配置无需迁移。
+
+### 27.4 文件快照 `sessions`
+
+```json
+{
+  "sessions": {
+    "fileSnapshots": true,
+    "maxSnapshotBytes": 524288,
+    "rollbackOverwriteExternal": false
+  }
+}
+```
+
+| 字段 | 默认 | 说明 |
+| --- | --- | --- |
+| `fileSnapshots` | true | 是否记录写/编辑/删除文件的写前/写后快照 |
+| `maxSnapshotBytes` | 512KB | 单文件上限；超过则该文件不记录并标记不可回退（0 表示关闭快照） |
+| `rollbackOverwriteExternal` | false | 回退时是否覆盖“工具执行后又被用户修改”的文件 |
+
+- 快照与检查点同生命周期：`maxCheckpoints` 淘汰时一并删除 `.files.json`。
+- 回退接口逐条返回 `{path, restored, reason}`；默认策略下外部修改的文件会跳过并给出原因。

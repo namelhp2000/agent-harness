@@ -3,8 +3,10 @@ using System.Text;
 using AgentHarness.Abstractions.Agent;
 using AgentHarness.Abstractions.Chat;
 using AgentHarness.Core.Agent;
+using AgentHarness.Core.Commands;
 using AgentHarness.Core.Diagnostics;
 using AgentHarness.Core.Skills;
+using AgentHarness.Core.Tools;
 using AgentHarness.Data;
 using AgentHarness.Hosting;
 using AgentHarness.Hosting.Logging;
@@ -190,6 +192,39 @@ app.MapGet("/api/agents", () => Results.Ok(new
 app.MapGet("/api/meta", async (string? agent, CancellationToken cancellationToken) =>
     Results.Ok(await state.GetMetaAsync(agent, cancellationToken)));
 
+// 自定义斜杠命令：只返回启用项，命令正文用于前端选择与参数提示。
+app.MapGet("/api/commands", () =>
+{
+    CommandsSettings settings = state.Config.Commands;
+    if (!settings.Enabled)
+    {
+        return Results.Ok(new { enabled = false, items = Array.Empty<CommandDto>() });
+    }
+
+    List<CommandDto> items = settings.Items
+        .Where(item => item.Enabled && !string.IsNullOrWhiteSpace(item.Name))
+        .Select(item => new CommandDto(
+            item.Name.Trim().TrimStart('/'),
+            item.Description,
+            item.Template,
+            item.AllowArguments))
+        .ToList();
+    return Results.Ok(new { enabled = true, items });
+});
+
+// hooks 状态：只暴露开关、数量与扩展点，不返回命令正文（避免泄露管理员脚本）。
+app.MapGet("/api/hooks", () =>
+{
+    HooksSettings settings = state.Config.Hooks;
+    string[] events = settings.Items
+        .Where(item => !string.IsNullOrWhiteSpace(item.Command))
+        .Select(item => item.Event.Trim().ToLowerInvariant())
+        .Where(eventName => new[] { "run_start", "run_end", "pre_tool", "post_tool" }.Contains(eventName))
+        .Distinct(StringComparer.OrdinalIgnoreCase)
+        .ToArray();
+    return Results.Ok(new HooksInfoDto(settings.Enabled, settings.Items.Count, events));
+});
+
 app.MapGet("/api/config", (string? agent) =>
 {
     if (!state.Config.Web.EnableConfigApi)
@@ -308,10 +343,17 @@ app.MapPost("/api/sessions/{sessionId}/rollback", async (string sessionId, Rollb
             return Results.NotFound(new { error = "没有可用的检查点（会话可能尚未执行过工具步骤）。" });
         }
 
-        bool restored = await state.Sessions.RestoreCheckpointAsync(entry, target.Id, cancellationToken);
-        return restored
-            ? Results.Ok(BuildSessionDetail(entry))
-            : Results.BadRequest(new { error = "检查点已损坏或不属于该会话，回退失败。" });
+        FileRestoreOutcome? files = await state.Sessions.RestoreCheckpointWithFilesAsync(entry, target.Id, cancellationToken);
+        if (files is null)
+        {
+            return Results.BadRequest(new { error = "检查点已损坏或不属于该会话，回退失败。" });
+        }
+
+        var rollback = new FileRollbackDto(
+            files.Restored,
+            files.Skipped,
+            files.Items.Select(item => new FileRollbackItemDto(item.Path, item.Restored, item.Reason)).ToList());
+        return Results.Ok(BuildSessionDetail(entry, rollback));
     }
     finally
     {
@@ -415,6 +457,23 @@ app.MapPost("/api/sessions/{sessionId}/inject", async (string sessionId, InjectR
 app.MapPost("/api/chat", async (HttpContext context, ChatRequest request, CancellationToken cancellationToken) =>
 {
     string messageText = (request.Message ?? string.Empty).Trim();
+    CommandDefinition? matchedCommand = null;
+    string commandArguments = string.Empty;
+    if (state.Config.Commands.Enabled &&
+        CommandCatalog.TryMatch(messageText, MapCommands(state.Config.Commands), out CommandDefinition? command, out string arguments))
+    {
+        try
+        {
+            messageText = CommandCatalog.Expand(command!, arguments);
+            matchedCommand = command;
+            commandArguments = arguments;
+        }
+        catch (InvalidOperationException ex)
+        {
+            return Results.BadRequest(new { error = ex.Message });
+        }
+    }
+
     bool hasImages = request.Images is { Count: > 0 };
     if (messageText.Length == 0 && !hasImages)
     {
@@ -479,6 +538,31 @@ app.MapPost("/api/chat", async (HttpContext context, ChatRequest request, Cancel
             : new CompositeEventSink(recorder, sink, state.JournalSink);
 
         Task writerTask = SseWriter.WriteAsync(context.Response, sink.Reader, cancellationToken);
+        if (matchedCommand is not null)
+        {
+            sink.EmitRaw("command", new
+            {
+                name = matchedCommand.Name,
+                arguments = commandArguments,
+                description = matchedCommand.Description,
+            });
+        }
+
+        // 文件级检查点：工具执行前后记录被写/编辑/删除的文件快照（超限文件会明确跳过）。
+        FileChangeTracker? fileTracker = null;
+        if (current.Sessions.FileSnapshots && current.Sessions.MaxSnapshotBytes > 0)
+        {
+            string workspaceRoot = Path.IsPathRooted(current.Tools.WorkspaceRoot)
+                ? current.Tools.WorkspaceRoot
+                : Path.Combine(repoRoot, current.Tools.WorkspaceRoot);
+            fileTracker = new FileChangeTracker(new FileChangeTrackerOptions
+            {
+                WorkspaceRoot = workspaceRoot,
+                MaxBytes = current.Sessions.MaxSnapshotBytes,
+            });
+            entry.Session.Services[typeof(IFileChangeTracker)] = fileTracker;
+        }
+
         int historyBefore = entry.Session.ChatHistory.Count;
         string runStatus = "ok";
         string? runError = null;
@@ -542,6 +626,11 @@ app.MapPost("/api/chat", async (HttpContext context, ChatRequest request, Cancel
             catch (Exception ex)
             {
                 sink.EmitRaw("warning", new { message = "会话保存失败：" + ex.Message });
+            }
+
+            if (fileTracker is not null)
+            {
+                entry.Session.Services.Remove(typeof(IFileChangeTracker));
             }
 
             sink.Complete();
@@ -885,7 +974,20 @@ finally
 
 return 0;
 
-static SessionDetailDto BuildSessionDetail(SessionEntry entry)
+static List<CommandDefinition> MapCommands(CommandsSettings settings)
+    => settings.Items
+        .Where(item => item.Enabled && !string.IsNullOrWhiteSpace(item.Name) && !string.IsNullOrWhiteSpace(item.Template))
+        .Select(item => new CommandDefinition
+        {
+            Name = item.Name.Trim().TrimStart('/'),
+            Description = item.Description,
+            Template = item.Template,
+            Enabled = true,
+            AllowArguments = item.AllowArguments,
+        })
+        .ToList();
+
+static SessionDetailDto BuildSessionDetail(SessionEntry entry, FileRollbackDto? rollback = null)
 {
     return new SessionDetailDto(
         entry.Session.SessionId,
@@ -897,7 +999,8 @@ static SessionDetailDto BuildSessionDetail(SessionEntry entry)
         TimelineBuilder.Build(
             entry.Session,
             ChatRunStore.GetRuns(entry.Session),
-            ChatRunStore.GetToolMeta(entry.Session)));
+            ChatRunStore.GetToolMeta(entry.Session)),
+        rollback);
 }
 
 // ---------------- 会话数据范围（all / self） ----------------

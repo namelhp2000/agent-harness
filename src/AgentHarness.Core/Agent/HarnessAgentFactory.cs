@@ -3,6 +3,7 @@ using AgentHarness.Abstractions.Chat;
 using AgentHarness.Abstractions.Tools;
 using AgentHarness.Core.ChatClients;
 using AgentHarness.Core.Diagnostics;
+using AgentHarness.Core.Hooks;
 using AgentHarness.Core.Mcp;
 using AgentHarness.Core.Providers;
 using AgentHarness.Core.Skills;
@@ -120,6 +121,14 @@ public sealed class HarnessOptions
     public bool EnableProjectRules { get; set; } = true;
 
     public ProjectRulesProviderOptions ProjectRules { get; set; } = new();
+
+    /// <summary>仓库地图（工作区结构摘要）是否注入。</summary>
+    public bool EnableRepoMap { get; set; } = true;
+
+    public RepoMapOptions RepoMap { get; set; } = new();
+
+    /// <summary>运行/工具扩展点（默认关闭）。</summary>
+    public HookOptions Hooks { get; set; } = new();
 
     public string MemoryDirectory { get; set; } = ".harness/memory";
 
@@ -400,6 +409,13 @@ public static class HarnessAgentFactory
             providers.Add(new ProjectRulesProvider(options.ProjectRules));
         }
 
+        // 仓库地图：工作区结构摘要，惰性构建 + TTL 缓存，不参与工具过滤。
+        if (options.EnableRepoMap)
+        {
+            options.RepoMap.WorkspaceRoot = options.WorkspaceRoot;
+            providers.Add(new RepoMapProvider(options.RepoMap));
+        }
+
         if (options.EnableTodo)
         {
             providers.Add(new TodoProvider());
@@ -523,6 +539,7 @@ public static class HarnessAgentFactory
             ToolMaxRetries = options.ToolMaxRetries,
             EnableMessageInjection = options.EnableMessageInjection,
             InitialMode = options.InitialMode,
+            Hooks = options.Hooks.Enabled ? new HookRunner(options.Hooks, logger) : null,
         };
 
         foreach (AITool tool in tools)

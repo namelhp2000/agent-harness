@@ -5,6 +5,7 @@ using AgentHarness.Abstractions.Chat;
 using AgentHarness.Abstractions.Tools;
 using AgentHarness.Core.Agent;
 using AgentHarness.Core.Diagnostics;
+using AgentHarness.Core.Hooks;
 using AgentHarness.Core.Mcp;
 using AgentHarness.Core.Providers;
 using AgentHarness.Core.Sessions;
@@ -586,6 +587,30 @@ public sealed class WebHostState : IAsyncDisposable
             // 项目规则在提供器探测阶段已经加载，这里只回传来源清单（不暴露正文）。
             List<ProjectRuleDto>? projectRules = this.DescribeProjectRules(entry)?.ToList();
 
+            // 仓库地图：使用提供器缓存（TTL 内不重复扫描），只回传统计信息。
+            RepoMapStats? repoMapStats = entry.Runtime.ContextProviders
+                .OfType<RepoMapProvider>()
+                .FirstOrDefault()
+                ?.Snapshot();
+            RepoMapDto? repoMap = repoMapStats is null
+                ? null
+                : new RepoMapDto(
+                    repoMapStats.Files,
+                    repoMapStats.Directories,
+                    repoMapStats.Truncated,
+                    repoMapStats.Chars,
+                    repoMapStats.BuiltAt,
+                    repoMapStats.Languages,
+                    repoMapStats.TopDirectories);
+
+            string[] hookEvents = this.Config.Hooks.Items
+                .Where(item => !string.IsNullOrWhiteSpace(item.Command))
+                .Select(item => item.Event.Trim().ToLowerInvariant())
+                .Where(eventName => HookRunner.KnownEvents.Contains(eventName))
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .ToArray();
+            var hooksInfo = new HooksInfoDto(this.Config.Hooks.Enabled, this.Config.Hooks.Items.Count, hookEvents);
+
             var meta = new MetaDto(
                 this.Config.Web.Title,
                 entry.Profile.Model.Provider,
@@ -617,7 +642,9 @@ public sealed class WebHostState : IAsyncDisposable
                     this.Config.Web.Chat.ShowTokenUsage,
                     this.Config.Web.Chat.ShowRunStats,
                     this.Config.Web.Chat.CollapseToolDetails),
-                projectRules is { Count: > 0 } ? projectRules : null);
+                projectRules is { Count: > 0 } ? projectRules : null,
+                repoMap,
+                hooksInfo);
 
             this._metaByAgent[key] = meta;
             return meta;

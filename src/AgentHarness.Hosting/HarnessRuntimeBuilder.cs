@@ -3,6 +3,7 @@ using AgentHarness.Abstractions.Tools;
 using AgentHarness.Core.Agent;
 using AgentHarness.Core.ChatClients;
 using AgentHarness.Core.Diagnostics;
+using AgentHarness.Core.Hooks;
 using AgentHarness.Core.Providers;
 using AgentHarness.Core.Sessions;
 using AgentHarness.Core.Skills;
@@ -79,6 +80,17 @@ public static class HarnessRuntimeBuilder
                 MaxFileChars = config.ProjectRules.MaxFileChars,
                 MaxTotalChars = config.ProjectRules.MaxTotalChars,
             },
+            EnableRepoMap = config.RepoMap.Enabled,
+            RepoMap = new RepoMapOptions
+            {
+                WorkspaceRoot = config.Tools.WorkspaceRoot,
+                Enabled = config.RepoMap.Enabled,
+                MaxDepth = config.RepoMap.MaxDepth,
+                MaxEntries = config.RepoMap.MaxEntries,
+                MaxChars = config.RepoMap.MaxChars,
+                RefreshSeconds = config.RepoMap.RefreshSeconds,
+            },
+            Hooks = BuildHookOptions(config),
             EnableSkills = config.Skills.Enabled && agent.EnableSkills,
             BuiltinSkillsVisibleToAgents = config.Skills.BuiltinVisibleToAgents,
             EnableSkillScripts = config.Skills.EnableScripts && (agent.Skills.EnableScripts ?? true),
@@ -186,6 +198,41 @@ public static class HarnessRuntimeBuilder
             WorkspaceRoot = config.Tools.WorkspaceRoot,
             Logger = logger,
         }));
+
+        return options;
+    }
+
+    /// <summary>把配置翻译为 hook 运行时参数（默认关闭；命令仅来自管理员配置）。</summary>
+    public static HookOptions BuildHookOptions(HarnessConfig config)
+    {
+        var options = new HookOptions
+        {
+            Enabled = config.Hooks.Enabled,
+            WorkspaceRoot = config.Tools.WorkspaceRoot,
+            MaxOutputChars = Math.Clamp(config.Hooks.MaxOutputChars, 256, 64000),
+        };
+
+        if (!config.Hooks.Enabled)
+        {
+            return options;
+        }
+
+        foreach (HookSettings item in config.Hooks.Items)
+        {
+            if (string.IsNullOrWhiteSpace(item.Command))
+            {
+                continue;
+            }
+
+            options.Items.Add(new HookDefinition
+            {
+                Event = item.Event.Trim().ToLowerInvariant(),
+                Command = item.Command,
+                Match = string.IsNullOrWhiteSpace(item.Match) ? "*" : item.Match,
+                TimeoutSeconds = Math.Clamp(item.TimeoutSeconds, 1, 120),
+                FailurePolicy = item.FailurePolicy.Equals("abort", StringComparison.OrdinalIgnoreCase) ? "abort" : "ignore",
+            });
+        }
 
         return options;
     }

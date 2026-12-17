@@ -68,6 +68,15 @@ public sealed class HarnessConfig
     /// <summary>项目规则文件（AGENTS.md / CLAUDE.md / .harness/rules）的发现与注入。</summary>
     public ProjectRulesSettings ProjectRules { get; set; } = new();
 
+    /// <summary>自定义斜杠命令（只展开为提示词，不执行外部命令）。</summary>
+    public CommandsSettings Commands { get; set; } = new();
+
+    /// <summary>固定扩展点 hooks（默认关闭；开启后执行管理员配置的本地命令）。</summary>
+    public HooksSettings Hooks { get; set; } = new();
+
+    /// <summary>工作区结构摘要（仓库地图）。</summary>
+    public RepoMapSettings RepoMap { get; set; } = new();
+
     /// <summary>数据库持久化配置（默认 SQLite；改连接串即可切 MySQL/PostgreSQL）。</summary>
     public DatabaseSettings Database { get; set; } = new();
 
@@ -111,6 +120,72 @@ public sealed class ProjectRulesSettings
     public int MaxFileChars { get; set; } = 12000;
 
     public int MaxTotalChars { get; set; } = 32000;
+}
+
+/// <summary>自定义斜杠命令：只做提示词展开，不执行任何外部命令。</summary>
+public sealed class CommandsSettings
+{
+    public bool Enabled { get; set; } = true;
+
+    public List<CommandSettings> Items { get; set; } = [];
+}
+
+public sealed class CommandSettings
+{
+    /// <summary>命令名（不含前导 /），大小写不敏感。</summary>
+    public string Name { get; set; } = string.Empty;
+
+    public string Description { get; set; } = string.Empty;
+
+    /// <summary>提示词模板；{args} 替换为用户参数，不含占位符时参数追加到末尾。</summary>
+    public string Template { get; set; } = string.Empty;
+
+    public bool Enabled { get; set; } = true;
+
+    public bool AllowArguments { get; set; } = true;
+}
+
+/// <summary>
+/// 固定扩展点 hooks：默认关闭。开启后会在 run_start / run_end / pre_tool / post_tool
+/// 执行管理员配置的本地命令；命令不是模型生成的，且有超时、输出上限与审计。
+/// </summary>
+public sealed class HooksSettings
+{
+    public bool Enabled { get; set; }
+
+    public int MaxOutputChars { get; set; } = 4000;
+
+    public List<HookSettings> Items { get; set; } = [];
+}
+
+public sealed class HookSettings
+{
+    /// <summary>run_start | run_end | pre_tool | post_tool。</summary>
+    public string Event { get; set; } = "pre_tool";
+
+    public string Command { get; set; } = string.Empty;
+
+    /// <summary>工具名通配，仅对 pre_tool/post_tool 生效。</summary>
+    public string Match { get; set; } = "*";
+
+    public int TimeoutSeconds { get; set; } = 10;
+
+    /// <summary>ignore（默认）| abort（pre_tool/run_start 失败即中止运行）。</summary>
+    public string FailurePolicy { get; set; } = "ignore";
+}
+
+/// <summary>仓库地图：工作区结构摘要，限制深度/条目/字符并按 TTL 缓存。</summary>
+public sealed class RepoMapSettings
+{
+    public bool Enabled { get; set; } = true;
+
+    public int MaxDepth { get; set; } = 3;
+
+    public int MaxEntries { get; set; } = 400;
+
+    public int MaxChars { get; set; } = 6000;
+
+    public int RefreshSeconds { get; set; } = 60;
 }
 
 public sealed class PluginsSettings
@@ -614,6 +689,18 @@ public sealed class SessionsSettings
 
     /// <summary>每个会话保留的检查点数量（按时间淘汰最旧的）。</summary>
     public int MaxCheckpoints { get; set; } = 20;
+
+    /// <summary>检查点是否记录被修改文件的快照（支持文件级回退）。</summary>
+    public bool FileSnapshots { get; set; } = true;
+
+    /// <summary>单文件快照上限（字节）；超过的文件不会记录，回退时明确提示无法还原。</summary>
+    public long MaxSnapshotBytes { get; set; } = 512 * 1024;
+
+    /// <summary>
+    /// 回退时是否覆盖“与工具执行结果不一致”的文件（用户可能已手工修改）。
+    /// 默认 false：检测到外部修改就跳过该文件并在结果中报告冲突。
+    /// </summary>
+    public bool RollbackOverwriteExternal { get; set; }
 }
 
 public sealed class ApprovalSettings
@@ -1871,6 +1958,10 @@ public static class ConfigValidator
 
         ValidateBackgroundAgents(config, result);
         ValidateLogs(config.Logs, result);
+        ValidateCommands(config.Commands, result);
+        ValidateHooks(config.Hooks, result);
+        ValidateRepoMap(config.RepoMap, result);
+        ValidateSessions(config.Sessions, result);
 
         return result;
     }
@@ -1911,6 +2002,123 @@ public static class ConfigValidator
         if (logs.ExportMaxRows is < 1 or > 100_000)
         {
             result.Errors.Add("logs.exportMaxRows 需在 1-100000 之间。");
+        }
+    }
+
+    private static void ValidateCommands(CommandsSettings commands, ConfigValidationResult result)
+    {
+        if (!commands.Enabled)
+        {
+            return;
+        }
+
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        for (int index = 0; index < commands.Items.Count; index++)
+        {
+            CommandSettings item = commands.Items[index];
+            string prefix = $"commands.items[{index}]";
+            string name = (item.Name ?? string.Empty).Trim().TrimStart('/');
+            if (name.Length == 0)
+            {
+                result.Errors.Add($"{prefix}.name 不能为空。");
+                continue;
+            }
+
+            if (name.Any(char.IsWhiteSpace) || name.Contains('/'))
+            {
+                result.Errors.Add($"{prefix}.name 不能包含空白或斜杠：'{item.Name}'。");
+            }
+
+            if (!seen.Add(name))
+            {
+                result.Errors.Add($"commands.items 中存在重复命令名 '{name}'。");
+            }
+
+            if (string.IsNullOrWhiteSpace(item.Template))
+            {
+                result.Errors.Add($"{prefix}.template 不能为空。");
+            }
+        }
+    }
+
+    private static void ValidateHooks(HooksSettings hooks, ConfigValidationResult result)
+    {
+        if (!hooks.Enabled)
+        {
+            return;
+        }
+
+        if (hooks.MaxOutputChars is < 256 or > 64_000)
+        {
+            result.Errors.Add("hooks.maxOutputChars 需在 256-64000 之间。");
+        }
+
+        if (hooks.Items.Count == 0)
+        {
+            result.Warnings.Add("hooks.enabled=true 但 items 为空，不会执行任何 hook。");
+        }
+
+        string[] events = ["run_start", "run_end", "pre_tool", "post_tool"];
+        for (int index = 0; index < hooks.Items.Count; index++)
+        {
+            HookSettings item = hooks.Items[index];
+            string prefix = $"hooks.items[{index}]";
+            if (!events.Contains(item.Event, StringComparer.OrdinalIgnoreCase))
+            {
+                result.Errors.Add($"{prefix}.event 非法：'{item.Event}'（可选 {string.Join(" / ", events)}）。");
+            }
+
+            if (string.IsNullOrWhiteSpace(item.Command))
+            {
+                result.Errors.Add($"{prefix}.command 不能为空。");
+            }
+
+            if (item.TimeoutSeconds is < 1 or > 120)
+            {
+                result.Errors.Add($"{prefix}.timeoutSeconds 需在 1-120 之间。");
+            }
+
+            if (!item.FailurePolicy.Equals("ignore", StringComparison.OrdinalIgnoreCase) &&
+                !item.FailurePolicy.Equals("abort", StringComparison.OrdinalIgnoreCase))
+            {
+                result.Errors.Add($"{prefix}.failurePolicy 非法：'{item.FailurePolicy}'（可选 ignore / abort）。");
+            }
+        }
+    }
+
+    private static void ValidateRepoMap(RepoMapSettings repoMap, ConfigValidationResult result)
+    {
+        if (repoMap.MaxDepth is < 0 or > 8)
+        {
+            result.Errors.Add("repoMap.maxDepth 需在 0-8 之间。");
+        }
+
+        if (repoMap.MaxEntries is < 20 or > 20_000)
+        {
+            result.Errors.Add("repoMap.maxEntries 需在 20-20000 之间。");
+        }
+
+        if (repoMap.MaxChars is < 200 or > 64_000)
+        {
+            result.Errors.Add("repoMap.maxChars 需在 200-64000 之间。");
+        }
+
+        if (repoMap.RefreshSeconds is < 1 or > 3600)
+        {
+            result.Errors.Add("repoMap.refreshSeconds 需在 1-3600 之间。");
+        }
+    }
+
+    private static void ValidateSessions(SessionsSettings sessions, ConfigValidationResult result)
+    {
+        if (sessions.MaxCheckpoints is < 1 or > 200)
+        {
+            result.Errors.Add("sessions.maxCheckpoints 需在 1-200 之间。");
+        }
+
+        if (sessions.MaxSnapshotBytes is < 0 or > 16 * 1024 * 1024)
+        {
+            result.Errors.Add("sessions.maxSnapshotBytes 需在 0-16777216 之间（0 表示禁用文件快照）。");
         }
     }
 

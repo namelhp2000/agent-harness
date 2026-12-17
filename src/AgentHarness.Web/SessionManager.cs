@@ -4,6 +4,7 @@ using System.Text.RegularExpressions;
 using AgentHarness.Abstractions.Agent;
 using AgentHarness.Abstractions.Chat;
 using AgentHarness.Core.Sessions;
+using AgentHarness.Core.Tools;
 using AgentHarness.Hosting;
 
 namespace AgentHarness.Web;
@@ -49,10 +50,19 @@ public sealed class SessionEntry
 }
 
 /// <summary>会话检查点：一次步骤级的历史快照（用于回退）。</summary>
-public sealed record SessionCheckpointRecord(string Id, DateTimeOffset At, int MessageCount, string Reason, string Json);
+public sealed record SessionCheckpointRecord(string Id, DateTimeOffset At, int MessageCount, string Reason, string Json)
+{
+    /// <summary>本步骤内被写/编辑/删除的文件快照（用于文件级回退）。</summary>
+    public IReadOnlyList<FileSnapshotRecord> Files { get; init; } = [];
+}
+
+/// <summary>文件级回退结果。</summary>
+public sealed record FileRestoreOutcome(int Restored, int Skipped, IReadOnlyList<FileRestoreItem> Items);
+
+public sealed record FileRestoreItem(string Path, bool Restored, string? Reason);
 
 /// <summary>检查点展示信息（不含正文）。</summary>
-public sealed record SessionCheckpointInfo(string Id, DateTimeOffset At, int MessageCount, string Reason);
+public sealed record SessionCheckpointInfo(string Id, DateTimeOffset At, int MessageCount, string Reason, int FileCount = 0);
 
 /// <summary>会话管理：内存缓存 + 文件持久化，按会话加锁。</summary>
 public sealed class SessionManager : IAsyncDisposable
@@ -192,32 +202,69 @@ public sealed class SessionManager : IAsyncDisposable
 
         int max = Math.Clamp(this._config.Sessions.MaxCheckpoints, 1, 200);
         string id = DateTimeOffset.UtcNow.Ticks.ToString();
+        IReadOnlyList<FileSnapshotRecord> files = this._config.Sessions.FileSnapshots
+            ? entry.Session.GetService<IFileChangeTracker>()?.Drain() ?? []
+            : [];
         var snapshot = new SessionCheckpointRecord(
             id,
             DateTimeOffset.UtcNow,
             entry.Session.ChatHistory.Count,
             reason,
-            Serialize(entry.Session));
+            Serialize(entry.Session))
+        {
+            Files = files,
+        };
 
+        bool merged = false;
         lock (entry.Checkpoints)
         {
-            // 同一历史条数不重复记录，避免一次工具批次写入多个等价快照。
+            // 同一历史条数不重复记录，避免一次工具批次写入多个等价快照；
+            // 但本步骤产生的文件快照必须并入上一条，否则文件级回退会丢步骤。
             if (entry.Checkpoints.Count > 0 &&
                 entry.Checkpoints[^1].MessageCount == snapshot.MessageCount)
             {
-                return;
+                if (files.Count > 0)
+                {
+                    SessionCheckpointRecord last = entry.Checkpoints[^1];
+                    entry.Checkpoints[^1] = last with
+                    {
+                        Files = last.Files
+                            .Concat(files)
+                            .GroupBy(item => item.Path, StringComparer.OrdinalIgnoreCase)
+                            .Select(group => group.First())
+                            .ToList(),
+                    };
+                    merged = true;
+                }
+                else
+                {
+                    return;
+                }
             }
-
-            entry.Checkpoints.Add(snapshot);
-            while (entry.Checkpoints.Count > max)
+            else
             {
-                SessionCheckpointRecord removed = entry.Checkpoints[0];
-                entry.Checkpoints.RemoveAt(0);
-                this.DeleteCheckpointFile(entry.Session.SessionId, removed.Id);
+                entry.Checkpoints.Add(snapshot);
+                while (entry.Checkpoints.Count > max)
+                {
+                    SessionCheckpointRecord removed = entry.Checkpoints[0];
+                    entry.Checkpoints.RemoveAt(0);
+                    this.DeleteCheckpointFile(entry.Session.SessionId, removed.Id);
+                }
             }
         }
 
         await this.WriteCheckpointFileAsync(entry.Session.SessionId, snapshot, cancellationToken).ConfigureAwait(false);
+        if (merged)
+        {
+            SessionCheckpointRecord last;
+            lock (entry.Checkpoints)
+            {
+                last = entry.Checkpoints[^1];
+            }
+
+            await this.WriteCheckpointFilesAsync(entry.Session.SessionId, last.Id, last.Files, cancellationToken)
+                .ConfigureAwait(false);
+        }
     }
 
     /// <summary>列出会话检查点（内存优先；进程重启后从磁盘恢复列表）。</summary>
@@ -242,20 +289,34 @@ public sealed class SessionManager : IAsyncDisposable
         }
 
         return records
-            .Select(record => new SessionCheckpointInfo(record.Id, record.At, record.MessageCount, record.Reason))
+            .Select(record => new SessionCheckpointInfo(
+                record.Id, record.At, record.MessageCount, record.Reason, record.Files.Count))
             .ToList();
     }
 
-    /// <summary>回退到指定检查点；返回是否成功。调用方需持有会话 Gate。</summary>
+    /// <summary>回退到指定检查点（仅会话状态）；返回是否成功。调用方需持有会话 Gate。</summary>
     public async Task<bool> RestoreCheckpointAsync(
+        SessionEntry entry,
+        string checkpointId,
+        CancellationToken cancellationToken = default)
+        => await this.RestoreCheckpointWithFilesAsync(entry, checkpointId, cancellationToken).ConfigureAwait(false) is not null;
+
+    /// <summary>
+    /// 回退到指定检查点：历史、提供器状态与（可选的）文件快照。
+    /// 文件回退默认不覆盖“与工具写后状态不一致”的文件，避免抹掉用户的外部修改。
+    /// </summary>
+    public async Task<FileRestoreOutcome?> RestoreCheckpointWithFilesAsync(
         SessionEntry entry,
         string checkpointId,
         CancellationToken cancellationToken = default)
     {
         string? json = null;
+        IReadOnlyList<FileSnapshotRecord> files = [];
         lock (entry.Checkpoints)
         {
-            json = entry.Checkpoints.FirstOrDefault(record => record.Id == checkpointId)?.Json;
+            SessionCheckpointRecord? record = entry.Checkpoints.FirstOrDefault(item => item.Id == checkpointId);
+            json = record?.Json;
+            files = record?.Files ?? [];
         }
 
         if (json is null)
@@ -264,12 +325,14 @@ public sealed class SessionManager : IAsyncDisposable
             if (path is not null && File.Exists(path))
             {
                 json = await File.ReadAllTextAsync(path, cancellationToken).ConfigureAwait(false);
+                files = await this.ReadCheckpointFilesAsync(entry.Session.SessionId, checkpointId, cancellationToken)
+                    .ConfigureAwait(false);
             }
         }
 
         if (string.IsNullOrWhiteSpace(json))
         {
-            return false;
+            return null;
         }
 
         AgentSession? snapshot;
@@ -280,12 +343,12 @@ public sealed class SessionManager : IAsyncDisposable
         }
         catch (JsonException)
         {
-            return false;
+            return null;
         }
 
         if (snapshot is null || !string.Equals(snapshot.SessionId, entry.Session.SessionId, StringComparison.Ordinal))
         {
-            return false;
+            return null;
         }
 
         entry.Session.ChatHistory.Clear();
@@ -298,7 +361,130 @@ public sealed class SessionManager : IAsyncDisposable
         entry.Session.StateBag.LoadFrom(snapshot.StateBag.ToJson());
         entry.Session.UpdatedAt = DateTimeOffset.UtcNow;
         await this.SaveAsync(entry, cancellationToken).ConfigureAwait(false);
-        return true;
+
+        return this._config.Sessions.FileSnapshots
+            ? await this.RestoreFilesAsync(files, cancellationToken).ConfigureAwait(false)
+            : new FileRestoreOutcome(0, 0, []);
+    }
+
+    private async Task<FileRestoreOutcome> RestoreFilesAsync(
+        IReadOnlyList<FileSnapshotRecord> files,
+        CancellationToken cancellationToken)
+    {
+        var items = new List<FileRestoreItem>();
+        if (files.Count == 0)
+        {
+            return new FileRestoreOutcome(0, 0, items);
+        }
+
+        string root;
+        try
+        {
+            string configured = this._config.Tools.WorkspaceRoot;
+            root = Path.GetFullPath(Path.IsPathRooted(configured)
+                ? configured
+                : Path.Combine(this._repoRoot, configured));
+        }
+        catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException)
+        {
+            return new FileRestoreOutcome(0, files.Count, [new FileRestoreItem("", false, "工作区路径无效")]);
+        }
+
+        long maxBytes = Math.Max(0, this._config.Sessions.MaxSnapshotBytes);
+        foreach (FileSnapshotRecord snapshot in files)
+        {
+            if (snapshot.Skipped)
+            {
+                items.Add(new FileRestoreItem(snapshot.Path, false, snapshot.SkipReason ?? "未记录文件快照"));
+                continue;
+            }
+
+            string? full = ResolveWorkspacePath(root, snapshot.Path);
+            if (full is null)
+            {
+                items.Add(new FileRestoreItem(snapshot.Path, false, "路径不在工作区内，已跳过"));
+                continue;
+            }
+
+            bool exists = File.Exists(full);
+            string? current = null;
+            try
+            {
+                if (exists)
+                {
+                    if (maxBytes > 0 && new FileInfo(full).Length > maxBytes)
+                    {
+                        items.Add(new FileRestoreItem(snapshot.Path, false, "当前文件超过快照上限，未回退"));
+                        continue;
+                    }
+
+                    current = Convert.ToBase64String(await File.ReadAllBytesAsync(full, cancellationToken).ConfigureAwait(false));
+                }
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                items.Add(new FileRestoreItem(snapshot.Path, false, $"读取当前文件失败：{ex.Message}"));
+                continue;
+            }
+
+            bool sameAsAfter = string.Equals(current, snapshot.AfterBase64, StringComparison.Ordinal);
+            if (!sameAsAfter && !this._config.Sessions.RollbackOverwriteExternal)
+            {
+                items.Add(new FileRestoreItem(snapshot.Path, false, "文件在工具执行后又被修改，已跳过（可用 rollbackOverwriteExternal 强制覆盖）"));
+                continue;
+            }
+
+            try
+            {
+                if (!snapshot.Existed)
+                {
+                    if (exists)
+                    {
+                        File.Delete(full);
+                    }
+
+                    items.Add(new FileRestoreItem(snapshot.Path, true, null));
+                }
+                else if (snapshot.BeforeBase64 is null)
+                {
+                    items.Add(new FileRestoreItem(snapshot.Path, false, "缺少写前内容，无法还原"));
+                }
+                else
+                {
+                    Directory.CreateDirectory(Path.GetDirectoryName(full)!);
+                    await File.WriteAllBytesAsync(full, Convert.FromBase64String(snapshot.BeforeBase64), cancellationToken)
+                        .ConfigureAwait(false);
+                    items.Add(new FileRestoreItem(snapshot.Path, true, null));
+                }
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or FormatException)
+            {
+                items.Add(new FileRestoreItem(snapshot.Path, false, $"写入失败：{ex.Message}"));
+            }
+        }
+
+        return new FileRestoreOutcome(
+            items.Count(item => item.Restored),
+            items.Count(item => !item.Restored),
+            items);
+    }
+
+    private static string? ResolveWorkspacePath(string root, string relativePath)
+    {
+        try
+        {
+            string full = Path.GetFullPath(Path.IsPathRooted(relativePath)
+                ? relativePath
+                : Path.Combine(root, relativePath));
+            string rootWithSeparator = root.TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar;
+            return full.StartsWith(rootWithSeparator, StringComparison.OrdinalIgnoreCase)
+                ? full
+                : null;
+        }
+        catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException)
+        {
+            return null;
+        }
     }
 
     private string? CheckpointDirectory(string sessionId)
@@ -338,6 +524,8 @@ public sealed class SessionManager : IAsyncDisposable
         {
             Directory.CreateDirectory(Path.GetDirectoryName(path)!);
             await File.WriteAllTextAsync(path, snapshot.Json, cancellationToken).ConfigureAwait(false);
+            await this.WriteCheckpointFilesAsync(sessionId, snapshot.Id, snapshot.Files, cancellationToken)
+                .ConfigureAwait(false);
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
@@ -359,7 +547,9 @@ public sealed class SessionManager : IAsyncDisposable
         IEnumerable<string> files;
         try
         {
-            files = Directory.EnumerateFiles(directory, "*.json").OrderBy(file => file, StringComparer.Ordinal);
+            files = Directory.EnumerateFiles(directory, "*.json")
+                .Where(file => !file.EndsWith(".files.json", StringComparison.OrdinalIgnoreCase))
+                .OrderBy(file => file, StringComparer.Ordinal);
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
@@ -378,12 +568,19 @@ public sealed class SessionManager : IAsyncDisposable
                     continue;
                 }
 
+                string checkpointId = Path.GetFileNameWithoutExtension(file);
+                IReadOnlyList<FileSnapshotRecord> snapshots = await this
+                    .ReadCheckpointFilesAsync(sessionId, checkpointId, cancellationToken)
+                    .ConfigureAwait(false);
                 records.Add(new SessionCheckpointRecord(
-                    Path.GetFileNameWithoutExtension(file),
+                    checkpointId,
                     session.UpdatedAt,
                     session.ChatHistory.Count,
                     "step",
-                    json));
+                    json)
+                {
+                    Files = snapshots,
+                });
             }
             catch (Exception ex) when (ex is JsonException or IOException or UnauthorizedAccessException)
             {
@@ -397,18 +594,89 @@ public sealed class SessionManager : IAsyncDisposable
     private void DeleteCheckpointFile(string sessionId, string checkpointId)
     {
         string? path = this.CheckpointFilePath(sessionId, checkpointId);
-        if (path is null || !File.Exists(path))
+        string? filesPath = this.CheckpointFilesPath(sessionId, checkpointId);
+        foreach (string? target in new[] { path, filesPath })
+        {
+            if (target is null || !File.Exists(target))
+            {
+                continue;
+            }
+
+            try
+            {
+                File.Delete(target);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                // 删除失败不影响回退能力。
+            }
+        }
+    }
+
+    private string? CheckpointFilesPath(string sessionId, string checkpointId)
+    {
+        string? directory = this.CheckpointDirectory(sessionId);
+        return directory is null || !IdPattern.IsMatch(checkpointId)
+            ? null
+            : Path.Combine(directory, checkpointId + ".files.json");
+    }
+
+    private async Task WriteCheckpointFilesAsync(
+        string sessionId,
+        string checkpointId,
+        IReadOnlyList<FileSnapshotRecord> files,
+        CancellationToken cancellationToken)
+    {
+        string? path = this.CheckpointFilesPath(sessionId, checkpointId);
+        if (path is null)
         {
             return;
         }
 
         try
         {
-            File.Delete(path);
+            if (files.Count == 0)
+            {
+                if (File.Exists(path))
+                {
+                    File.Delete(path);
+                }
+
+                return;
+            }
+
+            Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+            await File.WriteAllTextAsync(
+                    path,
+                    JsonSerializer.Serialize(files, AgentJson.Indented),
+                    cancellationToken)
+                .ConfigureAwait(false);
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
-            // 删除失败不影响回退能力。
+            // 文件快照落盘失败不影响会话回退；内存快照仍可用。
+        }
+    }
+
+    private async Task<IReadOnlyList<FileSnapshotRecord>> ReadCheckpointFilesAsync(
+        string sessionId,
+        string checkpointId,
+        CancellationToken cancellationToken)
+    {
+        string? path = this.CheckpointFilesPath(sessionId, checkpointId);
+        if (path is null || !File.Exists(path))
+        {
+            return [];
+        }
+
+        try
+        {
+            string json = await File.ReadAllTextAsync(path, cancellationToken).ConfigureAwait(false);
+            return JsonSerializer.Deserialize<List<FileSnapshotRecord>>(json) ?? [];
+        }
+        catch (Exception ex) when (ex is JsonException or IOException or UnauthorizedAccessException)
+        {
+            return [];
         }
     }
 

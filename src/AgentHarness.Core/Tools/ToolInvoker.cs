@@ -4,6 +4,7 @@ using AgentHarness.Abstractions.Agent;
 using AgentHarness.Abstractions.Chat;
 using AgentHarness.Abstractions.Tools;
 using AgentHarness.Core.Diagnostics;
+using AgentHarness.Core.Hooks;
 using AgentHarness.Core.Providers;
 
 namespace AgentHarness.Core.Tools;
@@ -18,6 +19,12 @@ public sealed class ToolInvokerOptions
     public int MaxRetries { get; set; }
 
     public IToolApprovalPolicy? ApprovalPolicy { get; set; }
+
+    /// <summary>工具前后 hook（默认关闭，由宿主按配置装配）。</summary>
+    public HookRunner? Hooks { get; set; }
+
+    /// <summary>文件快照跟踪器（未通过会话服务注入时的兜底）。</summary>
+    public IFileChangeTracker? FileChangeTracker { get; set; }
 }
 
 /// <summary>
@@ -120,7 +127,44 @@ public sealed class ToolInvoker
             }
         }
 
-        // 3. 执行（带超时；只读工具可按配置重试）
+        // 3. 执行前扩展点：pre_tool hook + 文件快照（before）。
+        HookRunner? hooks = this._options.Hooks is { Enabled: true } runner ? runner : null;
+        IFileChangeTracker? tracker = session.GetService<IFileChangeTracker>() ?? this._options.FileChangeTracker;
+        string? pathArgument = TryGetString(arguments, "path");
+        bool trackFile = tracker is not null &&
+                         pathArgument is not null &&
+                         FileChangeTracker.IsMutatingTool(tool.Name);
+        Dictionary<string, string?>? hookPayload = hooks is null
+            ? null
+            : CreateHookPayload(call, session);
+
+        if (hooks is not null && hookPayload is not null)
+        {
+            try
+            {
+                await hooks.RunAsync("pre_tool", hookPayload, cancellationToken).ConfigureAwait(false);
+            }
+            catch (HookAbortedException ex)
+            {
+                sink.Emit(new ToolCallStartedEvent(call.CallId, tool.Name, call.RawArguments));
+                sink.Emit(new ToolCallCompletedEvent(call.CallId, tool.Name, true, ex.Message, TimeSpan.Zero) { ResultText = ex.Message });
+                return new FunctionResultContent(call.CallId, call.Name, "错误：" + ex.Message, isError: true);
+            }
+        }
+
+        if (trackFile)
+        {
+            try
+            {
+                await tracker!.CaptureBeforeAsync(tool.Name, pathArgument!, cancellationToken).ConfigureAwait(false);
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                this._logger.Warn("tool", $"记录 {tool.Name} 的文件快照失败：{ex.Message}");
+            }
+        }
+
+        // 4. 执行（带超时；只读工具可按配置重试）
         sink.Emit(new ToolCallStartedEvent(call.CallId, tool.Name, call.RawArguments));
         long start = Stopwatch.GetTimestamp();
         int maxAttempts = tool.IsParallelSafe && !tool.RequiresApproval
@@ -151,7 +195,10 @@ public sealed class ToolInvoker
                 activity?.SetTag("harness.tool.attempts", attempt);
                 sink.Emit(new ToolCallCompletedEvent(call.CallId, tool.Name, false, Preview(text), elapsed) { ResultText = text });
                 this._logger.Debug("tool", $"工具 {tool.Name} 成功，耗时 {elapsed.TotalMilliseconds:0}ms，输出 {text.Length} 字符{(truncated ? "（已截断）" : string.Empty)}");
-                return new FunctionResultContent(call.CallId, call.Name, text);
+                var success = new FunctionResultContent(call.CallId, call.Name, text);
+                await this.CompleteAsync(success, tool, pathArgument, tracker, trackFile, hooks, hookPayload, cancellationToken)
+                    .ConfigureAwait(false);
+                return success;
             }
             catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
             {
@@ -167,7 +214,10 @@ public sealed class ToolInvoker
                 activity?.SetTag("harness.tool.attempts", attempt);
                 activity?.SetStatus(ActivityStatusCode.Error, "timeout");
                 sink.Emit(new ToolCallCompletedEvent(call.CallId, tool.Name, true, message, elapsed) { ResultText = message });
-                return new FunctionResultContent(call.CallId, call.Name, message, isError: true);
+                var timeoutResult = new FunctionResultContent(call.CallId, call.Name, message, isError: true);
+                await this.CompleteAsync(timeoutResult, tool, pathArgument, tracker, trackFile, hooks, hookPayload, cancellationToken)
+                    .ConfigureAwait(false);
+                return timeoutResult;
             }
             catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
             {
@@ -191,9 +241,83 @@ public sealed class ToolInvoker
                 activity?.SetStatus(ActivityStatusCode.Error, actual.Message);
                 sink.Emit(new ToolCallCompletedEvent(call.CallId, tool.Name, true, message, elapsed) { ResultText = message });
                 this._logger.Warn("tool", message, actual);
-                return new FunctionResultContent(call.CallId, call.Name, message, isError: true);
+                var failed = new FunctionResultContent(call.CallId, call.Name, message, isError: true);
+                await this.CompleteAsync(failed, tool, pathArgument, tracker, trackFile, hooks, hookPayload, cancellationToken)
+                    .ConfigureAwait(false);
+                return failed;
             }
         }
+    }
+
+    /// <summary>执行后收尾：记录文件快照（after）并触发 post_tool hook。</summary>
+    private async Task CompleteAsync(
+        FunctionResultContent result,
+        AITool tool,
+        string? pathArgument,
+        IFileChangeTracker? tracker,
+        bool trackFile,
+        HookRunner? hooks,
+        Dictionary<string, string?>? payload,
+        CancellationToken cancellationToken)
+    {
+        if (trackFile && tracker is not null && pathArgument is not null)
+        {
+            try
+            {
+                await tracker.CaptureAfterAsync(tool.Name, pathArgument, cancellationToken).ConfigureAwait(false);
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                this._logger.Warn("tool", $"记录 {tool.Name} 的写后快照失败：{ex.Message}");
+            }
+        }
+
+        if (hooks is null)
+        {
+            return;
+        }
+
+        var post = payload is null
+            ? new Dictionary<string, string?>(StringComparer.OrdinalIgnoreCase)
+            : new Dictionary<string, string?>(payload, StringComparer.OrdinalIgnoreCase);
+        post["ok"] = result.IsError ? "false" : "true";
+        post["result"] = result.Result.Length <= 500 ? result.Result : result.Result[..500] + "…";
+        try
+        {
+            await hooks.RunAsync("post_tool", post, cancellationToken).ConfigureAwait(false);
+        }
+        catch (HookAbortedException ex)
+        {
+            // 工具已经执行完毕，post 阶段无法回滚，只记录审计并提示。
+            this._logger.Warn("hook", ex.Message);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            this._logger.Warn("hook", $"post_tool hook 执行异常：{ex.Message}");
+        }
+    }
+
+    private static Dictionary<string, string?> CreateHookPayload(FunctionCallContent call, AgentSession session)
+        => new(StringComparer.OrdinalIgnoreCase)
+        {
+            ["tool"] = call.Name,
+            ["args"] = call.RawArguments,
+            ["session_id"] = session.SessionId,
+        };
+
+    private static string? TryGetString(AIFunctionArguments arguments, string key)
+    {
+        if (!arguments.TryGetValue(key, out object? value) || value is null)
+        {
+            return null;
+        }
+
+        return value switch
+        {
+            string text => text,
+            JsonElement { ValueKind: JsonValueKind.String } element => element.GetString(),
+            _ => null,
+        };
     }
 
     private static bool IsRetryable(Exception exception)

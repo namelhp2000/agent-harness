@@ -11,7 +11,7 @@ import { buildRoutes, firstRoute, resolveRoute } from './router'
 import { getToken } from './token'
 import type {
   AgentProfile, ApprovalRequest, BackgroundTask, ChatImage, MenuNode, Meta, RunStats, SessionDetail, SessionSummary,
-  TimelineGroup, TimelineItem,
+  SlashCommand, TimelineGroup, TimelineItem,
 } from './types'
 import ToolCard from './components/ToolCard.vue'
 import MarkdownView from './components/MarkdownView.vue'
@@ -43,6 +43,8 @@ const backgroundTasks = ref<BackgroundTask[]>([])
 const backgroundTasksError = ref('')
 const backgroundTaskDetail = ref<BackgroundTask | null>(null)
 const pendingImages = ref<ChatImage[]>([])
+const commands = ref<SlashCommand[]>([])
+const commandIndex = ref(0)
 const imageError = ref('')
 const filePicker = ref<HTMLInputElement | null>(null)
 const sessionSearch = ref('')
@@ -71,6 +73,14 @@ const currentTitle = computed(() => session.value?.title || '新会话')
 /** 多模态能力：后端下发限制，前端据此显示入口与提示。 */
 const multimodal = computed(() => meta.value?.multimodal || null)
 const imagesSupported = computed(() => Boolean(multimodal.value?.enabled && multimodal.value?.visionSupported))
+/** 斜杠命令选择：仅在输入以 / 开头且尚未输入空格时展示。 */
+const slashVisible = computed(() =>
+  !running.value && commands.value.length > 0 && /^\/[^\s]*$/.test(input.value))
+const slashMatches = computed(() => {
+  const token = input.value.slice(1).toLowerCase()
+  return commands.value.filter(item => item.name.toLowerCase().startsWith(token)).slice(0, 6)
+})
+watch(slashMatches, () => { commandIndex.value = 0 })
 /** 思考过程展示开关（agent.showReasoning，可按档案覆盖）；关闭时不渲染思考区。 */
 const showReasoning = computed(() => meta.value?.showReasoning !== false)
 /** 对话页展示开关（web.chat.*）；后端缺省时使用保守默认值。 */
@@ -269,9 +279,38 @@ async function loadAgents() {
 async function loadMeta() {
   try {
     meta.value = await api.meta(currentAgent.value)
+    await loadCommands()
   } catch (error) {
     fail(error)
   }
+}
+
+async function loadCommands() {
+  try {
+    const result = await api.commands()
+    commands.value = result.enabled ? result.items : []
+  } catch {
+    commands.value = []
+  }
+}
+
+function pickCommand(command: SlashCommand) {
+  input.value = `/${command.name} `
+  commandIndex.value = 0
+}
+
+function onComposerEnter() {
+  if (slashVisible.value && slashMatches.value.length > 0) {
+    pickCommand(slashMatches.value[Math.min(commandIndex.value, slashMatches.value.length - 1)])
+    return
+  }
+  void send()
+}
+
+function moveCommand(delta: number) {
+  if (!slashVisible.value || slashMatches.value.length === 0) return
+  const count = slashMatches.value.length
+  commandIndex.value = (commandIndex.value + delta + count) % count
 }
 
 async function changeAgent() {
@@ -389,7 +428,8 @@ async function rollbackSession() {
   if (running.value) return
   try {
     await ElMessageBox.confirm(
-      '将把会话历史与提供器状态回退到最近一个检查点（撤销最近一步）。已写入工作区的文件不会被还原，是否继续？',
+      '将把会话历史与提供器状态回退到最近一个检查点，并还原本轮被工具修改的文件。' +
+      '检测到工具执行后又被外部修改的文件会默认跳过，是否继续？',
       '回退会话',
       { type: 'warning', confirmButtonText: '回退', cancelButtonText: '取消' },
     )
@@ -403,7 +443,12 @@ async function rollbackSession() {
     liveRunId = null
     stats.value = { iterations: 0, toolCalls: 0, durationMs: 0, input: 0, output: 0, contextTokens: 0, contextBudget: 0 }
     await refreshSessions()
-    ElMessage.success('已回退到上一个检查点')
+    const files = detail.rollback
+    if (files && (files.restored > 0 || files.skipped > 0)) {
+      ElMessage.success(`已回退：恢复 ${files.restored} 个文件${files.skipped ? `，跳过 ${files.skipped} 个` : ''}`)
+    } else {
+      ElMessage.success('已回退到上一个检查点')
+    }
   } catch (error) {
     fail(error)
   }
@@ -1243,6 +1288,17 @@ function fail(error: unknown) {
             <div v-if="imageError" class="image-error">{{ imageError }}</div>
           </div>
           <div class="composer-box" @paste="onPaste">
+            <div v-if="slashVisible && slashMatches.length" class="command-menu">
+              <button
+                v-for="(command, index) in slashMatches" :key="command.name" type="button"
+                :class="['command-item', { active: index === commandIndex }]"
+                @mousedown.prevent="pickCommand(command)"
+              >
+                <span class="command-name">/{{ command.name }}</span>
+                <span class="command-desc">{{ command.description }}</span>
+              </button>
+              <div class="command-hint">Enter 选择 · Esc 关闭 · 参数写在命令后</div>
+            </div>
             <input
               ref="filePicker" class="file-picker" type="file" accept="image/png,image/jpeg,image/webp,image/gif"
               multiple @change="onFilesSelected"
@@ -1256,7 +1312,9 @@ function fail(error: unknown) {
               v-model="input" type="textarea" :autosize="{ minRows: 2, maxRows: 6 }"
               resize="none"
               :placeholder="imagesSupported ? '输入消息，Enter 发送，Shift+Enter 换行；可直接粘贴图片' : '输入消息，Enter 发送，Shift+Enter 换行'"
-              :disabled="running || !can('chat.use')" @keydown.enter.exact.prevent="send"
+              :disabled="running || !can('chat.use')" @keydown.enter.exact.prevent="onComposerEnter"
+              @keydown.up.prevent="moveCommand(-1)" @keydown.down.prevent="moveCommand(1)"
+              @keydown.esc="slashVisible ? (input = '') : undefined"
             />
             <el-button v-if="!running" type="primary" size="large" :icon="Promotion" :disabled="!canSend || !can('chat.use')" @click="send">
               发送
@@ -1265,6 +1323,9 @@ function fail(error: unknown) {
           </div>
           <div class="composer-hint">
             <span>模型输出与工具调用通过 SSE 实时推送</span>
+            <span v-if="commands.length">输入 / 选择命令（{{ commands.length }}）</span>
+            <span v-if="meta?.repoMap">仓库地图：{{ meta.repoMap.files }} 文件</span>
+            <span v-if="meta?.hooks?.enabled">Hooks 已启用（{{ meta.hooks.count }}）</span>
             <span v-if="meta?.messageInjectionEnabled">支持运行中插话</span>
             <span v-if="imagesSupported">支持图片：最多 {{ multimodal?.maxImagesPerMessage }} 张 / 单张 {{ formatBytes(multimodal?.maxImageBytes) }}</span>
           </div>
@@ -1399,5 +1460,69 @@ function fail(error: unknown) {
   font-size: 12px;
   color: var(--muted);
   margin: 10px 0 4px;
+}
+/* 斜杠命令选择：浮在输入框上方，窄屏不撑破布局。 */
+.composer-box {
+  position: relative;
+}
+
+.command-menu {
+  position: absolute;
+  left: 8px;
+  right: 8px;
+  bottom: calc(100% + 6px);
+  z-index: 20;
+  padding: 6px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--panel);
+  box-shadow: 0 12px 30px rgba(0, 0, 0, 0.35);
+  max-height: 240px;
+  overflow-y: auto;
+}
+
+.command-item {
+  display: flex;
+  gap: 10px;
+  align-items: baseline;
+  width: 100%;
+  padding: 6px 8px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--text);
+  text-align: left;
+  cursor: pointer;
+}
+
+.command-item.active,
+.command-item:hover {
+  background: var(--panel-2);
+}
+
+.command-name {
+  font-family: var(--mono);
+  color: var(--accent);
+  white-space: nowrap;
+}
+
+.command-desc {
+  color: var(--muted);
+  font-size: 12px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.command-hint {
+  padding: 4px 8px;
+  color: var(--muted);
+  font-size: 11px;
+}
+
+@media (max-width: 720px) {
+  .command-desc {
+    display: none;
+  }
 }
 </style>

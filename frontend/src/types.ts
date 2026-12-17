@@ -102,6 +102,26 @@ export interface Meta {
   chatUi?: ChatUiInfo | null
   /** 已注入的项目规则文件（只含来源与长度） */
   projectRules?: { path: string; scope: string; chars: number }[] | null
+  /** 仓库地图摘要（文件/目录/语言与生成时间） */
+  repoMap?: {
+    files: number
+    directories: number
+    truncated: boolean
+    chars: number
+    builtAt: string
+    languages: string[]
+    topDirectories: string[]
+  } | null
+  /** hooks 开关状态（不包含命令正文） */
+  hooks?: { enabled: boolean; count: number; events: string[] } | null
+}
+
+/** 自定义斜杠命令（后端只做提示词展开，不执行外部命令）。 */
+export interface SlashCommand {
+  name: string
+  description: string
+  template: string
+  allowArguments: boolean
 }
 
 /** 对话页展示开关（后端 web.chat 配置下发）。 */
@@ -174,6 +194,12 @@ export interface SessionDetail {
   updatedAt: string
   messageCount: number
   tokenEstimate: number
+  /** 回退操作的文件级结果（仅回退接口返回）。 */
+  rollback?: {
+    restored: number
+    skipped: number
+    items: { path: string; restored: boolean; reason?: string | null }[]
+  } | null
   items: {
     type: string
     text?: string | null

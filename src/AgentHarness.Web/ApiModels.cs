@@ -92,7 +92,8 @@ public sealed record SessionDetailDto(
     DateTimeOffset UpdatedAt,
     int MessageCount,
     long TokenEstimate,
-    IReadOnlyList<TimelineItemDto> Items);
+    IReadOnlyList<TimelineItemDto> Items,
+    FileRollbackDto? Rollback = null);
 
 public sealed record ToolInfoDto(
     string Name,
@@ -164,7 +165,30 @@ public sealed record MetaDto(
     bool ShowReasoning = true,
     MultimodalInfoDto? Multimodal = null,
     ChatUiInfoDto? ChatUi = null,
-    IReadOnlyList<ProjectRuleDto>? ProjectRules = null);
+    IReadOnlyList<ProjectRuleDto>? ProjectRules = null,
+    RepoMapDto? RepoMap = null,
+    HooksInfoDto? Hooks = null);
+
+/// <summary>仓库地图摘要（不含正文）：文件/目录数量、语言分布与生成时间。</summary>
+public sealed record RepoMapDto(
+    int Files,
+    int Directories,
+    bool Truncated,
+    int Chars,
+    DateTimeOffset BuiltAt,
+    IReadOnlyList<string> Languages,
+    IReadOnlyList<string> TopDirectories);
+
+/// <summary>hooks 开关状态与配置的扩展点数量（不暴露命令正文）。</summary>
+public sealed record HooksInfoDto(bool Enabled, int Count, IReadOnlyList<string> Events);
+
+/// <summary>自定义斜杠命令的展示信息。</summary>
+public sealed record CommandDto(string Name, string Description, string Template, bool AllowArguments);
+
+/// <summary>文件级回退结果：恢复/跳过的文件与原因。</summary>
+public sealed record FileRollbackDto(int Restored, int Skipped, IReadOnlyList<FileRollbackItemDto> Items);
+
+public sealed record FileRollbackItemDto(string Path, bool Restored, string? Reason);
 
 /// <summary>已注入的项目规则文件（只含来源与长度，避免把规则正文暴露给所有查看者）。</summary>
 public sealed record ProjectRuleDto(string Path, string Scope, int Chars);

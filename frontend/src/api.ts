@@ -3,7 +3,7 @@ import type {
   AdminUser, AgentProfile, AgentSkillBinding, AuthAuditEntry, AuthLoginSession, AuthMe, AuthSession, BackgroundTask,
   MenuCatalogResponse,
   MenuNode, Meta, MutationResult, PermissionDef, RolePreview, SessionDetail, SessionSummary, SkillBindingMigration,
-  SkillCatalogItem,
+  SkillCatalogItem, SlashCommand,
   SkillConflict, SkillDetail, SkillFileContent, SkillIntegrationSource, SkillTreeNode,
   LogPage, ErrorLogEntry, OperationLogEntry, LogCenterStats,
 } from './types'
@@ -197,6 +197,8 @@ export const api = {
   config: (agent?: string) => request<Record<string, unknown>>(`/api/config${agent ? `?agent=${encodeURIComponent(agent)}` : ''}`),
   approvalMode: (mode: string) => request<{ mode: string }>('/api/approval-mode', json({ mode })),
   approvals: () => request<unknown[]>('/api/approvals'),
+  commands: () => request<{ enabled: boolean; items: SlashCommand[] }>('/api/commands'),
+  hooks: () => request<{ enabled: boolean; count: number; events: string[] }>('/api/hooks'),
   decideApproval: (callId: string, approved: boolean, scope: 'once' | 'always') =>
     request(`/api/approvals/${encodeURIComponent(callId)}`, json({ approved, scope })),
 

@@ -51,6 +51,10 @@ internal static partial class SelfTestRunner
             await RunTestAsync("运行中压缩：模型调用前按预算收敛历史", () => TestMidRunCompactionAsync(workRoot, logger));
             await RunTestAsync("项目规则：AGENTS.md / CLAUDE.md 分层注入", () => TestProjectRulesAsync(workRoot, logger));
             await RunTestAsync("编辑工具：精确替换 / 多匹配拒绝 / diff 预览", () => TestEditFileAsync(workRoot));
+            await RunTestAsync("斜杠命令：匹配 / 参数展开 / 未知命令不误判", TestCommandsAsync);
+            await RunTestAsync("hooks：默认关闭 / 工具匹配 / abort 中止", () => TestHooksAsync(workRoot, logger));
+            await RunTestAsync("仓库地图：结构摘要与限制", () => TestRepoMapAsync(workRoot));
+            await RunTestAsync("文件级回退：快照 / 外部修改跳过 / 新建删除", () => TestFileSnapshotsAsync(workRoot));
             await RunTestAsync("审批拒绝：写文件被策略拦截", () => TestApprovalDenyAsync(workRoot, logger));
             await RunTestAsync("审批允许：写文件成功落盘", () => TestApprovalApproveAsync(workRoot, logger));
             await RunTestAsync("路径安全：阻止逃逸工作区", () => TestPathEscapeAsync(workRoot, logger));

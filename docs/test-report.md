@@ -3079,3 +3079,60 @@ CDP + Chrome 157（`DISPLAY=:99`），脚本 `browser_gap.py`：
 | 第三方 MCP | 仅有仓库内 `demo` 与本地 HTTP 桩 | 与公开 MCP 服务器的兼容性未验证 |
 | OS 级沙箱 | 无容器运行时 | `run_command` 仍为路径约束 + 黑名单 + 审批 |
 | 文件级回退 | 本轮只做会话历史快照 | 回退不会还原已写文件；已在 UI 与文档显式提示 |
+
+## 51. P2 能力落地：命令 / hooks / 仓库地图 / 文件级回退（2026-12-18）
+
+| 能力 | 实现 | 默认状态 |
+| --- | --- | --- |
+| 斜杠命令 | `commands` + `/api/commands` + `/api/chat` 展开 + 前端 `/` 菜单 | 开启（仅模板展开，无外部命令） |
+| hooks | run_start / run_end / pre_tool / post_tool，超时/策略/审计 | **关闭** |
+| 仓库地图 | `RepoMapProvider` + `/api/meta.repoMap` | 开启（限深/限条/限字符 + TTL） |
+| 文件级回退 | 写前/写后快照 + 回退接口 | 开启（单文件 512KB、随检查点淘汰） |
+| OS 沙箱 | — | 阻塞（无容器运行时），仅文档给出接口 |
+
+### 51.1 第一轮：离线自测
+
+`dotnet run --project src/AgentHarness.Cli -- --self-test` → **83/83 通过**（新增 4 条）：
+
+1. 斜杠命令：匹配、`{args}` 展开、未知/路径开头不误判、`allowArguments=false` 拒绝。
+2. hooks：默认关闭不执行；`match` 只命中指定工具；`abort` 策略使工具返回错误、模型继续收尾。
+3. 仓库地图：语言统计（`.cs × 2`）、关键文件、目录列表、字符上限；关闭时返回 null。
+4. 文件级回退：写前快照、恢复（新建删除/删除恢复）、外部修改跳过、超大文件标记跳过。
+
+### 51.2 第二轮：在线 API / SSE / 真实对话
+
+服务：Mock 模型，`/tmp/agentux.db`。
+
+| 用例组 | 结果 |
+| --- | --- |
+| `p2_matrix.py` | **12/12**：命令列表、hooks 默认关闭、`meta.repoMap`、`meta.hooks`、SSE `command`、路径不误判、写文件→回退删除、外部修改跳过且内容保留 |
+| `matrix.py static/live/isolate/cross/mcp` | **30/30**（旧能力回归） |
+| `gap_matrix.py` | **16/16**（P0/P1 回归） |
+
+hooks 真实触发（临时配置 `hooks.enabled=true`，不提交）：
+
+- 写文件对话产生：`start agent=…` → `pre tool=write_file args={…}` → `post tool=write_file ok=true` → `end tools=1`。
+- `pre_tool` 对 `now` 配 `exit 5` + `ignore`：对话仍成功，审计记录退出码。
+- `/api/hooks` 与 `/api/meta.hooks` 都返回 `enabled=true, count=5, events=[…]`，不泄露命令正文。
+
+### 51.3 第三轮：浏览器 / 窄屏 / 旧功能回归
+
+`browser_p2.py`（hooks 开启的实例）+ `browser_gap.py`（默认配置）：
+
+| 检查 | 结果 |
+| --- | --- |
+| 输入 `/` 弹出命令菜单，含 `/review`、`/explain` | PASS |
+| 点击命令回填 `/review ` | PASS |
+| 发送 `/review …` 完成整轮对话 | PASS |
+| 提示区显示命令数量、仓库地图、`Hooks 已启用（5）` | PASS |
+| 回退按钮可用 → 提示「已回退：恢复 1 个文件」 | PASS |
+| 720px 下命令菜单与页面无横向溢出 | PASS |
+| 控制台无错误 | PASS |
+| 旧功能：diff 卡片、上下文占用、输入恢复、项目规则 | PASS |
+
+### 51.4 限制
+
+- hooks 只在本机以 `sh -c` 执行，无 OS 级隔离；`abort` 在 `post_tool`/`run_end` 只能记录。
+- 文件回退只覆盖 write_file / edit_file / delete_file；命令执行的副作用不在快照范围。
+- 仓库地图是目录/语言级摘要，不是符号级 repo map；超大仓库会截断。
+- 斜杠命令模板由管理员配置，不支持模型生成或参数级校验（仅整体 `allowArguments`）。

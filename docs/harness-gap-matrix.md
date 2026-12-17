@@ -43,7 +43,7 @@
 | 遥测 | `EventJournal`、OTLP 导出、`HarnessDiagnostics` Activity、SSE 事件流 | 运行时态 |
 | 托管 | CLI + Web（会话持久化、SSE、审批、RBAC、配置热重载） | 真实调用 |
 | 计划模式 | `plan` 下运行时拒绝所有 `RequiresApproval` 工具 | 真实调用 |
-| 会话检查点 | 每个工具结果 / 助手消息后回调 `Sessions.SaveAsync`（仅覆盖保存，无历史版本与回退） | 运行时态 |
+| 会话检查点 | 每个工具结果 / 助手消息后保存步骤快照；支持历史回退与文件级回退（见 §4） | 运行时态 |
 
 ---
 
@@ -52,7 +52,7 @@
 | # | 能力 | 本系统现状 | 开源做法 | 差距 | 优先级 | 依赖 | 风险 |
 | --- | --- | --- | --- | --- | --- | --- | --- |
 | A1 | 上下文提供器 | 5 个内置提供器，按档案模块开关装配 | `AIContextProvider` + `Invoking/Invoked` 生命周期，按会话状态注入 | **缺项目规则类提供器**：项目根 `AGENTS.md`/`CLAUDE.md` 不会被发现与注入 | P1 | 无 | 规则文件属不可信内容，需限长并保留来源标注 |
-| A2 | 中间件管道 | 重试/日志/遥测三层，顺序固定 | builder 链式组装，可插拔 | 缺**工具执行前后钩子**（hooks），无法在工具边界做审计/拦截/格式化 | P2 | ToolInvoker | 钩子可执行任意命令，必须走审批与超时 |
+| A2 | 中间件管道 | 重试/日志/遥测三层，顺序固定 | builder 链式组装，可插拔 | 缺工具执行前后钩子（hooks）；已补，见 §4（默认关闭 + 超时 + 审计） | P2 | ToolInvoker | 钩子可执行任意命令，必须走审批与超时 |
 | A3 | 工具审批 | 规则 + 模式 + 会话记忆 + 计划模式 | `ApprovalRequiredAIFunction` + 策略 | 基本对齐；缺**按档案的审批档位**（当前模式是进程级全局） | P1 | ApprovalBroker | 全局模式被单个用户切换会影响其他会话 |
 | A4 | 压缩策略 | 4 种策略 + 窗口钳制；审计时仅在整轮结束时压缩（已修，见 §4） | 每次模型调用前按预算压缩 | **运行中不压缩**：单轮内大量工具输出可击穿上下文窗口，API 直接 400 | P0 | 无 | 压缩会改写历史，需保证工具调用/结果配对不被拆散 |
 | A5 | 循环/评估器 | 一次运行内循环 + `LoopAgent` 文本条件重试 | 显式 evaluator 接口 | 评估条件只有「包含文本」，无结构化评分；够用 | P2 | 无 | — |
@@ -73,8 +73,8 @@
 | B3 | 权限档位 | `plan`（禁止副作用）+ 审批模式（readonly/all/deny） | Claude Code 只读/计划/自动；Codex 审批档位 | 缺**只读档位**（只读语义应禁止一切副作用，而不是逐个弹窗） | P1 | `AgentModeProvider` | 语义与 plan 重叠，需要清晰文案 |
 | B4 | 检查点与回退 | 审计时只做覆盖式持久化（已补，见 §4） | Claude Code checkpoint / Cline checkpoint、OpenHands 事件流回放 | 缺**历史版本与回退**，无法撤销一轮错误改动 | P1 | SessionManager | 快照需限数量，避免磁盘膨胀 |
 | B5 | 上下文压缩与用量可视化 | SSE 只报每轮 token；无上下文占用 | Claude Code `/context`、Cline token 指示器 | 缺上下文预算/占用展示，用户不知道何时会被压缩 | P1 | 压缩事件 | — |
-| B6 | hooks / 斜杠命令 | 无 | Claude Code hooks + slash commands、Cline 工作流 | 缺可扩展的「命令模板」机制；先用**自定义命令**（markdown 模板）补齐，hooks 留待 P2 | P2 | 无 | 命令模板注入需限长 |
-| B7 | 仓库地图 | `search_files`/`grep`，无结构化地图 | Aider repo map、OpenCode | 缺失；大仓库定位效率低 | P2 | 无 | 生成成本高，暂不实现 |
+| B6 | hooks / 斜杠命令 | 无 | Claude Code hooks + slash commands、Cline 工作流 | 已补：自定义命令（模板展开）+ hooks（固定扩展点），见 §4 | P2 | commands / hooks | 命令模板注入需限长；hooks 必须显式开启 |
+| B7 | 仓库地图 | 已补：轻量结构摘要 + TTL 缓存（见 §4） | Aider repo map、OpenCode | 无语法级符号图，仅目录/语言/关键文件摘要 | P2 | RepoMapProvider | 大仓库需靠 maxEntries/maxChars 限制 |
 | B8 | OS 级沙箱 | 工作区路径约束 + 命令黑名单 + 审批 | Codex/OpenHands 容器沙箱 | 无进程级隔离 | P2（阻塞） | 宿主机容器能力 | 当前环境无可用容器运行时，属于外部条件阻塞 |
 | B9 | 待办/子智能体 | 已具备 | Claude Code TodoWrite / Task | 已对齐 | — | — | — |
 | B10 | 会话内消息注入 | 已具备（SSE `message_injected`） | Claude Code 运行中插话 | 已对齐 | — | — | — |
@@ -100,15 +100,18 @@
 | P1-4 | 上下文用量可视化 | `run_complete` 增加 `contextTokens`/`contextBudget`，运行统计卡片显示占用比例 | 已实现（浏览器显示 113/48000） |
 | P1-5 | 只读档位 | `AgentModeProvider` 增加 `readonly`：与 plan 一样拒绝副作用工具，保留“直接回答”语义 | 已实现（在线临时档案） |
 
-### P2（增强）—— 本轮取舍
+### P2（增强）—— 已落地三项 + 一项阻塞
 
-| 编号 | 能力 | 本轮处理 | 原因 |
+| 编号 | 能力 | 落地方式 | 状态 |
 | --- | --- | --- | --- |
-| P2-1 | 自定义斜杠命令 | **未实现** | 需要输入框补全、命令作用域与权限设计；当前 `messageInjection` + 技能已覆盖主要自动化需求，单独占位收益低 |
-| P2-2 | hooks（工具前后钩子） | **未实现** | 需要可执行任意命令的扩展点，审批/超时/隔离边界必须单独设计，不能顺手加 |
-| P2-3 | 仓库地图 | **未实现** | `search_files`/`grep` 可满足当前规模；repo map 的生成与缓存成本需单独评估 |
-| P2-4 | OS 沙箱 | **阻塞** | 当前运行环境无容器运行时；现有边界为工作区路径约束 + 命令黑名单 + 审批 |
-| P2-5 | 文件级检查点（回退工作区） | **未实现** | 需要工作区快照/差异存储与保留策略；本轮已显式提示“回退不还原文件”，避免误导 |
+| P2-1 | 自定义斜杠命令 | `commands` 配置 + `GET /api/commands` + `/api/chat` 服务端展开 + 前端 `/` 选择；只展开提示词，不执行外部命令 | 已实现 |
+| P2-2 | hooks | run_start / run_end / pre_tool / post_tool；默认关闭；超时、输出上限、ignore/abort 策略、审计日志 | 已实现 |
+| P2-3 | 仓库地图 | `RepoMapProvider` 惰性扫描 + TTL 缓存 + 深度/条目/字符限制；`/api/meta.repoMap` 可观测 | 已实现 |
+| P2-4 | 文件级回退 | 检查点记录写前/写后文件快照；回退同时恢复会话与文件；默认不覆盖外部修改；单文件大小与保留数量受限 | 已实现 |
+| P2-5 | OS 沙箱 | **阻塞**：当前运行环境无容器/命名空间运行时；现有边界为工作区路径约束 + 命令黑名单 + 审批 | 阻塞（接口与接入点见 architecture §26.5） |
+
+> 取舍：P2 全部保留在「显式配置」之后（hooks 默认关闭、命令只展开提示词、文件快照可整体关闭），
+> 不引入模型可自行生成的执行入口。
 
 ---
 
@@ -143,10 +146,13 @@
 
 每个 P0/P1 项必须有可复现证据，按三档记录：
 
-1. **离线自测**：`dotnet run --project src/AgentHarness.Cli -- --self-test` —— **79/79 通过**（新增 4 条）。
+1. **离线自测**：`dotnet run --project src/AgentHarness.Cli -- --self-test` —— **83/83 通过**（P0/P1 4 条 + P2 4 条）。
 2. **在线 API/SSE**：`matrix.py static|live|isolate|cross|mcp` —— **30/30 通过**；
-   `gap_matrix.py`（本轮新增）—— **16/16 通过**（项目规则热刷新、edit_file、检查点回退、上下文占用、只读档位）。
-3. **浏览器/窄屏**：`browser_gap.py` —— **全部 PASS**（diff 卡片、上下文占用、回退按钮与确认、720px 无溢出、控制台无错误）。
+   `gap_matrix.py` —— **16/16**；`p2_matrix.py` —— **12/12**（命令、hooks 默认关闭、仓库地图、文件回退与外部修改跳过）。
+3. **浏览器/窄屏**：`browser_gap.py` 与 `browser_p2.py` —— **全部 PASS**（命令菜单与回填、hooks 状态提示、
+   diff 卡片、上下文占用、文件回退提示、720px 无溢出、控制台无错误）。
+4. **hooks 真实触发**：以临时配置开启 hooks 后，`run_start / pre_tool / post_tool / run_end` 均写入审计日志，
+   `pre_tool` 失败策略 `ignore` 不影响工具执行；`abort` 在离线自测中验证会中止工具。
 
 详细用例、失败复盘与限制见 [test-report.md](test-report.md) §50。
 
