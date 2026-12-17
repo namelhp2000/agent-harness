@@ -47,6 +47,71 @@ public sealed class TextContent : AIContent
     public override string ToString() => this.Text;
 }
 
+/// <summary>
+/// 模型返回的思考过程（OpenAI 兼容 reasoning/reasoning_content、DeepSeek reasoning_content、
+/// Anthropic thinking 块）。只用于展示与审计，不回传给模型，也不进入工具调用参数。
+/// </summary>
+public sealed class ReasoningContent : AIContent
+{
+    public ReasoningContent(string text) => this.Text = text;
+
+    public string Text { get; }
+
+    public override string ToString() => this.Text;
+}
+
+/// <summary>
+/// 图片内容。Uri 支持 data URL（data:image/png;base64,...）或 http(s) 直链；
+/// 用户消息中的图片会按 OpenAI content array 的 image_url 发送给模型，
+/// 工具结果里的图片仅用于前端展示，默认不回传模型。
+/// </summary>
+public sealed class ImageContent : AIContent
+{
+    public ImageContent(string uri, string? mediaType = null, string? name = null, int? sizeBytes = null)
+    {
+        this.Uri = uri ?? string.Empty;
+        this.MediaType = mediaType;
+        this.Name = name;
+        this.SizeBytes = sizeBytes;
+    }
+
+    /// <summary>data URL 或 http(s) 图片地址。</summary>
+    public string Uri { get; }
+
+    /// <summary>MIME，例如 image/png；data URL 未显式提供时由前缀推断。</summary>
+    public string? MediaType { get; }
+
+    /// <summary>原始文件名（仅用于展示）。</summary>
+    public string? Name { get; }
+
+    /// <summary>解码后的字节数（远端 URL 未知时为 null）。</summary>
+    public int? SizeBytes { get; }
+
+    public bool IsDataUrl => this.Uri.StartsWith("data:", StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>推断 MIME：优先显式值，其次 data URL 前缀。</summary>
+    public string InferMediaType()
+    {
+        if (!string.IsNullOrWhiteSpace(this.MediaType))
+        {
+            return this.MediaType;
+        }
+
+        if (this.IsDataUrl)
+        {
+            int end = this.Uri.IndexOf(';', StringComparison.Ordinal);
+            if (end > 5)
+            {
+                return this.Uri[5..end];
+            }
+        }
+
+        return "application/octet-stream";
+    }
+
+    public override string ToString() => $"image[{this.InferMediaType()}]{this.Name ?? string.Empty}";
+}
+
 /// <summary>模型发起的工具/函数调用。</summary>
 public sealed class FunctionCallContent : AIContent
 {

@@ -106,6 +106,14 @@ internal static partial class SelfTestRunner
             await RunTestAsync("日志脱敏：JSON / 文本 / 查询串与截断", TestLogMaskingAsync);
             await RunTestAsync("日志中心：异步落库 / 过滤 / 分页 / 清理", () => TestLogStoreAsync(workRoot, logger));
             await RunTestAsync("日志配置：级别 / 队列 / 保留天数校验与覆盖", () => TestLogConfigAsync(repoRoot));
+            await RunTestAsync("思考解析：OpenAI/DeepSeek/Anthropic 字段与正文分离", TestReasoningParsingAsync);
+            await RunTestAsync("思考流式：reasoning_delta 顺序与聚合 + Anthropic 事件", TestReasoningStreamingAsync);
+            await RunTestAsync("思考事件：ReasoningDeltaEvent 先于正文并写入历史", () => TestReasoningEventsAsync());
+            await RunTestAsync("思考开关：agent.showReasoning 与档案覆盖 / 启动校验", () => { TestReasoningConfig(); return Task.CompletedTask; });
+            await RunTestAsync("思考持久化：会话序列化恢复思考与图片", () => { TestReasoningPersistence(); return Task.CompletedTask; });
+            await RunTestAsync("多模态校验：MIME / 大小 / 数量 / 文件头 / 视觉能力", () => { TestMultimodalValidation(); return Task.CompletedTask; });
+            await RunTestAsync("多模态请求：content array 构造与思考不回传", () => TestMultimodalRequestAsync());
+            await RunTestAsync("多模态 Mock：收到图片的演示回答", () => TestMockMultimodalAsync());
         }
         finally
         {

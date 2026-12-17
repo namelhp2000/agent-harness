@@ -334,7 +334,9 @@ app.MapPost("/api/sessions/{sessionId}/inject", async (string sessionId, InjectR
 
 app.MapPost("/api/chat", async (HttpContext context, ChatRequest request, CancellationToken cancellationToken) =>
 {
-    if (string.IsNullOrWhiteSpace(request.Message))
+    string messageText = (request.Message ?? string.Empty).Trim();
+    bool hasImages = request.Images is { Count: > 0 };
+    if (messageText.Length == 0 && !hasImages)
     {
         return Results.BadRequest(new { error = "消息不能为空。" });
     }
@@ -345,6 +347,17 @@ app.MapPost("/api/chat", async (HttpContext context, ChatRequest request, Cancel
     }
 
     AgentRuntimeEntry entryAgent = state.GetEntry(request.Agent);
+
+    // 多模态校验：开关 / 数量 / 单张与总量 / MIME 白名单 / 文件头嗅探 / 模型视觉能力。
+    ChatImageValidation imageValidation = ChatImageValidator.Validate(
+        request.Images,
+        state.Config.Multimodal,
+        entryAgent.SupportsVision);
+    if (!imageValidation.Ok)
+    {
+        return Results.BadRequest(new { error = imageValidation.Error });
+    }
+
     SessionEntry entry = await state.Sessions.GetOrCreateAsync(request.SessionId, cancellationToken);
 
     // 会话归属校验：dataScope=self 的用户只能在自己创建（或尚无归属）的会话里运行。
@@ -369,7 +382,8 @@ app.MapPost("/api/chat", async (HttpContext context, ChatRequest request, Cancel
         var sink = new SseEventSink(
             state.ResolveToolCategory,
             current.Web.ApprovalTimeoutSeconds,
-            (toolName, category) => state.Approvals.ShouldPrompt(sessionId, toolName, category));
+            (toolName, category) => state.Approvals.ShouldPrompt(sessionId, toolName, category),
+            entryAgent.Profile.ShowReasoning);
         IAgentEventSink runSink = state.JournalSink is null
             ? sink
             : new CompositeEventSink(sink, state.JournalSink);
@@ -390,7 +404,7 @@ app.MapPost("/api/chat", async (HttpContext context, ChatRequest request, Cancel
             };
 
             await foreach (AgentResponseUpdate update in entryAgent.Runtime.Agent
-                .RunStreamingAsync([ChatMessage.User(request.Message)], entry.Session, runOptions, cancellationToken)
+                .RunStreamingAsync([BuildUserMessage(messageText, imageValidation.Images)], entry.Session, runOptions, cancellationToken)
                 .ConfigureAwait(false))
             {
                 // 文本增量已通过 TextDeltaEvent 进入 SSE 通道，这里只负责驱动 Agent 循环。
@@ -818,6 +832,22 @@ static bool CanAccessOwner(HttpContext context, string? owner)
 
     AuthPrincipal? principal = context.GetPrincipal();
     return principal is not null && string.Equals(owner, principal.User.Id, StringComparison.Ordinal);
+}
+
+static ChatMessage BuildUserMessage(string text, IReadOnlyList<ImageContent> images)
+{
+    var message = new ChatMessage(ChatRole.User);
+    if (!string.IsNullOrEmpty(text))
+    {
+        message.Contents.Add(new TextContent(text));
+    }
+
+    foreach (ImageContent image in images)
+    {
+        message.Contents.Add(image);
+    }
+
+    return message;
 }
 
 static void StampOwner(HttpContext context, SessionEntry entry)

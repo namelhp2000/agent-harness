@@ -2114,3 +2114,81 @@ admin 已存在提示跳过、不生成密码文件，原管理员密码仍可�
   随机密码文件本身在空库首次启动时可稳定生成。
 - 现在四种情况（已存在 / 环境变量 / 配置项 / 随机）都有明确的 WRN 日志，可直接定位。
 - `123456` 可按需配置并首次登录，且必定强制改密；改密/管理端重置仍执行完整密码策略。
+
+## 22. 思考过程展示与多模态对话（2026-12-17 本轮）
+
+### 22.1 改动范围
+
+- 抽象层：新增 `ReasoningContent` / `ImageContent`，`ChatMessage.Reasoning/Images`、`ChatResponseUpdate.Reasoning`、`AgentSessionSerializer` 的 `reasoning`/`image` 内容类型。
+- 模型客户端：OpenAI / DeepSeek `reasoning_content`、OpenRouter `reasoning`、Anthropic `thinking` 内容块（流式 `thinking_delta`）解析；用户消息按 content array 发送 `text + image_url`。
+- 事件与 Web：`ReasoningDeltaEvent` → SSE `reasoning_delta`；`/api/chat` 新增 `images` 与 `ChatImageValidator`；`/api/meta` 增加 `showReasoning` + `multimodal`；会话时间线返回 `reasoning` 与 `images`。
+- 配置：`agent.showReasoning`（含 `agents.<id>.showReasoning` 覆盖）、`multimodal.*`、`models.<name>.supportsVision`，启动校验。
+- 前端：思考折叠区、图片选择/粘贴/预览/删除/发送态、气泡图片放大、移动端样式。
+
+### 22.2 第一轮：离线自测（73/73）
+
+```
+HARNESS_MODEL_PROVIDER=mock dotnet run --project src/AgentHarness.Cli -c Debug -- --self-test
+结果：73/73 通过
+```
+
+本轮新增 8 项：
+
+| 用例 | 结果 |
+| --- | --- |
+| 思考解析：OpenAI/DeepSeek/Anthropic 字段与正文分离 | ✓ |
+| 思考流式：reasoning_delta 顺序与聚合 + Anthropic 事件 | ✓ |
+| 思考事件：ReasoningDeltaEvent 先于正文并写入历史 | ✓ |
+| 思考开关：agent.showReasoning 与档案覆盖 / 启动校验 | ✓ |
+| 思考持久化：会话序列化恢复思考与图片 | ✓ |
+| 多模态校验：MIME / 大小 / 数量 / 文件头 / 视觉能力 | ✓ |
+| 多模态请求：content array 构造与思考不回传 | ✓ |
+| 多模态 Mock：收到图片的演示回答 | ✓ |
+
+覆盖的边界：`reasoning` 字段缺失时不产生空块、思考不进入 `Text`、思考不进入模型请求体、图片声明 MIME 与文件头不一致被拒绝、base64 损坏 / 空地址 / 非 http(s) 协议 / 超数量 / 超单张 / 超总量 / 开关关闭 / 非视觉模型。
+
+修复记录：首轮自测「总大小上限未生效」失败，原因是测试构造的 800 字节负载没有 PNG 文件头，先被文件头校验拦下；改为「合法文件头 + 填充」后通过，实现代码无需调整。
+
+### 22.3 第二轮：在线 API / SSE（mock 模型，`http://localhost:5172`）
+
+启动：`HARNESS_MODEL_PROVIDER=mock HARNESS_DB_CONNECTION="Data Source=/tmp/mm.db" HARNESS_ADMIN_PASSWORD=123456`；首次登录强制改密后继续。
+
+| 验证项 | 结果 |
+| --- | --- |
+| `GET /api/meta` 返回 `showReasoning=true`、`multimodal.enabled=true`、`visionSupported=true`（Mock 回退） | ✓ |
+| 文本消息 SSE 事件顺序：`run_start → model_request → reasoning_delta → delta → run_complete → done` | ✓ |
+| 图片消息（1×1 PNG data URL）SSE：Mock 回答「已收到 1 张图片 … dot.png：image/png，0.1 KB」 | ✓ |
+| `GET /api/sessions/{id}` 历史恢复：user 条目含 `images`、assistant 条目含 `reasoning` | ✓ |
+| 5 张图片 → 400 `单条消息最多 4 张图片，当前 5 张。` | ✓ |
+| `image/bmp` → 400 `第 1 张图片类型 'image/bmp' 不允许（…）` | ✓ |
+| `text/plain` data URL → 400 同类型拒绝 | ✓ |
+| 空消息 + 空图片 → 400 `消息不能为空。` | ✓ |
+| `HARNESS_CFG__AGENT__SHOWREASONING=false` 重启后：meta `showReasoning=false`，SSE 无 `reasoning_delta`，但会话详情仍含 reasoning | ✓ |
+
+### 22.4 第三轮：浏览器实测（Chrome，生产构建，`http://localhost:5172`）
+
+| 验证项 | 结果 |
+| --- | --- |
+| 登录（admin / 改密后密码）进入对话工作台 | ✓ |
+| 历史会话恢复：两条助手消息均出现「思考过程 · 81/77 字 · 展开」折叠块（默认收起） | ✓ |
+| 点击思考标题：状态由「展开」变为「收起」，思考正文出现在 DOM（`.reasoning-body`） | ✓ |
+| 历史用户消息图片渲染：`.msg-image` 存在，`src` 为 data URL；点击后 `.el-image-viewer__wrapper` 打开（1 张图）并可关闭 | ✓ |
+| 文件选择注入 `input.file-picker`：出现 1 个待发送缩略图 chip（`.image-chip`） | ✓ |
+| 输入文字 + 点击「发送」：用户气泡新增图片、助手回复「已收到 1 张图片」、思考区展开、发送按钮恢复 | ✓ |
+| 多模态提示文案：`支持图片：最多 4 张 / 单张 4.0MB` | ✓ |
+| 移动端布局（390px）：侧栏 `display:none`、`.msg-image` 宽 108px、composer 左右 14px | ✓ |
+
+限制：浏览器自动化无法直接操作系统文件选择框，上传路径通过 CDP `DOM.setFileInputFiles` 向真实 `<input type=file>` 注入文件，触发的是页面真实的 `change` 事件与前端校验逻辑；未覆盖“拖拽上传”（产品未提供该入口）。
+
+### 22.5 回归
+
+- `dotnet build`：0 警告 0 错误；`npm run build`（`vue-tsc -b && vite build`）通过。
+- 离线自测 73/73（含既有 65 项：工具循环、审批、技能、MCP、压缩、鉴权、种子、日志等）。
+- 在线回归：登录/强制改密、会话列表、审批模式、配置接口、历史会话渲染均正常。
+
+### 22.6 已知限制
+
+1. 图片以 data URL 内联进会话记录，大图会增大 SQLite/文件体积，建议生产压缩或调低 `multimodal.maxImageBytes`。
+2. 工具结果中的图片只做展示、不回传模型（多数 provider 不接受 tool 消息带图，且会放大上下文）。
+3. Anthropic 原生 `/v1/messages` 与 `tool_use` 块未适配，仅解析经 OpenAI 兼容网关映射的 thinking 块。
+4. 思考内容默认只在内存/会话里保留，审计日志仅记录长度；如需合规留痕需另建通道。

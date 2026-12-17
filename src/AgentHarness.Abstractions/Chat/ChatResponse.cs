@@ -37,11 +37,15 @@ public sealed class ChatResponseUpdate
 
     public string Text => string.Concat(this.Contents.OfType<TextContent>().Select(c => c.Text));
 
+    /// <summary>本增量中的思考内容（reasoning_delta）。</summary>
+    public string Reasoning => string.Concat(this.Contents.OfType<ReasoningContent>().Select(c => c.Text));
+
     /// <summary>把流式增量聚合为完整响应（工具调用按 CallId 合并）。</summary>
     public static ChatResponse ToResponse(IEnumerable<ChatResponseUpdate> updates)
     {
         var message = new ChatMessage(ChatRole.Assistant);
         var builder = new System.Text.StringBuilder();
+        var reasoningBuilder = new System.Text.StringBuilder();
         ChatFinishReason? finishReason = null;
         UsageDetails? usage = null;
         string? responseId = null;
@@ -59,8 +63,14 @@ public sealed class ChatResponseUpdate
                     case TextContent text:
                         builder.Append(text.Text);
                         break;
+                    case ReasoningContent reasoning:
+                        reasoningBuilder.Append(reasoning.Text);
+                        break;
                     case FunctionCallContent call:
                         message.Contents.Add(call);
+                        break;
+                    case ImageContent image:
+                        message.Contents.Add(image);
                         break;
                     case UsageContent usageContent:
                         usage += usageContent.Details;
@@ -69,9 +79,15 @@ public sealed class ChatResponseUpdate
             }
         }
 
+        // 思考内容排在正文之前，便于持久化后按“先思考后回答”的顺序恢复。
+        if (reasoningBuilder.Length > 0)
+        {
+            message.Contents.Insert(0, new ReasoningContent(reasoningBuilder.ToString()));
+        }
+
         if (builder.Length > 0)
         {
-            message.Contents.Insert(0, new TextContent(builder.ToString()));
+            message.Contents.Insert(reasoningBuilder.Length > 0 ? 1 : 0, new TextContent(builder.ToString()));
         }
 
         return new ChatResponse(message, finishReason, usage, responseId);

@@ -23,6 +23,13 @@ public sealed class ChatMessage
 
     public string Text => string.Concat(this.Contents.OfType<TextContent>().Select(c => c.Text));
 
+    /// <summary>模型思考过程（与正文分开），仅展示与持久化，不回传模型。</summary>
+    public string Reasoning => string.Concat(this.Contents.OfType<ReasoningContent>().Select(c => c.Text));
+
+    public IEnumerable<ImageContent> Images => this.Contents.OfType<ImageContent>();
+
+    public bool HasImages => this.Contents.Exists(c => c is ImageContent);
+
     public IEnumerable<FunctionCallContent> FunctionCalls => this.Contents.OfType<FunctionCallContent>();
 
     public IEnumerable<FunctionResultContent> FunctionResults => this.Contents.OfType<FunctionResultContent>();
@@ -44,6 +51,8 @@ public sealed class ChatMessage
             clone.Contents.Add(content switch
             {
                 TextContent t => new TextContent(t.Text),
+                ReasoningContent r => new ReasoningContent(r.Text),
+                ImageContent i => new ImageContent(i.Uri, i.MediaType, i.Name, i.SizeBytes),
                 FunctionCallContent f => new FunctionCallContent(f.CallId, f.Name, f.Arguments, f.RawArguments),
                 FunctionResultContent r => new FunctionResultContent(r.CallId, r.Name, r.Result, r.IsError),
                 UsageContent u => new UsageContent(u.Details),

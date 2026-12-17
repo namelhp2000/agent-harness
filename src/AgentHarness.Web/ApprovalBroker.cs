@@ -292,13 +292,19 @@ public sealed class SseEventSink : IAgentEventSink
     private readonly Func<string, string> _categoryResolver;
     private readonly int _approvalTimeoutSeconds;
     private readonly Func<string, string, bool> _shouldPrompt;
+    private readonly bool _showReasoning;
     private ApprovalRequestedEvent? _pendingApproval;
 
-    public SseEventSink(Func<string, string> categoryResolver, int approvalTimeoutSeconds, Func<string, string, bool> shouldPrompt)
+    public SseEventSink(
+        Func<string, string> categoryResolver,
+        int approvalTimeoutSeconds,
+        Func<string, string, bool> shouldPrompt,
+        bool showReasoning = true)
     {
         this._categoryResolver = categoryResolver;
         this._approvalTimeoutSeconds = approvalTimeoutSeconds;
         this._shouldPrompt = shouldPrompt;
+        this._showReasoning = showReasoning;
     }
 
     public System.Threading.Channels.ChannelReader<SseMessage> Reader => this._channel.Reader;
@@ -358,6 +364,8 @@ public sealed class SseEventSink : IAgentEventSink
             toolCount = e.ToolCount,
         }),
         TextDeltaEvent e => new SseMessage("delta", new { text = e.Delta }),
+        // agent.showReasoning=false 时后端不向前端推送思考内容（会话历史仍会持久化）。
+        ReasoningDeltaEvent e when this._showReasoning => new SseMessage("reasoning_delta", new { text = e.Delta }),
         ToolCallStartedEvent e => new SseMessage("tool_start", new
         {
             callId = e.CallId,

@@ -186,6 +186,7 @@ dotnet run --project src/AgentHarness.Cli -- --prompt "你好"
 | `enableMemory` | bool | `true` | 启用文件记忆 |
 | `enableSkills` | bool | `true` | 启用技能 |
 | `enableCompaction` | bool | `true` | 启用历史压缩 |
+| `showReasoning` | bool | `true` | 是否向前端推送模型思考过程（`reasoning_delta`）；关闭后不推送但会话仍持久化 |
 | `tools` | object | `{}` | 工具选择，见下 |
 | `skills` | object | `{}` | 技能选择，见下 |
 | `mcpServers` | string[] | `[]` | 可用 MCP 服务器；空表示全部启用项；`["none"]` 表示完全不加载 MCP |
@@ -932,3 +933,78 @@ python3 scripts/tools/gen-data-dictionary.py
   `schema.version` 当前为 **v9**。
 - 已有库中历史 `ALTER TABLE` 增加的列仍为可空、无 DDL 默认值，应用写入时始终赋非空值；
   新库与实体映射完全一致。若旧库存在重复用户名/角色名，唯一索引会创建失败，需先人工去重。
+
+## 22. 思考过程与多模态（`agent.showReasoning` / `multimodal`）
+
+### 22.1 思考过程展示 `agent.showReasoning`
+
+| 字段 | 类型 | 默认值 | 说明 |
+| --- | --- | --- | --- |
+| `agent.showReasoning` | bool | `true` | 全局开关：`false` 时后端不再通过 SSE 推送 `reasoning_delta`，前端同时隐藏思考区 |
+| `agents.<id>.showReasoning` | bool? | null | 档案级覆盖（null 继承全局） |
+
+行为说明：
+
+- 关闭后**只影响推送与展示**，模型返回的思考内容仍写入会话历史（便于审计与后续开启后恢复），但前端不渲染。
+- 思考内容永不进入模型请求（`ConvertMessages` 只拼接正文），也不进入工具调用参数。
+- 审计日志只记录 `reasoning_delta` 的事件类型与字符数，不落明文。
+- 环境变量覆盖：`HARNESS_CFG__AGENT__SHOWREASONING=false`。
+
+### 22.2 多模态图片对话 `multimodal`
+
+| 字段 | 类型 | 默认值 | 说明 |
+| --- | --- | --- | --- |
+| `enabled` | bool | `true` | 是否允许 `/api/chat` 携带图片 |
+| `maxImagesPerMessage` | int | `4` | 单条消息图片数上限（1-16） |
+| `maxImageBytes` | long | `4194304` | 单张图片解码后大小上限（16KB-32MB） |
+| `maxTotalImageBytes` | long | `12582912` | 单条消息图片总大小上限，不得小于单张上限 |
+| `allowedMimeTypes` | string[] | `image/png` 等 4 种 | MIME 白名单，非 `image/` 前缀会在启动校验时报错 |
+| `allowRemoteUrls` | bool | `true` | 是否允许 http(s) 直链（服务端不代理下载，由模型侧拉取） |
+| `maxUrlLength` | int | `12582912` | data URL / 直链最大长度 |
+
+模型侧能力：
+
+| 字段 | 类型 | 说明 |
+| --- | --- | --- |
+| `models.<name>.supportsVision` | bool? | 是否支持图片输入；null 时按 provider 默认（mock=true，其它=false） |
+
+显式声明示例：
+
+```json
+"models": {
+  "openai": { "provider": "openai", "model": "gpt-4o-mini", "supportsVision": true },
+  "deepseek": { "provider": "deepseek", "model": "deepseek-chat", "supportsVision": false }
+}
+```
+
+未声明 `supportsVision=true` 的真实模型收到图片时返回 400：
+`当前模型不支持图片输入：请切换到视觉模型，或在 models.<name>.supportsVision=true 后重试。`
+离线 Mock 回退（缺少密钥）时按支持图片处理，便于演示与自测。
+
+请求示例：
+
+```json
+POST /api/chat
+{
+  "sessionId": "abc123",
+  "message": "这张图里有什么？",
+  "agent": "default",
+  "images": [
+    { "url": "data:image/png;base64,iVBOR...", "mediaType": "image/png", "name": "shot.png" },
+    { "url": "https://example.com/cat.jpg", "mediaType": "image/jpeg", "name": "cat.jpg" }
+  ]
+}
+```
+
+校验顺序：开关 → 视觉能力 → 数量 → 地址格式/长度 → MIME 白名单 → base64/文件头 → 单张大小 → 总量。
+失败统一返回 400 与可读原因（例如 `第 1 张图片类型 'image/bmp' 不允许（允许：image/png / image/jpeg / image/webp / image/gif）。`）。
+
+环境变量覆盖：
+
+```bash
+export HARNESS_CFG__MULTIMODAL__ENABLED=false
+export HARNESS_CFG__MULTIMODAL__MAXIMAGESPERMESSAGE=2
+export HARNESS_CFG__MULTIMODAL__MAXIMAGEBYTES=2097152
+```
+
+配置中心 / 数据库覆盖与其它配置一致（`database.seedFromConfig` + `ah_models` 等实体），启动时执行 `ConfigValidator.ValidateMultimodal`，非法值直接启动失败。

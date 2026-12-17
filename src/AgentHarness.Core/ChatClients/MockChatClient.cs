@@ -21,6 +21,27 @@ public sealed class MockChatClient : IChatClient
         ChatMessage? last = messages.Count > 0 ? messages[^1] : null;
         string lastUserText = messages.LastOrDefault(m => m.Role == ChatRole.User)?.Text ?? string.Empty;
 
+        // 多模态演示：本轮首轮模型调用且用户消息带图片时，说明收到图片（Mock 不真正理解图像内容）。
+        ChatMessage? imageMessage = messages.LastOrDefault(m => m.Role == ChatRole.User && m.HasImages);
+        if (imageMessage is not null && last is not null && last.Role != ChatRole.Tool)
+        {
+            List<ImageContent> images = imageMessage.Images.ToList();
+            string detail = string.Join("\n", images.Select(image =>
+                $"  - {(string.IsNullOrWhiteSpace(image.Name) ? "图片" : image.Name)}：{image.InferMediaType()}" +
+                (image.SizeBytes is int size ? $"，{Math.Round(size / 1024d, 1)} KB" : "（远端地址）")));
+
+            var message = new ChatMessage(ChatRole.Assistant);
+            message.Contents.Add(new ReasoningContent(
+                "（离线 Mock 模型的思考过程）这条用户消息带有图片。我先统计图片数量、MIME 与体积，确认校验链路通过，" +
+                "再给出演示回答；真实模型会直接理解图像内容。"));
+            message.Contents.Add(new TextContent(
+                $"（离线 Mock 模型）已收到 {images.Count} 张图片：\n{detail}\n\n" +
+                "这条链路演示了：前端选择/粘贴图片 → /api/chat 校验（MIME/单张/总量/数量）→ " +
+                "消息 content array → 会话持久化（刷新后缩略图可恢复）。\n" +
+                "接入真实视觉模型（models.<name>.supportsVision=true）后即可让模型理解图片内容。"));
+            return Task.FromResult(new ChatResponse(message, ChatFinishReason.Stop));
+        }
+
         // 工具结果回填：决定是继续调用工具，还是给出最终回答。
         if (last is not null && last.Role == ChatRole.Tool)
         {
@@ -202,7 +223,18 @@ public sealed class MockChatClient : IChatClient
             注意：这是离线 Mock，接入真实模型请设置 HARNESS_MODEL_PROVIDER 等环境变量。
             """;
 
-        return Task.FromResult(new ChatResponse(ChatMessage.Assistant(greeting), ChatFinishReason.Stop));
+        return Task.FromResult(new ChatResponse(BuildGreeting(greeting), ChatFinishReason.Stop));
+    }
+
+    /// <summary>给默认回答加上一段思考过程，便于离线验证 reasoning 解析 / 推送 / 持久化链路。</summary>
+    private static ChatMessage BuildGreeting(string text)
+    {
+        var message = new ChatMessage(ChatRole.Assistant);
+        message.Contents.Add(new ReasoningContent(
+            "（离线 Mock 模型的思考过程）用户在和我打招呼或提出通用问题。当前是离线演示，没有真实模型推理，" +
+            "我按可用工具清单给出一份能力说明，并附上可直接验证的示例指令。"));
+        message.Contents.Add(new TextContent(text));
+        return message;
     }
 
     private static bool Contains(string text, params string[] keywords)

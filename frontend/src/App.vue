@@ -2,15 +2,16 @@
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import {
-  ChatDotRound, Clock, Coin, Connection, Cpu, Delete, Edit, MagicStick, Menu, Monitor,
-  Plus, Promotion, Refresh, Setting, Tools, User, UserFilled, VideoPause, Warning,
+  ArrowDown, ArrowRight, ChatDotRound, Clock, Coin, Connection, Cpu, Delete, Edit, MagicStick, Menu,
+  Monitor, Picture, Plus, Promotion, Refresh, Setting, Tools, User, UserFilled, VideoPause, Warning,
 } from '@element-plus/icons-vue'
 import { api, ApiError, refreshAccessToken } from './api'
 import { auth, can, canAny, logout } from './auth'
 import { buildRoutes, firstRoute, resolveRoute } from './router'
 import { getToken } from './token'
 import type {
-  AgentProfile, ApprovalRequest, BackgroundTask, MenuNode, Meta, SessionDetail, SessionSummary, TimelineItem,
+  AgentProfile, ApprovalRequest, BackgroundTask, ChatImage, MenuNode, Meta, SessionDetail, SessionSummary,
+  TimelineItem,
 } from './types'
 import ToolCard from './components/ToolCard.vue'
 import ConfigCenter from './components/ConfigCenter.vue'
@@ -39,6 +40,9 @@ const autoScroll = ref(true)
 const backgroundTasks = ref<BackgroundTask[]>([])
 const backgroundTasksError = ref('')
 const backgroundTaskDetail = ref<BackgroundTask | null>(null)
+const pendingImages = ref<ChatImage[]>([])
+const imageError = ref('')
+const filePicker = ref<HTMLInputElement | null>(null)
 let backgroundTimer: number | null = null
 
 let assistantDraft: string | null = null
@@ -56,6 +60,12 @@ const approvalArgs = computed(() => {
   }
 })
 const currentTitle = computed(() => session.value?.title || '新会话')
+/** 多模态能力：后端下发限制，前端据此显示入口与提示。 */
+const multimodal = computed(() => meta.value?.multimodal || null)
+const imagesSupported = computed(() => Boolean(multimodal.value?.enabled && multimodal.value?.visionSupported))
+/** 思考过程展示开关（agent.showReasoning，可按档案覆盖）；关闭时不渲染思考区。 */
+const showReasoning = computed(() => meta.value?.showReasoning !== false)
+const canSend = computed(() => !running.value && Boolean(input.value.trim() || pendingImages.value.length))
 const capabilityTags = computed(() => {
   if (!meta.value) return []
   return [
@@ -259,7 +269,14 @@ function mapTimeline(item: SessionDetail['items'][number], index: number): Timel
       status: item.isError ? 'error' : 'done',
     }
   }
-  return { ...base, text: item.text || '' }
+  return {
+    ...base,
+    text: item.text || '',
+    reasoning: item.reasoning || undefined,
+    // 历史恢复默认收起思考过程，避免刷屏；实时流式时展开。
+    reasoningCollapsed: Boolean(item.reasoning),
+    images: item.images && item.images.length ? item.images : undefined,
+  }
 }
 
 async function renameSession(item: SessionSummary) {
@@ -297,16 +314,32 @@ async function deleteSession(item: SessionSummary) {
   }
 }
 
-function appendAssistant(text: string) {
-  if (!text) return
+function ensureAssistantDraft(): TimelineItem {
   if (!assistantDraft) {
     const id = nowId('assistant')
     assistantDraft = id
-    timeline.value.push({ id, type: 'assistant', text: '' })
+    timeline.value.push({ id, type: 'assistant', text: '', reasoning: '', reasoningCollapsed: false })
   }
   const item = timeline.value.find((entry) => entry.id === assistantDraft)
-  if (item) item.text = (item.text || '') + text
+  return item || timeline.value[timeline.value.length - 1]
+}
+
+function appendAssistant(text: string) {
+  if (!text) return
+  const item = ensureAssistantDraft()
+  item.text = (item.text || '') + text
   scheduleScroll()
+}
+
+function appendReasoning(text: string) {
+  if (!text) return
+  const item = ensureAssistantDraft()
+  item.reasoning = (item.reasoning || '') + text
+  scheduleScroll()
+}
+
+function toggleReasoning(item: TimelineItem) {
+  item.reasoningCollapsed = !item.reasoningCollapsed
 }
 
 function addNote(text: string, noteKind: TimelineItem['noteKind'] = 'info') {
@@ -314,14 +347,103 @@ function addNote(text: string, noteKind: TimelineItem['noteKind'] = 'info') {
   scheduleScroll()
 }
 
+function formatBytes(bytes?: number | null) {
+  if (!bytes) return ''
+  return bytes >= 1024 * 1024 ? `${(bytes / 1024 / 1024).toFixed(1)}MB` : `${Math.round(bytes / 1024)}KB`
+}
+
+function pickImages() {
+  if (!imagesSupported.value) {
+    ElMessage.warning(multimodal.value?.enabled ? '当前模型不支持图片输入' : '多模态图片对话已关闭')
+    return
+  }
+  filePicker.value?.click()
+}
+
+function onFilesSelected(event: Event) {
+  const target = event.target as HTMLInputElement
+  const files = Array.from(target.files || [])
+  target.value = ''
+  void addFiles(files)
+}
+
+/** 粘贴板中的图片（截图）直接进入待发送列表。 */
+function onPaste(event: ClipboardEvent) {
+  const files = Array.from(event.clipboardData?.items || [])
+    .filter((item) => item.kind === 'file' && item.type.startsWith('image/'))
+    .map((item) => item.getAsFile())
+    .filter((file): file is File => Boolean(file))
+  if (!files.length) return
+  event.preventDefault()
+  void addFiles(files)
+}
+
+async function addFiles(files: File[]) {
+  const info = multimodal.value
+  if (!info?.enabled) {
+    imageError.value = '多模态图片对话已关闭（multimodal.enabled=false）'
+    return
+  }
+  if (!info.visionSupported) {
+    imageError.value = '当前模型不支持图片输入，请切换视觉模型或在 models.<name>.supportsVision=true'
+    return
+  }
+
+  imageError.value = ''
+  for (const file of files) {
+    if (pendingImages.value.length >= info.maxImagesPerMessage) {
+      imageError.value = `单条消息最多 ${info.maxImagesPerMessage} 张图片`
+      break
+    }
+    if (!info.allowedMimeTypes.includes(file.type)) {
+      imageError.value = `不支持的图片类型：${file.type || file.name}`
+      continue
+    }
+    if (file.size > info.maxImageBytes) {
+      imageError.value = `图片 ${file.name} 超过单张上限 ${formatBytes(info.maxImageBytes)}`
+      continue
+    }
+    const used = pendingImages.value.reduce((sum, image) => sum + (image.sizeBytes || 0), 0)
+    if (used + file.size > info.maxTotalImageBytes) {
+      imageError.value = `图片总大小超过上限 ${formatBytes(info.maxTotalImageBytes)}`
+      break
+    }
+
+    try {
+      const url = await readAsDataUrl(file)
+      pendingImages.value.push({ url, name: file.name, mediaType: file.type, sizeBytes: file.size })
+    } catch {
+      imageError.value = `读取图片失败：${file.name}`
+    }
+  }
+}
+
+function readAsDataUrl(file: File): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader()
+    reader.onload = () => resolve(String(reader.result || ''))
+    reader.onerror = () => reject(reader.error || new Error('读取失败'))
+    reader.readAsDataURL(file)
+  })
+}
+
+function removeImage(index: number) {
+  pendingImages.value.splice(index, 1)
+  imageError.value = ''
+}
+
 async function send() {
   const message = input.value.trim()
-  if (!message || running.value) return
+  if (running.value) return
+  if (!message && !pendingImages.value.length) return
   if (!session.value) await newSession()
   if (!session.value) return
 
+  const images = pendingImages.value.slice()
   input.value = ''
-  timeline.value.push({ id: nowId('user'), type: 'user', text: message })
+  pendingImages.value = []
+  imageError.value = ''
+  timeline.value.push({ id: nowId('user'), type: 'user', text: message, images: images.length ? images : undefined })
   assistantDraft = null
   running.value = true
   autoScroll.value = true
@@ -331,7 +453,12 @@ async function send() {
 
   try {
     await streamChat(
-      { sessionId: session.value.sessionId, message, agent: currentAgent.value },
+      {
+        sessionId: session.value.sessionId,
+        message,
+        agent: currentAgent.value,
+        images: images.map((image) => ({ url: image.url, mediaType: image.mediaType, name: image.name })),
+      },
       handleEvent,
       abortController.signal,
     )
@@ -425,6 +552,9 @@ function handleEvent(event: string, data: Record<string, any>) {
       break
     case 'delta':
       appendAssistant(String(data.text || ''))
+      break
+    case 'reasoning_delta':
+      appendReasoning(String(data.text || ''))
       break
     case 'tool_start':
       assistantDraft = null
@@ -816,7 +946,24 @@ function fail(error: unknown) {
             <div v-if="item.type === 'user' || item.type === 'assistant'" class="msg" :class="item.type">
               <div class="msg-avatar">{{ item.type === 'user' ? '你' : 'AI' }}</div>
               <div class="msg-body">
-                <div class="bubble">{{ item.text }}</div>
+                <div v-if="item.type === 'assistant' && item.reasoning && showReasoning" class="reasoning">
+                  <button class="reasoning-head" type="button" @click="toggleReasoning(item)">
+                    <el-icon><component :is="item.reasoningCollapsed ? ArrowRight : ArrowDown" /></el-icon>
+                    <span>{{ running && !item.text ? '思考中…' : '思考过程' }}</span>
+                    <span class="reasoning-meta">{{ item.reasoning.length }} 字</span>
+                    <span class="reasoning-toggle">{{ item.reasoningCollapsed ? '展开' : '收起' }}</span>
+                  </button>
+                  <div v-show="!item.reasoningCollapsed" class="reasoning-body">{{ item.reasoning }}</div>
+                </div>
+                <div v-if="item.images && item.images.length" class="msg-images">
+                  <el-image
+                    v-for="(image, index) in item.images" :key="`${item.id}-img-${index}`"
+                    class="msg-image" :src="image.url" fit="cover"
+                    :preview-src-list="item.images.map((entry) => entry.url)"
+                    :initial-index="index" preview-teleported hide-on-click-modal
+                  />
+                </div>
+                <div v-if="item.text" class="bubble">{{ item.text }}</div>
               </div>
             </div>
             <ToolCard v-else-if="item.type === 'tool'" :item="item" />
@@ -833,13 +980,31 @@ function fail(error: unknown) {
             />
             <el-button size="small" :disabled="!injection.trim() || !can('chat.use')" @click="inject">插话</el-button>
           </div>
-          <div class="composer-box">
+          <div v-if="pendingImages.length || imageError" class="image-strip">
+            <div v-for="(image, index) in pendingImages" :key="`pending-${index}`" class="image-chip">
+              <img :src="image.url" :alt="image.name || '待发送图片'" />
+              <button type="button" class="image-remove" title="移除图片" @click="removeImage(index)">×</button>
+              <span class="image-name">{{ image.name || '图片' }} {{ formatBytes(image.sizeBytes) }}</span>
+            </div>
+            <div v-if="imageError" class="image-error">{{ imageError }}</div>
+          </div>
+          <div class="composer-box" @paste="onPaste">
+            <input
+              ref="filePicker" class="file-picker" type="file" accept="image/png,image/jpeg,image/webp,image/gif"
+              multiple @change="onFilesSelected"
+            />
+            <el-button
+              class="image-button" :icon="Picture" :disabled="running || !can('chat.use')"
+              :title="imagesSupported ? '添加图片（也支持直接粘贴）' : '当前模型不支持图片'"
+              @click="pickImages"
+            />
             <el-input
               v-model="input" type="textarea" :autosize="{ minRows: 2, maxRows: 6 }"
-              resize="none" placeholder="输入消息，Enter 发送，Shift+Enter 换行"
+              resize="none"
+              :placeholder="imagesSupported ? '输入消息，Enter 发送，Shift+Enter 换行；可直接粘贴图片' : '输入消息，Enter 发送，Shift+Enter 换行'"
               :disabled="running || !can('chat.use')" @keydown.enter.exact.prevent="send"
             />
-            <el-button v-if="!running" type="primary" size="large" :icon="Promotion" :disabled="!input.trim() || !can('chat.use')" @click="send">
+            <el-button v-if="!running" type="primary" size="large" :icon="Promotion" :disabled="!canSend || !can('chat.use')" @click="send">
               发送
             </el-button>
             <el-button v-else type="danger" size="large" :icon="VideoPause" :disabled="!can('chat.use')" @click="stop">停止</el-button>
@@ -847,6 +1012,7 @@ function fail(error: unknown) {
           <div class="composer-hint">
             <span>模型输出与工具调用通过 SSE 实时推送</span>
             <span v-if="meta?.messageInjectionEnabled">支持运行中插话</span>
+            <span v-if="imagesSupported">支持图片：最多 {{ multimodal?.maxImagesPerMessage }} 张 / 单张 {{ formatBytes(multimodal?.maxImageBytes) }}</span>
           </div>
         </div>
       </main>

@@ -15,6 +15,9 @@ public sealed record ModelRequestEvent(int Iteration, int MessageCount, int Tool
 
 public sealed record TextDeltaEvent(string Delta) : AgentEvent;
 
+/// <summary>思考过程增量（与正文分开推送）；是否下发到前端由 agent.showReasoning 决定。</summary>
+public sealed record ReasoningDeltaEvent(string Delta) : AgentEvent;
+
 public sealed record ToolCallStartedEvent(string CallId, string ToolName, string ArgumentsJson) : AgentEvent;
 
 public sealed record ToolCallCompletedEvent(string CallId, string ToolName, bool IsError, string ResultPreview, TimeSpan Duration) : AgentEvent

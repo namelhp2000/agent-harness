@@ -276,6 +276,7 @@ public sealed class ChatClientAgent : AIAgent
 
             var updates = new List<ChatResponseUpdate>();
             var streamedText = new StringBuilder();
+            var streamedReasoning = new StringBuilder();
             bool streamCompleted = false;
             try
             {
@@ -285,6 +286,16 @@ public sealed class ChatClientAgent : AIAgent
                     .ConfigureAwait(false))
                 {
                     updates.Add(update);
+                    string reasoning = update.Reasoning;
+                    if (reasoning.Length > 0)
+                    {
+                        streamedReasoning.Append(reasoning);
+                        state.Sink.Emit(new ReasoningDeltaEvent(reasoning));
+                        var reasoningOutput = new AgentResponseUpdate(ChatRole.Assistant);
+                        reasoningOutput.Contents.Add(new ReasoningContent(reasoning));
+                        yield return reasoningOutput;
+                    }
+
                     string text = update.Text;
                     if (text.Length > 0)
                     {
@@ -303,7 +314,7 @@ public sealed class ChatClientAgent : AIAgent
                 // 客户端停止/断流时把已输出的部分回复写回历史，避免界面有内容但刷新后丢失。
                 if (!streamCompleted)
                 {
-                    this.PersistPartialAssistant(state, streamedText);
+                    this.PersistPartialAssistant(state, streamedText, streamedReasoning);
                 }
             }
 
@@ -549,16 +560,25 @@ public sealed class ChatClientAgent : AIAgent
         state.Session.ChatHistory.Add(clone.Clone());
     }
 
-    /// <summary>流式输出中断时，把已展示给用户的部分助手文本补写进历史。</summary>
-    private void PersistPartialAssistant(RunState state, StringBuilder streamedText)
+    /// <summary>流式输出中断时，把已展示给用户的部分助手文本（含思考）补写进历史。</summary>
+    private void PersistPartialAssistant(RunState state, StringBuilder streamedText, StringBuilder streamedReasoning)
     {
-        if (streamedText.Length == 0)
+        if (streamedText.Length == 0 && streamedReasoning.Length == 0)
         {
             return;
         }
 
         var partial = new ChatMessage(ChatRole.Assistant);
-        partial.Contents.Add(new TextContent(streamedText.ToString()));
+        if (streamedReasoning.Length > 0)
+        {
+            partial.Contents.Add(new ReasoningContent(streamedReasoning.ToString()));
+        }
+
+        if (streamedText.Length > 0)
+        {
+            partial.Contents.Add(new TextContent(streamedText.ToString()));
+        }
+
         this.Append(state, partial);
     }
 

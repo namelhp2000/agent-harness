@@ -70,16 +70,61 @@ public sealed class OpenAiCompatibleChatClient : IChatClient
 
         using JsonDocument document = JsonDocument.Parse(body);
         JsonElement root = document.RootElement;
-        JsonElement choice = root.GetProperty("choices")[0];
+
+        // 兼容直接代理 Anthropic Messages（顶层 content 数组）的网关：无 choices 时按内容块解析。
+        if (!root.TryGetProperty("choices", out JsonElement choicesArray) ||
+            choicesArray.ValueKind != JsonValueKind.Array ||
+            choicesArray.GetArrayLength() == 0)
+        {
+            if (root.TryGetProperty("content", out JsonElement anthropicContent) && anthropicContent.ValueKind == JsonValueKind.Array)
+            {
+                var anthropicMessage = new ChatMessage(ChatRole.Assistant);
+                AppendContentParts(anthropicMessage, anthropicContent);
+                string? anthropicId = root.TryGetProperty("id", out JsonElement anthropicIdElement) ? anthropicIdElement.GetString() : null;
+                ChatFinishReason anthropicFinish = root.TryGetProperty("stop_reason", out JsonElement stopReason) &&
+                                                   stopReason.ValueKind == JsonValueKind.String
+                    ? MapAnthropicStopReason(stopReason.GetString())
+                    : anthropicMessage.HasFunctionCalls ? ChatFinishReason.ToolCalls : ChatFinishReason.Stop;
+                this._logger.Debug("model", $"非流式响应（Anthropic 内容块）完成，finish={anthropicFinish}");
+                return new ChatResponse(anthropicMessage, anthropicFinish, ParseUsage(root), anthropicId);
+            }
+
+            throw new ModelHttpException(
+                $"模型服务返回了无法识别的响应结构：{Truncate(body, 300)}",
+                System.Net.HttpStatusCode.BadGateway);
+        }
+
+        JsonElement choice = choicesArray[0];
         JsonElement message = choice.GetProperty("message");
 
         var result = new ChatMessage(ChatRole.Assistant);
-        if (message.TryGetProperty("content", out JsonElement contentElement) && contentElement.ValueKind == JsonValueKind.String)
+
+        // 1) 正文：content 可能是字符串，也可能是多模态/思考内容块数组。
+        if (message.TryGetProperty("content", out JsonElement contentElement))
         {
-            string? text = contentElement.GetString();
-            if (!string.IsNullOrEmpty(text))
+            if (contentElement.ValueKind == JsonValueKind.String)
             {
-                result.Contents.Add(new TextContent(text));
+                string? text = contentElement.GetString();
+                if (!string.IsNullOrEmpty(text))
+                {
+                    result.Contents.Add(new TextContent(text));
+                }
+            }
+            else if (contentElement.ValueKind == JsonValueKind.Array)
+            {
+                AppendContentParts(result, contentElement);
+            }
+        }
+
+        // 2) 思考过程：DeepSeek 用 reasoning_content；OpenRouter/vLLM 等用 reasoning。
+        foreach (string reasoningField in new[] { "reasoning_content", "reasoning" })
+        {
+            if (message.TryGetProperty(reasoningField, out JsonElement reasoningElement) &&
+                reasoningElement.ValueKind == JsonValueKind.String &&
+                !string.IsNullOrEmpty(reasoningElement.GetString()))
+            {
+                result.Contents.Insert(0, new ReasoningContent(reasoningElement.GetString()!));
+                break;
             }
         }
 
@@ -180,6 +225,31 @@ public sealed class OpenAiCompatibleChatClient : IChatClient
             responseId ??= root.TryGetProperty("id", out JsonElement idElement) ? idElement.GetString() : null;
             usage ??= ParseUsage(root);
 
+            // Anthropic Messages 原生流式事件（经网关透传时）：thinking_delta / text_delta。
+            if (TryReadAnthropicStreamChunk(root, out string? anthropicReasoning, out string? anthropicText, out ChatFinishReason? anthropicFinish))
+            {
+                if (!string.IsNullOrEmpty(anthropicReasoning))
+                {
+                    var reasoningUpdate = new ChatResponseUpdate { FinishReason = null, ResponseId = responseId };
+                    reasoningUpdate.Contents.Add(new ReasoningContent(anthropicReasoning));
+                    yield return reasoningUpdate;
+                }
+
+                if (!string.IsNullOrEmpty(anthropicText))
+                {
+                    var textUpdate = new ChatResponseUpdate { FinishReason = null, ResponseId = responseId };
+                    textUpdate.Contents.Add(new TextContent(anthropicText));
+                    yield return textUpdate;
+                }
+
+                if (anthropicFinish is not null)
+                {
+                    finishReason = anthropicFinish;
+                }
+
+                continue;
+            }
+
             if (!root.TryGetProperty("choices", out JsonElement choices) || choices.ValueKind != JsonValueKind.Array || choices.GetArrayLength() == 0)
             {
                 continue;
@@ -203,14 +273,47 @@ public sealed class OpenAiCompatibleChatClient : IChatClient
                 continue;
             }
 
-            if (delta.TryGetProperty("content", out JsonElement contentElement) && contentElement.ValueKind == JsonValueKind.String)
+            // 思考过程增量：DeepSeek reasoning_content / OpenAI 兼容 reasoning。
+            foreach (string reasoningField in new[] { "reasoning_content", "reasoning" })
             {
-                string? text = contentElement.GetString();
-                if (!string.IsNullOrEmpty(text))
+                if (delta.TryGetProperty(reasoningField, out JsonElement reasoningElement) &&
+                    reasoningElement.ValueKind == JsonValueKind.String)
                 {
-                    var update = new ChatResponseUpdate { FinishReason = null, ResponseId = responseId };
-                    update.Contents.Add(new TextContent(text));
-                    yield return update;
+                    string? reasoningText = reasoningElement.GetString();
+                    if (!string.IsNullOrEmpty(reasoningText))
+                    {
+                        var reasoningUpdate = new ChatResponseUpdate { FinishReason = null, ResponseId = responseId };
+                        reasoningUpdate.Contents.Add(new ReasoningContent(reasoningText));
+                        yield return reasoningUpdate;
+                    }
+
+                    break;
+                }
+            }
+
+            if (delta.TryGetProperty("content", out JsonElement contentElement))
+            {
+                if (contentElement.ValueKind == JsonValueKind.String)
+                {
+                    string? text = contentElement.GetString();
+                    if (!string.IsNullOrEmpty(text))
+                    {
+                        var update = new ChatResponseUpdate { FinishReason = null, ResponseId = responseId };
+                        update.Contents.Add(new TextContent(text));
+                        yield return update;
+                    }
+                }
+                else if (contentElement.ValueKind == JsonValueKind.Array)
+                {
+                    // 少数网关流式也返回内容块数组（text / thinking 混排）。
+                    var parts = new ChatMessage(ChatRole.Assistant);
+                    AppendContentParts(parts, contentElement);
+                    foreach (AIContent part in parts.Contents)
+                    {
+                        var update = new ChatResponseUpdate { FinishReason = null, ResponseId = responseId };
+                        update.Contents.Add(part);
+                        yield return update;
+                    }
                 }
             }
 
@@ -437,7 +540,10 @@ public sealed class OpenAiCompatibleChatClient : IChatClient
                     break;
 
                 case ChatRole.User:
-                    array.Add(new JsonObject { ["role"] = "user", ["content"] = message.Text });
+                    // 含图片时按 OpenAI content array 发送（text + image_url），否则保持纯字符串兼容老服务。
+                    array.Add(message.HasImages
+                        ? new JsonObject { ["role"] = "user", ["content"] = BuildUserContent(message) }
+                        : new JsonObject { ["role"] = "user", ["content"] = message.Text });
                     break;
 
                 case ChatRole.Assistant:
@@ -491,6 +597,37 @@ public sealed class OpenAiCompatibleChatClient : IChatClient
         return array;
     }
 
+    /// <summary>把用户消息的文本与图片拼成 content array；图片以 data URL 或 http(s) 直链原样发送。</summary>
+    private static JsonArray BuildUserContent(ChatMessage message)
+    {
+        var parts = new JsonArray();
+        if (!string.IsNullOrEmpty(message.Text))
+        {
+            parts.Add(new JsonObject { ["type"] = "text", ["text"] = message.Text });
+        }
+
+        foreach (ImageContent image in message.Images)
+        {
+            if (string.IsNullOrWhiteSpace(image.Uri))
+            {
+                continue;
+            }
+
+            parts.Add(new JsonObject
+            {
+                ["type"] = "image_url",
+                ["image_url"] = new JsonObject { ["url"] = image.Uri },
+            });
+        }
+
+        if (parts.Count == 0)
+        {
+            parts.Add(new JsonObject { ["type"] = "text", ["text"] = string.Empty });
+        }
+
+        return parts;
+    }
+
     /// <summary>解析一个 SSE data 分片；非 JSON（保活/日志行）返回 false。</summary>
     private static bool TryParseStreamChunk(string payload, out JsonElement root)
     {
@@ -514,10 +651,164 @@ public sealed class OpenAiCompatibleChatClient : IChatClient
             return null;
         }
 
-        long input = usage.TryGetProperty("prompt_tokens", out JsonElement prompt) ? prompt.GetInt64() : 0;
-        long output = usage.TryGetProperty("completion_tokens", out JsonElement completion) ? completion.GetInt64() : 0;
+        long input = usage.TryGetProperty("prompt_tokens", out JsonElement prompt)
+            ? prompt.GetInt64()
+            : usage.TryGetProperty("input_tokens", out JsonElement anthropicInput) ? anthropicInput.GetInt64() : 0;
+        long output = usage.TryGetProperty("completion_tokens", out JsonElement completion)
+            ? completion.GetInt64()
+            : usage.TryGetProperty("output_tokens", out JsonElement anthropicOutput) ? anthropicOutput.GetInt64() : 0;
         return new UsageDetails(input, output);
     }
+
+    /// <summary>
+    /// 解析内容块数组：兼容 OpenAI content parts（text / image_url / input_image）与
+    /// Anthropic 块（text / thinking / image）。
+    /// </summary>
+    private static void AppendContentParts(ChatMessage message, JsonElement parts)
+    {
+        foreach (JsonElement part in parts.EnumerateArray())
+        {
+            if (part.ValueKind != JsonValueKind.Object ||
+                !part.TryGetProperty("type", out JsonElement typeElement) ||
+                typeElement.ValueKind != JsonValueKind.String)
+            {
+                continue;
+            }
+
+            switch (typeElement.GetString())
+            {
+                case "text" or "output_text":
+                    if (part.TryGetProperty("text", out JsonElement text) && text.ValueKind == JsonValueKind.String)
+                    {
+                        string? value = text.GetString();
+                        if (!string.IsNullOrEmpty(value))
+                        {
+                            message.Contents.Add(new TextContent(value));
+                        }
+                    }
+
+                    break;
+
+                case "thinking":
+                {
+                    string? thinking = part.TryGetProperty("thinking", out JsonElement thinkingElement)
+                        ? thinkingElement.GetString()
+                        : part.TryGetProperty("text", out JsonElement thinkingText) ? thinkingText.GetString() : null;
+                    if (!string.IsNullOrEmpty(thinking))
+                    {
+                        message.Contents.Add(new ReasoningContent(thinking));
+                    }
+
+                    break;
+                }
+
+                case "image_url" or "input_image":
+                {
+                    string? url = ReadImageUrl(part);
+                    if (!string.IsNullOrEmpty(url))
+                    {
+                        message.Contents.Add(new ImageContent(url));
+                    }
+
+                    break;
+                }
+
+                case "image":
+                {
+                    // Anthropic: { source: { type: base64, media_type, data } } 或 { type: url, url }
+                    if (part.TryGetProperty("source", out JsonElement source) && source.ValueKind == JsonValueKind.Object)
+                    {
+                        string? mediaType = source.TryGetProperty("media_type", out JsonElement media) ? media.GetString() : null;
+                        if (source.TryGetProperty("data", out JsonElement data) && data.ValueKind == JsonValueKind.String)
+                        {
+                            message.Contents.Add(new ImageContent($"data:{mediaType ?? "image/png"};base64,{data.GetString()}", mediaType));
+                        }
+                        else if (source.TryGetProperty("url", out JsonElement sourceUrl) && sourceUrl.ValueKind == JsonValueKind.String)
+                        {
+                            message.Contents.Add(new ImageContent(sourceUrl.GetString() ?? string.Empty, mediaType));
+                        }
+                    }
+
+                    break;
+                }
+            }
+        }
+    }
+
+    private static string? ReadImageUrl(JsonElement part)
+    {
+        if (!part.TryGetProperty("image_url", out JsonElement imageUrl))
+        {
+            return null;
+        }
+
+        return imageUrl.ValueKind == JsonValueKind.String
+            ? imageUrl.GetString()
+            : imageUrl.ValueKind == JsonValueKind.Object && imageUrl.TryGetProperty("url", out JsonElement url)
+                ? url.GetString()
+                : null;
+    }
+
+    /// <summary>识别 Anthropic Messages 原生流式事件；命中后由调用方决定如何处理。</summary>
+    private static bool TryReadAnthropicStreamChunk(
+        JsonElement root,
+        out string? reasoning,
+        out string? text,
+        out ChatFinishReason? finishReason)
+    {
+        reasoning = null;
+        text = null;
+        finishReason = null;
+
+        if (!root.TryGetProperty("type", out JsonElement typeElement) || typeElement.ValueKind != JsonValueKind.String)
+        {
+            return false;
+        }
+
+        switch (typeElement.GetString())
+        {
+            case "content_block_delta":
+                if (root.TryGetProperty("delta", out JsonElement delta) && delta.ValueKind == JsonValueKind.Object)
+                {
+                    string deltaType = delta.TryGetProperty("type", out JsonElement deltaTypeElement) ? deltaTypeElement.GetString() ?? string.Empty : string.Empty;
+                    if (deltaType == "thinking_delta" && delta.TryGetProperty("thinking", out JsonElement thinking))
+                    {
+                        reasoning = thinking.GetString();
+                    }
+                    else if (deltaType == "text_delta" && delta.TryGetProperty("text", out JsonElement deltaText))
+                    {
+                        text = deltaText.GetString();
+                    }
+                }
+
+                return true;
+
+            case "message_delta":
+                if (root.TryGetProperty("delta", out JsonElement messageDelta) &&
+                    messageDelta.ValueKind == JsonValueKind.Object &&
+                    messageDelta.TryGetProperty("stop_reason", out JsonElement stopReason) &&
+                    stopReason.ValueKind == JsonValueKind.String)
+                {
+                    finishReason = MapAnthropicStopReason(stopReason.GetString());
+                }
+
+                return true;
+
+            case "content_block_start" or "content_block_stop" or "message_start" or "message_stop" or "ping":
+                return true;
+
+            default:
+                return false;
+        }
+    }
+
+    private static ChatFinishReason MapAnthropicStopReason(string? stopReason) => stopReason switch
+    {
+        "max_tokens" => ChatFinishReason.Length,
+        "tool_use" => ChatFinishReason.ToolCalls,
+        "refusal" or "content_filter" => ChatFinishReason.ContentFilter,
+        _ => ChatFinishReason.Stop,
+    };
 
     private static JsonElement ParseArguments(string raw)
     {

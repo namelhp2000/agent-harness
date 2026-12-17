@@ -22,6 +22,14 @@ public sealed class AgentRuntimeEntry
     public required IChatClient ChatClient { get; init; }
 
     public required HarnessRuntime Runtime { get; init; }
+
+    /// <summary>
+    /// 是否接受图片输入：配置声明了视觉能力，或实际客户端是离线 Mock
+    /// （缺少密钥时会回退 Mock，此时仍允许演示多模态链路）。
+    /// </summary>
+    public bool SupportsVision =>
+        this.Profile.SupportsVision ||
+        this.ChatClient.ProviderName.Contains("mock", StringComparison.OrdinalIgnoreCase);
 }
 
 /// <summary>Web 宿主持有的全部运行时资产（与进程同生命周期）。</summary>
@@ -69,7 +77,17 @@ public sealed class WebHostState : IAsyncDisposable
         this.ConfigReload = new ConfigReloadService(this);
         this.JournalSink = journal is null
             ? null
-            : new DelegateAgentEventSink(agentEvent => journal.Write("agent_event", agentEvent));
+            : new DelegateAgentEventSink(agentEvent =>
+            {
+                // 思考内容不写日志明文：审计只记录事件类型与长度，避免推理细节落盘。
+                if (agentEvent is ReasoningDeltaEvent reasoning)
+                {
+                    journal.Write("agent_event", new { type = nameof(ReasoningDeltaEvent), length = reasoning.Delta.Length });
+                    return;
+                }
+
+                journal.Write("agent_event", agentEvent);
+            });
 
         foreach (AgentRuntimeEntry entry in entries.Values)
         {
@@ -439,7 +457,16 @@ public sealed class WebHostState : IAsyncDisposable
                 entry.Profile.Name,
                 this.DescribeAgents(),
                 this.DescribeRules(),
-                entry.Profile.EnableMessageInjection);
+                entry.Profile.EnableMessageInjection,
+                entry.Profile.ShowReasoning,
+                new MultimodalInfoDto(
+                    this.Config.Multimodal.Enabled,
+                    this.Config.Multimodal.MaxImagesPerMessage,
+                    this.Config.Multimodal.MaxImageBytes,
+                    this.Config.Multimodal.MaxTotalImageBytes,
+                    this.Config.Multimodal.AllowedMimeTypes,
+                    this.Config.Multimodal.AllowRemoteUrls,
+                    entry.SupportsVision));
 
             this._metaByAgent[key] = meta;
             return meta;

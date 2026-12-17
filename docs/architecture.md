@@ -910,3 +910,53 @@ http_get
 ### 20.4 技能运行时
 
 技能采用渐进披露：清单 → `load_skill` → `read_skill_resource` → `run_skill_script`。目录、MCP、类、内联来源统一注册；技能源、脚本开关、include/exclude 均按档案隔离。MCP 技能源额外校验档案选中的 MCP 服务器，避免跨档案泄露。
+
+## 21. 思考过程与多模态（Reasoning / Multimodal，增量）
+
+### 21.1 协议差异与解析位置
+
+| 来源 | 非流式字段 | 流式字段 | 处理 |
+| --- | --- | --- | --- |
+| OpenAI / vLLM | `message.reasoning_content` | `delta.reasoning_content` | `ReasoningContent`，插入正文之前 |
+| OpenRouter 等 | `message.reasoning` | `delta.reasoning` | 同上（`reasoning_content` 优先） |
+| DeepSeek | `message.reasoning_content` | `delta.reasoning_content` | 同上 |
+| Anthropic Messages（经网关） | `content[]` 中 `{type:"thinking",thinking}` | `content_block_delta` + `thinking_delta` | 同一套内容块解析 |
+| 多模态输出 | `content[]` 中 `image_url` / `image` | 同结构 | `ImageContent` |
+
+解析统一收敛在 `OpenAiCompatibleChatClient`：`AppendContentParts`（非流式内容块）、`TryReadAnthropicStreamChunk`（原生 Anthropic 流式事件）、`BuildUserContent`（请求侧 content array）。**原生 Anthropic `/v1/messages` 协议本身未适配**，仅支持经 OpenAI 兼容网关映射后的 thinking 块。
+
+### 21.2 内容模型与事件
+
+- 新增内容类型：`ReasoningContent`（思考文本）、`ImageContent`（data URL 或 http(s) 直链，含 `MediaType` / `Name` / `SizeBytes`）。
+- `ChatMessage.Reasoning` / `ChatMessage.Images` 聚合；`ChatResponseUpdate.Reasoning` 支持增量聚合。
+- 事件：`ReasoningDeltaEvent` → SSE `reasoning_delta`，与 `delta`（正文）分开推送。
+- Agent 循环：`ChatClientAgent` 在流式循环中先发 `reasoning_delta` 再发 `delta`；停止/断流时 `PersistPartialAssistant` 同时写回已收到的思考与正文。
+
+### 21.3 持久化与展示边界
+
+- 会话序列化新增 `contents[].type=reasoning|image`，刷新后可恢复思考与缩略图（`schemaVersion` 仍为 1，新增字段向后兼容）。
+- **思考内容不回传模型**：`ConvertMessages` 只拼接 `TextContent`，assistant 历史中的 reasoning 不会进入下一次请求，也不会进入工具调用参数。
+- **思考内容不写日志明文**：审计日志（`EventJournal`）只记录 `{type:"ReasoningDeltaEvent",length}`；工具事件只含参数与结果，不包含思考。
+- `agent.showReasoning=false` 时 SSE 通道直接丢弃 `reasoning_delta`（后端不推送），但会话历史仍然保留；前端按同一开关隐藏思考区。
+- 不支持思考的模型不产生 `ReasoningContent`，前端不渲染空块；长思考在固定高度内滚动，避免撑高气泡。
+
+### 21.4 多模态链路
+
+```
+前端选择/粘贴 → 本地校验（类型/单张/总量/数量）→ /api/chat { message, images[] }
+→ ChatImageValidator（开关、视觉能力、数量、单张、总量、MIME 白名单、文件头嗅探）
+→ ChatMessage(User, [TextContent, ImageContent...])
+→ OpenAI content array: [{type:text},{type:image_url,image_url:{url}}]
+→ 会话持久化（data URL 内联，历史接口回传 data URL 供缩略图渲染）
+```
+
+- 校验失败返回 400 与明确原因（关开关、模型不支持、超限、MIME 不符、base64 损坏、文件头与声明不一致）。
+- 远端图片只接受 http(s)，由模型服务侧拉取，服务端不做代理下载（避免 SSRF）；`multimodal.allowRemoteUrls=false` 可完全禁用直链。
+- 工具结果中的图片仅用于展示，不构造 `ImageContent`、不回传模型；这是有意的取舍：多数 provider 不接受 tool 消息带图，且会放大上下文。
+- Mock 模型在收到图片时返回“已收到 N 张图片 + 类型/体积”的演示回答，并附带一段思考过程，用于离线验证全链路。
+
+### 21.5 已知限制
+
+- 图片以 data URL 内联进会话记录（SQLite/文件），大图会放大会话体积；生产建议压缩图片或调低 `multimodal.maxImageBytes`。
+- 未做图片转码/缩略图生成，直接依赖浏览器渲染原始 data URL。
+- Anthropic 原生工具调用（`tool_use` 块）未适配，需通过 OpenAI 兼容网关。

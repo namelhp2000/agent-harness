@@ -58,6 +58,23 @@ export interface McpServerInfo {
   prompts: { name: string; description?: string | null }[]
 }
 
+export interface MultimodalInfo {
+  enabled: boolean
+  maxImagesPerMessage: number
+  maxImageBytes: number
+  maxTotalImageBytes: number
+  allowedMimeTypes: string[]
+  allowRemoteUrls: boolean
+  visionSupported: boolean
+}
+
+export interface ChatImage {
+  url: string
+  name?: string | null
+  mediaType?: string | null
+  sizeBytes?: number | null
+}
+
 export interface Meta {
   title: string
   provider: string
@@ -76,6 +93,8 @@ export interface Meta {
   agents: AgentProfile[]
   approvalRules: { tool?: string | null; category?: string | null; decision: string }[]
   messageInjectionEnabled: boolean
+  showReasoning: boolean
+  multimodal?: MultimodalInfo | null
 }
 
 export interface SessionSummary {
@@ -90,6 +109,11 @@ export interface TimelineItem {
   id: string
   type: 'user' | 'assistant' | 'tool' | 'system'
   text?: string
+  /** 模型思考过程（与正文分开渲染） */
+  reasoning?: string
+  /** 思考区是否折叠（历史恢复默认折叠，实时流式默认展开） */
+  reasoningCollapsed?: boolean
+  images?: ChatImage[]
   callId?: string
   name?: string
   category?: string
@@ -111,6 +135,8 @@ export interface SessionDetail {
   items: {
     type: string
     text?: string | null
+    reasoning?: string | null
+    images?: ChatImage[] | null
     callId?: string | null
     name?: string | null
     arguments?: string | null

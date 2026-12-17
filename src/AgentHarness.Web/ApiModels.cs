@@ -1,10 +1,15 @@
 using System.Text.Json;
 using AgentHarness.Abstractions.Agent;
 using AgentHarness.Abstractions.Chat;
+using AgentHarness.Hosting;
 
 namespace AgentHarness.Web;
 
-public sealed record ChatRequest(string? SessionId, string Message, string? Agent = null);
+/// <summary>聊天请求：Message 为文本，Images 为可选图片（data URL 或 http(s) 直链）。</summary>
+public sealed record ChatRequest(string? SessionId, string Message, string? Agent = null, IReadOnlyList<ChatImageInput>? Images = null);
+
+/// <summary>会话时间线中的图片（前端直接渲染缩略图）。</summary>
+public sealed record ChatImageDto(string Url, string? Name, string? MediaType, int? SizeBytes);
 
 public sealed record InjectRequest(string Message);
 
@@ -41,7 +46,9 @@ public sealed record TimelineItemDto(
     string? Name = null,
     string? Arguments = null,
     string? Result = null,
-    bool? IsError = null);
+    bool? IsError = null,
+    string? Reasoning = null,
+    IReadOnlyList<ChatImageDto>? Images = null);
 
 public sealed record SessionDetailDto(
     string SessionId,
@@ -116,7 +123,19 @@ public sealed record MetaDto(
     string AgentName,
     IReadOnlyList<AgentProfileDto> Agents,
     IReadOnlyList<ApprovalRuleDto> ApprovalRules,
-    bool MessageInjectionEnabled);
+    bool MessageInjectionEnabled,
+    bool ShowReasoning = true,
+    MultimodalInfoDto? Multimodal = null);
+
+/// <summary>多模态能力与限制（前端据此显示图片入口与提示）。</summary>
+public sealed record MultimodalInfoDto(
+    bool Enabled,
+    int MaxImagesPerMessage,
+    long MaxImageBytes,
+    long MaxTotalImageBytes,
+    IReadOnlyList<string> AllowedMimeTypes,
+    bool AllowRemoteUrls,
+    bool VisionSupported);
 
 public sealed record PendingApprovalDto(string CallId, string ToolName, string Category, string ArgumentsJson, string? SessionId, DateTimeOffset CreatedAt);
 
@@ -132,15 +151,20 @@ public static class TimelineBuilder
         {
             switch (message.Role)
             {
-                case ChatRole.User when !string.IsNullOrWhiteSpace(message.Text):
-                    items.Add(new TimelineItemDto("user", Text: message.Text));
+                case ChatRole.User when !string.IsNullOrWhiteSpace(message.Text) || message.HasImages:
+                    items.Add(new TimelineItemDto("user", Text: message.Text, Images: MapImages(message)));
                     break;
 
                 case ChatRole.Assistant:
                 {
-                    if (!string.IsNullOrWhiteSpace(message.Text))
+                    string reasoning = message.Reasoning;
+                    if (!string.IsNullOrWhiteSpace(message.Text) || !string.IsNullOrWhiteSpace(reasoning))
                     {
-                        items.Add(new TimelineItemDto("assistant", Text: message.Text));
+                        items.Add(new TimelineItemDto(
+                            "assistant",
+                            Text: message.Text,
+                            Reasoning: string.IsNullOrWhiteSpace(reasoning) ? null : reasoning,
+                            Images: MapImages(message)));
                     }
 
                     foreach (FunctionCallContent call in message.FunctionCalls)
@@ -184,8 +208,20 @@ public static class TimelineBuilder
         return items;
     }
 
-    public static string DeriveTitle(AgentSession session)
+    /// <summary>把消息中的图片映射为前端可直接渲染的 data URL / 直链（历史恢复用）。</summary>
+    private static IReadOnlyList<ChatImageDto>? MapImages(ChatMessage message)
     {
+        if (!message.HasImages)
+        {
+            return null;
+        }
+
+        return message.Images
+            .Select(image => new ChatImageDto(image.Uri, image.Name, image.InferMediaType(), image.SizeBytes))
+            .ToList();
+    }
+
+    public static string DeriveTitle(AgentSession session)    {
         string? custom = session.StateBag.GetValue<string>("web_title");
         if (!string.IsNullOrWhiteSpace(custom))
         {

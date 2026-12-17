@@ -62,6 +62,9 @@ public sealed class HarnessConfig
 
     public List<McpServerConfig> McpServers { get; set; } = [];
 
+    /// <summary>多模态图片对话（/api/chat 的 images 字段）。</summary>
+    public MultimodalSettings Multimodal { get; set; } = new();
+
     /// <summary>数据库持久化配置（默认 SQLite；改连接串即可切 MySQL/PostgreSQL）。</summary>
     public DatabaseSettings Database { get; set; } = new();
 
@@ -233,6 +236,38 @@ public sealed class ModelSettings
     public string? ApiKeyEnv { get; set; }
 
     public string? Description { get; set; }
+
+    /// <summary>
+    /// 模型是否支持图片输入。null 表示按 provider 默认（mock=true，其它=false）；
+    /// 接入 gpt-4o / qwen-vl 等视觉模型时显式设为 true。
+    /// </summary>
+    public bool? SupportsVision { get; set; }
+}
+
+/// <summary>多模态图片对话设置：大小 / 数量 / MIME 白名单，启动时校验。</summary>
+public sealed class MultimodalSettings
+{
+    /// <summary>是否允许在 /api/chat 中发送图片。</summary>
+    public bool Enabled { get; set; } = true;
+
+    /// <summary>单条消息最多图片数。</summary>
+    public int MaxImagesPerMessage { get; set; } = 4;
+
+    /// <summary>单张图片解码后的最大字节数（默认 4MB）。</summary>
+    public long MaxImageBytes { get; set; } = 4 * 1024 * 1024;
+
+    /// <summary>单条消息所有图片合计最大字节数（默认 12MB）。</summary>
+    public long MaxTotalImageBytes { get; set; } = 12 * 1024 * 1024;
+
+    /// <summary>允许的图片 MIME（data URL 声明与实际字节需同时匹配）。</summary>
+    public List<string> AllowedMimeTypes { get; set; } =
+        ["image/png", "image/jpeg", "image/webp", "image/gif"];
+
+    /// <summary>是否允许 http(s) 图片直链（由模型服务侧拉取，服务端不做代理下载）。</summary>
+    public bool AllowRemoteUrls { get; set; } = true;
+
+    /// <summary>图片地址最大长度（data URL 与直链统一限制），防止超长请求。</summary>
+    public int MaxUrlLength { get; set; } = 12 * 1024 * 1024;
 }
 
 public sealed class AgentSettings
@@ -282,6 +317,9 @@ public sealed class AgentSettings
     public bool EnableSkills { get; set; } = true;
 
     public bool EnableCompaction { get; set; } = true;
+
+    /// <summary>是否向前端推送模型思考过程（reasoning_delta）；关闭后仍会持久化到会话。</summary>
+    public bool ShowReasoning { get; set; } = true;
 
     /// <summary>是否允许该智能体派生后台子任务。</summary>
     public bool EnableBackgroundAgents { get; set; } = true;
@@ -333,6 +371,9 @@ public sealed class AgentProfileSettings
     public bool? EnableSkills { get; set; }
 
     public bool? EnableCompaction { get; set; }
+
+    /// <summary>档案级覆盖：是否向前端推送思考过程（null 继承 agent.showReasoning）。</summary>
+    public bool? ShowReasoning { get; set; }
 
     public bool? EnableBackgroundAgents { get; set; }
 
@@ -720,6 +761,12 @@ public sealed class ResolvedProfile
     public required bool CheckpointEachStep { get; init; }
 
     public required bool EnableMessageInjection { get; init; }
+
+    /// <summary>是否向前端推送思考过程（agent.showReasoning 或档案覆盖）。</summary>
+    public required bool ShowReasoning { get; init; }
+
+    /// <summary>当前模型是否支持图片输入（多模态）。</summary>
+    public required bool SupportsVision { get; init; }
 
     public required LoopAgentSettings LoopAgent { get; init; }
 
@@ -1610,6 +1657,7 @@ public static class ConfigValidator
         ValidateTools(config.Tools, result);
         ValidateSkills(config, result);
         ValidateMcp(config.McpServers, result);
+        ValidateMultimodal(config.Multimodal, result);
 
         if (!KnownCompactionStrategies.Contains(config.Compaction.Strategy))
         {
@@ -2039,6 +2087,42 @@ public static class ConfigValidator
         if (skills.ScriptTimeoutSeconds is < 1 or > 3600)
         {
             result.Errors.Add("skills.scriptTimeoutSeconds 必须在 1-3600 之间。");
+        }
+    }
+
+    private static void ValidateMultimodal(MultimodalSettings multimodal, ConfigValidationResult result)
+    {
+        if (multimodal.MaxImagesPerMessage < 1 || multimodal.MaxImagesPerMessage > 16)
+        {
+            result.Errors.Add("multimodal.maxImagesPerMessage 需在 1-16 之间。");
+        }
+
+        if (multimodal.MaxImageBytes < 16 * 1024 || multimodal.MaxImageBytes > 32L * 1024 * 1024)
+        {
+            result.Errors.Add("multimodal.maxImageBytes 需在 16KB-32MB 之间。");
+        }
+
+        if (multimodal.MaxTotalImageBytes < multimodal.MaxImageBytes)
+        {
+            result.Errors.Add("multimodal.maxTotalImageBytes 不能小于 maxImageBytes。");
+        }
+
+        if (multimodal.MaxUrlLength < 1024)
+        {
+            result.Errors.Add("multimodal.maxUrlLength 至少 1024。");
+        }
+
+        if (multimodal.AllowedMimeTypes.Count == 0)
+        {
+            result.Errors.Add("multimodal.allowedMimeTypes 不能为空（多模态开启时至少允许一种图片类型）。");
+        }
+
+        foreach (string mime in multimodal.AllowedMimeTypes)
+        {
+            if (string.IsNullOrWhiteSpace(mime) || !mime.StartsWith("image/", StringComparison.OrdinalIgnoreCase))
+            {
+                result.Errors.Add($"multimodal.allowedMimeTypes 含非法值：'{mime}'（需以 image/ 开头）。");
+            }
         }
     }
 

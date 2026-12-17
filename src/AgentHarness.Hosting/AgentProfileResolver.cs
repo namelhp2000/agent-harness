@@ -105,6 +105,8 @@ public static class AgentProfileResolver
             MinRetainedMessages = config.Compaction.MinRetainedMessages,
             CheckpointEachStep = checkpoint,
             EnableMessageInjection = config.MessageInjection.Enabled,
+            ShowReasoning = profile?.ShowReasoning ?? agent.ShowReasoning,
+            SupportsVision = modelSettings.SupportsVision ?? model.IsMock,
             LoopAgent = config.LoopAgent,
             IsDefault = isDefault,
         };
@@ -148,6 +150,7 @@ public static class AgentProfileResolver
             EnableMemory = baseline.EnableMemory,
             EnableSkills = baseline.EnableSkills,
             EnableCompaction = baseline.EnableCompaction,
+            ShowReasoning = baseline.ShowReasoning,
             EnableBackgroundAgents = baseline.EnableBackgroundAgents,
             Tools = Clone(baseline.Tools),
             Skills = Clone(baseline.Skills),
@@ -183,6 +186,7 @@ public static class AgentProfileResolver
         merged.EnableMemory = profile.EnableMemory ?? merged.EnableMemory;
         merged.EnableSkills = profile.EnableSkills ?? merged.EnableSkills;
         merged.EnableCompaction = profile.EnableCompaction ?? merged.EnableCompaction;
+        merged.ShowReasoning = profile.ShowReasoning ?? merged.ShowReasoning;
         merged.EnableBackgroundAgents = profile.EnableBackgroundAgents ?? merged.EnableBackgroundAgents;
         merged.Tools = MergeTools(baseline.Tools, profile.Tools);
         merged.Skills = profile.Skills is null ? merged.Skills : Clone(profile.Skills);

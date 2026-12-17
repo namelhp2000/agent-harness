@@ -115,6 +115,19 @@ public static class AgentSessionSerializer
             contents.Add(content switch
             {
                 TextContent text => new Dictionary<string, object?> { ["type"] = "text", ["text"] = text.Text },
+                ReasoningContent reasoning => new Dictionary<string, object?>
+                {
+                    ["type"] = "reasoning",
+                    ["text"] = reasoning.Text,
+                },
+                ImageContent image => new Dictionary<string, object?>
+                {
+                    ["type"] = "image",
+                    ["uri"] = image.Uri,
+                    ["mediaType"] = image.MediaType,
+                    ["name"] = image.Name,
+                    ["sizeBytes"] = image.SizeBytes,
+                },
                 FunctionCallContent call => new Dictionary<string, object?>
                 {
                     ["type"] = "functionCall",
@@ -173,6 +186,19 @@ public static class AgentSessionSerializer
             {
                 case "text":
                     message.Contents.Add(new TextContent(item.GetProperty("text").GetString() ?? string.Empty));
+                    break;
+                case "reasoning":
+                    message.Contents.Add(new ReasoningContent(
+                        item.TryGetProperty("text", out JsonElement reasoningText) ? reasoningText.GetString() ?? string.Empty : string.Empty));
+                    break;
+                case "image":
+                    message.Contents.Add(new ImageContent(
+                        item.TryGetProperty("uri", out JsonElement uri) ? uri.GetString() ?? string.Empty : string.Empty,
+                        item.TryGetProperty("mediaType", out JsonElement mediaType) ? mediaType.GetString() : null,
+                        item.TryGetProperty("name", out JsonElement imageName) ? imageName.GetString() : null,
+                        item.TryGetProperty("sizeBytes", out JsonElement size) && size.ValueKind == JsonValueKind.Number
+                            ? size.GetInt32()
+                            : null));
                     break;
                 case "functionCall":
                     string rawArguments = item.TryGetProperty("arguments", out JsonElement args) ? args.GetString() ?? "{}" : "{}";

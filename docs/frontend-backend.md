@@ -189,9 +189,23 @@ seed 标记（`seed.agents` / `seed.models` / `seed.tools` / `seed.mcp` / `seed.
 
 ### 4.4 SSE 事件
 
-`run_start`、`model_request`、`delta`、`tool_start`、`tool_end`、`approval_required`、`approval_decided`、`message_injected`、`compaction`、`warning`、`done`、`error`、`cancelled`。
+`run_start`、`model_request`、`delta`、`reasoning_delta`、`tool_start`、`tool_end`、`approval_required`、`approval_decided`、`message_injected`、`compaction`、`warning`、`done`、`error`、`cancelled`。
+
+`reasoning_delta` 载荷为 `{"text":"…"}`，与 `delta`（正文）分开推送；`agent.showReasoning=false` 时后端不产生该事件（会话历史仍保留思考内容）。前端遇到 `reasoning_delta` 时进入同一个助手气泡的「思考过程」折叠区，遇到 `delta` 时写正文，因此顺序天然是“先思考、后回答”。
 
 前端用 `fetch` + `ReadableStream` 解析（`EventSource` 不支持 POST），逐帧按空行切分，按 `event:` 分发。
+
+### 4.5 `/api/chat` 多模态字段
+
+```json
+{ "sessionId": "abc123", "message": "这张图里有什么？", "agent": "default",
+  "images": [ { "url": "data:image/png;base64,...", "mediaType": "image/png", "name": "a.png" } ] }
+```
+
+- `images` 可省略；`message` 与 `images` 至少一个非空。
+- 校验失败返回 400 `{ error }`，前端直接提示（`ApiError`）。
+- 会话详情 `GET /api/sessions/{id}` 的时间线条目新增 `reasoning` 与 `images[]`（`{url,name,mediaType,sizeBytes}`），历史恢复直接渲染缩略图。
+- `GET /api/meta` 新增 `showReasoning` 与 `multimodal`（`enabled` / `maxImagesPerMessage` / `maxImageBytes` / `maxTotalImageBytes` / `allowedMimeTypes` / `allowRemoteUrls` / `visionSupported`），前端据此显示图片入口与限制提示。
 
 ## 5. 前端工程
 
@@ -202,7 +216,7 @@ seed 标记（`seed.agents` / `seed.models` / `seed.tools` / `seed.mcp` / `seed.
 
 | 路径 | 职责 |
 | --- | --- |
-| `frontend/src/App.vue` | 控制台主界面：智能体/审批模式切换、会话侧栏、时间线、SSE 消费、运行中插话、审批弹窗 |
+| `frontend/src/App.vue` | 控制台主界面：智能体/审批模式切换、会话侧栏、时间线、SSE 消费、运行中插话、审批弹窗、思考折叠区、图片选择/粘贴/预览 |
 | `frontend/src/components/ToolCard.vue` | 工具调用卡片（参数/结果折叠、类别、耗时、错误态） |
 | `frontend/src/components/ConfigCenter.vue` | 配置中心：列表弹窗（搜索/刷新/新增/启停/删除）+ 分区表单抽屉（智能体、模型、工具、MCP、技能 CRUD 与字段级校验）+ 技能文件浏览弹窗 |
 | `frontend/src/api.ts` | 类型化 API 封装与错误映射（`ApiError`、`fields`） |
@@ -346,3 +360,11 @@ set HARNESS_API_TARGET=http://localhost:5180&& npm run dev     # Windows CMD
 - 真实模型调用需要 `HARNESS_API_KEY`，本地未提供凭据，因此使用 Mock 模型完成端到端链路验证；
 - Vue 控制台与配置中心已通过浏览器实测：加载、SSE 对话、工具卡片、配置中心标签页、模型档案、技能文件浏览、无控制台错误；
 - Vite 开发态 `5173` 的 `/api` 代理已实测；生产态由 `dotnet run` 托管 `wwwroot` 构建产物。
+
+### 5.5 思考区与图片交互（前端行为约定）
+
+- 思考区：助手气泡内独立区块，标题显示「思考过程 · N 字」，点击标题展开/收起；流式期间默认展开（标题为「思考中…」），历史恢复默认收起；正文使用固定高度滚动（桌面 240px、移动 190px），避免长思考把气泡撑高。
+- 助手气泡在只收到思考、还没收到正文时也会先出现，正文到达后追加在同一气泡；`tool_start` 会重置草稿，工具调用后的新一轮思考生成新的气泡。
+- 图片：`添加图片` 按钮 + 输入区粘贴（`@paste`）；选中后先在本地校验类型/单张/总量/数量，再转 data URL 预览，可逐张删除；发送中禁用入口，失败用 `ElMessage` + 行内错误提示。
+- 气泡图片使用 `el-image` + `preview-src-list`，点击放大；移动端（≤720px）侧栏隐藏、图片缩到 108×82。
+- `meta.showReasoning=false` 时前端不渲染思考区（即使历史数据里仍存有 reasoning）。
