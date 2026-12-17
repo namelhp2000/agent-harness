@@ -960,3 +960,80 @@ http_get
 - 图片以 data URL 内联进会话记录（SQLite/文件），大图会放大会话体积；生产建议压缩图片或调低 `multimodal.maxImageBytes`。
 - 未做图片转码/缩略图生成，直接依赖浏览器渲染原始 data URL。
 - Anthropic 原生工具调用（`tool_use` 块）未适配，需通过 OpenAI 兼容网关。
+
+## 22. 对话页信息架构与内容展示（2026-12-17）
+
+> 完整板块清单、开源参考与 P0/P1/P2 分级见 [chat-ui-ia.md](chat-ui-ia.md)。本节只记录落地后的架构与数据流。
+
+### 22.1 目标与边界
+
+- 目标：在不改变权限模型与既有接口语义的前提下，补齐对话页的 Markdown 渲染、工具时间线、单轮运行统计、会话分组/搜索、滚动跟随与移动端布局。
+- 边界：不引入新的消息类型到模型上下文；运行统计与工具元数据只写入会话 `StateBag`，不参与模型请求；引用/产物、一键重试列为 P1/P2，不在本轮落地。
+
+### 22.2 板块与数据来源
+
+| 板块 | 数据来源 | 说明 |
+| --- | --- | --- |
+| 会话侧栏 | `GET /api/sessions` | 前端按 `updatedAt` 分为今天/昨天/近 7 天/更早；搜索为前端标题过滤；重命名复用 `PATCH /api/sessions/{id}` |
+| 消息流 | `TimelineItemDto` | 用户/助手/系统提示/工具/运行统计五类条目 |
+| 思考过程 | `ChatMessage.Reasoning` + `reasoning_delta` | `agent.showReasoning=false` 时后端不下发、前端不渲染 |
+| 工具调用 | `tool_start` / `tool_end` + `web_tool_meta` | 连续工具卡片在时间线中合并为一组 |
+| 运行统计 | `run_complete` + `web_runs` | 流式实时，结束后持久化，刷新后按锚点插回 |
+| 附件 | `ImageContent` | 历史恢复回传 data URL/直链、名称、MIME、大小 |
+| 错误与重试 | `error` / `cancelled` / `approval_*` | 本轮只做视觉区分与状态留痕；一键重试为 P1 |
+
+### 22.3 运行统计与工具元数据持久化
+
+```
+RunStartedEvent ─┐
+ModelRequestEvent ├─→ ChatRunRecorder（IAgentEventSink 装饰器）
+ToolCall*Event   │      ├─ iterations / toolCalls / duration / usage
+Approval*Event   ┘      └─ callId → { category, durationMs, status }
+
+运行结束（ok / error / cancelled）
+  → ChatRunStore.Persist(session, recorder, status, error)
+  → StateBag["web_runs"]     追加 { anchor, iterations, toolCalls, durationMs,
+                                     inputTokens, outputTokens, status, error, at }
+  → StateBag["web_tool_meta"] 合并 { callId: { category, durationMs, status } }
+  → 会话保存（与原有 SaveAsync 同一次写入）
+```
+
+- `anchor` = 运行结束时的 `ChatHistory.Count`；`TimelineBuilder` 在遍历到该下标的消息之后插入 `type=run` 条目。
+- 历史被压缩导致锚点越界时，统计追加到时间线末尾，避免数据丢失。
+- `web_runs` 最多保留 50 轮、`web_tool_meta` 最多 200 条，写入时裁剪最旧记录，避免无限增长。
+- `status` 取值：`ok` / `error` / `cancelled`；工具状态：`running` / `done` / `error` / `cancelled` / `denied`。
+- 审批拒绝在 `ChatRunRecorder` 中由 `ApprovalRequestedEvent + ApprovalDecidedEvent(false)` 推断，写入 `denied`；SSE 侧同时给 `tool_end` 增加 `denied=true` 与 `category`。
+- 运行被停止时，仍在 `running` 的工具由 `ChatRunRecorder.Finish` 统一标记为 `cancelled`；前端在收到 `cancelled` 时也做同样处理。
+
+### 22.4 前端渲染约定
+
+- Markdown：`markdown-it`（`html:false`，原生 HTML 转义）+ `highlight.js` core（仅注册常用语言）；代码块带语言标签与复制按钮；表格包横向滚动容器；引用/链接带 `target=_blank rel=noopener`。
+- 长文本：超过 1600 字符默认折叠，提供「展开全文」；用户与助手消息都适用。
+- 工具时间线：连续工具条目合并为 `.tool-group`，组头展示数量与总耗时；卡片收起态展示名称、类别、参数摘要、状态与耗时，展开后展示格式化参数与完整结果；失败/取消/审批拒绝分色。
+- 运行统计：`RunStatsCard` 折叠展示迭代/工具/耗时/token（token 受开关控制且无数据时不渲染）；错误信息在展开区展示。
+- 滚动：仅当用户位于底部附近时自动跟随；否则显示「回到底部」悬浮按钮与新内容提示，用户点击后恢复跟随。
+- 移动端（≤720px）：会话侧栏改为抽屉（`position:fixed` + 遮罩），顶栏压缩为两行，气泡占满剩余宽度，工具/统计卡片取消左缩进。
+
+### 22.5 配置
+
+```json
+"web": {
+  "chat": {
+    "showTokenUsage": true,
+    "showRunStats": true,
+    "collapseToolDetails": true
+  }
+}
+```
+
+- 通过 `/api/meta` 的 `chatUi` 下发；前端只读，不落本地存储。
+- 环境变量覆盖：`HARNESS_CFG__WEB__CHAT__SHOWTOKENUSAGE` 等。
+- 三个开关只影响展示，不改变后端采集与持久化；关闭后仍可重新打开查看历史数据。
+- 默认值：展示 token、展示运行统计、工具明细默认折叠。
+
+### 22.6 兼容性与限制
+
+- 会话 payload `schemaVersion` 不变；`web_runs` / `web_tool_meta` 是 `StateBag` 新键，旧会话缺失时按空处理，不渲染空统计面板。
+- 旧版会话的工具卡片没有耗时/类别，历史恢复仍可渲染名称、参数、结果与错误状态。
+- `web_runs` 与工具元数据随会话保存，不写入独立表；如需跨会话分析，应另建运行记录表（P1）。
+- 运行统计锚点依赖消息顺序；若未来在运行结束后重写历史（如手动裁剪），锚点可能偏移，届时需要改为稳定的 runId 关联。

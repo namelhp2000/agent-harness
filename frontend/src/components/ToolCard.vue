@@ -1,10 +1,27 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue'
-import { ArrowDown, ArrowUp, Loading, SuccessFilled, CircleCloseFilled } from '@element-plus/icons-vue'
+import {
+  ArrowDown, ArrowRight, CircleCheckFilled, CircleCloseFilled, Loading, WarningFilled,
+} from '@element-plus/icons-vue'
 import type { TimelineItem } from '../types'
 
-const props = defineProps<{ item: TimelineItem }>()
-const open = ref(false)
+const props = withDefaults(defineProps<{
+  item: TimelineItem
+  /** 是否默认展开参数与结果（web.chat.collapseToolDetails=false 时展开）。 */
+  defaultOpen?: boolean
+}>(), {
+  defaultOpen: false,
+})
+
+const open = ref(props.defaultOpen)
+
+const status = computed(() => {
+  if (props.item.denied || props.item.status === 'denied') return 'denied'
+  if (props.item.status === 'running') return 'running'
+  if (props.item.status === 'cancelled') return 'cancelled'
+  if (props.item.isError || props.item.status === 'error') return 'error'
+  return 'done'
+})
 
 const prettyArgs = computed(() => {
   if (!props.item.arguments) return '（无参数）'
@@ -15,31 +32,84 @@ const prettyArgs = computed(() => {
   }
 })
 
-const hasResult = computed(() => props.item.result !== undefined && props.item.result !== null)
-const statusText = computed(() => {
-  if (props.item.status === 'running') return '执行中'
-  if (props.item.isError) return '失败'
-  return props.item.durationMs != null ? `${props.item.durationMs} ms` : '完成'
+/** 收起态的参数摘要：只显示键值概要，避免卡片头部被长参数撑开。 */
+const argsSummary = computed(() => {
+  const raw = (props.item.arguments || '').trim()
+  if (!raw) return ''
+  try {
+    const parsed = JSON.parse(raw)
+    if (parsed && typeof parsed === 'object') {
+      const text = Object.entries(parsed)
+        .map(([key, value]) => {
+          const rendered = typeof value === 'string' ? value : JSON.stringify(value)
+          return `${key}=${rendered}`
+        })
+        .join(', ')
+      return truncate(text)
+    }
+  } catch {
+    // 非法 JSON 直接按原文截断。
+  }
+  return truncate(raw)
 })
+
+const statusText = computed(() => ({
+  running: '执行中',
+  done: props.item.durationMs != null ? formatDuration(props.item.durationMs) : '完成',
+  error: props.item.durationMs != null ? `失败 · ${formatDuration(props.item.durationMs)}` : '失败',
+  cancelled: '已取消',
+  denied: '审批拒绝',
+}[status.value]))
+
+const hasResult = computed(() => props.item.result !== undefined && props.item.result !== null)
+
+function truncate(text: string, max = 88) {
+  return text.length <= max ? text : `${text.slice(0, max)}…`
+}
+
+function formatDuration(ms: number) {
+  return ms >= 1000 ? `${(ms / 1000).toFixed(2)} s` : `${Math.round(ms)} ms`
+}
+
+async function copyResult() {
+  const text = props.item.result || ''
+  try {
+    await navigator.clipboard.writeText(text)
+  } catch {
+    const area = document.createElement('textarea')
+    area.value = text
+    document.body.appendChild(area)
+    area.select()
+    document.execCommand('copy')
+    document.body.removeChild(area)
+  }
+}
 </script>
 
 <template>
-  <div class="tool-card" :class="{ error: item.isError }">
-    <div class="tool-head" @click="open = !open" style="cursor: pointer">
-      <el-icon v-if="item.status === 'running'" class="is-loading" color="#fbbf24"><Loading /></el-icon>
-      <el-icon v-else-if="item.isError" color="#fb7185"><CircleCloseFilled /></el-icon>
-      <el-icon v-else color="#34d399"><SuccessFilled /></el-icon>
+  <div class="tool-card" :class="[status]">
+    <button type="button" class="tool-head" @click="open = !open">
+      <el-icon v-if="status === 'running'" class="is-loading" color="#fbbf24"><Loading /></el-icon>
+      <el-icon v-else-if="status === 'error'" color="#fb7185"><CircleCloseFilled /></el-icon>
+      <el-icon v-else-if="status === 'denied'" color="#fbbf24"><WarningFilled /></el-icon>
+      <el-icon v-else-if="status === 'cancelled'" color="#94a3b8"><WarningFilled /></el-icon>
+      <el-icon v-else color="#34d399"><CircleCheckFilled /></el-icon>
       <span class="tool-name">{{ item.name || item.callId }}</span>
       <span v-if="item.category" class="tool-cat">{{ item.category }}</span>
+      <span v-if="argsSummary" class="tool-args-summary" :title="item.arguments">{{ argsSummary }}</span>
       <span class="tool-status">{{ statusText }}</span>
-      <el-icon><ArrowDown v-if="!open" /><ArrowUp v-else /></el-icon>
-    </div>
+      <el-icon><ArrowDown v-if="!open" /><ArrowRight v-else /></el-icon>
+    </button>
+    <div v-if="status === 'denied'" class="tool-denied-hint">审批被拒绝，工具未执行。</div>
     <template v-if="open">
       <div class="tool-section-label">参数</div>
       <pre>{{ prettyArgs }}</pre>
       <template v-if="hasResult">
-        <div class="tool-section-label">结果</div>
-        <pre :style="item.isError ? 'color:#fda4af' : ''">{{ item.result }}</pre>
+        <div class="tool-section-label">
+          结果
+          <button type="button" class="tool-copy" @click.stop="copyResult">复制</button>
+        </div>
+        <pre :class="{ 'is-error': status === 'error' }">{{ item.result }}</pre>
       </template>
     </template>
   </div>

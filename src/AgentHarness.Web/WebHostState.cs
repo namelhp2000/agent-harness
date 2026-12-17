@@ -466,7 +466,11 @@ public sealed class WebHostState : IAsyncDisposable
                     this.Config.Multimodal.MaxTotalImageBytes,
                     this.Config.Multimodal.AllowedMimeTypes,
                     this.Config.Multimodal.AllowRemoteUrls,
-                    entry.SupportsVision));
+                    entry.SupportsVision),
+                new ChatUiInfoDto(
+                    this.Config.Web.Chat.ShowTokenUsage,
+                    this.Config.Web.Chat.ShowRunStats,
+                    this.Config.Web.Chat.CollapseToolDetails));
 
             this._metaByAgent[key] = meta;
             return meta;

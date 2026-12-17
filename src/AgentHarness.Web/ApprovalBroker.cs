@@ -331,6 +331,7 @@ public sealed class SseEventSink : IAgentEventSink
                     argumentsJson = approval.ArgumentsJson,
                     category = this._categoryResolver(approval.ToolName),
                     isError = true,
+                    denied = true,
                     preview = "审批被拒绝，工具未执行。",
                     result = "审批被拒绝，工具未执行。",
                     durationMs = 0,
@@ -377,7 +378,9 @@ public sealed class SseEventSink : IAgentEventSink
         {
             callId = e.CallId,
             name = e.ToolName,
+            category = this._categoryResolver(e.ToolName),
             isError = e.IsError,
+            denied = false,
             preview = e.ResultPreview,
             result = e.ResultText ?? e.ResultPreview,
             durationMs = Math.Round(e.Duration.TotalMilliseconds, 1),

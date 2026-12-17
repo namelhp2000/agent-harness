@@ -2192,3 +2192,61 @@ HARNESS_MODEL_PROVIDER=mock dotnet run --project src/AgentHarness.Cli -c Debug -
 2. 工具结果中的图片只做展示、不回传模型（多数 provider 不接受 tool 消息带图，且会放大上下文）。
 3. Anthropic 原生 `/v1/messages` 与 `tool_use` 块未适配，仅解析经 OpenAI 兼容网关映射的 thinking 块。
 4. 思考内容默认只在内存/会话里保留，审计日志仅记录长度；如需合规留痕需另建通道。
+
+## 36. 对话页信息架构优化（2026-12-17 本轮）
+
+改动范围：Markdown/代码高亮/表格/长文本折叠、工具时间线分组与状态、单轮运行统计持久化与恢复、会话分组/搜索、滚动跟随与回到底部、移动端抽屉布局、`web.chat.*` 展示开关。分析文档见 [chat-ui-ia.md](chat-ui-ia.md)。
+
+### 36.1 第一轮：离线构建与自测
+
+| 验证项 | 结果 |
+| --- | --- |
+| `dotnet build AgentHarness.sln -c Debug` | ✓ 0 警告 0 错误 |
+| `dotnet run --project src/AgentHarness.Cli -- --self-test`（mock） | ✓ 73/73 通过（含 reasoning/多模态/种子/日志/安全等既有用例） |
+| `npm run build`（`vue-tsc -b && vite build`） | ✓ 通过；产物 `index-*.js` 约 1.44 MB，Vite 提示 chunk 过大（仅告警） |
+| 新增源码编译 | ✓ `MarkdownView.vue`、`RunStatsCard.vue`、`markdown.ts`、`ChatRunRecorder.cs` 均通过类型检查与编译 |
+
+### 36.2 第二轮：在线 API / SSE / 历史恢复（mock，`http://localhost:5180`）
+
+| 验证项 | 结果 |
+| --- | --- |
+| 初始密码 123456 登录 | ✓ 返回 `password_change_required`（弱密码强制改密） |
+| 改密 123456 → Admin123456 | ✓ 返回新 token，后续接口正常 |
+| `/api/meta` 下发 `chatUi` | ✓ `{showTokenUsage:true, showRunStats:true, collapseToolDetails:true}` |
+| SSE 事件顺序 | ✓ `run_start → model_request → tool_start → tool_end → model_request → delta → run_complete → done` |
+| `tool_end` 新字段 | ✓ `category:"mcp"`、`denied:false`、`durationMs:9` |
+| 历史恢复工具元数据 | ✓ `GET /api/sessions/{id}` 的工具项含 `category`、`durationMs`、`status:"done"` |
+| 历史恢复运行统计 | ✓ 时间线出现 `type:"run"`，含 `iterations:2`、`toolCalls:1`、`durationMs:136.9`、`status:"ok"` |
+| 审批拒绝链路 | ✓ readonly 模式下 `write_file` 弹审批；拒绝后 SSE `tool_end.denied=true`，历史 `status:"denied"`、`denied:true`、`durationMs:0` |
+| 展示开关关闭 | ✓ 以 `HARNESS_CFG__WEB__CHAT__SHOWTOKENUSAGE=false` 等重启后，`meta.chatUi` 三项均为 `false` |
+| 开关关闭后的 DOM | ✓ 会话列表只显示「2 条」无 tok；`.run-card` 数量 0；工具明细默认展开（2 个 `pre`） |
+| 无数据不渲染 | ✓ mock 的 usage 为 0，运行统计卡不显示 token 行 |
+
+### 36.3 第三轮：浏览器实测（Chrome + CDP，桌面 1024×647 / 窄屏 390×844）
+
+| 验证项 | 结果 |
+| --- | --- |
+| 桌面：Markdown 会话 | ✓ `.markdown-body=2`、`.code-block=1`（语言标签 typescript + 复制按钮）、`.table-wrap table=1`、`.msg-image=1`、`.reasoning=1`、`.run-card=1` |
+| 桌面：工具会话 | ✓ `.tool-group=1`，组头「工具调用 · 1 0 ms」；`.tool-card.denied=1`，状态「审批拒绝」并显示拒绝提示 |
+| 工具参数摘要 | ✓ 收起态展示 `path=mock-demo.txt, content=…`，展开后为格式化 JSON |
+| 长文本折叠 | ✓ `2686` 字消息出现「展开全文（2686 字）」；点击后变为「收起」 |
+| 回到底部 | ✓ 滚动到顶后按钮出现；点击后 `scrollHeight - scrollTop - clientHeight < 5`，按钮消失 |
+| 会话分组/搜索 | ✓ 侧栏显示「今天 5」；搜索「写个文件」过滤为 1 条；清空后恢复 |
+| 窄屏布局 | ✓ 顶栏高度 226px → 81px（两行）；会话侧栏 `translateX(-320px)` 隐藏，菜单按钮 `display:flex`；抽屉打开后 `translateX(0)` 且遮罩存在 |
+| 窄屏正文 | ✓ 消息气泡宽度 316px（390 视口），无横向溢出（`documentElement.scrollWidth=390`）；代码块/表格可读 |
+| 窄屏思考区 | ✓ 点击「思考过程」展开，正文出现在 `.reasoning-body` |
+
+### 36.4 回归
+
+- 既有 73 项离线自测全部通过；登录/强制改密、会话创建/重命名/删除、审批模式、配置接口均正常。
+- 历史会话（改动前创建）恢复无异常：无 `web_runs` 时不渲染统计卡，工具卡片仍显示名称/参数/结果/错误状态。
+- 前端构建后 `dotnet build` 重新复制 `wwwroot`，静态资源版本一致；`/api/meta`、`/api/sessions/{id}` 旧字段未变。
+
+### 36.5 未触发 / 已知限制
+
+1. **运行取消**：浏览器端未构造出足够长的运行来点击「停止」；`cancelled` 状态由后端 `ChatRunRecorder.Finish` 与前端 `markRunningToolsCancelled` 覆盖，未做端到端截图验证。
+2. **运行错误卡片**：mock 模型未产生真实模型错误；错误路径（`error` 事件 → `finishRun('error')`）通过代码审查，未做端到端验证。
+3. **token 统计**：mock 返回 usage 0，真实模型的 token 展示未在本环境验证（字段已贯通）。
+4. **一键重试、引用/产物**：分别列为 P1/P2，本轮未实现。
+5. Markdown 渲染禁用原始 HTML（`html:false`），代码块高亮仅注册常用语言；未知语言按纯文本展示。
+6. 运行统计锚点依赖消息顺序，若后续引入历史裁剪/重写，需要改为稳定 runId 关联。

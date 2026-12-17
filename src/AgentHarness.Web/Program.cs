@@ -384,12 +384,17 @@ app.MapPost("/api/chat", async (HttpContext context, ChatRequest request, Cancel
             current.Web.ApprovalTimeoutSeconds,
             (toolName, category) => state.Approvals.ShouldPrompt(sessionId, toolName, category),
             entryAgent.Profile.ShowReasoning);
+
+        // 采集运行统计与工具元数据：只观察事件，不改变 SSE 输出；结束后写入会话 StateBag。
+        var recorder = new ChatRunRecorder(state.ResolveToolCategory);
         IAgentEventSink runSink = state.JournalSink is null
-            ? sink
-            : new CompositeEventSink(sink, state.JournalSink);
+            ? new CompositeEventSink(recorder, sink)
+            : new CompositeEventSink(recorder, sink, state.JournalSink);
 
         Task writerTask = SseWriter.WriteAsync(context.Response, sink.Reader, cancellationToken);
         int historyBefore = entry.Session.ChatHistory.Count;
+        string runStatus = "ok";
+        string? runError = null;
 
         try
         {
@@ -420,10 +425,13 @@ app.MapPost("/api/chat", async (HttpContext context, ChatRequest request, Cancel
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
+            runStatus = "cancelled";
             sink.EmitRaw("cancelled", new { sessionId = entry.Session.SessionId, message = "已停止本轮运行。" });
         }
         catch (Exception ex)
         {
+            runStatus = "error";
+            runError = ex.Message;
             bool modelError = ex.GetType().Name is "ModelHttpException" or "ModelConnectionException";
             logger.Warn("web", $"运行失败：{ex.Message}", ex);
             sink.EmitRaw("error", new
@@ -440,6 +448,8 @@ app.MapPost("/api/chat", async (HttpContext context, ChatRequest request, Cancel
         {
             try
             {
+                // 先落运行统计/工具元数据，再保存会话，保证刷新后统计与工具卡片可还原。
+                ChatRunStore.Persist(entry.Session, recorder, runStatus, runError);
                 await state.Sessions.SaveAsync(entry, CancellationToken.None).ConfigureAwait(false);
             }
             catch (Exception ex)
@@ -788,7 +798,10 @@ static SessionDetailDto BuildSessionDetail(SessionEntry entry)
         entry.Session.UpdatedAt,
         entry.Session.ChatHistory.Count,
         entry.Session.EstimateTokenCount(),
-        TimelineBuilder.Build(entry.Session));
+        TimelineBuilder.Build(
+            entry.Session,
+            ChatRunStore.GetRuns(entry.Session),
+            ChatRunStore.GetToolMeta(entry.Session)));
 }
 
 // ---------------- 会话数据范围（all / self） ----------------

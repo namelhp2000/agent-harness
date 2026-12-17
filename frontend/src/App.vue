@@ -3,17 +3,19 @@ import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import {
   ArrowDown, ArrowRight, ChatDotRound, Clock, Coin, Connection, Cpu, Delete, Edit, MagicStick, Menu,
-  Monitor, Picture, Plus, Promotion, Refresh, Setting, Tools, User, UserFilled, VideoPause, Warning,
+  Monitor, Picture, Plus, Promotion, Refresh, Search, Setting, Tools, User, UserFilled, VideoPause, Warning,
 } from '@element-plus/icons-vue'
 import { api, ApiError, refreshAccessToken } from './api'
 import { auth, can, canAny, logout } from './auth'
 import { buildRoutes, firstRoute, resolveRoute } from './router'
 import { getToken } from './token'
 import type {
-  AgentProfile, ApprovalRequest, BackgroundTask, ChatImage, MenuNode, Meta, SessionDetail, SessionSummary,
-  TimelineItem,
+  AgentProfile, ApprovalRequest, BackgroundTask, ChatImage, MenuNode, Meta, RunStats, SessionDetail, SessionSummary,
+  TimelineGroup, TimelineItem,
 } from './types'
 import ToolCard from './components/ToolCard.vue'
+import MarkdownView from './components/MarkdownView.vue'
+import RunStatsCard from './components/RunStatsCard.vue'
 import ConfigCenter from './components/ConfigCenter.vue'
 import UserAdmin from './components/UserAdmin.vue'
 import RoleAdmin from './components/RoleAdmin.vue'
@@ -43,11 +45,17 @@ const backgroundTaskDetail = ref<BackgroundTask | null>(null)
 const pendingImages = ref<ChatImage[]>([])
 const imageError = ref('')
 const filePicker = ref<HTMLInputElement | null>(null)
+const sessionSearch = ref('')
+const sidebarOpen = ref(false)
+const showJump = ref(false)
+const pendingNewCount = ref(0)
 let backgroundTimer: number | null = null
 
 let assistantDraft: string | null = null
 let abortController: AbortController | null = null
 let sequence = 0
+let runStartedAt = 0
+let liveRunId: string | null = null
 const nowId = (prefix: string) => `${prefix}-${Date.now()}-${sequence++}`
 
 const activeApproval = computed(() => approvalQueue.value[0])
@@ -65,6 +73,12 @@ const multimodal = computed(() => meta.value?.multimodal || null)
 const imagesSupported = computed(() => Boolean(multimodal.value?.enabled && multimodal.value?.visionSupported))
 /** 思考过程展示开关（agent.showReasoning，可按档案覆盖）；关闭时不渲染思考区。 */
 const showReasoning = computed(() => meta.value?.showReasoning !== false)
+/** 对话页展示开关（web.chat.*）；后端缺省时使用保守默认值。 */
+const chatUi = computed(() => meta.value?.chatUi || {
+  showTokenUsage: true,
+  showRunStats: true,
+  collapseToolDetails: true,
+})
 const canSend = computed(() => !running.value && Boolean(input.value.trim() || pendingImages.value.length))
 const capabilityTags = computed(() => {
   if (!meta.value) return []
@@ -79,6 +93,63 @@ const capabilityTags = computed(() => {
     ...meta.value.mcp.map((server) => ({ text: server.name, kind: 'mcp' })),
   ]
 })
+
+/** 会话搜索（前端过滤，标题匹配即可，无需新增接口）。 */
+const filteredSessions = computed(() => {
+  const keyword = sessionSearch.value.trim().toLowerCase()
+  return keyword
+    ? sessions.value.filter((item) => item.title.toLowerCase().includes(keyword))
+    : sessions.value
+})
+
+/** 会话按最近更新时间分组：今天 / 昨天 / 近 7 天 / 更早。 */
+const sessionGroups = computed(() => {
+  const startOfToday = new Date()
+  startOfToday.setHours(0, 0, 0, 0)
+  const startOfYesterday = new Date(startOfToday)
+  startOfYesterday.setDate(startOfYesterday.getDate() - 1)
+  const startOfWeek = new Date(startOfToday)
+  startOfWeek.setDate(startOfWeek.getDate() - 6)
+  const buckets = [
+    { label: '今天', items: [] as SessionSummary[] },
+    { label: '昨天', items: [] as SessionSummary[] },
+    { label: '近 7 天', items: [] as SessionSummary[] },
+    { label: '更早', items: [] as SessionSummary[] },
+  ]
+  for (const item of filteredSessions.value) {
+    const at = new Date(item.updatedAt)
+    const index = Number.isNaN(at.getTime()) || at >= startOfToday
+      ? 0
+      : at >= startOfYesterday
+        ? 1
+        : at >= startOfWeek ? 2 : 3
+    buckets[index].items.push(item)
+  }
+  return buckets.filter((bucket) => bucket.items.length > 0)
+})
+
+/** 连续的工具调用合并为一组，避免长任务把消息流切得过碎。 */
+const timelineGroups = computed<TimelineGroup[]>(() => {
+  const groups: TimelineGroup[] = []
+  for (const item of timeline.value) {
+    if (item.type === 'tool') {
+      const last = groups[groups.length - 1]
+      if (last?.kind === 'tools' && last.items) {
+        last.items.push(item)
+      } else {
+        groups.push({ id: `tools-${item.id}`, kind: 'tools', items: [item] })
+      }
+    } else {
+      groups.push({ id: item.id, kind: 'single', item })
+    }
+  }
+  return groups
+})
+
+function groupDuration(items?: TimelineItem[]) {
+  const total = (items || []).reduce((sum, item) => sum + (item.durationMs || 0), 0)
+  return total >= 1000 ? `${(total / 1000).toFixed(2)} s` : `${Math.round(total)} ms`
+}
 
 const iconMap: Record<string, unknown> = {
   ChatDotRound, Setting, Cpu, Coin, Tools, Connection, MagicStick, User, UserFilled, Monitor, Menu,
@@ -234,6 +305,7 @@ async function newSession() {
     session.value = detail
     timeline.value = []
     stats.value = { iterations: 0, toolCalls: 0, durationMs: 0, input: 0, output: 0 }
+    sidebarOpen.value = false
     await refreshSessions()
   } catch (error) {
     fail(error)
@@ -249,6 +321,8 @@ async function openSession(id: string) {
     const detail = await api.session(id)
     session.value = detail
     timeline.value = detail.items.map(mapTimeline)
+    liveRunId = null
+    sidebarOpen.value = false
     await scrollToBottom()
     await refreshBackgroundTasks()
   } catch (error) {
@@ -258,15 +332,22 @@ async function openSession(id: string) {
 
 function mapTimeline(item: SessionDetail['items'][number], index: number): TimelineItem {
   const base: TimelineItem = { id: `history-${index}`, type: item.type as TimelineItem['type'] }
+  if (item.type === 'run' && item.run) {
+    return { ...base, type: 'run', run: item.run }
+  }
   if (item.type === 'tool') {
+    const status = (item.status as TimelineItem['status']) || (item.isError ? 'error' : 'done')
     return {
       ...base,
       callId: item.callId || undefined,
       name: item.name || undefined,
+      category: item.category || undefined,
       arguments: item.arguments || undefined,
       result: item.result || undefined,
       isError: item.isError ?? undefined,
-      status: item.isError ? 'error' : 'done',
+      durationMs: item.durationMs ?? undefined,
+      status,
+      denied: item.denied ?? undefined,
     }
   }
   return {
@@ -445,6 +526,8 @@ async function send() {
   imageError.value = ''
   timeline.value.push({ id: nowId('user'), type: 'user', text: message, images: images.length ? images : undefined })
   assistantDraft = null
+  liveRunId = null
+  runStartedAt = Date.now()
   running.value = true
   autoScroll.value = true
   stats.value = { iterations: 0, toolCalls: 0, durationMs: 0, input: 0, output: 0 }
@@ -466,6 +549,7 @@ async function send() {
     if ((error as Error)?.name !== 'AbortError') {
       fail(error)
       addNote(String((error as Error)?.message || error), 'error')
+      finishRun('error', String((error as Error)?.message || error))
     }
   } finally {
     running.value = false
@@ -478,7 +562,46 @@ async function send() {
 
 function stop() {
   abortController?.abort()
+  markRunningToolsCancelled()
+  finishRun('cancelled')
   addNote('已请求停止本轮运行。', 'warning')
+}
+
+/** 把仍在执行的工具卡片标记为已取消（运行被中断时不会再有 tool_end）。 */
+function markRunningToolsCancelled() {
+  for (const item of timeline.value) {
+    if (item.type === 'tool' && item.status === 'running') {
+      item.status = 'cancelled'
+    }
+  }
+}
+
+/** 汇总本轮统计并写入时间线；同一轮重复调用（run_complete/error）会更新同一张卡片。 */
+function finishRun(status: string, error?: string) {
+  const toolCalls = stats.value.toolCalls || timeline.value.filter((item) => item.type === 'tool').length
+  const durationMs = runStartedAt ? Date.now() - runStartedAt : 0
+  const run: RunStats = {
+    iterations: stats.value.iterations,
+    toolCalls,
+    durationMs,
+    inputTokens: stats.value.input,
+    outputTokens: stats.value.output,
+    status,
+    error: error || undefined,
+    at: new Date().toISOString(),
+  }
+  if (liveRunId) {
+    const existing = timeline.value.find((item) => item.id === liveRunId)
+    if (existing) {
+      existing.run = run
+      return
+    }
+  }
+  if (!run.iterations && !run.toolCalls && !durationMs) return
+  const id = nowId('run')
+  liveRunId = id
+  timeline.value.push({ id, type: 'run', run })
+  scheduleScroll()
 }
 
 async function inject() {
@@ -570,11 +693,15 @@ function handleEvent(event: string, data: Record<string, any>) {
       scheduleScroll()
       break
     case 'tool_end': {
+      const denied = Boolean(data.denied)
+      const status: TimelineItem['status'] = denied ? 'denied' : data.isError ? 'error' : 'done'
       const item = timeline.value.find((entry) => entry.type === 'tool' && entry.callId === data.callId)
       if (item) {
         item.result = data.result ?? data.preview ?? ''
         item.isError = Boolean(data.isError)
-        item.status = data.isError ? 'error' : 'done'
+        item.status = status
+        item.denied = denied
+        item.category = data.category || item.category
         item.durationMs = data.durationMs
       } else {
         // 审批被拒绝时后端只发 tool_end（没有 tool_start），这里补一张结果卡片。
@@ -587,7 +714,8 @@ function handleEvent(event: string, data: Record<string, any>) {
           arguments: data.argumentsJson,
           result: data.result ?? data.preview ?? '',
           isError: Boolean(data.isError),
-          status: data.isError ? 'error' : 'done',
+          status,
+          denied,
           durationMs: data.durationMs,
         })
       }
@@ -620,6 +748,7 @@ function handleEvent(event: string, data: Record<string, any>) {
     case 'error':
       addNote(String(data.message || '运行失败') + (data.hint ? `\n提示：${data.hint}` : ''), 'error')
       ElMessage.error(String(data.message || '运行失败'))
+      finishRun('error', String(data.message || '运行失败'))
       break
     case 'run_complete':
       stats.value = {
@@ -629,11 +758,14 @@ function handleEvent(event: string, data: Record<string, any>) {
         input: Number(data.usage?.input || 0),
         output: Number(data.usage?.output || 0),
       }
+      finishRun('ok')
       break
     case 'done':
       if (data.sessionId && session.value) session.value.sessionId = data.sessionId
       break
     case 'cancelled':
+      markRunningToolsCancelled()
+      finishRun('cancelled')
       addNote(String(data.message || '本轮已取消'), 'warning')
       break
   }
@@ -732,19 +864,30 @@ function dispatch(block: string, onEvent: (event: string, data: Record<string, a
 }
 
 function scheduleScroll() {
-  if (autoScroll.value) void scrollToBottom()
+  if (autoScroll.value) {
+    void scrollToBottom()
+  } else {
+    pendingNewCount.value = 1
+    showJump.value = true
+  }
 }
 
 async function scrollToBottom() {
   await nextTick()
   const element = chatScroll.value
   if (element) element.scrollTop = element.scrollHeight
+  autoScroll.value = true
+  showJump.value = false
+  pendingNewCount.value = 0
 }
 
 function onScroll() {
   const element = chatScroll.value
   if (!element) return
-  autoScroll.value = element.scrollHeight - element.scrollTop - element.clientHeight < 80
+  const nearBottom = element.scrollHeight - element.scrollTop - element.clientHeight < 80
+  autoScroll.value = nearBottom
+  showJump.value = !nearBottom
+  if (nearBottom) pendingNewCount.value = 0
 }
 
 function quickPrompt(text: string) {
@@ -790,6 +933,10 @@ function fail(error: unknown) {
         <span class="route-chip">{{ currentPage?.name || '工作台' }}</span>
       </nav>
 
+      <el-button v-if="isChatPage" class="mobile-only" size="small" :icon="Menu" @click="sidebarOpen = !sidebarOpen">
+        会话
+      </el-button>
+
       <div class="top-controls">
         <el-select v-model="currentAgent" size="small" style="width: 150px" @change="changeAgent">
           <el-option v-for="agent in agents" :key="agent.id" :label="`${agent.name} (${agent.id})`" :value="agent.id" />
@@ -808,7 +955,7 @@ function fail(error: unknown) {
 
       <span class="top-spacer" />
 
-      <el-button size="small" :icon="Plus" :disabled="!can('chat.use')" @click="newSession">新会话</el-button>
+      <el-button size="small" class="top-new-session" :icon="Plus" :disabled="!can('chat.use')" @click="newSession">新会话</el-button>
       <el-dropdown trigger="click" @command="onUserCommand">
         <el-button size="small" :icon="User">{{ auth.user?.displayName || auth.user?.username || '账号' }}</el-button>
         <template #dropdown>
@@ -821,6 +968,7 @@ function fail(error: unknown) {
     </header>
 
     <div class="workspace">
+      <div v-if="sidebarOpen" class="sidebar-backdrop" @click="sidebarOpen = false" />
       <aside class="menu-rail">
         <div class="rail-caption">导航</div>
         <template v-for="group in navGroups" :key="group.node.code">
@@ -855,28 +1003,40 @@ function fail(error: unknown) {
         </div>
       </aside>
 
-      <aside v-if="isChatPage" class="sidebar">
+      <aside v-if="isChatPage" class="sidebar" :class="{ open: sidebarOpen }">
         <div class="sidebar-head">
           <el-button style="flex: 1" type="primary" plain :icon="Plus" @click="newSession">新建会话</el-button>
           <el-button :icon="Refresh" circle @click="refreshSessions" />
         </div>
+        <div class="session-search">
+          <el-input
+            v-model="sessionSearch" size="small" clearable placeholder="搜索会话标题"
+            :prefix-icon="Search"
+          />
+        </div>
         <div class="session-list">
-          <div
-            v-for="item in sessions" :key="item.sessionId"
-            class="session-item" :class="{ active: item.sessionId === session?.sessionId }"
-            @click="openSession(item.sessionId)"
-          >
-            <div class="session-title">{{ item.title }}</div>
-            <div class="session-meta">
-              <span>{{ item.messageCount }} 条 · {{ item.tokenEstimate }} tok</span>
-              <span v-if="can('chat.use')" class="session-actions" @click.stop>
-                <el-button text size="small" :icon="Edit" @click="renameSession(item)" />
-                <el-button text size="small" type="danger" :icon="Delete" @click="deleteSession(item)" />
-              </span>
+          <template v-for="group in sessionGroups" :key="group.label">
+            <div class="session-group-title">{{ group.label }}<span>{{ group.items.length }}</span></div>
+            <div
+              v-for="item in group.items" :key="item.sessionId"
+              class="session-item" :class="{ active: item.sessionId === session?.sessionId }"
+              @click="openSession(item.sessionId)"
+            >
+              <div class="session-title">{{ item.title }}</div>
+              <div class="session-meta">
+                <span>
+                  {{ item.messageCount }} 条
+                  <template v-if="chatUi.showTokenUsage"> · {{ item.tokenEstimate }} tok</template>
+                </span>
+                <span v-if="can('chat.use')" class="session-actions" @click.stop>
+                  <el-button text size="small" :icon="Edit" @click="renameSession(item)" />
+                  <el-button text size="small" type="danger" :icon="Delete" @click="deleteSession(item)" />
+                </span>
+              </div>
             </div>
-          </div>
-          <div v-if="!sessions.length" style="padding: 16px; color: var(--muted); font-size: 12px; text-align: center">
-            暂无历史会话
+          </template>
+          <div v-if="!filteredSessions.length" class="session-empty">
+            {{ sessions.length ? '没有匹配的会话' : '暂无历史会话' }}
           </div>
         </div>
         <div v-if="meta" class="sidebar-foot">
@@ -922,7 +1082,7 @@ function fail(error: unknown) {
           </span>
           <span v-else-if="stats.durationMs">
             上轮 {{ stats.iterations }} 迭代 / {{ stats.toolCalls }} 工具 / {{ stats.durationMs }} ms
-            <template v-if="stats.input || stats.output"> · {{ stats.input }}/{{ stats.output }} tok</template>
+            <template v-if="chatUi.showTokenUsage && (stats.input || stats.output)"> · {{ stats.input }}/{{ stats.output }} tok</template>
           </span>
         </div>
 
@@ -933,43 +1093,87 @@ function fail(error: unknown) {
             <p>
               当前档案 <b>{{ meta?.agentName || currentAgent }}</b>，
               可用工具 {{ meta?.tools.length || 0 }} 个、技能 {{ meta?.skills.length || 0 }} 个。
-              输入问题后，工具调用、审批与流式输出会实时展示在这里。
+              输入问题后，思考过程、工具调用、审批与流式输出会实时展示在这里。
             </p>
             <div class="quick-prompts">
               <el-button size="small" @click="quickPrompt('请介绍你的能力与当前可用工具')">介绍能力</el-button>
               <el-button size="small" @click="quickPrompt('现在几点了？')">查看时间</el-button>
               <el-button size="small" @click="quickPrompt('列出工作目录的文件')">列目录</el-button>
+              <el-button size="small" @click="quickPrompt('用表格对比三种排序算法的时间复杂度')">Markdown 表格</el-button>
+            </div>
+            <div class="empty-hints">
+              <span>Enter 发送</span>
+              <span>Shift + Enter 换行</span>
+              <span v-if="imagesSupported">支持粘贴图片</span>
+              <span>历史会话在左侧按时间分组</span>
             </div>
           </div>
 
-          <template v-for="item in timeline" :key="item.id">
-            <div v-if="item.type === 'user' || item.type === 'assistant'" class="msg" :class="item.type">
-              <div class="msg-avatar">{{ item.type === 'user' ? '你' : 'AI' }}</div>
-              <div class="msg-body">
-                <div v-if="item.type === 'assistant' && item.reasoning && showReasoning" class="reasoning">
-                  <button class="reasoning-head" type="button" @click="toggleReasoning(item)">
-                    <el-icon><component :is="item.reasoningCollapsed ? ArrowRight : ArrowDown" /></el-icon>
-                    <span>{{ running && !item.text ? '思考中…' : '思考过程' }}</span>
-                    <span class="reasoning-meta">{{ item.reasoning.length }} 字</span>
-                    <span class="reasoning-toggle">{{ item.reasoningCollapsed ? '展开' : '收起' }}</span>
-                  </button>
-                  <div v-show="!item.reasoningCollapsed" class="reasoning-body">{{ item.reasoning }}</div>
-                </div>
-                <div v-if="item.images && item.images.length" class="msg-images">
-                  <el-image
-                    v-for="(image, index) in item.images" :key="`${item.id}-img-${index}`"
-                    class="msg-image" :src="image.url" fit="cover"
-                    :preview-src-list="item.images.map((entry) => entry.url)"
-                    :initial-index="index" preview-teleported hide-on-click-modal
-                  />
-                </div>
-                <div v-if="item.text" class="bubble">{{ item.text }}</div>
+          <template v-for="group in timelineGroups" :key="group.id">
+            <div v-if="group.kind === 'tools'" class="tool-group">
+              <div class="tool-group-head">
+                <el-icon><Tools /></el-icon>
+                <span>工具调用 · {{ group.items?.length || 0 }}</span>
+                <span class="tool-group-duration">{{ groupDuration(group.items) }}</span>
+                <span class="top-spacer" />
+                <span class="tool-group-hint">按执行顺序</span>
+              </div>
+              <div class="tool-group-body">
+                <ToolCard
+                  v-for="tool in group.items" :key="tool.id" :item="tool"
+                  :default-open="!chatUi.collapseToolDetails"
+                />
               </div>
             </div>
-            <ToolCard v-else-if="item.type === 'tool'" :item="item" />
-            <div v-else class="note" :class="item.noteKind">{{ item.text }}</div>
+            <template v-else-if="group.item">
+              <div
+                v-if="group.item.type === 'user' || group.item.type === 'assistant'"
+                class="msg" :class="group.item.type"
+              >
+                <div class="msg-avatar">{{ group.item.type === 'user' ? '你' : 'AI' }}</div>
+                <div class="msg-body">
+                  <div
+                    v-if="group.item.type === 'assistant' && group.item.reasoning && showReasoning"
+                    class="reasoning"
+                  >
+                    <button class="reasoning-head" type="button" @click="toggleReasoning(group.item)">
+                      <el-icon><component :is="group.item.reasoningCollapsed ? ArrowRight : ArrowDown" /></el-icon>
+                      <span>{{ running && !group.item.text ? '思考中…' : '思考过程' }}</span>
+                      <span class="reasoning-meta">{{ group.item.reasoning.length }} 字</span>
+                      <span class="reasoning-toggle">{{ group.item.reasoningCollapsed ? '展开' : '收起' }}</span>
+                    </button>
+                    <div v-show="!group.item.reasoningCollapsed" class="reasoning-body">{{ group.item.reasoning }}</div>
+                  </div>
+                  <div v-if="group.item.images && group.item.images.length" class="msg-images">
+                    <el-image
+                      v-for="(image, index) in group.item.images" :key="`${group.item.id}-img-${index}`"
+                      class="msg-image" :src="image.url" fit="cover"
+                      :title="`${image.name || '图片'} ${image.mediaType || ''} ${formatBytes(image.sizeBytes)}`"
+                      :preview-src-list="group.item.images.map((entry) => entry.url)"
+                      :initial-index="index" preview-teleported hide-on-click-modal
+                    />
+                  </div>
+                  <div v-if="group.item.text" class="bubble">
+                    <MarkdownView :text="group.item.text" :collapsible="true" />
+                  </div>
+                </div>
+              </div>
+              <RunStatsCard
+                v-else-if="group.item.type === 'run' && group.item.run && chatUi.showRunStats"
+                :run="group.item.run" :show-tokens="chatUi.showTokenUsage"
+              />
+              <div v-else-if="group.item.type === 'system'" class="note" :class="group.item.noteKind">
+                {{ group.item.text }}
+              </div>
+            </template>
           </template>
         </div>
+
+        <button v-if="showJump" type="button" class="jump-bottom" @click="scrollToBottom">
+          <el-icon><ArrowDown /></el-icon>
+          回到底部
+          <span v-if="pendingNewCount" class="jump-dot">新内容</span>
+        </button>
 
         <div class="composer">
           <div v-if="running" class="inject-row">

@@ -368,3 +368,40 @@ set HARNESS_API_TARGET=http://localhost:5180&& npm run dev     # Windows CMD
 - 图片：`添加图片` 按钮 + 输入区粘贴（`@paste`）；选中后先在本地校验类型/单张/总量/数量，再转 data URL 预览，可逐张删除；发送中禁用入口，失败用 `ElMessage` + 行内错误提示。
 - 气泡图片使用 `el-image` + `preview-src-list`，点击放大；移动端（≤720px）侧栏隐藏、图片缩到 108×82。
 - `meta.showReasoning=false` 时前端不渲染思考区（即使历史数据里仍存有 reasoning）。
+
+### 5.6 对话页渲染与运行统计恢复（2026-12-17）
+
+前端新增/调整：
+
+| 文件 | 作用 |
+| --- | --- |
+| `frontend/src/markdown.ts` | markdown-it 实例、highlight.js 语言注册、代码块复制按钮、表格包裹、链接安全属性 |
+| `frontend/src/components/MarkdownView.vue` | Markdown 渲染、长文本折叠、代码复制事件委托 |
+| `frontend/src/components/RunStatsCard.vue` | 单轮运行统计卡片（折叠详情、错误信息、token 开关） |
+| `frontend/src/components/ToolCard.vue` | 工具状态（执行中/完成/失败/取消/审批拒绝）、参数摘要、结果复制 |
+| `frontend/src/App.vue` | 时间线分组、会话分组/搜索、运行统计汇总、滚动跟随、移动端抽屉 |
+| `frontend/src/types.ts` | `ChatUiInfo`、`RunStats`、`TimelineGroup`，时间线新增 `run` 类型与工具元数据字段 |
+
+接口与事件（保持向后兼容，仅新增可选字段）：
+
+| 位置 | 变更 |
+| --- | --- |
+| `MetaDto` | 新增可选 `chatUi`：`{ showTokenUsage, showRunStats, collapseToolDetails }` |
+| `TimelineItemDto` | 新增可选 `category`、`durationMs`、`status`、`denied`、`run` |
+| `TimelineItemDto.type` | 新增 `run`（单轮运行统计） |
+| SSE `tool_end` | 新增 `category`、`denied`；原有 `callId/name/result/isError/durationMs` 不变 |
+| `SessionDetailDto` | 结构不变；`items` 中会额外出现 `type=run` 条目 |
+| 会话 `StateBag` | 新增 `web_runs`、`web_tool_meta`，由 `ChatRunStore` 维护 |
+
+历史恢复映射：
+
+- `user/assistant`：正文 + `reasoning`（默认折叠）+ `images`（data URL/直链）。
+- `tool`：名称、参数、结果、`isError`、`status`、`category`、`durationMs`、`denied`，来自 `FunctionCallContent/FunctionResultContent` + `web_tool_meta`。
+- `run`：迭代数、工具数、耗时、token、状态、错误、结束时间，来自 `web_runs`。
+
+前端行为约定：
+
+- 自动跟随：滚动位置距底部 < 80px 时才随流式内容滚动；用户上滚后不再打断，显示「回到底部」。
+- 工具分组：连续 `tool` 条目合并为一组；组头显示数量与总耗时，卡片状态与结果独立展示。
+- 无数据不渲染：无 `run` 记录不显示统计卡；token 为 0 或开关关闭时不显示 token；无工具不显示分组。
+- 关闭 `web.chat.showRunStats` 后历史 `run` 条目不渲染，但数据仍保留在会话中。

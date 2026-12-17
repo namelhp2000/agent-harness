@@ -657,6 +657,22 @@ public sealed class WebSettings
 
     /// <summary>允许的 CORS 来源（为空表示不启用 CORS）。</summary>
     public List<string> AllowedOrigins { get; set; } = [];
+
+    /// <summary>对话页展示开关（前端按 meta.chatUi 渲染，关闭时不下发空面板）。</summary>
+    public ChatUiSettings Chat { get; set; } = new();
+}
+
+/// <summary>对话页内容展示开关：只影响展示，不改变后端采集与持久化。</summary>
+public sealed class ChatUiSettings
+{
+    /// <summary>是否展示 token 用量（无 usage 数据时仍不渲染）。</summary>
+    public bool ShowTokenUsage { get; set; } = true;
+
+    /// <summary>是否展示单轮运行统计卡片。</summary>
+    public bool ShowRunStats { get; set; } = true;
+
+    /// <summary>工具卡片明细默认折叠（展开后查看参数与结果）。</summary>
+    public bool CollapseToolDetails { get; set; } = true;
 }
 
 public sealed class MessageInjectionSettings

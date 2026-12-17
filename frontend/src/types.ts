@@ -95,6 +95,26 @@ export interface Meta {
   messageInjectionEnabled: boolean
   showReasoning: boolean
   multimodal?: MultimodalInfo | null
+  chatUi?: ChatUiInfo | null
+}
+
+/** 对话页展示开关（后端 web.chat 配置下发）。 */
+export interface ChatUiInfo {
+  showTokenUsage: boolean
+  showRunStats: boolean
+  collapseToolDetails: boolean
+}
+
+/** 单轮运行统计（流式实时 / 历史恢复）。 */
+export interface RunStats {
+  iterations: number
+  toolCalls: number
+  durationMs: number
+  inputTokens: number
+  outputTokens: number
+  status: 'ok' | 'error' | 'cancelled' | string
+  error?: string | null
+  at?: string | null
 }
 
 export interface SessionSummary {
@@ -107,7 +127,7 @@ export interface SessionSummary {
 
 export interface TimelineItem {
   id: string
-  type: 'user' | 'assistant' | 'tool' | 'system'
+  type: 'user' | 'assistant' | 'tool' | 'system' | 'run'
   text?: string
   /** 模型思考过程（与正文分开渲染） */
   reasoning?: string
@@ -121,8 +141,20 @@ export interface TimelineItem {
   result?: string
   isError?: boolean
   durationMs?: number
-  status?: 'running' | 'done' | 'error'
+  status?: 'running' | 'done' | 'error' | 'cancelled' | 'denied'
+  /** 是否因审批被拒绝而跳过执行 */
+  denied?: boolean
+  /** type=run 时的单轮运行统计 */
+  run?: RunStats
   noteKind?: 'info' | 'warning' | 'error' | 'success'
+}
+
+/** 时间线分组：连续的工具调用合并为一组，其余按条渲染。 */
+export interface TimelineGroup {
+  id: string
+  kind: 'single' | 'tools'
+  item?: TimelineItem
+  items?: TimelineItem[]
 }
 
 export interface SessionDetail {
@@ -139,9 +171,14 @@ export interface SessionDetail {
     images?: ChatImage[] | null
     callId?: string | null
     name?: string | null
+    category?: string | null
     arguments?: string | null
     result?: string | null
     isError?: boolean | null
+    durationMs?: number | null
+    status?: string | null
+    denied?: boolean | null
+    run?: RunStats | null
   }[]
 }
 

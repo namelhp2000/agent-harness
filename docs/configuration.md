@@ -1008,3 +1008,40 @@ export HARNESS_CFG__MULTIMODAL__MAXIMAGEBYTES=2097152
 ```
 
 配置中心 / 数据库覆盖与其它配置一致（`database.seedFromConfig` + `ah_models` 等实体），启动时执行 `ConfigValidator.ValidateMultimodal`，非法值直接启动失败。
+
+## 24. 对话页展示开关 `web.chat`（2026-12-17）
+
+对话页的内容密度由三个展示开关控制。它们**只影响前端渲染**，不改变后端采集、SSE 事件与会话持久化；任何一项关闭后，历史数据仍然保留，重新打开即可恢复展示。
+
+```json
+"web": {
+  "port": 5170,
+  "chat": {
+    "showTokenUsage": true,
+    "showRunStats": true,
+    "collapseToolDetails": true
+  }
+}
+```
+
+| 配置项 | 默认值 | 作用 | 关闭/开启后的表现 |
+| --- | --- | --- | --- |
+| `web.chat.showTokenUsage` | `true` | 是否展示 token 用量 | 关闭后：对话头部「上轮 … tok」、会话列表 `tok`、运行统计中的 token 行都不渲染；无 usage 数据时即使开启也不渲染 |
+| `web.chat.showRunStats` | `true` | 是否展示单轮运行统计卡片 | 关闭后：时间线中的 `run` 条目不渲染；后端仍写入 `web_runs` |
+| `web.chat.collapseToolDetails` | `true` | 工具卡片明细默认折叠 | `true`：只显示名称/类别/参数摘要/状态/耗时，点击展开参数与结果；`false`：默认展开 |
+
+生效链路：`HarnessConfig.Web.Chat` → `WebHostState` 构建 `MetaDto.ChatUi` → `GET /api/meta` → 前端 `meta.chatUi`。配置中心/数据库覆盖与其它 `web.*` 配置一致。
+
+环境变量覆盖：
+
+```bash
+export HARNESS_CFG__WEB__CHAT__SHOWTOKENUSAGE=false
+export HARNESS_CFG__WEB__CHAT__SHOWRUNSTATS=false
+export HARNESS_CFG__WEB__CHAT__COLLAPSETOOLDETAILS=false
+```
+
+说明：
+
+- 三项均为布尔值，不触发启动失败；未知字段会被配置绑定忽略。
+- 这些开关不替代 `agent.showReasoning`：思考过程是否下发/展示仍由智能体档案的 `showReasoning` 决定。
+- 本轮未新增数据库实体；运行统计与工具元数据存放在会话 `StateBag`（`web_runs` / `web_tool_meta`），详见 [architecture.md](architecture.md) 第 22 节。

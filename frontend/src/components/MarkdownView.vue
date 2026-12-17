@@ -1,0 +1,61 @@
+<script setup lang="ts">
+import { computed, ref } from 'vue'
+import { renderMarkdown } from '../markdown'
+
+const props = withDefaults(defineProps<{
+  text: string
+  /** 是否允许长文本折叠（用户/助手正文都可开启）。 */
+  collapsible?: boolean
+  /** 折叠阈值：字符数超过该值才显示“展开全文”。 */
+  threshold?: number
+}>(), {
+  collapsible: true,
+  threshold: 1600,
+})
+
+const expanded = ref(false)
+const html = computed(() => renderMarkdown(props.text || ''))
+const foldable = computed(() => props.collapsible && (props.text || '').length > props.threshold)
+
+/** 代码块复制：事件委托，避免为每个代码块单独绑定。 */
+async function onClick(event: MouseEvent) {
+  const target = (event.target as HTMLElement | null)?.closest('[data-copy]') as HTMLElement | null
+  if (!target) return
+  const code = decodeURIComponent(target.dataset.copy || '')
+  const ok = await copyText(code)
+  const original = target.textContent || '复制'
+  target.textContent = ok ? '已复制' : '复制失败'
+  window.setTimeout(() => { target.textContent = original }, 1600)
+}
+
+async function copyText(text: string): Promise<boolean> {
+  try {
+    await navigator.clipboard.writeText(text)
+    return true
+  } catch {
+    // 非安全上下文/无剪贴板权限时退回 textarea。
+    try {
+      const area = document.createElement('textarea')
+      area.value = text
+      area.style.position = 'fixed'
+      area.style.opacity = '0'
+      document.body.appendChild(area)
+      area.select()
+      const ok = document.execCommand('copy')
+      document.body.removeChild(area)
+      return ok
+    } catch {
+      return false
+    }
+  }
+}
+</script>
+
+<template>
+  <div class="markdown" :class="{ folded: foldable && !expanded }" @click="onClick">
+    <div class="markdown-body" v-html="html" />
+    <button v-if="foldable" type="button" class="fold-toggle" @click.stop="expanded = !expanded">
+      {{ expanded ? '收起' : `展开全文（${text.length} 字）` }}
+    </button>
+  </div>
+</template>
