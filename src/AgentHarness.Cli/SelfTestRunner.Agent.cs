@@ -44,6 +44,43 @@ internal static partial class SelfTestRunner
         Assert(client.Requests.Count == 2, $"模型应被调用 2 次，实际 {client.Requests.Count}");
     }
 
+    private static async Task TestUnboundToolRejectedAsync(string workRoot, IHarnessLogger logger)
+    {
+        var client = new ScriptedChatClient()
+            .ThenCallTool("write_file", """{"path":"unbound.txt","content":"should not exist"}""")
+            .ThenText("结束");
+
+        HarnessOptions options = BaseOptions(workRoot, PolicyToolApprovalPolicy.DenyAllTools);
+        // 模拟档案只绑定只读工具：写工具既不进入运行时工具表，也不能被越权调用。
+        options.ToolFilter = tool => !tool.Name.StartsWith("write_", StringComparison.OrdinalIgnoreCase);
+
+        var observedToolNames = new List<string>();
+        var sink = new DelegateAgentEventSink(agentEvent =>
+        {
+            if (agentEvent is ModelRequestEvent request)
+            {
+                observedToolNames.AddRange(request.ToolNames ?? []);
+            }
+        });
+
+        await using HarnessRuntime runtime = await HarnessAgentFactory.CreateAsync(client, options, logger);
+        AgentSession session = await runtime.Agent.CreateSessionAsync();
+        AgentResponse response = await runtime.Agent.RunAsync("写文件", session, new AgentRunOptions { EventSink = sink });
+
+        Assert(
+            runtime.Tools.All(tool => !tool.Name.StartsWith("write_", StringComparison.OrdinalIgnoreCase)),
+            $"被过滤的工具不应出现在运行时工具表：{string.Join(", ", runtime.Tools.Select(t => t.Name))}");
+        Assert(observedToolNames.Count > 0, "应能观察到每轮模型请求的工具清单");
+        Assert(
+            !observedToolNames.Any(name => name.StartsWith("write_", StringComparison.OrdinalIgnoreCase)),
+            $"对话实际下发的工具清单不应包含未绑定工具：{string.Join(", ", observedToolNames)}");
+
+        FunctionResultContent? result = response.Messages.SelectMany(m => m.FunctionResults).FirstOrDefault();
+        Assert(result is { IsError: true }, "越权调用未绑定工具应返回错误结果");
+        Assert(result!.Result.Contains("不存在名为", StringComparison.Ordinal), $"错误信息应说明工具不存在，实际：{result.Result}");
+        Assert(!File.Exists(Path.Combine(workRoot, "unbound.txt")), "被拒绝的写操作不应落盘");
+    }
+
     private static async Task TestApprovalDenyAsync(string workRoot, IHarnessLogger logger)
     {
         string target = Path.Combine(workRoot, "denied.txt");

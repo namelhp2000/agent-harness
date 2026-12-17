@@ -201,7 +201,16 @@ dotnet run --project src/AgentHarness.Cli -- --prompt "你好"
 | `exclude` | 排除的工具名模式（优先级高于 include）；始终与全局黑名单合并 |
 | `excludeCategories` | 排除类别：`file` / `shell` / `network` / `mcp` / `skill` / `todo` / `memory` / `system`；始终与全局合并 |
 
-过滤器作用于静态工具、技能工具与 MCP 工具合并后的结果。
+过滤器作用于静态工具、插件工具与 MCP 工具合并后的结果（即 `include` 里没有 `demo__*` 时，即使档案连了 MCP，其工具也不会出现）。系统技能工具（`list_skills` / `load_skill` / `read_skill_resource` / `run_skill_script`）**不受**该过滤器影响，由技能可见性与 `enableScripts` 决定。
+
+### 运行时优先级（2026-12-17 复核）
+
+1. 模块开关优先：`enableTodo` / `enableMemory` / `enableAgentMode` / `enableBackgroundAgents` / `enableSkills` 为 `false` 时，对应提供器不装配，`include` 中写了相关工具也不会出现（`planner` 的 `memory_*` 即属此类）。
+2. 工具：`excludeCategories` → `exclude` → `include` 依次判定，任一不通过即不暴露；全局排除与档案排除取并集。
+3. 技能：`mode` 决定集合（`inherit` / `all` / `selected` / `off`），`names` 只按名称精确匹配；技能为空时不注入任何技能工具。
+4. MCP：`mcpServers: []` 表示继承（连接全部已启用服务器），`["none"]` 表示一个都不连；`skills.mcpSources` 只控制“MCP 来源技能”，不影响 MCP 工具本身。
+5. 入口校验：`/api/meta?agent=未知` 回退默认档案；`POST /api/chat` 显式传入未知或已禁用的 `agent` 返回 400，避免静默以默认档案权限运行。
+6. plan 模式：工具仍出现在工具表中，运行时会拒绝 `RequiresApproval` 工具并回填错误，不进入审批流程。
 
 ### 技能选择 `agent.skills` / `agents.<id>.skills`
 

@@ -363,6 +363,8 @@ public sealed class SseEventSink : IAgentEventSink
             iteration = e.Iteration,
             messageCount = e.MessageCount,
             toolCount = e.ToolCount,
+            // 实际下发给模型的工具名（含系统技能工具与 MCP 工具），用于前端诊断与端到端校验。
+            toolNames = e.ToolNames ?? Array.Empty<string>(),
         }),
         TextDeltaEvent e => new SseMessage("delta", new { text = e.Delta }),
         // agent.showReasoning=false 时后端不向前端推送思考内容（会话历史仍会持久化）。

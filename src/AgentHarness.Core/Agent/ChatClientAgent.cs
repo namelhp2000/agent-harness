@@ -204,7 +204,11 @@ public sealed class ChatClientAgent : AIAgent
             state.Iterations++;
             this.InjectMessages(state);
 
-            state.Sink.Emit(new ModelRequestEvent(state.Iterations, state.ApiMessages.Count, state.Tools.Count));
+            state.Sink.Emit(new ModelRequestEvent(
+                state.Iterations,
+                state.ApiMessages.Count,
+                state.Tools.Count,
+                state.Tools.Select(tool => tool.Name).ToList()));
             ChatResponse response = await this._chatClient
                 .GetResponseAsync(state.ApiMessages, state.ChatOptions, cancellationToken)
                 .ConfigureAwait(false);
@@ -272,7 +276,11 @@ public sealed class ChatClientAgent : AIAgent
             state.Iterations++;
             this.InjectMessages(state);
 
-            state.Sink.Emit(new ModelRequestEvent(state.Iterations, state.ApiMessages.Count, state.Tools.Count));
+            state.Sink.Emit(new ModelRequestEvent(
+                state.Iterations,
+                state.ApiMessages.Count,
+                state.Tools.Count,
+                state.Tools.Select(tool => tool.Name).ToList()));
 
             var updates = new List<ChatResponseUpdate>();
             var streamedText = new StringBuilder();

@@ -2927,3 +2927,90 @@ CDP（`Emulation.setDeviceMetricsOverride`）逐宽度执行：切五个页签 �
 - 绑定变更没有审计历史，只更新 `UpdatedAt`。
 - `list_skills` 为本项目额外提供（上游仅广告 + load/read/run）；暂未提供隐藏开关。
 - 浏览器验证覆盖 Chromium 1920/1440/1280/1024/390；未覆盖 Safari/Firefox 与 125% 系统缩放组合。
+
+## 49. 智能体绑定 → 对话运行时：端到端验证（2026-12-17，本轮）
+
+完整链路与失效点清单见 [binding-matrix.md](binding-matrix.md)，本节只记录执行过程与结果。
+
+### 49.1 环境与构建
+
+| 项 | 值 |
+| --- | --- |
+| 后端 | `dotnet build AgentHarness.sln -c Debug`（.NET 11）：0 警告 0 错误 |
+| 离线自测 | `AgentHarness.Cli --self-test`：**75/75 通过**（新增“工具过滤：未绑定工具不可见且强行调用被拒绝”） |
+| 离线评测 | `AgentHarness.Cli --eval evals/smoke.json`：**5/5 通过** |
+| 在线服务 | `http://localhost:5183`，SQLite `/tmp/agentux.db`，四个档案，模型 `mock(offline)` |
+| 干净库对照 | `http://localhost:5184`，SQLite `/tmp/e2e-fresh.db`（全新 seed，首次登录改密后测试） |
+| MCP | `demo`（stdio）常驻；另起最小 HTTP MCP 桩 `127.0.0.1:5199/mcp` |
+| 脚本化模型 | `MockChatClient`（`时间/技能/待办/记忆/写文件/单词/目录/后台任务/URL` 确定性触发） |
+
+### 49.2 第一轮：离线自测与静态矩阵
+
+| 用例组 | 数量 | 结果 |
+| --- | --- | --- |
+| CLI 自测（含新增越权拒绝用例） | 75 | 75/75 |
+| CLI 评测 smoke | 5 | 5/5 |
+| 静态矩阵：工具规则推导 vs `/api/meta`（四档案） | 1 | 通过（`planner` 的 `memory_*` 因 `enableMemory=false` 属预期缺失） |
+| 静态矩阵：技能四态 vs 运行时技能清单 | 1 | 通过 |
+| 静态矩阵：技能系统工具注入 + `isSystem` + `enableScripts` | 1 | 通过 |
+| 静态矩阵：MCP 暴露（工具/资源/提示词 + `toolDeny`） | 1 | 通过 |
+| 静态矩阵：`mcpSources` 技能源隔离 | 1 | 通过 |
+| 静态矩阵：技能目录 `agents` 归属 | 1 | 通过 |
+| 干净库静态矩阵 | 6 | 6/6（`planner` 在全新库为 `plan` 模式，工具集合仍一致） |
+
+### 49.3 第二轮：在线 API / SSE 全档案矩阵
+
+首次执行 20 条，18 通过，2 条失败经定位为**环境/模型绑定**而非链路缺陷：
+
+| 失败项 | 现象 | 定位 | 处理 |
+| --- | --- | --- | --- |
+| `default` 技能脚本 | `run_skill_script` 返回 `exit_code=1`、`ModuleNotFoundError: requests` | Mock 自动加载列表第一个技能（`web-search`），其脚本依赖未安装 | 断言改为“工具链执行 + 审批通过”，并新增 `e2e-skillscript` 档案用 `workspace-inspector/scripts/smoke.sh` 验证 `exit_code=0` |
+| `planner` 对话 | 报模型连接失败（`localhost:11434`） | 演示种子把 `planner.model` 绑定到 `ollama`，本机无 Ollama | 临时切到 mock 模型验证工具/技能绑定后恢复原值；作为“模型绑定”限制单列 |
+
+调整后第二轮结果：`live 14/14`、`isolate 3/3`、`cross 1/1`、`mcp 2/2`。
+
+关键断言（全部通过）：
+
+| 断言 | 证据 |
+| --- | --- |
+| 对话工具表 = `/api/meta` 工具表 | 四档案 `model_request.toolNames` 集合相等（33 / 32 / 14 / 24） |
+| MCP 时间优先 | `default` / `researcher` 命中 `demo__get_current_time`，`tool_end.isError=false` |
+| MCP 词数 | `demo__word_count` 对 “hello harness world” 返回 3 |
+| 写文件审批 | `approval_required(write_file, category=file)` → 允许 → `workspace/mock-demo.txt` 落盘 |
+| 待办 / 记忆 / 后台 | `todos_add`、`memory_write`、`background_spawn → background_result` 均成功 |
+| HTTP | `http_get` 抓取 `https://example.com`，结果含 `Example Domain` |
+| 技能四步 | `list_skills → load_skill → read_skill_resource → run_skill_script`，脚本审批 `category=skill` |
+| 未绑定不可越权 | `coder` 未调用 `http_get`、`planner`/`researcher` 未调用 `write_file`、`planner` 无 `run_skill_script` |
+| 技能隔离 | `researcher` 的 `list_skills` 结果只含 `workspace-inspector` |
+
+### 49.4 第三轮：修复后重跑 + 浏览器抽查
+
+| 组 | 数量 | 结果 |
+| --- | --- | --- |
+| `static` | 6 | 6/6 |
+| `live` | 14 | 14/14 |
+| `isolate`（四态 / mcpSources / 无效档案 / plan / 模块开关 / 热更新） | 7 | 7/7 |
+| `cross`（窄白名单 + 技能 + MCP） | 1 | 1/1 |
+| `mcp`（stdio + HTTP） | 2 | 2/2 |
+| 浏览器：对话页切档案 + 技能调用 | 1 | PASS（切到 `researcher` 后头显示 24 工具 / 1 技能，出现 `list_skills`、`load_skill` 卡片，无控制台错误） |
+| 浏览器：配置中心智能体编辑抽屉 | 1 | PASS（显示“技能 · 仅选择 1 项”，四态选项齐全） |
+
+浏览器证据：`/tmp/e2e/browser_check.py`、`/tmp/e2e/browser_config.py`（CDP，Chrome 157，DISPLAY=:99）。
+
+### 49.5 本轮修复
+
+| # | 问题 | 根因 | 复现 | 修复 |
+| --- | --- | --- | --- | --- |
+| 1 | 对话实际 tools 列表不可观测 | `ModelRequestEvent` 只有 `ToolCount` | SSE `model_request` 只能看到数量 | 新增 `ToolNames` + SSE `toolNames`（增量字段） |
+| 2 | 无效档案静默回退默认档案 | `GetEntry` 无条件回退 | `POST /api/chat {"agent":"e2e-missing"}` 原会以 `default` 全量权限运行 | 新增 `HasEntry`，`/api/chat` 返回 400（空值仍默认，兼容） |
+| 3 | 离线 Mock 缺记忆/HTTP 触发 | Mock 无对应意图分支 | “记住…”“抓取 https://…”不产生工具调用 | 增加 `URL → http_get`、`记住/记忆 → memory_write` |
+| 4 | 缺越权回归 | 无对应自测 | — | 新增 1 条自测（74 → 75），断言工具表与 `toolNames` 均不含被过滤工具、越权调用返回 `isError` |
+
+### 49.6 未验证项与限制
+
+- 无真实模型密钥：所有对话走 Mock，只证明“工具可用且能被调用”，不证明真实模型的选择倾向。
+- `planner` 绑定 `ollama`，本机无 Ollama 时对话不可用（配置态正确、运行时不可用）；矩阵用临时模型切换验证。
+- `web-search` 脚本依赖 `requests` 未安装，`run_skill_script` 返回 `exit_code=1`；harness 不自动安装依赖。
+- HTTP MCP 使用自建最小桩，未覆盖第三方实现的长连接、鉴权头与会话恢复。
+- `/api/mcp/{server}/…` 调试接口（`mcp.debug` 权限）直连服务器，不套用档案工具过滤；关闭 `web.enableMcpDebugApi` 可完全禁用。
+- 既有库与 seed 存在漂移（如 `planner.mode`），数据库为可编辑配置源，seed 不覆盖既有行。

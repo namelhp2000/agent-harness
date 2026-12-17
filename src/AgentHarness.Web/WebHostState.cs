@@ -457,6 +457,10 @@ public sealed class WebHostState : IAsyncDisposable
         return this._defaultEntry;
     }
 
+    /// <summary>档案是否存在且已启用（对话入口据此拒绝无效档案，避免静默回退到默认档案）。</summary>
+    public bool HasEntry(string? agentId)
+        => string.IsNullOrWhiteSpace(agentId) || this._entries.ContainsKey(agentId.Trim());
+
     /// <summary>工具分类：用于前端给工具卡片打标签。</summary>
     public string ResolveToolCategory(string toolName)
     {

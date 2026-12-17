@@ -46,6 +46,7 @@ internal static partial class SelfTestRunner
             await RunTestAsync("工具重试：只读瞬时失败后成功", () => TestToolRetryAsync(workRoot, logger));
             await RunTestAsync("工具超时：取消并按错误回填", () => TestToolTimeoutAsync(workRoot, logger));
             await RunTestAsync("工具异常：类型与信息按错误回填", () => TestToolErrorAsync(workRoot, logger));
+            await RunTestAsync("工具过滤：未绑定工具不可见且强行调用被拒绝", () => TestUnboundToolRejectedAsync(workRoot, logger));
             await RunTestAsync("审批拒绝：写文件被策略拦截", () => TestApprovalDenyAsync(workRoot, logger));
             await RunTestAsync("审批允许：写文件成功落盘", () => TestApprovalApproveAsync(workRoot, logger));
             await RunTestAsync("路径安全：阻止逃逸工作区", () => TestPathEscapeAsync(workRoot, logger));

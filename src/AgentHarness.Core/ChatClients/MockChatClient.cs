@@ -116,6 +116,16 @@ public sealed class MockChatClient : IChatClient
         // 根据用户意图选择工具。
         string text = lastUserText;
 
+        // 消息里带 URL 时走 HTTP 抓取，便于离线验证网络工具链路（真实主机由配置白名单约束）。
+        string? url = text
+            .Split([' ', '\n', '\r', '\t', '"', '，', '。'], StringSplitOptions.RemoveEmptyEntries)
+            .FirstOrDefault(part => part.StartsWith("http://", StringComparison.OrdinalIgnoreCase) ||
+                                    part.StartsWith("https://", StringComparison.OrdinalIgnoreCase));
+        if (url is not null && FindTool(options, "http_get") is AITool httpTool)
+        {
+            return Task.FromResult(ToolCall(httpTool.Name, JsonSerializer.Serialize(new { url })));
+        }
+
         if (Contains(text, "时间", "几点", "time", "date", "日期"))
         {
             AITool? tool = FindTool(options, "time") ?? FindTool(options, "now");
@@ -147,6 +157,14 @@ public sealed class MockChatClient : IChatClient
             {
                 return Task.FromResult(ToolCall(listTool.Name, "{}"));
             }
+        }
+
+        // 会话记忆写入：便于离线验证 FileMemoryProvider 的工具注入与执行。
+        if (Contains(text, "记住", "记忆", "memory") && FindTool(options, "memory_write") is AITool memoryTool)
+        {
+            return Task.FromResult(ToolCall(
+                memoryTool.Name,
+                JsonSerializer.Serialize(new { name = "mock-note", content = text })));
         }
 
         if (Contains(text, "待办", "todo", "计划"))

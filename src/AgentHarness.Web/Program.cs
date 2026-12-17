@@ -347,6 +347,13 @@ app.MapPost("/api/chat", async (HttpContext context, ChatRequest request, Cancel
         return Results.BadRequest(new { error = "非法的会话 ID。" });
     }
 
+    // 档案必须是当前已启用的档案：否则会静默回退到默认档案，导致用户以为在用受限档案、
+    // 实际却以默认档案的工具/技能/MCP 权限运行。
+    if (!state.HasEntry(request.Agent))
+    {
+        return Results.BadRequest(new { error = $"智能体 '{request.Agent}' 不存在或已禁用，请重新选择档案。" });
+    }
+
     AgentRuntimeEntry entryAgent = state.GetEntry(request.Agent);
 
     // 多模态校验：开关 / 数量 / 单张与总量 / MIME 白名单 / 文件头嗅探 / 模型视觉能力。

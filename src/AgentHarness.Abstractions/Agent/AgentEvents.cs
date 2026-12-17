@@ -11,7 +11,15 @@ public abstract record AgentEvent
 
 public sealed record RunStartedEvent(string AgentId, string? SessionId, int HistoryMessageCount) : AgentEvent;
 
-public sealed record ModelRequestEvent(int Iteration, int MessageCount, int ToolCount) : AgentEvent;
+/// <summary>
+/// 每轮模型调用前发出。<see cref="ToolNames"/> 是本轮真正随请求下发的工具名（含技能系统工具与 MCP 工具），
+/// 便于宿主/测试把「对话实际 tools 列表」与 /api/meta 的绑定结果做一致性比对。
+/// </summary>
+public sealed record ModelRequestEvent(
+    int Iteration,
+    int MessageCount,
+    int ToolCount,
+    IReadOnlyList<string>? ToolNames = null) : AgentEvent;
 
 public sealed record TextDeltaEvent(string Delta) : AgentEvent;
 

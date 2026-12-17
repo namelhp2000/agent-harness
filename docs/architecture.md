@@ -287,7 +287,7 @@ Web 创建会话时把当前登录用户写入状态包 `web_owner`，持久化�
 
 ### 6.2 SSE 事件
 
-`run_start` / `iteration` / `delta` / `tool_start` / `tool_end` / `approval_required` / `approval_decided` / `message_injected` / `compaction` / `warning` / `done` / `error` / `cancelled`。
+`run_start` / `model_request`（含 `toolNames`：本轮真正下发给模型的工具名）/ `delta` / `reasoning_delta` / `tool_start` / `tool_end` / `approval_required` / `approval_decided` / `message_injected` / `compaction` / `warning` / `run_complete` / `done` / `error` / `cancelled`。
 
 ### 6.3 安全开关
 
@@ -1125,3 +1125,36 @@ Approval*Event   ┘      └─ callId → { category, durationMs, status }
 3. 档案可见 = 全局基线再应用档案 `include/exclude`；`include` 为空继承基线，`["none"]` 关闭，非空为集合覆盖。
 4. `exclude` 始终取并集且优先；`additionalPaths` 只追加扫描目录，不参与绑定集合。
 5. 技能集合与顺序无关，因此 `/api/meta`、`list_skills`、配置页三处只保证集合一致。
+
+## 24. 绑定 → 运行时的一致性契约（2026-12-17）
+
+详细矩阵与失效点清单见 [binding-matrix.md](binding-matrix.md)，本节只记录与代码结构相关的契约。
+
+### 24.1 一份真相：装配即过滤
+
+- 档案工具选择（`include` / `exclude` / `excludeCategories`）在 `HarnessAgentFactory.CreateAsync` 装配静态工具与 MCP 工具时就已生效（`options.ToolFilter`），运行期 `ChatClientAgent.PrepareAsync` 再用同一过滤器处理上下文提供器注入的工具；两处共用 `HarnessRuntime.ToolFilter`，因此 `/api/meta` 与对话工具表不会各算一套。
+- 系统工具（`isSystem=true`，当前为技能四件套）在两处都显式豁免过滤，由「技能是否可见 + 技能脚本开关」决定。
+- MCP 技能源（`skills.mcpSources`）只影响技能发现，不影响 MCP 工具；档案 `mcpServers: ["none"]` 时技能源也不会连接该服务器。
+
+### 24.2 可观测性：对话工具表
+
+- `ModelRequestEvent` 新增可选 `ToolNames`，`SseEventSink` 在 `model_request` 事件里输出 `toolNames`；这是**只增字段**，用于把「对话实际 tools 列表」与 `/api/meta` 对齐验证，也是排查「工具绑定没生效」的第一手证据。
+- 每轮迭代都会发 `model_request`；工具表在同一次运行内稳定，取首轮即可。
+
+### 24.3 入口校验
+
+- `/api/meta` 对未知 `agent` 仍回退默认档案（保证前端首屏可用）；`/api/chat` 对显式传入的未知/禁用档案返回 400，避免「以为在用受限档案、实际以默认档案权限运行」。
+- 会话不记录档案 ID，切换档案即切换运行时；审批、工具卡片、运行统计都随本次运行所属档案产生。
+
+### 24.4 验证入口
+
+```bash
+# 第一轮：离线自测 + 静态矩阵（配置规则 → /api/meta）
+dotnet run --project src/AgentHarness.Cli -c Debug -- --self-test
+python3 /tmp/e2e/matrix.py static
+
+# 第二轮/第三轮：在线 SSE 真实调用（需本地服务 + 管理令牌）
+python3 /tmp/e2e/matrix.py live
+python3 /tmp/e2e/matrix.py isolate   # 临时档案：四态 / mcpSources / 交叉 / plan / 热更新
+python3 /tmp/e2e/matrix.py mcp       # stdio + HTTP MCP 连通与调用
+```
