@@ -298,7 +298,7 @@ dotnet run --project src/AgentHarness.Cli -- --prompt "你好"
 | --- | --- | --- |
 | `enabled` | `true` | 总开关 |
 | `paths` | `[]` | 兼容旧配置的目录列表 |
-| `sources` | `[]` | `[{ "type": "directory", "path": "skills", "enabled": true }]`；`type` 可来自插件注册的技能来源，`options` 传入自定义参数 |
+| `sources` | `[]` | `[{ "type": "directory", "path": "skills", "enabled": true }]`；内置 `directory` / `inline` / `mcp` / `class`，`options` 传自定义参数（MCP 用 `options.server`） |
 | `inline` | `[]` | 内联技能：`{ name, description, body, enabled }` |
 | `include` / `exclude` | `[]` | 全局技能名白/黑名单 |
 | `builtinVisibleToAgents` | `true` | 内置技能是否默认对每个档案可见；`false` 时技能 include 为空的档案不再自动获得 `builtin` 技能（必须显式 include）。环境变量：`HARNESS_CFG__Skills__BuiltinVisibleToAgents=false` |
@@ -306,6 +306,16 @@ dotnet run --project src/AgentHarness.Cli -- --prompt "你好"
 | `requireApprovalForScripts` | `true` | 脚本执行是否需要审批 |
 | `maxBodyChars` | `24000` | 单技能正文上限 |
 | `scriptTimeoutSeconds` | `60` | 脚本超时 |
+
+**数据库托管与配置文件的关系**：配置中心的「扫描与接入设置」把来源写入 `ah_skills`（`SkillConfigEntity`），加载配置时按下列规则合并，配置文件不需要手工同步：
+
+| 行 `kind` | 合并结果 | 说明 |
+| --- | --- | --- |
+| `directory` | 覆盖 `skills.paths` 与 `type=directory` 的 `sources` | 启用行的 `path` 组成扫描目录列表；删除最后一行会清空扫描目录 |
+| `inline` | 覆盖 `skills.inline` | 正文直接写入配置，不落磁盘 |
+| `mcp` | 覆盖同服务器的 `type=mcp` 来源 | `path` 存 MCP 服务器名；停用行会覆盖并停用配置文件中的同名来源，删除行后配置文件来源恢复 |
+
+`class` 技能与其它插件来源没有数据库行，来源页只读展示（`integrations`），由 `appsettings` / 插件注册决定。接口仍兼容旧调用：`POST/PUT /api/admin/skills` 的 `kind` 由 `directory|inline` 扩展为 `directory|inline|mcp`，老客户端不受影响。
 
 ### 来源归类与重名优先级
 

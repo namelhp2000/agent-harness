@@ -534,6 +534,41 @@ button, input, textarea { font-family: inherit; }
   display: flex; align-items: baseline; justify-content: space-between;
   gap: 10px; margin-top: 4px;
 }
+
+/* 扫描与接入设置：默认收起，展开后按来源类型分组。 */
+.skill-settings { margin-top: 6px; }
+.skill-settings .el-collapse {
+  border: 1px solid var(--line); border-radius: 12px; overflow: hidden;
+  background: rgba(148, 163, 184, 0.03);
+}
+.skill-settings .el-collapse-item__header {
+  height: auto; min-height: 46px; padding: 8px 14px; line-height: 1.5;
+  background: transparent; color: var(--text); border-bottom-color: var(--line);
+}
+.skill-settings .el-collapse-item__wrap { background: transparent; border-bottom: 0; }
+.skill-settings .el-collapse-item__content { padding: 0 14px 14px; }
+.skill-settings-title { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; min-width: 0; }
+.skill-settings-title b { font-size: 13px; }
+.skill-settings-note {
+  margin: 0 0 12px; font-size: 11.5px; line-height: 1.75; color: var(--muted);
+}
+.source-group { margin-top: 14px; }
+.source-group:first-of-type { margin-top: 0; }
+.source-group-head {
+  display: flex; align-items: center; justify-content: space-between;
+  gap: 10px; flex-wrap: wrap; margin-bottom: 8px;
+}
+.source-group-head b { display: block; font-size: 12.5px; }
+.source-group-head span { display: block; font-size: 11px; color: var(--muted); margin-top: 2px; }
+.source-issue {
+  color: var(--warn); margin-top: 3px; overflow: hidden;
+  text-overflow: ellipsis; white-space: nowrap; max-width: 100%;
+}
+.skill-source-alert { border-radius: 10px; }
+.skill-source-alert .skill-error-body {
+  display: flex; align-items: center; justify-content: space-between; gap: 10px;
+}
+.skill-source-alert .cell-ellipsis { flex: 1; min-width: 0; }
 .skill-source-head b { font-size: 12.5px; margin-right: 6px; }
 
 /* 技能详情 */

@@ -2776,3 +2776,77 @@ CDP（`Emulation.setDeviceMetricsOverride`）逐宽度执行：切五个页签 �
 - 技能详情侧滑固定 600px（桌面），浏览器窗口宽度 600–820px 时占据大部分视口；`≤820px` 才切换为全宽。
 - 技能文件弹窗高度上限 56vh，超长文件依赖预览区滚动；单文件仍受后端 512 KB 预览上限约束。
 - 未引入虚拟滚动；技能/行数极多时表格渲染仍是主要开销。
+
+## 47. 技能来源配置作用说明与重构验证（2026-12-17）
+
+设计依据与开源对照见 [skills-pipeline.md](skills-pipeline.md) 第 6 节，配置合并规则见 [configuration.md](configuration.md) 第 6 节，接口/界面见 [frontend-backend.md](frontend-backend.md) 5.14 节。
+
+### 47.1 用户困惑与根因
+
+| 困惑 | 根因 |
+| --- | --- |
+| “来源配置到底有什么用” | 旧表把 `directory` 与 `inline` 两种完全不同的层级混在一起：目录是扫描入口，内联行本身就是技能 |
+| 来源名与技能名分不清 | 来源行用 `skills`、`answer-format` 命名，和技能条目同名同权重展示 |
+| 看不出启用效果 | 只有开关，没有状态、最近扫描、加载数量与错误原因；停用后技能列表的变化也不直观 |
+| 以为 MCP/类技能没有来源 | 旧表只列数据库中的目录/内联行，`appsettings` 的 MCP/class 来源完全不可见 |
+| 技能页操作过重 | 顶部同时放搜索、筛选、刷新、导入、新增来源，来源增删与日常浏览混在一起 |
+
+结论：来源只决定“从哪里发现技能”，智能体 `include/exclude` 才决定“谁能用”；导入复用目录来源，不新增来源。
+
+### 47.2 改动清单
+
+| 文件 | 改动 |
+| --- | --- |
+| `frontend/src/components/ConfigCenter.vue` | 来源区改为默认收起的「扫描与接入设置」，按目录/MCP/内联/配置文件接入分组；工具栏移除「新增来源」；新增来源异常提示条；表单按类型切换路径下拉、MCP 服务器下拉、内联正文；类型创建后不可改；窄屏操作列不固定 |
+| `frontend/src/styles.css` | 新增设置区、分组标题、状态/错误文案、提示条样式；暗色折叠面板 |
+| `frontend/src/types.ts` / `api.ts` | `AdminSkill.status/issue`、`SkillIntegrationSource`；接口追加 `scannedAt` / `integrations` |
+| `src/AgentHarness.Web/AdminEndpoints.Skills.cs` | 来源状态计算（有效/缺失/停用/未发现/无效）、只读接入列表、MCP 来源校验、`kind=mcp` 支持 |
+| `src/AgentHarness.Web/AdminModels.cs` | DTO 追加 `Status` / `Issue` 与 `AdminSkillIntegrationDto` |
+| `src/AgentHarness.Web/WebHostState.cs` | 记录 `LastSkillScanAt` |
+| `src/AgentHarness.Hosting/DatabaseConfigStore.cs` | 数据库 MCP 行合并进 `skills.sources`，同服务器覆盖配置文件来源并继承启用状态 |
+
+接口兼容：旧的 `directory|inline` 数据与调用不变；`kind` 仅新增 `mcp`；新增响应字段均为尾部可选字段。删除数据库 MCP 行后，`appsettings` 中的同名来源自动恢复，不会丢失已有绑定。
+
+### 47.3 第一轮：构建与自测
+
+| 项 | 命令 | 结果 |
+| --- | --- | --- |
+| 前端构建 | `npm run build`（含 `vue-tsc`） | 通过 |
+| 后端构建 | `dotnet build src/AgentHarness.Web -c Debug` | 0 警告 0 错误 |
+| 离线自测 | `AgentHarness.Cli -- --self-test` | 73/73 |
+
+### 47.4 第二轮：在线来源 CRUD 与扫描生效
+
+| 场景 | 结果 |
+| --- | --- |
+| 新增 MCP 接入 | `POST /api/admin/skills` `{kind:"mcp", path:"demo"}` → 行状态 `ok`、`resolvedSkills=["demo-mcp-skill"]`；`integrations` 中同名 demo 自动隐藏，catalog 无重复 |
+| 停用 MCP 接入 | `toggle` 关闭 → 行状态 `disabled`、技能数 0；catalog 不再包含 `demo-mcp-skill`；再次开启后恢复 |
+| 新增目录来源 | 指向 `/tmp/skill-src-ext` → 目录内 `demo-ext/SKILL.md` 被扫描为 `demo-ext`（origin=external），行技能数 1 |
+| 删除目录来源 | 删除行后 `demo-ext` 从 catalog 消失，`scanPaths` 恢复为仅 `skills` |
+| 非法目录 | `path=/tmp/no-such-dir-xyz` → 400「技能目录不存在」 |
+| 未知 MCP | `kind=mcp, path=nope` → 400「MCP 服务器 'nope' 未配置」 |
+| 清理 | 删除测试来源 `skill-src-ext`、`demo` 并移除临时目录，catalog 恢复 5 个技能 |
+
+### 47.5 第三轮：浏览器交互与回归
+
+| 场景 | 结果 |
+| --- | --- |
+| 默认收起 | 「扫描与接入设置」未展开（`wrap` 高度 0），顶部工具栏只有「刷新 / 导入」，不再有「新增来源」 |
+| 展开分组 | 目录来源、MCP 接入、内联技能、配置文件接入（只读）四组；目录/MCP 各带新增按钮 |
+| 表单新增目录 | 路径下拉输入 `/tmp/skill-src-ext` → 名称自动推导为 `skill-src-ext`，保存成功并出现在目录表 |
+| 表单新增 MCP | 服务器下拉选择 `demo` → 名称自动填 `demo`、描述自动生成，保存成功；重复接入不产生重复技能 |
+| 启停效果 | MCP 行开关关闭 → 状态「已停用」、技能数 0，catalog 少 1；再开启恢复 |
+| 错误提示 | 临时移走目录后刷新 → 黄色提示条「目录来源「skill-src-ext」：目录不存在…」+「打开扫描与接入设置」；目录表状态「缺失」、错误原因内联展示 |
+| 内联编辑 | 打开 `answer-format` → 标题「编辑内联技能」，正文长度 53，类型不可改 |
+| 智能体绑定回归 | 智能体抽屉「技能」页签正常，继承全局显示 6 个可见技能（含测试来源），选择器与三态未受影响 |
+| 文件浏览回归 | 目录来源「浏览」打开技能文件弹窗，树与 `SKILL.md` 正常，弹窗无溢出 |
+| 视口 | 1920 / 1440 / 1280 / 1024 / 390 / 1536（125%）均 `scrollWidth == clientWidth`，来源区溢出 0；390 下设置标题换行、表格在自身容器内横向滚动、操作列不固定 |
+| 对话 / 登录 | 1280 / 390 溢出 0，无 JS 错误 |
+
+### 47.6 未落地项
+
+- 目录来源仍是“输入/选择路径”，没有服务端目录浏览器；跨机器部署时路径需手工确认。
+- MCP 接入只校验“服务器已配置”，不在保存时实际连接并探测 `skills_list`，首次可用性依赖热重载后的扫描结果。
+- 内联技能暂不支持从技能列表直接新建，仍需在设置区操作；技能详情侧滑仍只读。
+- 来源表未做拖拽排序与批量启停；来源很多时依赖表格内滚动与搜索。
+- 类技能/插件来源只读，不能在界面启停，需要改 `appsettings` 或插件注册。

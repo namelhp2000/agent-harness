@@ -139,6 +139,9 @@ public sealed class WebHostState : IAsyncDisposable
     /// <summary>已加载的插件（用于诊断接口；未启用插件时为 null）。</summary>
     public HarnessPluginHost? Plugins { get; }
 
+    /// <summary>最近一次全量技能目录扫描完成时间（配置页展示“最近扫描”）。</summary>
+    public DateTime? LastSkillScanAt { get; private set; }
+
     public IReadOnlyList<AgentRuntimeEntry> Entries => this._entries.Values.ToList();
 
     /// <summary>
@@ -218,6 +221,7 @@ public sealed class WebHostState : IAsyncDisposable
             }
         }
 
+        this.LastSkillScanAt = DateTime.UtcNow;
         return (catalog.Skills, catalog.Conflicts);
     }
 

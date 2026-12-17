@@ -268,10 +268,39 @@ public static class DatabaseConfigStore
 
         config.Skills.Paths = paths;
 
-        // 数据库只管理目录与内联技能；MCP / 类技能等来源仍以 appsettings 为准，不能被覆盖清空。
+        // 数据库只管理目录、内联与 MCP 接入；类技能等来源仍以 appsettings 为准，不能被覆盖清空。
         List<SkillSourceSettings> customSources = config.Skills.Sources
             .Where(source => !string.Equals(source.Type, "directory", StringComparison.OrdinalIgnoreCase))
             .ToList();
+
+        // DB 中的 MCP 接入覆盖同名配置文件来源（含停用状态），保证页签上的启用开关真正生效。
+        foreach (SkillConfigEntity row in rows.Where(row =>
+                     string.Equals(row.Kind, "mcp", StringComparison.OrdinalIgnoreCase) &&
+                     !string.IsNullOrWhiteSpace(row.Path)))
+        {
+            string server = row.Path!.Trim();
+            SkillSourceSettings? inherited = customSources.FirstOrDefault(source =>
+                string.Equals(source.Type, "mcp", StringComparison.OrdinalIgnoreCase) &&
+                string.Equals(SourceServer(source), server, StringComparison.OrdinalIgnoreCase));
+
+            // 继承配置文件中的 listTool/loadTool 等自定义参数，避免仅因“接手启停”丢配置。
+            var options = inherited is null
+                ? new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+                : new Dictionary<string, string>(inherited.Options, StringComparer.OrdinalIgnoreCase);
+            options["server"] = server;
+
+            customSources.RemoveAll(source =>
+                string.Equals(source.Type, "mcp", StringComparison.OrdinalIgnoreCase) &&
+                string.Equals(SourceServer(source), server, StringComparison.OrdinalIgnoreCase));
+            customSources.Add(new SkillSourceSettings
+            {
+                Type = "mcp",
+                Path = string.Empty,
+                Enabled = row.Enabled,
+                Options = options,
+            });
+        }
+
         config.Skills.Sources = paths
             .Select(path => new SkillSourceSettings { Type = "directory", Path = path, Enabled = true })
             .Concat(customSources)
@@ -287,6 +316,12 @@ public static class DatabaseConfigStore
             })
             .ToList();
     }
+
+    /// <summary>MCP 来源引用的服务器名：优先 options.server，兼容直接写 path。</summary>
+    private static string SourceServer(SkillSourceSettings source)
+        => source.Options.TryGetValue("server", out string? server) && !string.IsNullOrWhiteSpace(server)
+            ? server.Trim()
+            : source.Path.Trim();
 
     private static McpServerConfig ToServer(McpServerConfigEntity row) => new()
     {

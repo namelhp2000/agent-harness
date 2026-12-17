@@ -30,12 +30,22 @@ public static partial class AdminApi
                     conflicts = Array.Empty<SkillConflictDto>(),
                     builtinVisibleToAgents = state.Config.Skills.BuiltinVisibleToAgents,
                     scanPaths,
+                    scannedAt = (DateTime?)null,
+                    integrations = Array.Empty<AdminSkillIntegrationDto>(),
                 });
             }
 
             List<SkillConfigEntity> rows = await new SkillConfigRepository(state.Database).GetAllAsync();
             (IReadOnlyList<AgentSkill> catalogSkills, IReadOnlyList<SkillConflict> conflicts) =
                 await state.BuildSkillCatalogAsync(cancellationToken);
+
+            // DB 管理的 MCP 接入会覆盖同名配置文件来源，这里用于在只读接入列表中排重。
+            HashSet<string> managedMcp = rows
+                .Where(row => string.Equals(row.Kind, "mcp", StringComparison.OrdinalIgnoreCase) &&
+                              !string.IsNullOrWhiteSpace(row.Path))
+                .Select(row => row.Path!.Trim())
+                .ToHashSet(StringComparer.OrdinalIgnoreCase);
+            List<AdminSkillIntegrationDto> integrations = BuildIntegrations(state, catalogSkills, managedMcp);
 
             List<SkillCatalogDto> catalog = catalogSkills
                 .Select(skill => new SkillCatalogDto(
@@ -75,6 +85,8 @@ public static partial class AdminApi
                     .ToList(),
                 builtinVisibleToAgents = state.Config.Skills.BuiltinVisibleToAgents,
                 scanPaths,
+                scannedAt = state.LastSkillScanAt,
+                integrations,
             });
         });
 
@@ -98,7 +110,7 @@ public static partial class AdminApi
                 return Results.Conflict(new { error = $"技能配置 '{name}' 已存在。" });
             }
 
-            List<string> errors = ValidateSkill(request, kind, state.RepoRoot, existing: null);
+            List<string> errors = ValidateSkill(request, kind, state, existing: null);
             if (errors.Count > 0)
             {
                 return Invalid(errors);
@@ -124,7 +136,7 @@ public static partial class AdminApi
             }
 
             string kind = (request.Kind ?? existing.Kind).Trim().ToLowerInvariant();
-            List<string> errors = ValidateSkill(request, kind, state.RepoRoot, existing);
+            List<string> errors = ValidateSkill(request, kind, state, existing);
             if (errors.Count > 0)
             {
                 return Invalid(errors);
@@ -380,13 +392,13 @@ public static partial class AdminApi
     private static List<string> ValidateSkill(
         SkillUpsertRequest request,
         string kind,
-        string repoRoot,
+        WebHostState state,
         SkillConfigEntity? existing)
     {
         var errors = new List<string>();
-        if (kind is not ("directory" or "inline"))
+        if (kind is not ("directory" or "inline" or "mcp"))
         {
-            errors.Add("kind 只能是 directory 或 inline。");
+            errors.Add("kind 只能是 directory、inline 或 mcp。");
             return errors;
         }
 
@@ -401,11 +413,24 @@ public static partial class AdminApi
             {
                 string absolute = Path.IsPathRooted(path)
                     ? Path.GetFullPath(path)
-                    : Path.GetFullPath(Path.Combine(repoRoot, path));
+                    : Path.GetFullPath(Path.Combine(state.RepoRoot, path));
                 if (!Directory.Exists(absolute))
                 {
                     errors.Add($"技能目录不存在：{path}");
                 }
+            }
+        }
+        else if (kind == "mcp")
+        {
+            string? server = request.Path ?? existing?.Path;
+            if (string.IsNullOrWhiteSpace(server))
+            {
+                errors.Add("mcp 类型需要 path（MCP 服务器名称）。");
+            }
+            else if (!state.Config.McpServers.Any(item =>
+                         string.Equals(item.Name, server.Trim(), StringComparison.OrdinalIgnoreCase)))
+            {
+                errors.Add($"MCP 服务器 '{server}' 未配置，请先在「MCP」页签创建并保存。");
             }
         }
         else if (string.IsNullOrWhiteSpace(request.Body ?? existing?.Body))
@@ -420,7 +445,7 @@ public static partial class AdminApi
     {
         Name = name,
         Kind = kind,
-        Path = kind == "directory" ? (request.Path ?? existing?.Path) : null,
+        Path = kind is "directory" or "mcp" ? (request.Path ?? existing?.Path)?.Trim() : null,
         Description = request.Description ?? existing?.Description,
         Body = kind == "inline" ? (request.Body ?? existing?.Body) : null,
         Enabled = request.Enabled ?? existing?.Enabled ?? true,
@@ -430,24 +455,164 @@ public static partial class AdminApi
     private static AdminSkillDto ToDto(
         SkillConfigEntity entity,
         WebHostState state,
-        IReadOnlyList<AgentSkill>? catalog = null) => new(
-        entity.Name,
-        entity.Kind,
-        entity.Path,
-        entity.Description,
-        entity.Body,
-        entity.Enabled,
-        ResolveSkills(state, entity, catalog),
-        entity.UpdatedAt,
-        entity.IsSystem,
-        ResolvePathExists(state, entity));
+        IReadOnlyList<AgentSkill>? catalog = null)
+    {
+        IReadOnlyList<string> resolved = ResolveSkills(state, entity, catalog);
+        (string status, string? issue) = ResolveSourceStatus(state, entity, resolved);
+        return new AdminSkillDto(
+            entity.Name,
+            entity.Kind,
+            entity.Path,
+            entity.Description,
+            entity.Body,
+            entity.Enabled,
+            resolved,
+            entity.UpdatedAt,
+            entity.IsSystem,
+            ResolvePathExists(state, entity),
+            status,
+            issue);
+    }
 
-    /// <summary>目录来源下实际加载到的技能名，方便在配置页核对“目录 → 技能”的映射。</summary>
+    /// <summary>
+    /// 来源状态：目录是否存在、MCP 服务器是否配置/启用、内联正文是否为空。
+    /// 只看“来源本身能否产出技能”，技能是否被某个档案引用不在这一层判断。
+    /// </summary>
+    private static (string Status, string? Issue) ResolveSourceStatus(
+        WebHostState state,
+        SkillConfigEntity entity,
+        IReadOnlyList<string> resolved)
+    {
+        string kind = (entity.Kind ?? string.Empty).Trim().ToLowerInvariant();
+        if (!entity.Enabled)
+        {
+            return ("disabled", "已停用：保存后不再参与扫描与加载");
+        }
+
+        if (kind == "directory")
+        {
+            bool? exists = ResolvePathExists(state, entity);
+            if (exists == false)
+            {
+                return ("missing", $"目录不存在：{entity.Path}。请修正路径或恢复目录后重新扫描");
+            }
+
+            return resolved.Count == 0
+                ? ("empty", "目录存在，但未找到 SKILL.md。请按 agentskills.io 约定放置 <技能名>/SKILL.md")
+                : ("ok", null);
+        }
+
+        if (kind == "mcp")
+        {
+            string server = (entity.Path ?? string.Empty).Trim();
+            McpServerConfig? config = state.Config.McpServers.FirstOrDefault(item =>
+                string.Equals(item.Name, server, StringComparison.OrdinalIgnoreCase));
+            if (config is null)
+            {
+                return ("missing", $"MCP 服务器 '{server}' 未配置，请先在「MCP」页签创建");
+            }
+
+            if (!config.Enabled)
+            {
+                return ("disabled", $"MCP 服务器 '{server}' 已停用，重载后不会加载其技能");
+            }
+
+            return resolved.Count == 0
+                ? ("empty", "服务器已配置，但当前未加载到技能：需提供 skills_list 工具或 skill:// 资源，并确保服务器在某个智能体的 MCP 范围内")
+                : ("ok", null);
+        }
+
+        if (kind == "inline")
+        {
+            return string.IsNullOrWhiteSpace(entity.Body)
+                ? ("invalid", "内联技能正文为空，保存后不会加载")
+                : ("ok", null);
+        }
+
+        return ("ok", null);
+    }
+
+    /// <summary>
+    /// 配置文件里的非目录来源（MCP / 类技能 / 插件来源）：只读展示，便于解释“技能从哪里来”。
+    /// DB 已接管的同名 MCP 服务器不再重复展示。
+    /// </summary>
+    private static List<AdminSkillIntegrationDto> BuildIntegrations(
+        WebHostState state,
+        IReadOnlyList<AgentSkill> catalog,
+        HashSet<string> managedMcp)
+    {
+        var result = new List<AdminSkillIntegrationDto>();
+        foreach (SkillSourceSettings source in state.Config.Skills.Sources.Where(source =>
+                     !string.Equals(source.Type, "directory", StringComparison.OrdinalIgnoreCase)))
+        {
+            string type = (source.Type ?? string.Empty).Trim().ToLowerInvariant();
+            string target = source.Options.TryGetValue("server", out string? server) &&
+                            !string.IsNullOrWhiteSpace(server)
+                ? server.Trim()
+                : source.Path;
+
+            if (type == "mcp" && managedMcp.Contains(target))
+            {
+                continue;
+            }
+
+            List<string> skills = catalog
+                .Where(skill => type switch
+                {
+                    "mcp" => skill.DirectoryPath.StartsWith($"mcp://{target}/", StringComparison.OrdinalIgnoreCase),
+                    "class" => string.Equals(skill.SourceType, "class", StringComparison.OrdinalIgnoreCase) ||
+                               string.Equals(skill.Origin, "class", StringComparison.OrdinalIgnoreCase),
+                    _ => string.Equals(skill.SourceType, type, StringComparison.OrdinalIgnoreCase),
+                })
+                .Select(skill => skill.Name)
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .OrderBy(name => name, StringComparer.OrdinalIgnoreCase)
+                .ToList();
+
+            string status = !source.Enabled
+                ? "disabled"
+                : skills.Count > 0 ? "ok" : "empty";
+            string? issue = status switch
+            {
+                "disabled" => "配置文件已停用",
+                "empty" => type == "mcp"
+                    ? "未发现技能：需 skills_list 工具或 skill:// 资源约定"
+                    : "未发现技能",
+                _ => null,
+            };
+            result.Add(new AdminSkillIntegrationDto(type, target, source.Enabled, skills, status, issue));
+        }
+
+        return result;
+    }
+
+    /// <summary>来源下实际加载到的技能名，方便在配置页核对“来源 → 技能”的映射。</summary>
     private static IReadOnlyList<string> ResolveSkills(
         WebHostState state,
         SkillConfigEntity entity,
         IReadOnlyList<AgentSkill>? catalog = null)
     {
+        // 目录 → 技能的映射必须基于全量目录，而不是默认档案的过滤结果，
+        // 否则某个档案加了 include 后，技能页会误报“0 个已加载”。
+        IReadOnlyList<AgentSkill> skills = catalog ?? state.Runtime.Skills;
+
+        if (string.Equals(entity.Kind, "mcp", StringComparison.OrdinalIgnoreCase))
+        {
+            string server = (entity.Path ?? string.Empty).Trim();
+            if (server.Length == 0)
+            {
+                return [];
+            }
+
+            string prefix = $"mcp://{server}/";
+            return skills
+                .Where(skill => skill.DirectoryPath.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+                .Select(skill => skill.Name)
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .OrderBy(name => name, StringComparer.OrdinalIgnoreCase)
+                .ToList();
+        }
+
         if (!string.Equals(entity.Kind, "directory", StringComparison.OrdinalIgnoreCase) ||
             string.IsNullOrWhiteSpace(entity.Path))
         {
@@ -457,17 +622,14 @@ public static partial class AdminApi
         string root = Path.IsPathRooted(entity.Path)
             ? Path.GetFullPath(entity.Path)
             : Path.GetFullPath(Path.Combine(state.RepoRoot, entity.Path));
-        string prefix = root.TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar;
+        string rootPrefix = root.TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar;
 
-        // 目录 → 技能的映射必须基于全量目录，而不是默认档案的过滤结果，
-        // 否则某个档案加了 include 后，技能页会误报“0 个已加载”。
-        IReadOnlyList<AgentSkill> skills = catalog ?? state.Runtime.Skills;
         return skills
             .Where(skill =>
             {
                 string directory = Path.GetFullPath(skill.DirectoryPath);
                 return directory.Equals(root, StringComparison.OrdinalIgnoreCase) ||
-                       directory.StartsWith(prefix, StringComparison.OrdinalIgnoreCase);
+                       directory.StartsWith(rootPrefix, StringComparison.OrdinalIgnoreCase);
             })
             .Select(skill => skill.Name)
             .Distinct(StringComparer.OrdinalIgnoreCase)

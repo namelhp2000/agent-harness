@@ -131,7 +131,20 @@ public sealed record AdminSkillDto(
     IReadOnlyList<string> ResolvedSkills,
     DateTime UpdatedAt,
     bool IsSystem = false,
-    bool? PathExists = null);
+    bool? PathExists = null,
+    string Status = "ok",
+    string? Issue = null);
+
+/// <summary>
+/// 配置文件（appsettings）声明的接入来源：MCP / 类技能等。只读，启停与增删仍在配置文件维护。
+/// </summary>
+public sealed record AdminSkillIntegrationDto(
+    string Type,
+    string Target,
+    bool Enabled,
+    IReadOnlyList<string> Skills,
+    string Status,
+    string? Issue = null);
 
 /// <summary>全量已发现技能（不做档案过滤），用于配置页按来源分组与冲突展示。</summary>
 public sealed record SkillCatalogDto(

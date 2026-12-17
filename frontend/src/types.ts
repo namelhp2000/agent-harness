@@ -266,8 +266,22 @@ export interface AdminSkill {
   resolvedSkills: string[]
   updatedAt: string
   isSystem?: boolean
-  /** 目录来源是否存在；null/不适用表示内联技能。 */
+  /** 目录来源是否存在；null/不适用表示内联或 MCP 来源。 */
   pathExists?: boolean | null
+  /** ok | missing | disabled | empty | invalid */
+  status?: string
+  issue?: string | null
+}
+
+/** 配置文件声明的只读接入来源（MCP / 类技能等）。 */
+export interface SkillIntegrationSource {
+  type: string
+  target: string
+  enabled: boolean
+  skills: string[]
+  /** ok | disabled | empty */
+  status: string
+  issue?: string | null
 }
 
 /** 全量已发现技能（不做档案过滤），用于按来源分组与冲突展示。 */

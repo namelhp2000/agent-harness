@@ -563,3 +563,32 @@ pnpm run build
 
 只给容器 `max-height` 不会约束自动网格行：`.skill-browser` 旧写法 `min-height:420px; max-height:62vh` 会让行按内容撑高，长 `SKILL.md` 把弹窗顶出视口。改为固定 `height` + `minmax(0,1fr)` 行后，`.preview-body` 才真正成为滚动容器。
 
+### 5.14 技能来源：扫描与接入设置（2026-12-17）
+
+来源配置从技能列表下方提升为独立的「扫描与接入设置」，默认收起；技能页顶部只保留搜索、来源筛选、刷新、导入、列表与详情。
+
+| 区域 | 内容 |
+| --- | --- |
+| 目录来源 | `ah_skills` 中 `kind=directory` 的行；显示名称、状态、已发现技能数、启用开关、浏览/编辑/删除；最近扫描时间在分组标题 |
+| MCP 接入 | `kind=mcp` 的行（`path` 为服务器名）；表单从「MCP」页签的服务器下拉选择，自动带出名称与描述 |
+| 内联技能 | `kind=inline` 的行；不再与目录来源混排，但仍会出现在上方技能列表 |
+| 配置文件接入 | `appsettings skills.sources` 中的 `mcp` / `class` 等非目录来源，只读展示 `type / target / skills / status` |
+
+接口在保持兼容的前提下追加字段：
+
+```json
+{
+  "scannedAt": "2026-12-17T12:43:00Z",
+  "integrations": [
+    { "type": "mcp", "target": "demo", "enabled": true, "skills": ["demo-mcp-skill"], "status": "ok", "issue": null }
+  ],
+  "skills": [
+    { "name": "skills", "kind": "directory", "status": "ok", "issue": null, "resolvedSkills": ["web-search"] }
+  ]
+}
+```
+
+- `status` 取值：`ok | missing | disabled | empty | invalid`；前端只在 `missing / empty / invalid` 时显示黄色提示条，`disabled` 视为用户主动停用。
+- `scannedAt` 为最近一次 `BuildSkillCatalogAsync` 完成时间；`integrations` 中已被数据库 MCP 行接管的服务器会被排除，避免重复展示。
+- `kind` 新增 `mcp`。`DatabaseConfigStore.ApplySkillsAsync` 合并顺序为：目录行 → 配置文件非目录来源 → 数据库 MCP 行（同服务器覆盖并继承 `enabled`）。删除数据库 MCP 行后，配置文件中的同名来源恢复。
+- 运行时未改动：目录/内联仍走 `DirectorySkillSource` / `InlineSkillSource`，MCP 仍走 `McpSkillSource`；来源启停只影响“是否发现技能”，智能体 `include/exclude` 仍决定“谁能用”。
