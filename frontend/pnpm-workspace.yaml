@@ -1,0 +1,7 @@
+# pnpm 依赖构建脚本允许列表。
+# pnpm 10/11 读取 onlyBuiltDependencies；pnpm 12+ 改为 allowBuilds（package.json 的 pnpm 字段已不再读取）。
+# 两份都保留，保证不同 pnpm 版本下 pnpm install 都不会因 esbuild 被忽略而失败。
+onlyBuiltDependencies:
+  - esbuild
+allowBuilds:
+  esbuild: true

@@ -433,29 +433,33 @@ set HARNESS_API_TARGET=http://localhost:5180&& npm run dev     # Windows CMD
 - `filteredAgents` 非空时，导入成功提示的标题为「已导入 N 个技能，但部分智能体看不到」，正文包含技能名、被过滤档案与「技能 include」处理路径；弹窗底部新增「配置相关智能体」按钮，跳转 `#/config/agents`。
 - 400（缺少 SKILL.md）错误会附带包内顶层条目；409（同名冲突）会提示删除/重命名同名技能；损坏 zip 会提示重新打包。
 
-### 5.8 前端依赖安装（pnpm，2026-12-17）
+### 5.8 前端依赖安装（npm / pnpm，2026-12-17）
 
-pnpm 10 默认不执行依赖的构建脚本。`vite` 的传递依赖 `esbuild` 需要 postinstall，若 pnpm 开启了 `strict-dep-builds`（或 CI 中启用），`pnpm install` 会直接失败：
+pnpm 10+ 默认不执行依赖的构建脚本。`vite` 的传递依赖 `esbuild` 需要 postinstall，在默认 `strictDepBuilds` 下 `pnpm install` 会直接失败：
 
 ```
-ERR_PNPM_IGNORED_BUILDS  Ignored build scripts: esbuild
-Run "pnpm approve-builds" to pick which dependencies should be allowed to run scripts.
+WARN The "pnpm" field in package.json is no longer read by pnpm...
+ERR_PNPM_IGNORED_BUILDS  Ignored build scripts: esbuild@0.25.12
+help: Run "pnpm approve-builds" to pick which dependencies should be allowed to run scripts.
 ```
 
-仓库已在 `frontend/package.json` 中显式允许：
+pnpm 12 起 `package.json` 的 `pnpm` 字段不再读取，允许列表必须放在 `frontend/pnpm-workspace.yaml`。为兼容 pnpm 10/11 与 12+，仓库同时保留两种键：
 
-```json
-"pnpm": {
-  "onlyBuiltDependencies": ["esbuild"]
-}
+```yaml
+# pnpm 10/11
+onlyBuiltDependencies:
+  - esbuild
+# pnpm 12+
+allowBuilds:
+  esbuild: true
 ```
 
 推荐流程（Windows / macOS / Linux 一致）：
 
 ```bash
-# pnpm 不存在时（截图顶部 CommandNotFoundException）
+# pnpm 不存在时（CommandNotFoundException）
 corepack enable
-corepack prepare pnpm@10 --activate
+corepack prepare pnpm@latest --activate
 # 或：npm install -g pnpm
 
 cd frontend
@@ -463,4 +467,4 @@ pnpm install
 pnpm run build
 ```
 
-如仍被拦截，可执行 `pnpm approve-builds` 并勾选 `esbuild`；该命令会把允许项写入 pnpm 配置。仓库内配置优先，避免每位开发者手工批准。
+如仍被拦截，可执行 `pnpm approve-builds` 并勾选 `esbuild`。使用 npm 时保持原流程：`npm install && npm run build`。

@@ -47,7 +47,7 @@
 
 ## 2. 快速开始
 
-环境要求：.NET SDK 11.0+（仓库在 11.0.101 上验证）；前端构建需要 Node.js 20+ / npm。安装与验证见 [docs/runtime-environment.md](docs/runtime-environment.md)。
+环境要求：.NET SDK 11.0+（仓库在 11.0.101 上验证）；前端构建需要 Node.js 20+，npm 或 pnpm 10+（仓库已配置 esbuild 构建许可）。安装与验证见 [docs/runtime-environment.md](docs/runtime-environment.md)。
 
 ```bash
 # 0) 切换到 .NET 11 SDK（本项目安装在 .dotnet11；系统级安装可跳过）
@@ -58,6 +58,7 @@ dotnet --version   # 11.0.101
 # 1) 构建后端 + 前端（前端产物输出到 Web/wwwroot）
 dotnet build AgentHarness.sln
 cd frontend && npm install && npm run build && cd ..
+#    pnpm 用户：cd frontend && pnpm install && pnpm run build
 
 # 2) 离线体验（不需要密钥）
 HARNESS_MODEL_PROVIDER=mock dotnet run --project src/AgentHarness.Cli
@@ -100,9 +101,12 @@ HARNESS_MODEL_PROVIDER=mock dotnet run --project src/AgentHarness.Web
 
 # 9.1) 前端开发态（Vite 5173，/api 代理到 5170；浏览器只访问 http://localhost:5173）
 cd frontend && npm run dev
+#      pnpm 用户：pnpm run dev
 #     后端不在 5170 时用 HARNESS_API_TARGET 覆盖代理目标（必须是进程环境变量，不读 frontend/.env）
 HARNESS_API_TARGET=http://localhost:5180 npm run dev
 ```
+
+> 若 `pnpm install` 报 `ERR_PNPM_IGNORED_BUILDS: esbuild`：仓库已通过 `frontend/pnpm-workspace.yaml` 同时配置 pnpm 10/11 的 `onlyBuiltDependencies` 与 pnpm 12+ 的 `allowBuilds`；仍失败时执行 `corepack enable` 升级 pnpm，或运行 `pnpm approve-builds` 勾选 `esbuild`。详见 [docs/frontend-backend.md](docs/frontend-backend.md) 5.8。
 
 > MCP 示例服务器编译产物位于 `mcp-servers/AgentHarness.DemoMcpServer/bin/<Configuration>/net11.0/`，配置中的相对 `.dll` 会自动解析为最新构建。
 
@@ -260,12 +264,13 @@ workspace/                           # 文件工具沙箱
 ```bash
 # 生产态：先构建前端，再启动后端（只需 dotnet run）
 cd frontend && npm install && npm run build && cd ..
+# pnpm 用户：cd frontend && pnpm install && pnpm run build && cd ..
 HARNESS_MODEL_PROVIDER=mock dotnet run --project src/AgentHarness.Web
 # 浏览器打开 http://localhost:5170/
 
 # 开发态：后端 5170 + Vite 5173（/api 自动代理，浏览器只开 5173）
 dotnet run --project src/AgentHarness.Web
-cd frontend && npm run dev   # http://localhost:5173
+cd frontend && npm run dev   # http://localhost:5173（pnpm：pnpm run dev）
 # 后端换端口：HARNESS_API_TARGET=http://localhost:5180 npm run dev（详见 docs/frontend-backend.md 5.2）
 ```
 

@@ -2453,3 +2453,84 @@ cd /tmp/pnpm-test && pnpm install --config.strict-dep-builds=true
 - 仅修改前端包管理配置，不影响运行时、接口、技能导入与权限。
 - 旧 `npm install` 流程不受影响；使用 pnpm 的开发者不再需要手工执行 `pnpm approve-builds`。
 - 若用户机器上 pnpm 仍未安装，需先执行 `corepack enable` 或 `npm install -g pnpm`，这不是仓库代码问题。
+
+## 41. pnpm 12 忽略 package.json 配置导致安装再次失败（2026-12-17）
+
+### 41.1 截图原文
+
+```
+PS D:\private\agent-harness\frontend> pnpm install
+WARN The "pnpm" field in package.json is no longer read by pnpm.
+     The following keys were ignored: "pnpm.onlyBuiltDependencies".
+✓ Lockfile passes supply-chain policies (133/133 entries in 4s)
+Error: ERR_PNPM_IGNORED_BUILDS
+  × installing dependencies
+  ╰─▶ Ignored build scripts: esbuild@0.25.12
+  help: Run "pnpm approve-builds" to pick which dependencies should be allowed to run scripts.
+```
+
+### 41.2 根因
+
+- 上一轮把允许列表放在 `frontend/package.json` 的 `pnpm.onlyBuiltDependencies`，该写法只对 pnpm 10/11 生效。
+- 用户使用 pnpm 12：该版本不再读取 `package.json` 的 `pnpm` 字段，配置需迁移到 `pnpm-workspace.yaml`，且键名改为 `allowBuilds`（`包名: true`）。
+- 因此 `esbuild` 的 postinstall 仍被忽略，`strictDepBuilds` 下直接抛出 `ERR_PNPM_IGNORED_BUILDS`。
+
+### 41.3 复现
+
+```bash
+mkdir /tmp/pnpm-new && cp frontend/package.json /tmp/pnpm-new/
+cd /tmp/pnpm-new && npx -y pnpm@12.29.0 install
+# → WARN "pnpm" field ... ignored
+# → ERR_PNPM_IGNORED_BUILDS  Ignored build scripts: esbuild@0.25.12
+```
+
+### 41.4 修复
+
+- 删除 `package.json` 的 `pnpm` 字段，避免 pnpm 12 警告。
+- 新增 `frontend/pnpm-workspace.yaml`，同时保留两代配置：
+
+```yaml
+onlyBuiltDependencies:   # pnpm 10/11
+  - esbuild
+allowBuilds:             # pnpm 12+
+  esbuild: true
+```
+
+版本矩阵实测：
+
+| pnpm | 结果 |
+| --- | --- |
+| 10.12.4 | `pnpm install` 成功，esbuild 构建脚本执行 |
+| 11.29.1 | `pnpm install` 成功 |
+| 12.29.0 | `pnpm install` 成功，输出「1 dependency was built: esbuild」，无 WARN |
+
+### 41.5 开发/生产启动路径验证
+
+| 路径 | 结果 |
+| --- | --- |
+| 前端构建（pnpm 12） | `pnpm run build` 通过，产物写入 `src/AgentHarness.Web/wwwroot` |
+| 开发态 Vite 5173 | `npm run dev`（Vite 6.4.6）启动成功；页面 200 |
+| 开发代理 `/api` → 5170 | 通过 5173 登录 200；弱密码强制改密后 `/api/meta` 200（provider/agent/skills 正常） |
+| 浏览器（开发态 5173） | 控制台标题、会话页、输入框、技能页 2 行正常，无 console error |
+| 后端托管（生产态） | 后端 5182 页面 200、登录 200；静态资源由 wwwroot 提供 |
+| 回归 | `npm run build`、`dotnet build`（0 警告 0 错误）、离线自测 73/73 通过 |
+
+### 41.6 用户侧处理步骤
+
+```bash
+# 1) 拉取最新代码（含 pnpm-workspace.yaml）
+git pull
+
+# 2) 确认 pnpm 可用
+corepack enable
+corepack prepare pnpm@latest --activate
+pnpm -v
+
+# 3) 重新安装
+cd frontend
+pnpm install
+pnpm run dev        # http://localhost:5173
+# 或 pnpm run build 后由 dotnet Web 托管
+```
+
+若公司网络/策略仍拦截构建脚本，可执行 `pnpm approve-builds` 勾选 `esbuild`，或临时 `pnpm install --ignore-scripts` 后手动 `node node_modules/esbuild/install.js`（不推荐，优先使用仓库配置）。
