@@ -118,7 +118,7 @@ public sealed class PlatformAgentSeed : ISqlSugarEntitySeedData<AgentConfigEntit
             mode: "execute",
             enableMemory: true,
             toolsJson: """{"include":[],"exclude":[],"excludeCategories":[]}""",
-            skillsJson: """{"include":[],"exclude":[],"additionalPaths":[]}""",
+            skillsJson: """{"mode":"all","names":[],"include":[],"exclude":[],"additionalPaths":[]}""",
             isDefault: true),
         Agent(
             id: "researcher",
@@ -129,9 +129,9 @@ public sealed class PlatformAgentSeed : ISqlSugarEntitySeedData<AgentConfigEntit
             mode: "execute",
             enableMemory: true,
             toolsJson: """
-                {"include":["read_file","list_directory","search_files","grep","now","http_get","memory_*","todos_*","*skill*","demo__*","get_agent_mode","set_agent_mode"],"exclude":["write_file","create_directory","delete_file","run_command","run_skill_script"],"excludeCategories":["shell"]}
+                {"include":["read_file","list_directory","search_files","grep","now","http_get","memory_*","todos_*","demo__*","get_agent_mode","set_agent_mode"],"exclude":["write_file","create_directory","delete_file","run_command"],"excludeCategories":["shell"]}
                 """,
-            skillsJson: """{"include":["workspace-*"],"exclude":[],"additionalPaths":[]}"""),
+            skillsJson: """{"mode":"selected","names":["workspace-inspector"],"enableScripts":false,"include":[],"exclude":[],"additionalPaths":[]}"""),
         Agent(
             id: "coder",
             name: "编码助手",
@@ -141,7 +141,7 @@ public sealed class PlatformAgentSeed : ISqlSugarEntitySeedData<AgentConfigEntit
             mode: "execute",
             enableMemory: true,
             toolsJson: """{"include":[],"exclude":["http_get"],"excludeCategories":["network"]}""",
-            skillsJson: """{"include":[],"exclude":[],"additionalPaths":[]}"""),
+            skillsJson: """{"mode":"all","names":[],"include":[],"exclude":[],"additionalPaths":[]}"""),
         Agent(
             id: "planner",
             name: "计划模式助手",
@@ -151,9 +151,9 @@ public sealed class PlatformAgentSeed : ISqlSugarEntitySeedData<AgentConfigEntit
             mode: "plan",
             enableMemory: false,
             toolsJson: """
-                {"include":["read_file","list_directory","search_files","grep","now","todos_*","memory_*","*skill*","get_agent_mode","set_agent_mode"],"exclude":["write_file","create_directory","delete_file","run_command","run_skill_script"],"excludeCategories":["shell","network"]}
+                {"include":["read_file","list_directory","search_files","grep","now","todos_*","memory_*","get_agent_mode","set_agent_mode"],"exclude":["write_file","create_directory","delete_file","run_command"],"excludeCategories":["shell","network"]}
                 """,
-            skillsJson: """{"include":[],"exclude":[],"additionalPaths":[]}"""),
+            skillsJson: """{"mode":"all","names":[],"enableScripts":false,"include":[],"exclude":[],"additionalPaths":[]}"""),
     ];
 
     private static AgentConfigEntity Agent(
@@ -225,12 +225,8 @@ public sealed class PlatformToolSeed : ISqlSugarEntitySeedData<ToolConfigEntity>
         Tool("run_command", "shell", "执行受限 shell 命令"),
         Tool("http_get", "http", "抓取 HTTP 页面"),
         Tool("now", "time", "获取当前时间"),
-        Tool("list_skills", "skill", "列出可用技能"),
-        Tool("load_skill", "skill", "加载技能正文"),
-        Tool("run_skill_script", "skill", "运行技能脚本"),
         Tool("get_agent_mode", "system", "读取计划/执行模式"),
         Tool("set_agent_mode", "system", "切换计划/执行模式"),
-        Tool("read_skill_resource", "skill", "读取技能资源文件"),
         Tool("todos_add", "todo", "添加待办"),
         Tool("todos_complete", "todo", "完成待办"),
         Tool("todos_remove", "todo", "删除待办"),

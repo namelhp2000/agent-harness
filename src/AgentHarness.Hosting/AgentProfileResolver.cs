@@ -1,4 +1,5 @@
 using AgentHarness.Core.Mcp;
+using AgentHarness.Core.Skills;
 
 namespace AgentHarness.Hosting;
 
@@ -228,8 +229,35 @@ public static class AgentProfileResolver
             return Clone(baseline);
         }
 
+        // 新绑定模型：档案显式声明 all / selected / off 时直接覆盖基线；inherit 表示沿用基线。
+        string? mode = SkillBinding.NormalizeMode(profile.Mode);
+        if (mode is not null)
+        {
+            SkillSelectionSettings merged = mode == SkillBinding.ModeInherit ? Clone(baseline) : new SkillSelectionSettings
+            {
+                Mode = mode,
+                Names = SkillBinding.NormalizeNames(profile.Names),
+            };
+
+            merged.AdditionalPaths = Union(baseline.AdditionalPaths, profile.AdditionalPaths);
+            merged.McpSources = profile.McpSources.Count > 0 ? [.. profile.McpSources] : [.. baseline.McpSources];
+            merged.EnableScripts = profile.EnableScripts ?? baseline.EnableScripts;
+
+            // selected 模式只要显式清单；inherit 保留基线自带的旧规则。
+            if (mode != SkillBinding.ModeInherit)
+            {
+                merged.Include = [];
+                merged.Exclude = [];
+            }
+
+            return merged;
+        }
+
+        // 兼容旧配置：include 非空覆盖基线，exclude 始终合并（与工具选择一致的保守策略）。
         return new SkillSelectionSettings
         {
+            Mode = null,
+            Names = SkillBinding.NormalizeNames(profile.Names),
             Include = profile.Include.Count > 0 ? [.. profile.Include] : [.. baseline.Include],
             Exclude = Union(baseline.Exclude, profile.Exclude),
             AdditionalPaths = Union(baseline.AdditionalPaths, profile.AdditionalPaths),
@@ -281,6 +309,8 @@ public static class AgentProfileResolver
 
     private static SkillSelectionSettings Clone(SkillSelectionSettings source) => new()
     {
+        Mode = source.Mode,
+        Names = [.. source.Names],
         Include = [.. source.Include],
         Exclude = [.. source.Exclude],
         AdditionalPaths = [.. source.AdditionalPaths],

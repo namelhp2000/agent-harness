@@ -65,6 +65,7 @@ internal static partial class SelfTestRunner
             await RunTestAsync("配置校验：非法 provider / 未知模型被拦截", () => TestConfigValidationAsync());
             await RunTestAsync("工具开关与过滤：写/删/时间/HTTP 可配置", () => TestToolTogglesAsync(workRoot, logger));
             await RunTestAsync("内联技能与技能白名单", () => TestInlineSkillsAsync(workRoot, logger));
+            await RunTestAsync("技能绑定模型：迁移映射 + 系统工具不被误关", () => TestSkillBindingModelAsync(workRoot, logger));
             await RunTestAsync("技能导入：zip 包 -> 发现 -> 资源/脚本", () => TestSkillImportAsync(workRoot));
             await RunTestAsync("多智能体隔离：MCP none 与按档案选择", TestMcpIsolationAsync);
             await RunTestAsync("MCP 工具白/黑名单 + 资源/提示词工具化", () => TestMcpSelectionAsync(repoRoot, workRoot, logger));

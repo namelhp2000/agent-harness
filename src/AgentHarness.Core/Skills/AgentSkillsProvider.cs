@@ -26,6 +26,26 @@ public sealed class AgentSkillsProviderOptions
 /// </summary>
 public sealed class AgentSkillsProvider : AIContextProvider
 {
+    /// <summary>技能工具统一分类：审计、审批规则与「系统工具」标识都以它为准。</summary>
+    public const string ToolCategory = "skill";
+
+    public const string ListSkillsToolName = "list_skills";
+
+    public const string LoadSkillToolName = "load_skill";
+
+    public const string ReadSkillResourceToolName = "read_skill_resource";
+
+    public const string RunSkillScriptToolName = "run_skill_script";
+
+    /// <summary>全部由本提供器注入的系统工具名（不含脚本工具，脚本受模块开关控制）。</summary>
+    public static readonly IReadOnlyList<string> ToolNames =
+    [
+        ListSkillsToolName,
+        LoadSkillToolName,
+        ReadSkillResourceToolName,
+        RunSkillScriptToolName,
+    ];
+
     private readonly AgentSkillsSource _source;
     private readonly AgentSkillsProviderOptions _options;
     private readonly IHarnessLogger _logger;
@@ -53,29 +73,33 @@ public sealed class AgentSkillsProvider : AIContextProvider
         {
             AIFunctionFactory.Create(
                 () => this.ListSkillsJson(),
-                "list_skills",
+                ListSkillsToolName,
                 "列出所有可用技能（名称与描述）。",
-                category: "skill"),
+                category: ToolCategory,
+                isSystem: true),
             AIFunctionFactory.Create(
                 (string name) => this.LoadSkill(name),
-                "load_skill",
+                LoadSkillToolName,
                 "加载指定技能的完整说明（SKILL.md 正文）。在按技能工作前必须先调用。",
-                category: "skill"),
+                category: ToolCategory,
+                isSystem: true),
             AIFunctionFactory.Create(
                 (string skill, string path) => this.ReadResourceAsync(skill, path),
-                "read_skill_resource",
+                ReadSkillResourceToolName,
                 "读取技能目录下的资源文件（如 references/xxx.md）。",
-                category: "skill"),
+                category: ToolCategory,
+                isSystem: true),
         };
 
         if (this._options.EnableScripts && skills.Any(s => s.Scripts.Count > 0))
         {
             tools.Add(AIFunctionFactory.Create(
                 this.RunScript,
-                "run_skill_script",
+                RunSkillScriptToolName,
                 "运行技能自带的脚本（如 scripts/check.sh），可传入命令行参数。",
                 requiresApproval: this._options.RequireApprovalForScripts,
-                category: "skill"));
+                category: ToolCategory,
+                isSystem: true));
         }
 
         var sb = new StringBuilder();

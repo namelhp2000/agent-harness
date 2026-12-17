@@ -87,6 +87,8 @@ public static partial class AdminApi
                 scanPaths,
                 scannedAt = state.LastSkillScanAt,
                 integrations,
+                bindings = BuildAgentBindings(state, await new AgentConfigRepository(state.Database).GetAllAsync()),
+                migration = state.SkillBindingMigration,
             });
         });
 
@@ -182,6 +184,48 @@ public static partial class AdminApi
             existing.UpdatedAt = DateTime.UtcNow;
             await repo.UpdateAsync(existing);
             return await ApplyAndRespondAsync(state, existing.Enabled ? "技能已启用" : "技能已禁用", ToDto(existing, state));
+        });
+
+        // 技能页直接维护“某智能体启用哪些技能”，不经过完整智能体表单。
+        app.MapPut("/api/admin/skills/bindings/{agentId}", async (string agentId, SkillBindingRequest request) =>
+        {
+            if (state.Database is null)
+            {
+                return Results.BadRequest(new { error = "数据库未启用，无法管理配置。" });
+            }
+
+            string? mode = SkillBinding.NormalizeMode(request.Mode);
+            if (mode is null)
+            {
+                return Invalid("mode 只能是 inherit / all / selected / off。");
+            }
+
+            var repo = new AgentConfigRepository(state.Database);
+            AgentConfigEntity? existing = await repo.FindAsync(agentId);
+            if (existing is null)
+            {
+                return Results.NotFound(new { error = $"智能体 '{agentId}' 不存在。" });
+            }
+
+            SkillSelectionSettings selection = Deserialize(existing.SkillsJson, new SkillSelectionSettings());
+            selection.Mode = mode;
+            selection.Names = SkillBinding.NormalizeNames(request.Names);
+            selection.Include = [];
+            selection.Exclude = [];
+            if (request.EnableScripts is bool enableScripts)
+            {
+                selection.EnableScripts = enableScripts;
+            }
+
+            existing.SkillsJson = JsonSerializer.Serialize(selection, JsonOptions);
+            await repo.UpdateAsync(existing);
+            return await ApplyAndRespondAsync(state, "技能绑定已更新", new
+            {
+                agentId,
+                mode,
+                names = selection.Names,
+                enableScripts = selection.EnableScripts,
+            });
         });
 
         // 导入开源技能：zip 包或 Git 仓库。导入后落在 skills/imported/<name>，
@@ -651,4 +695,37 @@ public static partial class AdminApi
         return Directory.Exists(absolute);
     }
 
+    /// <summary>
+    /// 技能页的“智能体绑定”：只读展示每个档案当前启用哪些技能。
+    /// Mode 为空表示仍在使用旧 include/exclude 规则（Legacy=true），保存后会转换为显式清单。
+    /// </summary>
+    private static List<AgentSkillBindingDto> BuildAgentBindings(
+        WebHostState state,
+        IReadOnlyList<AgentConfigEntity> rows)
+    {
+        var result = new List<AgentSkillBindingDto>();
+        foreach (AgentConfigEntity row in rows.OrderBy(row => row.IsDefault ? 0 : 1)
+                     .ThenBy(row => row.Id, StringComparer.OrdinalIgnoreCase))
+        {
+            SkillSelectionSettings selection = Deserialize(row.SkillsJson, new SkillSelectionSettings());
+            string? mode = SkillBinding.NormalizeMode(selection.Mode);
+            AgentRuntimeEntry? entry = state.Entries.FirstOrDefault(item =>
+                string.Equals(item.Profile.Id, row.Id, StringComparison.OrdinalIgnoreCase));
+            result.Add(new AgentSkillBindingDto(
+                row.Id,
+                row.Name,
+                row.Enabled,
+                row.EnableSkills,
+                mode ?? SkillBinding.ModeInherit,
+                SkillBinding.NormalizeNames(selection.Names),
+                selection.EnableScripts,
+                entry?.Runtime.Skills
+                    .Select(skill => skill.Name)
+                    .OrderBy(name => name, StringComparer.OrdinalIgnoreCase)
+                    .ToList() ?? [],
+                Legacy: mode is null));
+        }
+
+        return result;
+    }
 }

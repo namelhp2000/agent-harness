@@ -207,13 +207,14 @@ dotnet run --project src/AgentHarness.Cli -- --prompt "你好"
 
 | 字段 | 说明 |
 | --- | --- |
-| `include` | 技能名白名单（`*` 通配）。留空 = 继承全局；非空 = 只暴露匹配项（覆盖全局白名单）；`["none"]` = 显式关闭（匹配不到任何技能） |
-| `exclude` | 技能名黑名单，始终与全局 `exclude` 取并集，优先于 `include` |
+| `mode` | `inherit`（沿用全局基线）/ `all`（全部可见技能）/ `selected`（仅 `names`）/ `off`（关闭）。为空表示旧配置，仍按 `include/exclude` 遗留语义运行，启动时会被迁移 |
+| `names` | `selected` 模式的显式技能名清单（集合语义、按名称匹配、不支持通配） |
+| `include` / `exclude` | **旧字段**：技能名白/黑名单（`*` 通配）、`["none"]` 表示关闭。仅当 `mode` 为空时生效；迁移后清空 |
 | `additionalPaths` | 档案额外追加的技能目录（相对仓库根），与全局 `paths` 取并集 |
 | `mcpSources` | 该档案可用的 MCP 技能服务器；留空继承全局，`["none"]` 显式清空；`none` 必须单独使用（服务端校验） |
-| `enableScripts` | 覆盖全局脚本开关（可空） |
+| `enableScripts` | 覆盖全局脚本开关（可空）；旧的 `run_skill_script` 工具排除在迁移时转换为 `false` |
 
-> 配置中心把 `include` 呈现为三态：继承全局（空）、自定义绑定（非空集合）、显式关闭（`["none"]`）。自定义绑定使用双栏穿梭面板，右栏写入的就是 `include`；它是集合语义，顺序不影响运行时、`/api/meta` 或 `list_skills`。
+> 绑定只回答“启用哪些技能”。配置中心技能页提供「技能库 / 智能体绑定」两个视图；智能体表单的技能区为四态单选（跟随全局 / 全部可用 / 仅选择 / 关闭），选择“仅选择”时使用显式勾选清单，不再支持通配。旧档案在打开表单或技能页时会提示“旧规则待迁移”，保存后固定为显式清单，**之后新增技能不会自动纳入**。新增技能工具（`list_skills` 等）是系统工具，不在工具页出现，也不能被工具开关关闭。
 
 ## 4. 智能体档案 `agents`
 
@@ -300,8 +301,8 @@ dotnet run --project src/AgentHarness.Cli -- --prompt "你好"
 | `paths` | `[]` | 兼容旧配置的目录列表 |
 | `sources` | `[]` | `[{ "type": "directory", "path": "skills", "enabled": true }]`；内置 `directory` / `inline` / `mcp` / `class`，`options` 传自定义参数（MCP 用 `options.server`） |
 | `inline` | `[]` | 内联技能：`{ name, description, body, enabled }` |
-| `include` / `exclude` | `[]` | 全局技能名白/黑名单 |
-| `builtinVisibleToAgents` | `true` | 内置技能是否默认对每个档案可见；`false` 时技能 include 为空的档案不再自动获得 `builtin` 技能（必须显式 include）。环境变量：`HARNESS_CFG__Skills__BuiltinVisibleToAgents=false` |
+| `include` / `exclude` | `[]` | **旧字段**：全局技能名白/黑名单（`*` 通配 / `none`）。仅当档案 `skills.mode` 为空时作为遗留语义生效；新配置请使用档案级 `mode/names` |
+| `builtinVisibleToAgents` | `true` | 内置技能是否默认对每个档案可见；`false` 时 `inherit/all` 档案不再自动获得 `builtin` 技能（`selected` 显式选中不受影响）。环境变量：`HARNESS_CFG__Skills__BuiltinVisibleToAgents=false` |
 | `enableScripts` | `true` | 是否允许执行 `scripts/` |
 | `requireApprovalForScripts` | `true` | 脚本执行是否需要审批 |
 | `maxBodyChars` | `24000` | 单技能正文上限 |

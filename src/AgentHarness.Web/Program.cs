@@ -81,6 +81,7 @@ WebHostState state;
 try
 {
     state = await WebHostState.CreateAsync(config, repoRoot, logger, database, pluginHost, CancellationToken.None);
+    await state.MigrateSkillBindingsAsync(repoRoot, CancellationToken.None);
 }
 catch (Exception ex)
 {

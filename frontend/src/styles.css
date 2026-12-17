@@ -535,6 +535,70 @@ button, input, textarea { font-family: inherit; }
   gap: 10px; margin-top: 4px;
 }
 
+/* 技能页：技能库 / 智能体绑定 分离视图 */
+.skill-view-switch { flex-shrink: 0; }
+.tool-system-note { margin-bottom: 10px; border-radius: 10px; }
+.skill-migration-alert { border-radius: 12px; }
+.skill-binding-view {
+  display: grid; grid-template-columns: 220px minmax(0, 1fr); gap: 12px;
+  align-items: start; min-width: 0;
+}
+.binding-agents {
+  display: flex; flex-direction: column; gap: 6px; min-width: 0;
+  border: 1px solid var(--line); border-radius: 12px; padding: 10px;
+  background: rgba(148, 163, 184, 0.03);
+}
+.binding-agents-head {
+  display: flex; align-items: baseline; justify-content: space-between; gap: 8px;
+  font-size: 12px; margin-bottom: 2px;
+}
+.binding-agent-item {
+  display: flex; flex-direction: column; gap: 3px; width: 100%; min-width: 0;
+  text-align: left; cursor: pointer; padding: 8px 9px; border-radius: 9px;
+  border: 1px solid transparent; background: transparent; color: var(--text);
+  font: inherit;
+}
+.binding-agent-item:hover { background: rgba(109, 124, 255, 0.08); }
+.binding-agent-item.active {
+  border-color: rgba(109, 124, 255, 0.4); background: rgba(109, 124, 255, 0.12);
+}
+.binding-agent-name { font-size: 12.5px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.binding-editor {
+  display: flex; flex-direction: column; gap: 10px; min-width: 0;
+  border: 1px solid var(--line); border-radius: 12px; padding: 12px;
+  background: rgba(148, 163, 184, 0.03);
+}
+.binding-editor-head {
+  display: flex; align-items: flex-start; justify-content: space-between; gap: 10px; flex-wrap: wrap;
+}
+.binding-editor-head b { display: block; font-size: 13px; }
+.binding-editor-head .cell-sub { display: block; margin-top: 2px; }
+.skill-legacy-alert { border-radius: 10px; }
+.binding-skill-list { display: flex; flex-direction: column; gap: 8px; min-width: 0; }
+.binding-skill-scroll {
+  display: flex; flex-direction: column; gap: 2px; max-height: 320px; overflow: auto;
+  border: 1px solid var(--line); border-radius: 10px; padding: 4px;
+}
+.binding-skill-item {
+  display: flex; align-items: center; gap: 8px; padding: 5px 6px; border-radius: 8px;
+  cursor: pointer; min-width: 0;
+}
+.binding-skill-item:hover { background: rgba(109, 124, 255, 0.08); }
+.binding-skill-name { font-size: 12.5px; flex-shrink: 0; }
+.binding-skill-desc {
+  font-style: normal; font-size: 11.5px; color: var(--muted); min-width: 0;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.binding-actions {
+  display: flex; align-items: center; justify-content: space-between; gap: 10px;
+  flex-wrap: wrap; border-top: 1px solid var(--line); padding-top: 10px;
+}
+@media (max-width: 860px) {
+  .skill-binding-view { grid-template-columns: minmax(0, 1fr); }
+  .binding-agents { flex-direction: row; flex-wrap: wrap; }
+  .binding-agent-item { width: auto; flex: 1 1 180px; }
+}
+
 /* 扫描与接入设置：默认收起，展开后按来源类型分组。 */
 .skill-settings { margin-top: 6px; }
 .skill-settings .el-collapse {

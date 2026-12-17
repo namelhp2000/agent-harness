@@ -9,8 +9,8 @@ import { api, ApiError } from '../api'
 import { can } from '../auth'
 import type {
   AdminAgent, AdminDatabase, AdminMcp, AdminModel, AdminModelProvider, AdminPlugins,
-  AdminSkill, AdminTool, MutationResult, SkillCatalogItem, SkillConflict, SkillDetail, SkillFileContent,
-  SkillIntegrationSource, SkillTreeNode,
+  AdminSkill, AdminTool, AgentSkillBinding, MutationResult, SkillBindingMigration, SkillCatalogItem, SkillConflict,
+  SkillDetail, SkillFileContent, SkillIntegrationSource, SkillTreeNode,
 } from '../types'
 import PermissionButton from './PermissionButton.vue'
 
@@ -41,7 +41,7 @@ const tabs: { name: TabName; label: string; hint: string }[] = [
   { name: 'models', label: '模型', hint: '模型厂商、endpoint 与密钥环境变量' },
   { name: 'tools', label: '工具', hint: '内置模块参数与工具级开关' },
   { name: 'mcp', label: 'MCP', hint: 'stdio / HTTP 服务器连接' },
-  { name: 'skills', label: '技能', hint: '目录来源、文件浏览与内联技能' },
+  { name: 'skills', label: '技能', hint: '技能库、来源扫描与智能体绑定' },
 ]
 
 /** 每个页签对应一个页面权限码（后端菜单），无该码时页签不渲染、接口也会 403。 */
@@ -84,6 +84,12 @@ const skills = ref<AdminSkill[]>([])
 const skillCatalog = ref<SkillCatalogItem[]>([])
 const skillConflicts = ref<SkillConflict[]>([])
 const skillScanPaths = ref<string[]>([])
+/** 每个智能体当前启用的技能（技能页“智能体绑定”视图）。 */
+const skillBindings = ref<AgentSkillBinding[]>([])
+/** 旧绑定迁移报告：仅首次迁移时出现，需要显式提示。 */
+const skillMigration = ref<SkillBindingMigration | null>(null)
+/** 技能页视图：技能库（发现/浏览）与智能体绑定（谁能用）分开。 */
+const skillView = ref<'library' | 'bindings'>('library')
 /** 最近一次全量扫描时间（来源区展示，避免用户猜测“改动何时生效”）。 */
 const skillScannedAt = ref<string | null>(null)
 /** 配置文件声明的只读接入来源（MCP / 类技能）。 */
@@ -259,6 +265,13 @@ const toolIncludeValues = listField('toolsInclude')
 const toolExcludeValues = listField('toolsExclude')
 const categoryExcludeValues = listField('toolsExcludeCategories')
 const skillIncludeValues = listField('skillsInclude')
+/** selected 模式下的显式技能清单（绑定只表达启用哪些技能，不再支持通配）。 */
+const skillNameValues = computed<string[]>({
+  get: () => (Array.isArray(agentForm.skillsNames) ? agentForm.skillsNames : parseList(agentForm.skillsNames)),
+  set: (values) => {
+    agentForm.skillsNames = Array.from(new Set(values.filter(Boolean)))
+  },
+})
 const skillExcludeValues = listField('skillsExclude')
 const additionalPathValues = listField('skillsAdditionalPaths')
 const mcpSourceValues = listField('skillsMcpSources')
@@ -345,12 +358,12 @@ function globMatch(value: string, pattern: string): boolean {
   return pattern.endsWith('*') || index === value.length
 }
 
-/** 按当前表单的 include/exclude + 内置可见性规则，判断某技能是否会被该档案看到。 */
+/** 按当前表单的绑定模式与内置可见性规则，判断某技能是否会被该档案看到。 */
 function skillVisibleInForm(skill: SkillCatalogItem): boolean {
-  const include = skillIncludeValues.value
-  const exclude = skillExcludeValues.value
-  if (exclude.some((pattern) => globMatch(skill.name, pattern))) return false
-  if (include.length > 0) return include.some((pattern) => globMatch(skill.name, pattern))
+  if (skillsMode.value === 'off') return false
+  if (skillsMode.value === 'selected') {
+    return skillNameValues.value.some((name) => name.toLowerCase() === skill.name.toLowerCase())
+  }
   if (!builtinVisibleToAgents.value && (skill.origin || '').toLowerCase() === 'builtin') return false
   return true
 }
@@ -457,6 +470,100 @@ const skillDetailBody = computed(() =>
 const skillDetailConflict = computed(() =>
   skillDetailRow.value ? conflictFor(skillDetailRow.value.name) : undefined)
 
+/* ---------------- 技能页：智能体绑定 ---------------- */
+type BindingMode = 'inherit' | 'all' | 'selected' | 'off'
+
+const bindingAgentId = ref('')
+const bindingSearch = ref('')
+const bindingDraftMode = ref<BindingMode>('all')
+const bindingDraftNames = ref<string[]>([])
+const bindingSaving = ref(false)
+
+const bindingAgent = computed(() =>
+  skillBindings.value.find((item) => item.agentId === bindingAgentId.value) || null)
+
+watch(skillBindings, (items) => {
+  if (!items.length) {
+    bindingAgentId.value = ''
+    return
+  }
+  if (!items.some((item) => item.agentId === bindingAgentId.value)) {
+    selectBindingAgent(items[0].agentId)
+  }
+}, { immediate: true })
+
+function selectBindingAgent(id: string) {
+  bindingAgentId.value = id
+  const target = skillBindings.value.find((item) => item.agentId === id)
+  bindingDraftMode.value = (target?.mode as BindingMode) || 'all'
+  bindingDraftNames.value = [...(target?.names || [])]
+  bindingSearch.value = ''
+}
+
+const bindingCatalog = computed(() => {
+  const keywordValue = bindingSearch.value.trim().toLowerCase()
+  return skillCatalog.value
+    .filter((skill) => !keywordValue ||
+      [skill.name, skill.description, originLabel(skill.origin)].filter(Boolean).join(' ').toLowerCase().includes(keywordValue))
+    .sort((a, b) => a.name.localeCompare(b.name))
+})
+
+function bindingNameEnabled(name: string) {
+  return bindingDraftNames.value.some((item) => item.toLowerCase() === name.toLowerCase())
+}
+
+function toggleBindingName(name: string) {
+  if (bindingNameEnabled(name)) {
+    bindingDraftNames.value = bindingDraftNames.value.filter((item) => item.toLowerCase() !== name.toLowerCase())
+  } else {
+    bindingDraftNames.value = [...bindingDraftNames.value, name]
+  }
+  if (bindingDraftMode.value !== 'selected') bindingDraftMode.value = 'selected'
+}
+
+const bindingDirty = computed(() => {
+  const target = bindingAgent.value
+  if (!target) return false
+  if (target.mode !== bindingDraftMode.value) return true
+  const before = [...(target.names || [])].map((item) => item.toLowerCase()).sort()
+  const after = [...bindingDraftNames.value].map((item) => item.toLowerCase()).sort()
+  return JSON.stringify(before) !== JSON.stringify(after)
+})
+
+async function saveBinding() {
+  const target = bindingAgent.value
+  if (!target) return
+  bindingSaving.value = true
+  try {
+    const result = await api.saveSkillBinding(target.agentId, {
+      mode: bindingDraftMode.value,
+      names: bindingDraftMode.value === 'selected' ? bindingDraftNames.value : [],
+      enableScripts: target.enableScripts ?? null,
+    })
+    report(result, '技能绑定已更新')
+  } catch (error) {
+    fail(error)
+  } finally {
+    bindingSaving.value = false
+  }
+}
+
+const bindingModeLabel = computed(() => ({
+  inherit: '跟随全局',
+  all: '全部可用',
+  selected: '仅选择',
+  off: '已关闭',
+})[bindingDraftMode.value] || '未知')
+
+function bindingModeText(mode?: string | null) {
+  return ({
+    inherit: '跟随全局',
+    all: '全部可用',
+    selected: '仅选择',
+    off: '已关闭',
+  } as Record<string, string>)[String(mode || '').toLowerCase()] || '旧规则'
+}
+
 
 const skillCatalogStats = computed(() => {
   const stats: Record<string, number> = {}
@@ -528,29 +635,54 @@ const skillVisibilityPreview = computed(() => {
   return { total, visible, filtered: total - visible }
 })
 
-/* ---------------- 技能双栏穿梭 ---------------- */
-type SkillsMode = 'inherit' | 'custom' | 'off'
+/* ---------------- 技能绑定：全部可用 / 仅选择 / 关闭 ---------------- */
+type SkillsMode = 'inherit' | 'all' | 'selected' | 'off'
 
 const skillSearch = ref('')
 const skillOriginFilter = ref<string[]>([])
 const skillsMode = ref<SkillsMode>('inherit')
-/** 离开「自定义」时暂存右栏草稿，切回时可恢复，避免误清空。 */
+/** 离开「仅选择」时暂存草稿，切回时可恢复，避免误清空。 */
 const skillDraftCache = ref<string[]>([])
-const skillOriginalInclude = ref<string[]>([])
+const skillOriginalNames = ref<string[]>([])
+/** 打开表单时该档案仍在用旧 include/exclude 规则，保存后会转换为显式清单。 */
+const skillLegacyBinding = ref(false)
 
 const ORIGIN_ORDER = ['builtin', 'imported', 'external', 'inline', 'mcp', 'class']
 
-function modeFromInclude(values: string[]): SkillsMode {
-  if (!values.length) return 'inherit'
-  if (values.length === 1 && values[0].toLowerCase() === 'none') return 'off'
-  return 'custom'
+function modeFromSelection(skills: AdminAgent['skills'] | undefined): SkillsMode {
+  const mode = String(skills?.mode || '').toLowerCase()
+  if (mode === 'inherit' || mode === 'all' || mode === 'selected' || mode === 'off') {
+    return mode
+  }
+
+  const include = skills?.include || []
+  if (include.some((item) => item.toLowerCase() === 'none')) return 'off'
+  if (include.length) return 'selected'
+  return 'inherit'
+}
+
+/** 旧 include/exclude 按当前技能库展开为显式名称，仅用于表单回填预览。 */
+function legacySelectionNames(skills: AdminAgent['skills'] | undefined): string[] {
+  const include = skills?.include || []
+  if (!include.length || include.some((item) => item.toLowerCase() === 'none')) return []
+  const exclude = skills?.exclude || []
+  return skillCatalog.value
+    .filter((skill) => include.some((pattern) => globMatch(skill.name, pattern)))
+    .filter((skill) => !exclude.some((pattern) => globMatch(skill.name, pattern)))
+    .map((skill) => skill.name)
 }
 
 const skillsModeLabel = computed(() => ({
-  inherit: '继承全局',
-  custom: `自定义 ${skillIncludeValues.value.length} 项`,
-  off: '显式关闭',
+  inherit: '跟随全局',
+  all: `全部可用 · ${skillVisibilityPreview.value.visible}`,
+  selected: `仅选择 ${skillNameValues.value.length} 项`,
+  off: '已关闭',
 })[skillsMode.value])
+
+function syncSkillsModeFromNames() {
+  // 显式清单为空表示“一个都不启用”，保持 selected；不自动切模式，避免误改语义。
+  if (skillsMode.value !== 'selected') skillsMode.value = 'selected'
+}
 
 const skillOriginOptions = computed(() => ORIGIN_ORDER.map((key) => ({
   value: key,
@@ -571,12 +703,9 @@ function conflictFor(name: string): SkillConflict | undefined {
   return skillConflictMap.value.get(name.toLowerCase())
 }
 
-/** 左栏条目相对当前右栏的状态：已绑定 / 被通配模式覆盖 / 可选。 */
+/** 左栏条目相对当前绑定的状态：已选 / 可选。 */
 function skillBindingState(name: string): 'bound' | 'pattern' | '' {
-  const include = skillIncludeValues.value
-  if (include.some((item) => item.toLowerCase() === name.toLowerCase())) return 'bound'
-  if (include.some((item) => item.includes('*') && globMatch(name, item))) return 'pattern'
-  return ''
+  return skillNameValues.value.some((item) => item.toLowerCase() === name.toLowerCase()) ? 'bound' : ''
 }
 
 const skillLibraryGroups = computed(() => {
@@ -620,7 +749,7 @@ interface BoundSkillItem {
   matched: number
 }
 
-const boundSkills = computed<BoundSkillItem[]>(() => skillIncludeValues.value.map((value) => {
+const boundSkills = computed<BoundSkillItem[]>(() => skillNameValues.value.map((value) => {
   const exact = skillCatalog.value.find((skill) =>
     skill.name.toLowerCase() === value.toLowerCase())
   if (exact) {
@@ -633,67 +762,61 @@ const boundSkills = computed<BoundSkillItem[]>(() => skillIncludeValues.value.ma
       matched: 1,
     }
   }
-  const wildcard = value.includes('*')
+
   return {
     value,
-    origin: wildcard ? 'pattern' : 'unknown',
-    description: wildcard ? '通配模式：匹配到的技能会随全局清单变化' : '当前技能库中不存在该技能，保存后不会生效',
-    path: wildcard ? '' : '',
-    wildcard,
-    matched: wildcard
-      ? skillCatalog.value.filter((skill) => globMatch(skill.name, value)).length
-      : 0,
+    origin: 'unknown',
+    description: '当前技能库中不存在该技能：可能来自未连接的 MCP 服务器，或技能已被删除。',
+    path: '',
+    wildcard: false,
+    matched: 0,
   }
 }))
 
 const skillDirty = computed(() =>
-  JSON.stringify([...skillIncludeValues.value].sort()) !==
-  JSON.stringify([...skillOriginalInclude.value].sort()))
+  JSON.stringify([...skillNameValues.value].sort()) !==
+  JSON.stringify([...skillOriginalNames.value].sort()) ||
+  skillsMode.value !== modeFromSelection(agentOriginal.value?.skills))
 
 function applyInclude(values: string[]) {
-  agentForm.skillsInclude = values.join(', ')
-}
-
-function syncSkillsModeFromInclude() {
-  const mode = modeFromInclude(skillIncludeValues.value)
-  if (skillsMode.value !== mode) skillsMode.value = mode
+  skillNameValues.value = values
 }
 
 function addSkill(name: string) {
-  const include = [...skillIncludeValues.value]
-  if (include.some((item) => item.toLowerCase() === name.toLowerCase())) return
-  include.push(name)
-  applyInclude(include)
-  syncSkillsModeFromInclude()
+  const names = [...skillNameValues.value]
+  if (names.some((item) => item.toLowerCase() === name.toLowerCase())) return
+  names.push(name)
+  applyInclude(names)
+  syncSkillsModeFromNames()
 }
 
 function removeSkill(value: string) {
-  applyInclude(skillIncludeValues.value.filter((item) => item !== value))
-  syncSkillsModeFromInclude()
+  applyInclude(skillNameValues.value.filter((item) => item !== value))
+  if (skillsMode.value !== 'selected') skillsMode.value = 'selected'
 }
 
 function clearBoundSkills() {
   applyInclude([])
-  syncSkillsModeFromInclude()
 }
 
 function addAllFiltered() {
-  const include = [...skillIncludeValues.value]
-  const known = new Set(include.map((item) => item.toLowerCase()))
+  const names = [...skillNameValues.value]
+  const known = new Set(names.map((item) => item.toLowerCase()))
   skillLibraryGroups.value.forEach((group) => {
     group.items.forEach((skill) => {
       if (skillBindingState(skill.name)) return
       if (known.has(skill.name.toLowerCase())) return
       known.add(skill.name.toLowerCase())
-      include.push(skill.name)
+      names.push(skill.name)
     })
   })
-  applyInclude(include)
+  applyInclude(names)
+  syncSkillsModeFromNames()
 }
 
 function undoSkills() {
-  applyInclude([...skillOriginalInclude.value])
-  syncSkillsModeFromInclude()
+  applyInclude([...skillOriginalNames.value])
+  skillsMode.value = modeFromSelection(agentOriginal.value?.skills)
 }
 
 /** 关闭抽屉前提示未保存的技能改动。 */
@@ -712,25 +835,16 @@ function requestCloseEditor() {
 }
 
 watch(skillsMode, (mode) => {
-  // 表单回填时 mode 与 include 已经一致，不需要再改表单。
-  if (modeFromInclude(skillIncludeValues.value) === mode) return
-  if (mode === 'custom') {
-    if (skillDraftCache.value.length) {
+  if (mode === 'selected') {
+    if (!skillNameValues.value.length && skillDraftCache.value.length) {
       applyInclude([...skillDraftCache.value])
-    } else {
-      const baseline = skillCatalog.value
-        .filter((skill) => skill.defaultVisible !== false)
-        .map((skill) => skill.name)
-      applyInclude(baseline)
     }
     return
   }
-  if (mode === 'off') {
-    if (skillIncludeValues.value.length) skillDraftCache.value = [...skillIncludeValues.value]
-    applyInclude(['none'])
-    return
+
+  if (skillNameValues.value.length) {
+    skillDraftCache.value = [...skillNameValues.value]
   }
-  if (skillIncludeValues.value.length) skillDraftCache.value = [...skillIncludeValues.value]
   applyInclude([])
 })
 
@@ -822,6 +936,8 @@ async function loadAll() {
       skillScanPaths.value = skillRes.value.scanPaths || []
       skillScannedAt.value = skillRes.value.scannedAt || null
       skillIntegrations.value = skillRes.value.integrations || []
+      skillBindings.value = skillRes.value.bindings || []
+      skillMigration.value = skillRes.value.migration || null
       builtinVisibleToAgents.value = skillRes.value.builtinVisibleToAgents !== false
       skillLoadError.value = ''
     } else {
@@ -964,10 +1080,17 @@ function openAgent(row?: AdminAgent) {
   skillSearch.value = ''
   skillOriginFilter.value = []
   skillDraftCache.value = []
-  const initialInclude = row ? [...row.skills.include] : []
-  skillOriginalInclude.value = initialInclude
-  skillsMode.value = modeFromInclude(initialInclude)
-  if (skillsMode.value === 'custom') skillDraftCache.value = [...initialInclude]
+  const initialMode = modeFromSelection(row?.skills)
+  const initialNames = row
+    ? (Array.isArray(row.skills.names) && row.skills.names.length
+      ? [...row.skills.names]
+      : legacySelectionNames(row.skills))
+    : []
+  skillOriginalNames.value = initialNames
+  skillsMode.value = initialMode
+  skillLegacyBinding.value = Boolean(row && !row.skills.mode &&
+    ((row.skills.include?.length || 0) > 0 || (row.skills.exclude?.length || 0) > 0))
+  if (initialMode === 'selected') skillDraftCache.value = [...initialNames]
   editingId.value = row?.id || ''
   editorType.value = 'agents'
   reset(agentForm)
@@ -979,6 +1102,8 @@ function openAgent(row?: AdminAgent) {
       toolsExcludeCategories: row.tools.excludeCategories.join(', '),
       skillsInclude: row.skills.include.join(', '),
       skillsExclude: row.skills.exclude.join(', '),
+      skillsNames: initialNames,
+      skillsMode: initialMode,
       skillsAdditionalPaths: row.skills.additionalPaths.join(', '),
       skillsEnableScripts: row.skills.enableScripts ?? null,
       skillsMcpSources: (row.skills.mcpSources || []).join(', '),
@@ -991,7 +1116,8 @@ function openAgent(row?: AdminAgent) {
       temperature: 0.3, maxOutputTokens: null, compactionTokenBudget: 48000,
       enableAgentMode: true, enableTodo: true, enableMemory: true, enableSkills: true, enableCompaction: true,
       toolsInclude: '', toolsExclude: '', toolsExcludeCategories: '',
-      skillsInclude: '', skillsExclude: '', skillsAdditionalPaths: '', skillsEnableScripts: null, skillsMcpSources: '',
+      skillsInclude: '', skillsExclude: '', skillsNames: [], skillsMode: 'inherit',
+      skillsAdditionalPaths: '', skillsEnableScripts: null, skillsMcpSources: '',
       mcpServers: [], enabled: true, isDefault: false,
     })
   }
@@ -1470,8 +1596,11 @@ function agentPayload() {
       excludeCategories: parseList(agentForm.toolsExcludeCategories),
     },
     skills: {
-      include: parseList(agentForm.skillsInclude),
-      exclude: parseList(agentForm.skillsExclude),
+      // 新绑定模型：mode + names；include/exclude 仅作兼容字段，保存时清空。
+      mode: skillsMode.value,
+      names: skillsMode.value === 'selected' ? [...skillNameValues.value] : [],
+      include: [],
+      exclude: [],
       additionalPaths: parseList(agentForm.skillsAdditionalPaths),
       enableScripts: agentForm.skillsEnableScripts ?? null,
       mcpSources: parseList(agentForm.skillsMcpSources),
@@ -1503,10 +1632,17 @@ function agentDiff(payload: Record<string, any>, row: AdminAgent) {
     source.enableSkills ? '技能' : '',
     source.enableCompaction ? '压缩' : '',
   ].filter(Boolean).join(' · ')
-  const describeSkills = (include: string[]) => {
-    if (!include.length) return '继承全局'
-    if (include.length === 1 && include[0].toLowerCase() === 'none') return '显式关闭'
-    return `自定义 ${include.length} 项：${include.join(', ')}`
+  const describeSkills = (skills: Record<string, any>) => {
+    const mode = String(skills?.mode || '').toLowerCase()
+    const names = Array.isArray(skills?.names) ? skills.names : []
+    if (mode === 'off') return '已关闭'
+    if (mode === 'all') return '全部可用'
+    if (mode === 'selected') return `仅选择 ${names.length} 项${names.length ? `：${names.join(', ')}` : ''}`
+    if (mode === 'inherit') return '跟随全局'
+    const include = skills?.include || []
+    if (!include.length && !(skills?.exclude || []).length) return '跟随全局（旧规则）'
+    if (include.length === 1 && include[0].toLowerCase() === 'none') return '已关闭（旧规则）'
+    return `旧规则 ${include.length} 项（保存后转换为显式清单）`
   }
 
   add('名称', row.name, payload.name)
@@ -1517,8 +1653,7 @@ function agentDiff(payload: Record<string, any>, row: AdminAgent) {
   add('工具白名单', row.tools.include, payload.tools.include)
   add('工具黑名单', row.tools.exclude, payload.tools.exclude)
   add('排除类别', row.tools.excludeCategories, payload.tools.excludeCategories)
-  add('技能绑定', describeSkills(row.skills.include), describeSkills(payload.skills.include))
-  add('技能黑名单', row.skills.exclude, payload.skills.exclude)
+  add('技能绑定', describeSkills(row.skills), describeSkills(payload.skills))
   add('额外技能目录', row.skills.additionalPaths, payload.skills.additionalPaths)
   add('技能脚本', row.skills.enableScripts, payload.skills.enableScripts)
   add('MCP 技能源', row.skills.mcpSources || [], payload.skills.mcpSources)
@@ -2034,6 +2169,10 @@ function emptyDescription(kind: TabName) {
       </div>
 
       <div v-else-if="tab === 'tools'">
+        <el-alert type="info" :closable="false" show-icon class="tool-system-note">
+          技能调用工具（list_skills / load_skill / read_skill_resource / run_skill_script）是系统工具，
+          由运行时按技能绑定自动注入，不在此列表；脚本执行由「技能」页的全局与档案开关控制。
+        </el-alert>
         <el-table
           v-loading="loading" element-loading-text="正在加载工具配置…" :data="filteredTools"
           row-key="name" size="small" class="config-table" max-height="460"
@@ -2147,24 +2286,44 @@ function emptyDescription(kind: TabName) {
             <span class="cell-sub">扫描 {{ skillScanPaths.length }} 个目录 · 最近扫描 {{ skillScannedLabel }}</span>
           </div>
           <div class="skill-tools">
-            <el-input
-              v-model="keyword" class="search-input" clearable :prefix-icon="Search"
-              placeholder="搜索技能名 / 描述 / 路径"
-            />
-            <el-select
-              v-model="skillPageOrigin" multiple collapse-tags collapse-tags-tooltip
-              placeholder="全部来源" style="width: 132px"
-            >
-              <el-option
-                v-for="item in skillOriginStats" :key="item.key"
-                :label="`${item.label} (${item.count})`" :value="item.key"
+            <el-radio-group v-model="skillView" size="small" class="skill-view-switch">
+              <el-radio-button value="library">技能库</el-radio-button>
+              <el-radio-button value="bindings">智能体绑定</el-radio-button>
+            </el-radio-group>
+            <template v-if="skillView === 'library'">
+              <el-input
+                v-model="keyword" class="search-input" clearable :prefix-icon="Search"
+                placeholder="搜索技能名 / 描述 / 路径"
               />
-            </el-select>
-            <el-button :icon="Refresh" :loading="loading" @click="loadAll">刷新</el-button>
-            <PermissionButton code="skills.import" :icon="Upload" @click="openImport">导入</PermissionButton>
+              <el-select
+                v-model="skillPageOrigin" multiple collapse-tags collapse-tags-tooltip
+                placeholder="全部来源" style="width: 132px"
+              >
+                <el-option
+                  v-for="item in skillOriginStats" :key="item.key"
+                  :label="`${item.label} (${item.count})`" :value="item.key"
+                />
+              </el-select>
+              <el-button :icon="Refresh" :loading="loading" @click="loadAll">刷新</el-button>
+              <PermissionButton code="skills.import" :icon="Upload" @click="openImport">导入</PermissionButton>
+            </template>
+            <el-button v-else :icon="Refresh" :loading="loading" @click="loadAll">刷新</el-button>
           </div>
         </div>
 
+        <el-alert
+          v-if="skillMigration && skillMigration.converted > 0"
+          type="info" :closable="false" show-icon class="skill-migration-alert"
+          :title="`已迁移 ${skillMigration.converted} 个智能体的旧技能绑定`"
+        >
+          <div class="skill-error-body">
+            <span class="cell-ellipsis" :title="skillMigration.warnings.join('；')">
+              旧 include/exclude 通配已按当前技能库展开为显式清单，之后新增技能不会自动纳入。
+            </span>
+          </div>
+        </el-alert>
+
+        <template v-if="skillView === 'library'">
         <el-alert
           v-if="skillLoadError" type="error" :closable="false" show-icon class="skill-load-error"
           title="技能列表加载失败"
@@ -2478,6 +2637,89 @@ function emptyDescription(kind: TabName) {
             </el-collapse-item>
           </el-collapse>
         </div>
+        </template>
+
+        <template v-else>
+          <div class="skill-binding-view">
+            <div class="binding-agents">
+              <div class="binding-agents-head">
+                <b>智能体</b><span class="cell-sub">{{ skillBindings.length }} 个</span>
+              </div>
+              <button
+                v-for="item in skillBindings" :key="item.agentId" type="button"
+                class="binding-agent-item" :class="{ active: item.agentId === bindingAgentId }"
+                @click="selectBindingAgent(item.agentId)"
+              >
+                <span class="binding-agent-name">{{ item.agentName }}</span>
+                <span class="cell-sub">
+                  {{ item.legacy ? '旧规则待迁移' : bindingModeText(item.mode) }} · {{ item.effectiveSkills.length }} 个技能
+                </span>
+              </button>
+              <div v-if="!skillBindings.length" class="config-empty">
+                <b>没有可绑定的智能体</b>
+                <span>请先在「智能体」页签创建档案。</span>
+              </div>
+            </div>
+
+            <div v-if="bindingAgent" class="binding-editor">
+              <div class="binding-editor-head">
+                <div>
+                  <b>{{ bindingAgent.agentName }}</b>
+                  <span class="cell-sub">这里只决定启用哪些技能；技能从哪发现由「扫描与接入设置」维护。</span>
+                </div>
+                <el-tag v-if="bindingAgent.legacy" type="warning" effect="plain">旧规则</el-tag>
+                <el-tag v-if="!bindingAgent.enableSkills" type="info" effect="plain">模块已关闭</el-tag>
+              </div>
+
+              <el-alert
+                v-if="bindingAgent.legacy" type="warning" :closable="false" show-icon class="skill-legacy-alert"
+                title="该档案仍在使用旧 include/exclude 规则"
+              >
+                保存后会按当前技能库转换为显式清单；之后新增技能需要手动勾选。
+              </el-alert>
+
+              <el-radio-group v-model="bindingDraftMode" size="small">
+                <el-radio-button value="inherit">跟随全局</el-radio-button>
+                <el-radio-button value="all">全部可用</el-radio-button>
+                <el-radio-button value="selected">仅选择</el-radio-button>
+                <el-radio-button value="off">关闭</el-radio-button>
+              </el-radio-group>
+              <p class="field-hint">
+                当前：{{ bindingModeLabel }}。技能调用工具由运行时自动注入，
+                普通工具开关不会影响它；脚本执行由「技能脚本」开关控制。
+              </p>
+
+              <div v-if="bindingDraftMode === 'selected'" class="binding-skill-list">
+                <el-input v-model="bindingSearch" size="small" clearable :prefix-icon="Search" placeholder="搜索技能名 / 描述 / 来源" />
+                <div class="binding-skill-scroll">
+                  <label v-for="skill in bindingCatalog" :key="skill.name" class="binding-skill-item">
+                    <el-checkbox :model-value="bindingNameEnabled(skill.name)" @change="toggleBindingName(skill.name)" />
+                    <span class="binding-skill-name">{{ skill.name }}</span>
+                    <el-tag size="small" :type="originTagType(skill.origin)" effect="plain">{{ originLabel(skill.origin) }}</el-tag>
+                    <em class="binding-skill-desc">{{ skill.description || '（无描述）' }}</em>
+                  </label>
+                  <div v-if="!bindingCatalog.length" class="transfer-empty">没有匹配的技能。</div>
+                </div>
+                <div class="field-hint">已选 {{ bindingDraftNames.length }} 项；列表为空表示不启用任何技能。</div>
+              </div>
+              <div v-else class="skills-mode-note">
+                <b>{{ bindingModeLabel }}</b>
+                <span v-if="bindingDraftMode === 'all'">启用技能库中全部可见技能，之后新增的技能自动可用。</span>
+                <span v-else-if="bindingDraftMode === 'off'">该档案不加载任何技能，也不注入技能工具。</span>
+                <span v-else>沿用默认智能体（全局基线）的技能绑定。</span>
+              </div>
+
+              <div class="binding-actions">
+                <span class="cell-sub cell-ellipsis" :title="bindingAgent.effectiveSkills.join('、')">
+                  当前生效：{{ bindingAgent.effectiveSkills.join('、') || '无' }}
+                </span>
+                <el-button type="primary" size="small" :disabled="!bindingDirty || !canEdit" :loading="bindingSaving" @click="saveBinding">
+                  保存绑定
+                </el-button>
+              </div>
+            </div>
+          </div>
+        </template>
       </div>
 
       <div class="config-footnote">
@@ -2646,28 +2888,40 @@ function emptyDescription(kind: TabName) {
                   </el-tab-pane>
 
                   <el-tab-pane name="skills" :label="`技能 · ${skillsModeLabel}`">
-                    <div class="skills-binding" data-field="skillsInclude" :class="{ 'has-error': shownError('skillsInclude') }">
+                    <div class="skills-binding" data-field="skillsNames" :class="{ 'has-error': shownError('skillsInclude') }">
                       <div class="skills-mode">
                         <el-radio-group v-model="skillsMode" size="small">
-                          <el-radio-button value="inherit">继承全局</el-radio-button>
-                          <el-radio-button value="custom">自定义绑定</el-radio-button>
-                          <el-radio-button value="off">显式关闭</el-radio-button>
+                          <el-radio-button value="inherit">跟随全局</el-radio-button>
+                          <el-radio-button value="all">全部可用</el-radio-button>
+                          <el-radio-button value="selected">仅选择</el-radio-button>
+                          <el-radio-button value="off">关闭</el-radio-button>
                         </el-radio-group>
                         <span class="field-hint">
-                          继承 = 跟随全局可见清单；自定义 = 以右栏为准并覆盖全局；关闭 = 不加载任何技能。
+                          绑定只表达“启用哪些技能”；技能从哪发现由「技能 → 扫描与接入设置」决定。
                         </span>
                       </div>
                       <p v-if="shownError('skillsInclude')" class="skills-error">{{ shownError('skillsInclude') }}</p>
 
+                      <el-alert
+                        v-if="skillLegacyBinding" type="warning" :closable="false" show-icon class="skill-legacy-alert"
+                        title="该档案仍在使用旧 include/exclude 规则"
+                      >
+                        已按当前技能库展开为显式清单；保存后规则固定为“勾选的技能”，新增技能需要手动勾选。
+                      </el-alert>
+
                       <div v-if="skillsMode === 'inherit'" class="skills-mode-note">
-                        <b>继承全局</b>
-                        <span>当前可获得全局可见的 {{ skillVisibilityPreview.visible }} 个技能（受全局 include/exclude 与内置可见性规则约束）。</span>
-                        <el-button size="small" text @click="skillsMode = 'custom'">改为自定义绑定</el-button>
+                        <b>跟随全局</b>
+                        <span>沿用默认智能体（全局基线）的技能绑定；当前技能库共 {{ skillCatalog.length }} 个。</span>
+                        <el-button size="small" text @click="skillsMode = 'all'">改为全部可用</el-button>
+                      </div>
+                      <div v-else-if="skillsMode === 'all'" class="skills-mode-note">
+                        <b>全部可用</b>
+                        <span>启用当前技能库全部可见技能（{{ skillVisibilityPreview.visible }} 个）；之后新增的技能自动可用。</span>
                       </div>
                       <div v-else-if="skillsMode === 'off'" class="skills-mode-note warn">
-                        <b>显式关闭</b>
-                        <span>该档案不加载任何技能（include = <code>none</code>）；草稿会保留，切回自定义即可恢复。</span>
-                        <el-button size="small" text :disabled="!skillDraftCache.length" @click="skillsMode = 'custom'">恢复草稿</el-button>
+                        <b>已关闭</b>
+                        <span>该档案不加载任何技能，也不会注入技能工具；草稿会保留，切回“仅选择”即可恢复。</span>
+                        <el-button size="small" text :disabled="!skillDraftCache.length" @click="skillsMode = 'selected'">恢复草稿</el-button>
                       </div>
 
                       <div v-else class="skill-transfer">
@@ -2727,36 +2981,32 @@ function emptyDescription(kind: TabName) {
 
                         <div class="transfer-col">
                           <div class="transfer-head">
-                            <div><b>已绑定技能</b><span class="cell-sub">{{ boundSkills.length }} 项</span></div>
+                            <div><b>已启用技能</b><span class="cell-sub">{{ boundSkills.length }} 项</span></div>
                             <el-button size="small" text :disabled="!boundSkills.length" @click="clearBoundSkills">全部清空</el-button>
                           </div>
                           <p class="transfer-note">
-                            以右栏为准；技能按集合匹配，<b>顺序不影响生效</b>，因此不提供拖拽排序。
+                            勾选后按名称启用（集合语义，顺序不影响生效）；不再支持通配，新增技能需要手动勾选。
                           </p>
                           <div class="transfer-list">
                             <div v-for="item in boundSkills" :key="item.value" class="transfer-item bound-item">
                               <div class="transfer-item-main">
                                 <b>{{ item.value }}</b>
-                                <el-tag v-if="item.wildcard" size="small" type="warning" effect="plain">通配模式</el-tag>
-                                <el-tag v-else-if="item.origin !== 'unknown'" size="small" :type="originTagType(item.origin)" effect="plain">{{ originLabel(item.origin) }}</el-tag>
-                                <el-tag v-else size="small" type="danger" effect="plain">不存在</el-tag>
-                                <el-tag v-if="!item.wildcard && conflictFor(item.value)" size="small" type="warning" effect="plain">冲突</el-tag>
+                                <el-tag v-if="item.origin !== 'unknown'" size="small" :type="originTagType(item.origin)" effect="plain">{{ originLabel(item.origin) }}</el-tag>
+                                <el-tag v-else size="small" type="danger" effect="plain">不在技能库</el-tag>
+                                <el-tag v-if="conflictFor(item.value)" size="small" type="warning" effect="plain">冲突</el-tag>
                               </div>
-                              <div class="transfer-item-desc">
-                                {{ item.description || '（无描述）' }}
-                                <template v-if="item.wildcard"> · 当前匹配 {{ item.matched }} 个</template>
-                              </div>
+                              <div class="transfer-item-desc">{{ item.description || '（无描述）' }}</div>
                               <div class="transfer-item-foot">
                                 <code>{{ item.path }}</code>
                                 <el-button size="small" text @click="removeSkill(item.value)">移除</el-button>
                               </div>
                             </div>
                             <div v-if="!boundSkills.length" class="transfer-empty">
-                              右栏为空等同于继承全局；如需完全不加载请选择「显式关闭」。
+                              当前没有勾选任何技能；如需启用请从左侧添加，或改选「全部可用」。
                             </div>
                           </div>
                           <div class="transfer-foot">
-                            <span class="field-hint">清空右栏 = 回到继承全局。</span>
+                            <span class="field-hint">清空列表 = “仅选择”但不启用任何技能。</span>
                             <el-button size="small" text :disabled="!skillDirty" @click="undoSkills">撤销未保存变更</el-button>
                           </div>
                         </div>
@@ -2768,8 +3018,8 @@ function emptyDescription(kind: TabName) {
                       </div>
 
                       <p class="field-hint">
-                        「高级选项」中的 exclude 优先于右栏（右栏包含也会被排除）；额外目录只是追加扫描路径，不等于绑定。
-                        内置技能{{ builtinVisibleToAgents ? '默认随全局可见' : '默认不自动可见，需显式绑定' }}。
+                        技能调用工具（list_skills / load_skill / read_skill_resource / run_skill_script）由运行时自动注入，
+                        不在工具页单独开关；脚本能否执行由下方「技能脚本」与全局 skills.enableScripts 控制。
                       </p>
                     </div>
                   </el-tab-pane>
@@ -2896,15 +3146,11 @@ function emptyDescription(kind: TabName) {
                           <el-option v-for="category in toolCategoryChoices" :key="category" :label="category" :value="category" />
                         </el-select>
                       </el-form-item>
-                      <el-form-item label="技能黑名单 exclude">
-                        <el-select
-                          v-model="skillExcludeValues" multiple filterable allow-create default-first-option
-                          collapse-tags placeholder="与全局黑名单合并" style="width: 100%"
-                        >
-                          <el-option-group v-for="group in skillChoiceGroups" :key="group.label" :label="group.label">
-                            <el-option v-for="item in group.items" :key="item.value" :label="item.value" :value="item.value" />
-                          </el-option-group>
-                        </el-select>
+                      <el-form-item label="技能调用工具">
+                        <p class="field-hint" style="margin: 0">
+                          list_skills / load_skill / read_skill_resource / run_skill_script 是系统工具：
+                          在技能绑定后由运行时自动注入，不进入工具清单，也不能被工具白名单/黑名单关闭。
+                        </p>
                       </el-form-item>
                       <el-form-item label="额外技能目录">
                         <el-select

@@ -2850,3 +2850,80 @@ CDP（`Emulation.setDeviceMetricsOverride`）逐宽度执行：切五个页签 �
 - 内联技能暂不支持从技能列表直接新建，仍需在设置区操作；技能详情侧滑仍只读。
 - 来源表未做拖拽排序与批量启停；来源很多时依赖表格内滚动与搜索。
 - 类技能/插件来源只读，不能在界面启停，需要改 `appsettings` 或插件注册。
+
+## 48. 技能体系重设计：内置工具、绑定模型与迁移验证（2026-12-17，本轮）
+
+### 48.1 环境与构建
+
+| 项 | 值 |
+| --- | --- |
+| 后端 | `dotnet build src/AgentHarness.Web -c Debug`（.NET 11）通过 |
+| 前端 | `npm run build`（Vue 3 + TS + Element Plus）通过；产物同步到 `src/AgentHarness.Web/bin/Debug/net11.0/wwwroot` |
+| 离线自测 | `AgentHarness.Cli --self-test`：**74/74 通过**（新增“技能绑定模型：迁移映射 + 系统工具不被误关”） |
+| 在线 | `http://localhost:5183`，SQLite `/tmp/agentux.db`（含迁移前旧数据），5 个智能体、5 个技能、2 条来源行 |
+
+### 48.2 第一轮：离线自测与单元级验证
+
+| 用例 | 结果 |
+| --- | --- |
+| `SkillBinding.FromLegacy(["workspace-*"])` | `selected` + `workspace-inspector`，并产生通配提示 |
+| `include=["none"]` | `off` |
+| `include=[] & exclude=["web-*"]` | `selected` + 其余 2 项 |
+| `include=[] & exclude=[]` | `inherit` |
+| `Apply(selected/off/all/legacy)` | 分别 1 / 0 / 3 / 1 个技能 |
+| 过滤器返回 `false` 时运行 | `load_skill`、`list_skills` 仍在 `ChatOptions.Tools`，`read_file` 被过滤（系统工具豁免） |
+| 提供器工具 | 4 个技能工具全部 `IsSystem=true` |
+
+自测过程中修正了一处既有断言：内置工具行从 28 降为 24（schema v12 删除 4 条技能工具行），已更新期望值。
+
+### 48.3 第二轮：在线 API 与对话
+
+| 用例 | 请求 | 结果 |
+| --- | --- | --- |
+| 旧数据迁移 | 用迁移前备份对比 `ah_agents.ToolsJson/SkillsJson` | researcher：`include=["workspace-*","web-search"]` → `selected` + 2 名称，`enableScripts=false`；planner：`inherit` + `enableScripts=false`；工具清单中的 `*skill*` / `run_skill_script` 被移除；标记 `skills.binding.v2` 写入 |
+| 工具清单 | `GET /api/admin/tools` | 24 条，`category=skill` 为 0 条 |
+| 系统工具标识 | `GET /api/meta?agent=researcher` | `list_skills/load_skill/read_skill_resource` 均 `isSystem=true`；因 `enableScripts=false` 不返回 `run_skill_script` |
+| 白名单不再误关 | researcher 的 `tools.include` 不含技能工具 | `load_skill` 仍出现在 meta 与对话 `model_request.toolCount=24` |
+| 绑定隔离 | `PUT /api/admin/skills/bindings/coder {"mode":"selected","names":["web-search"]}` | coder 只剩 `web-search`（含脚本工具）；default 仍 5 个技能；随后恢复 `inherit` |
+| 技能工具可用 | `POST /api/chat`（researcher，“列出技能，加载第一个技能”） | SSE 中依次出现 `list_skills` → `load_skill`，最终 `done` |
+| 空技能不暴露 | 绑定 `off` 时 `/api/meta` | 技能为空、无技能工具（由绑定隔离用例覆盖） |
+
+### 48.4 第三轮：浏览器全流程与响应式
+
+通过 CDP 驱动真实 Chrome（1440×900 起，覆盖 1920/1440/1280/1024/390）：
+
+| 检查 | 结果 |
+| --- | --- |
+| 登录 → 配置中心 → 技能页 | 正常；技能页出现「技能库 / 智能体绑定」切换 |
+| 技能库 | 5 行、来源筛选、冲突列、详情侧滑正常；侧滑 `scrollWidth == clientWidth` |
+| 智能体绑定 | 5 个档案；选择“编码助手”显示四态单选、当前生效 5 个技能；勾选/保存提示 `技能绑定已更新`；恢复 `跟随全局` 成功 |
+| 智能体表单技能区 | 单选项为「跟随全局 / 全部可用 / 仅选择 / 关闭」，`skillLegacyBinding` 提示按需出现，无表单错误 |
+| 工具页 | 顶部显示系统工具说明，列表无技能工具 |
+| 视口溢出 | 技能库与绑定视图在 1920/1440/1280/1024 均 `documentElement.scrollWidth == clientWidth`；390 下为 390/390，绑定编辑区 296/296，详情抽屉 390/390，智能体抽屉 390/390 |
+| 旧功能回归 | 登录、对话 SSE、配置中心五个页签、工具/MCP 列表、技能导入入口均正常；无控制台报错 |
+
+截图：`/tmp/round3-bindings-390.png`、`/tmp/round3-skills-390.png`、`/tmp/round3-agent-390.png`、`/tmp/bindings-1440.png`、`/tmp/detail-1440.png`。
+
+### 48.5 本轮修复的真实缺陷
+
+1. **工具白名单静默禁用技能工具（高）**
+   - 复现：给档案 `tools.include` 填一个不含 `*skill*` 的白名单（如 `["read_file"]`），旧实现会在 `ChatClientAgent` 统一过滤时把提供器注入的 `load_skill` 一并过滤；模型看得到技能广告却无法加载，`/api/meta` 也不显示技能工具。
+   - 根因：过滤器不区分用户工具与系统工具。
+   - 修复：`AITool.IsSystem` + 过滤时跳过；迁移把旧 `run_skill_script` 排除转换为 `enableScripts=false`。
+2. **工具分类误判（低）**
+   - 复现：MCP 工具名形如 `vendor__skill_search` 时，`ResolveToolCategory` 的名称包含 `skill` 规则会把它标成技能。
+   - 修复：仅对不含 MCP 前缀 `__` 的名称使用兜底规则；技能工具以 `Category=skill` 为准。
+3. **旧绑定与新模型双写冲突（中）**
+   - 复现：档案同时有 `include` 与新的 `mode/names` 时，旧 `CombineSkillSelection` 仍合并 include，导致 UI 显示与实际不一致。
+   - 修复：显式模式优先，保存时清空 `include/exclude`；读取时 `Legacy` 标记提示。
+4. **迁移丢失“不能跑脚本”限制（中）**
+   - 复现：researcher 旧配置依赖 `tools.exclude=["run_skill_script"]`；技能工具改为系统工具后该排除失效，脚本会被暴露。
+   - 修复：迁移命中脚本工具时写入 `skills.enableScripts=false`，并在报告中说明。
+
+### 48.6 未落地项与限制
+
+- 绑定只支持显式名称，没有技能包/标签实体；标签仅作为技能库筛选。
+- 迁移按“当前技能库快照”展开通配；迁移时未连接的 MCP 技能可能不在清单内，需要连接后手动勾选（报告会提示名称不在库）。
+- 绑定变更没有审计历史，只更新 `UpdatedAt`。
+- `list_skills` 为本项目额外提供（上游仅广告 + load/read/run）；暂未提供隐藏开关。
+- 浏览器验证覆盖 Chromium 1920/1440/1280/1024/390；未覆盖 Safari/Firefox 与 125% 系统缩放组合。

@@ -12,7 +12,9 @@ public sealed record AdminSkillSelectionDto(
     IReadOnlyList<string> Exclude,
     IReadOnlyList<string> AdditionalPaths,
     bool? EnableScripts,
-    IReadOnlyList<string>? McpSources = null);
+    IReadOnlyList<string>? McpSources = null,
+    string? Mode = null,
+    IReadOnlyList<string>? Names = null);
 
 public sealed record AdminAgentDto(
     string Id,
@@ -173,6 +175,30 @@ public sealed record SkillUpsertRequest(
     string? Description,
     string? Body,
     bool? Enabled);
+
+/// <summary>技能页的绑定更新：只表达启用哪些技能，不影响来源与工具清单。</summary>
+public sealed record SkillBindingRequest(
+    string? Mode,
+    IReadOnlyList<string>? Names,
+    bool? EnableScripts);
+
+/// <summary>技能绑定的当前状态（按智能体档案）。</summary>
+public sealed record AgentSkillBindingDto(
+    string AgentId,
+    string AgentName,
+    bool AgentEnabled,
+    bool EnableSkills,
+    string Mode,
+    IReadOnlyList<string> Names,
+    bool? EnableScripts,
+    IReadOnlyList<string> EffectiveSkills,
+    bool Legacy = false);
+
+/// <summary>旧绑定迁移结果：有变化时前端需要显式提示。</summary>
+public sealed record SkillBindingMigrationDto(
+    bool Applied,
+    int Converted,
+    IReadOnlyList<string> Warnings);
 
 /// <summary>模型档案（密钥只暴露环境变量名与是否已解析，不返回密钥值）。</summary>
 public sealed record AdminModelDto(

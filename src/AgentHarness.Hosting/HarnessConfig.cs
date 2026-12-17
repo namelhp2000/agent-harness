@@ -398,8 +398,19 @@ public sealed class ToolSelectionSettings
 
 public sealed class SkillSelectionSettings
 {
+    /// <summary>
+    /// 绑定模式：inherit（沿用基线）/ all（全部可见）/ selected（仅 names）/ off（关闭）。
+    /// 为空表示旧配置，按 include/exclude 的遗留语义处理。
+    /// </summary>
+    public string? Mode { get; set; }
+
+    /// <summary>selected 模式下启用的技能名（显式清单，按名称匹配，不含通配）。</summary>
+    public List<string> Names { get; set; } = [];
+
+    /// <summary>旧配置：技能名模式白名单（支持 * 通配）；mode 为空时生效。</summary>
     public List<string> Include { get; set; } = [];
 
+    /// <summary>旧配置：技能名模式黑名单；mode 为空时生效。</summary>
     public List<string> Exclude { get; set; } = [];
 
     /// <summary>该档案额外追加的技能目录。</summary>

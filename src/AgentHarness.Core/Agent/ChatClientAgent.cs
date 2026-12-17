@@ -412,10 +412,12 @@ public sealed class ChatClientAgent : AIAgent
             }
         }
 
-        // 2. 统一工具过滤（档案白名单 / 黑名单 / 类别排除）
+        // 2. 统一工具过滤（档案白名单 / 黑名单 / 类别排除）；系统工具（技能等）由模块开关控制，不参与过滤。
         if (this._options.ToolFilter is not null)
         {
-            context.Tools = (context.Tools ?? []).Where(tool => this._options.ToolFilter(tool)).ToList();
+            context.Tools = (context.Tools ?? [])
+                .Where(tool => tool.IsSystem || this._options.ToolFilter(tool))
+                .ToList();
         }
 
         // 3. 组装最终模型选项与去重后的工具表

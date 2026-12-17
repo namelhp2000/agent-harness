@@ -83,7 +83,8 @@ seed 标记（`seed.agents` / `seed.models` / `seed.tools` / `seed.mcp` / `seed.
 | --- | --- | --- | --- | --- |
 | GET | `/api/health` | — | `{status,time,provider,model,mock,approvalMode,profiles,database}` | 健康检查，不需要鉴权 |
 | GET | `/api/agents` | — | `{defaultAgent,agents[]}` | 智能体档案列表 |
-| GET | `/api/meta?agent=` | — | `MetaDto` | 工具/技能/MCP/审批/档案元数据 |
+| GET | `/api/meta?agent=` | — | `MetaDto` | 工具/技能/MCP/审批/档案元数据；技能系统工具带 `isSystem=true` |
+| PUT | `/api/admin/skills/bindings/{agentId}` | `{mode,names,enableScripts?}` | `MutationResult` | 技能页直接维护“该智能体启用哪些技能”；`mode` 为 `inherit/all/selected/off`；RBAC 复用 `skills.edit` |
 | GET | `/api/config?agent=` | — | 生效配置 + 能力诊断 | 可由 `web.enableConfigApi=false` 关闭 |
 | GET | `/api/sessions` | — | `SessionListItemDto[]` | 会话列表（数据库或文件） |
 | POST | `/api/sessions` | — | `SessionDetailDto` | 新建会话 |
@@ -316,14 +317,16 @@ set HARNESS_API_TARGET=http://localhost:5180&& npm run dev     # Windows CMD
 3. 工具栏：关键词搜索（名称、模型、说明、已加载技能等）、刷新、新增；窄屏下自动换行，搜索框占满一行；
 4. 列表：`el-table` + `v-loading`，加载中显示“正在加载…”，无数据时显示图标、标题、说明与“新增”快捷按钮（搜索无结果时仅提示换关键词）；
 5. 行操作：编辑、启用/禁用（开关带 loading）、设为默认（智能体/模型）、删除（二次确认）；内置工具模块隐藏删除，默认智能体/默认模型不可删除或停用；
-6. 表单抽屉：头部显示“新增/编辑 + 实体类型”、说明与（编辑智能体时）「预览生效配置」；智能体表单按 `01-07` 分区（基本信息、模型与模式、系统指令、能力范围、运行参数、模块开关、高级选项），模型为带 provider/模型/视觉徽标的下拉，工具/技能/MCP 为可搜索分组多选，数值项带范围提示，温度用滑块+数字，排除规则与额外目录收进「高级选项」折叠区；底部固定“取消 / 保存配置”与落库提示；
+6. 表单抽屉：头部显示“新增/编辑 + 实体类型”、说明与（编辑智能体时）「预览生效配置」；智能体表单按 `01-07` 分区（基本信息、模型与模式、系统指令、能力范围、运行参数、模块开关、高级选项），模型为带 provider/模型/视觉徽标的下拉，工具/MCP 为可搜索分组多选，技能为四态单选（跟随全局 / 全部可用 / 仅选择 / 关闭），选择“仅选择”时展示可搜索勾选清单并显示“不在技能库/冲突/旧规则待迁移”标记；数值项带范围提示，温度用滑块+数字，排除规则与额外目录收进「高级选项」折叠区；底部固定“取消 / 保存配置”与落库提示；
 7. 校验反馈：字段级 `error` 直接显示在对应控件下方（ID 模式、必填、数字范围、JSON 对象、stdio 命令、http URL、provider 注册、密钥环境变量名、内联技能正文等）；智能体表单随输入实时校验，但只对已交互字段飘红，底部显示“还有 N 项需要修正”并可「定位错误」滚动聚焦；服务端校验仍为最终依据，`ApiError.fields` 会以消息形式展示；
-8. 技能导入：技能标签页“导入技能”弹窗支持上传 zip 与填写 Git 地址（可选子目录）；导入后展示 `imported / skipped / directory`，并刷新列表与运行时；
-9. 技能浏览：技能行“浏览”打开文件弹窗，左侧 `el-tree` 展示 `SKILL.md`、`references/`、`scripts/` 等真实目录结构，右侧等宽字体预览文件内容；支持多技能来源切换、大小/语言/截断/二进制标记；后端对路径做目录内约束与 512 KB 预览上限；
-10. 保存成功 → 提示 `message`，刷新列表并触发父组件重新加载 `/api/agents`、`/api/meta` 与配置快照，实现运行时热更新；编辑智能体时先弹「变更摘要」（字段级 `原值 → 新值`），确认后才 `PUT`；
-11. 响应式：≤900px 工具栏换行、表头信息精简、表单双列改单列；≤820px 抽屉占满宽度、技能浏览改为上下布局；≤720px 表单单列、能力卡两列、页脚按钮纵向排列、标签页压缩内边距。
+8. 技能页信息架构：顶部「技能库 / 智能体绑定」切换。技能库只做发现与浏览（搜索、来源/标签筛选、来源设置、冲突、详情侧滑、被引用档案）；智能体绑定是独立视图（左侧档案列表 + 右侧四态单选与勾选清单），保存调用 `PUT /api/admin/skills/bindings/{agentId}`，只表达“启用哪些技能”；
+9. 技能导入：技能标签页“导入技能”弹窗支持上传 zip 与填写 Git 地址（可选子目录）；导入后展示 `imported / skipped / directory`，并刷新列表与运行时；
+10. 技能浏览：技能行“浏览”打开文件弹窗，左侧 `el-tree` 展示 `SKILL.md`、`references/`、`scripts/` 等真实目录结构，右侧等宽字体预览文件内容；支持多技能来源切换、大小/语言/截断/二进制标记；后端对路径做目录内约束与 512 KB 预览上限；
+11. 保存成功 → 提示 `message`，刷新列表并触发父组件重新加载 `/api/agents`、`/api/meta` 与配置快照，实现运行时热更新；编辑智能体时先弹「变更摘要」（字段级 `原值 → 新值`），确认后才 `PUT`；
+12. 系统工具标识：工具页顶部提示“技能调用工具是系统工具，不在此列表”；对话页能力卡显示“其中系统工具 N”，`/api/meta` 的 `tools[].isSystem` 为唯一判定依据；
+13. 响应式：≤900px 工具栏换行、表头信息精简、表单双列改单列；≤860px 技能绑定视图改为上下布局；≤820px 抽屉占满宽度、技能浏览改为上下布局；≤720px 表单单列、能力卡两列、页脚按钮纵向排列、标签页压缩内边距。
 
-智能体能力范围的三种语义（详见 [agent-config-ux.md](agent-config-ux.md)）：**留空 = 继承全局**；**选中具体项 = 只暴露这些**（`tools.include` / `skills.include` 非空即覆盖全局）；**选 `none` = 显式关闭**。`mcpServers` 的 `none` 由 `AgentProfileResolver.NoMcp` 直接清空，tools/skills 的 `none` 走“匹配不到任何项”路径，效果一致且不需要改后端契约。
+智能体能力范围的语义（详见 [agent-config-ux.md](agent-config-ux.md)）：工具/MCP 为**留空 = 继承全局**、**选中具体项 = 只暴露这些**、**`none` = 显式关闭**。技能改为 `mode/names` 四态，不再使用 include/exclude 表达绑定；旧档案例外，打开时会提示迁移。
 
 ### 5.4 API 契约兼容与迁移说明
 

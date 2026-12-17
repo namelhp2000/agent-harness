@@ -153,6 +153,8 @@ public static class HarnessRuntimeBuilder
 
         options.SkillInclude.AddRange(profile.Agent.Skills.Include);
         options.SkillExclude.AddRange(profile.Agent.Skills.Exclude);
+        options.SkillMode = profile.Agent.Skills.Mode;
+        options.SkillNames.AddRange(SkillBinding.NormalizeNames(profile.Agent.Skills.Names));
         options.InlineSkills.AddRange(config.Skills.Inline
             .Where(s => s.Enabled)
             .Select(s => new InlineSkillDefinition

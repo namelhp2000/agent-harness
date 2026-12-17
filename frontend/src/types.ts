@@ -13,6 +13,8 @@ export interface ToolInfo {
   category: string
   requiresApproval: boolean
   parameters?: unknown
+  /** 系统工具（如技能工具）：由运行时自动注入，不受普通工具开关影响。 */
+  isSystem?: boolean
 }
 
 export interface SkillInfo {
@@ -219,6 +221,10 @@ export interface AdminAgent {
     additionalPaths: string[]
     enableScripts?: boolean | null
     mcpSources?: string[] | null
+    /** inherit | all | selected | off；为空表示仍在使用旧 include/exclude 规则。 */
+    mode?: string | null
+    /** selected 模式下启用的技能名（显式清单）。 */
+    names?: string[] | null
   }
   mcpServers: string[]
   enabled: boolean
@@ -307,6 +313,28 @@ export interface SkillConflict {
   keptPath: string
   ignoredOrigin: string
   ignoredPath: string
+}
+
+/** 智能体的技能绑定（技能页“智能体绑定”视图）。 */
+export interface AgentSkillBinding {
+  agentId: string
+  agentName: string
+  agentEnabled: boolean
+  enableSkills: boolean
+  /** inherit | all | selected | off */
+  mode: string
+  names: string[]
+  enableScripts?: boolean | null
+  effectiveSkills: string[]
+  /** 仍在用旧 include/exclude 规则，保存后才会转换为显式清单。 */
+  legacy: boolean
+}
+
+/** 旧绑定迁移结果：有变更时页面需显式提示。 */
+export interface SkillBindingMigration {
+  applied: boolean
+  converted: number
+  warnings: string[]
 }
 
 export interface AdminModelProvider {

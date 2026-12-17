@@ -137,6 +137,12 @@ public sealed class HarnessOptions
 
     public List<string> SkillExclude { get; } = [];
 
+    /// <summary>技能绑定模式（inherit / all / selected / off）；为空表示按 include/exclude 旧语义。</summary>
+    public string? SkillMode { get; set; }
+
+    /// <summary>selected 模式下启用的技能名。</summary>
+    public List<string> SkillNames { get; } = [];
+
     public bool EnableSkillScripts { get; set; } = true;
 
     public bool RequireApprovalForSkillScripts { get; set; } = true;
@@ -434,10 +440,18 @@ public static class HarnessAgentFactory
                 source.Add(AgentSkillsSource.CreateInlineSkill(definition));
             }
 
-            source = source.Filter(options.SkillInclude, options.SkillExclude);
+            // 绑定只决定“启用哪些技能”：显式清单 / 全部 / 关闭；旧配置仍按 include/exclude 通配处理。
+            source = SkillBinding.Apply(
+                source,
+                options.SkillMode,
+                options.SkillNames,
+                options.SkillInclude,
+                options.SkillExclude);
 
-            // 内置技能默认全量可见；关闭后，include 为空的档案不再自动获得仓库内置技能。
-            if (!options.BuiltinSkillsVisibleToAgents && options.SkillInclude.Count == 0)
+            // 内置技能默认对全部档案可见；关闭后，只有显式选中（selected）或旧 include 白名单才会包含内置技能。
+            bool explicitSelection = SkillBinding.NormalizeMode(options.SkillMode) == SkillBinding.ModeSelected ||
+                                     (options.SkillMode is null && options.SkillInclude.Count > 0);
+            if (!options.BuiltinSkillsVisibleToAgents && !explicitSelection)
             {
                 source = source.WithoutOrigin("builtin");
             }

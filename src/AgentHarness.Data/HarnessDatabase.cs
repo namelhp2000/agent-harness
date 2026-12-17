@@ -24,7 +24,7 @@ public sealed record TransactionProbeResult(bool RolledBack, bool Committed, int
 /// </summary>
 public sealed class HarnessDatabase : IDisposable
 {
-    public const int SchemaVersion = 11;
+    public const int SchemaVersion = 12;
 
     private static readonly Regex PasswordPattern = new(
         @"(?i)\b(password|pwd)\s*=\s*[^;]*",
@@ -214,6 +214,12 @@ public sealed class HarnessDatabase : IDisposable
         {
             this.BackfillVersion10();
             this.Log?.Invoke("数据库已升级到 schema v11：审批规则已补齐 seedSource。");
+        }
+
+        // v12：技能调用工具改为运行时注入的系统工具，不再作为用户可配置工具行存在。
+        if (previousVersion < 12)
+        {
+            this.BackfillVersion12();
         }
 
         this.SetMeta("schema.version", SchemaVersion.ToString());
@@ -531,6 +537,29 @@ public sealed class HarnessDatabase : IDisposable
         catch (Exception ex)
         {
             this.Warning = "schema v10 回填失败：" + ex.Message;
+            this.Log?.Invoke(this.Warning);
+        }
+    }
+
+    /// <summary>
+    /// v12：技能调用工具（list_skills / load_skill / read_skill_resource / run_skill_script）
+    /// 改为运行时按技能可见性注入的系统工具，不再出现在用户可配置工具清单里，因此删除历史工具行。
+    /// 幂等：表不存在或没有匹配行时不做任何事。
+    /// </summary>
+    private void BackfillVersion12()
+    {
+        try
+        {
+            int removed = this._db.Deleteable<ToolConfigEntity>()
+                .Where(item => item.Category == "skill")
+                .ExecuteCommand();
+            this.Log?.Invoke(removed > 0
+                ? $"数据库已升级到 schema v12：移除 {removed} 条技能工具行（改为系统内置注入）。"
+                : "数据库已升级到 schema v12：技能工具已改为系统内置注入。");
+        }
+        catch (Exception ex)
+        {
+            this.Warning = "schema v12 清理技能工具行失败：" + ex.Message;
             this.Log?.Invoke(this.Warning);
         }
     }

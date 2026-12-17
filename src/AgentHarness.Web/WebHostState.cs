@@ -142,6 +142,9 @@ public sealed class WebHostState : IAsyncDisposable
     /// <summary>最近一次全量技能目录扫描完成时间（配置页展示“最近扫描”）。</summary>
     public DateTime? LastSkillScanAt { get; private set; }
 
+    /// <summary>旧技能绑定迁移报告（仅在首次迁移时非空，用于配置页显式提示）。</summary>
+    public SkillBindingMigrationReport SkillBindingMigration { get; set; } = SkillBindingMigrationReport.None;
+
     public IReadOnlyList<AgentRuntimeEntry> Entries => this._entries.Values.ToList();
 
     /// <summary>
@@ -292,6 +295,43 @@ public sealed class WebHostState : IAsyncDisposable
         return state;
     }
 
+    /// <summary>
+    /// 启动时将旧技能绑定（include/exclude 通配、none）迁移为显式清单。
+    /// 迁移只执行一次；有变更时重新应用数据库配置并重建运行时，保证迁移结果立刻生效。
+    /// </summary>
+    public async Task MigrateSkillBindingsAsync(string repoRoot, CancellationToken cancellationToken = default)
+    {
+        if (this._database is null)
+        {
+            return;
+        }
+
+        try
+        {
+            (IReadOnlyList<AgentSkill> catalog, _) = await this.BuildSkillCatalogAsync(cancellationToken).ConfigureAwait(false);
+            List<string> catalogNames = catalog
+                .Select(skill => skill.Name)
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .ToList();
+
+            SkillBindingMigrationReport report = await SkillBindingMigrator
+                .RunAsync(this._database, catalogNames, this.Logger, cancellationToken)
+                .ConfigureAwait(false);
+            this.SkillBindingMigration = report;
+            if (report.Converted == 0)
+            {
+                return;
+            }
+
+            await DatabaseConfigStore.ApplyAsync(this._database, this._config, repoRoot).ConfigureAwait(false);
+            await this.ReloadAsync(cancellationToken).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            this.Logger.Warn("skills", $"技能绑定迁移失败，已按旧语义继续运行：{ex.Message}");
+        }
+    }
+
 
 
 
@@ -440,7 +480,8 @@ public sealed class WebHostState : IAsyncDisposable
             return "memory";
         }
 
-        if (toolName.Contains("skill", StringComparison.OrdinalIgnoreCase))
+        if (toolName.Contains("skill", StringComparison.OrdinalIgnoreCase) &&
+            !toolName.Contains("__", StringComparison.Ordinal))
         {
             return "skill";
         }
@@ -471,7 +512,8 @@ public sealed class WebHostState : IAsyncDisposable
 
             void AddTool(AITool tool)
             {
-                if (!entry.Runtime.IsToolAllowed(tool))
+                // 系统工具（技能）由模块可见性决定，不受档案/全局工具白名单影响。
+                if (!tool.IsSystem && !entry.Runtime.IsToolAllowed(tool))
                 {
                     return;
                 }
@@ -487,7 +529,8 @@ public sealed class WebHostState : IAsyncDisposable
                     tool.Description ?? string.Empty,
                     tool.Category,
                     tool.RequiresApproval,
-                    tool.JsonSchema.Clone()));
+                    tool.JsonSchema.Clone(),
+                    tool.IsSystem));
             }
 
             foreach (AITool tool in entry.Runtime.Tools)

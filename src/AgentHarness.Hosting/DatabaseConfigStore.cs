@@ -167,6 +167,12 @@ public static class DatabaseConfigStore
         config.ToolExcludes.Clear();
         foreach (ToolConfigEntity row in rows)
         {
+            // 技能工具由运行时按技能可见性注入（系统工具），历史行不再参与启停。
+            if (string.Equals(row.Category, "skill", StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
             if (string.Equals(row.Kind, "module", StringComparison.OrdinalIgnoreCase))
             {
                 ApplyToolModule(config.Tools, row);

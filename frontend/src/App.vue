@@ -1041,6 +1041,9 @@ function fail(error: unknown) {
         </div>
         <div v-if="meta" class="sidebar-foot">
           <div class="cap-row"><span>工具</span><b>{{ meta.tools.length }}</b></div>
+          <div class="cap-row" :title="meta.tools.filter(tool => tool.isSystem).map(tool => tool.name).join('、')">
+            <span>其中系统工具</span><b>{{ meta.tools.filter(tool => tool.isSystem).length }}</b>
+          </div>
           <div class="cap-row"><span>技能</span><b>{{ meta.skills.length }}</b></div>
           <div class="cap-row"><span>MCP 工具</span><b>{{ meta.mcp.reduce((sum, item) => sum + item.tools.length, 0) }}</b></div>
           <div class="cap-tags">

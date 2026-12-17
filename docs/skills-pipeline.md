@@ -249,3 +249,45 @@ Anthropic Agent Skills 规范要点：
 - 来源异常（目录不存在、MCP 服务器未配置、正文为空、目录无 SKILL.md）汇总为黄色提示条，点击“打开扫描与接入设置”定位。
 - 新增/编辑表单按类型切换字段：目录用路径下拉（可输入），MCP 用服务器下拉并自动带出名称/描述，内联用正文编辑器；类型创建后不可修改，避免路径与正文互相污染。
 - 接口保持兼容：`GET /api/admin/skills` 追加 `scannedAt`、`integrations`，行内追加 `status` / `issue`；`kind` 扩展 `mcp`，旧的 `directory|inline` 调用与数据不变。
+
+## 7. 技能体系重设计：绑定模型与系统工具（2026-12-17）
+
+> 本节是绑定模型的当前口径，取代第 4 节“双栏穿梭 + include 通配”的描述。
+
+### 7.1 概念分层（四个边界）
+
+| 层 | 回答的问题 | 载体 | 配置入口 |
+| --- | --- | --- | --- |
+| 技能源 | 从哪里发现技能 | `ah_skills` 行（directory/inline/mcp）+ `skills.sources`/`paths`/`inline` + 插件 class 源 | 技能页「扫描与接入设置」（默认收起） |
+| 技能 | 有哪些可加载资源 | `AgentSkill`（`SKILL.md` + references + scripts，含 `origin` 与冲突记录） | 技能库列表 / 详情 |
+| 智能体绑定 | 谁能用哪些技能 | `agents.<id>.skills.mode/names` | 智能体表单技能区 或 技能页「智能体绑定」 |
+| 运行时工具 | 如何调用 | `AgentSkillsProvider` 注入的系统工具 + `/api/meta` | 自动注入，无用户工具开关 |
+
+### 7.2 绑定模型：全局库 + 智能体显式选择
+
+- 模式：`inherit`（沿用全局基线）/ `all`（全部可见）/ `selected`（显式 `names`）/ `off`（关闭）。
+- 选择“仅选择”后只保存名称清单，集合语义、不支持通配；新增技能不会自动进入已有清单。
+- 未选择模式（`mode` 为空）时保持旧 `include/exclude` 行为，保证未迁移配置运行结果不变。
+- 合并规则：档案显式模式覆盖基线；`inherit` 克隆基线；`additionalPaths` 始终并集；`mcpSources` 非空覆盖、空继承；`enableScripts` 档案优先。
+- `builtinVisibleToAgents=false` 时，只有 `selected`（或旧 include 白名单）能拿到内置技能。
+
+### 7.3 技能调用工具内置
+
+- 四个工具由提供器在“可见技能非空”时注入，全部 `IsSystem=true`、`Category=skill`；没有技能或绑定 `off` 时不注入，`/api/meta` 也不返回。
+- 不进入 `ah_tools`（schema v12 删除历史 4 行），`/api/admin/tools` 不返回，创建/更新工具时拒绝 `category=skill`。
+- `ChatClientAgent` 的工具过滤器跳过系统工具，因此档案 `tools.include` 白名单不再误关技能工具；`excludeCategories=skill` 也无效。
+- 脚本能力独立开关：全局 `skills.enableScripts` + 档案覆盖；`requireApprovalForScripts` 控制审批。
+- `/api/meta` 的 `tools[].isSystem` 是前端“系统工具”标识的唯一依据。
+
+### 7.4 迁移映射（一次性，meta 标记 `skills.binding.v2`）
+
+| 旧配置 | 新配置 | 说明 |
+| --- | --- | --- |
+| `include=[]`、`exclude=[]` | `mode=inherit` | 继续跟随全局 |
+| `include=["none"]` | `mode=off` | 忽略同列表其它值并告警 |
+| `include=["workspace-*"]` | `mode=selected` + 展开后的名称 | 按当前技能库快照展开，通配不再纳入未来技能 |
+| `include=[]`、`exclude=["web-*"]` | `mode=selected` + 其余技能名称 | 排除项固化 |
+| 工具清单含 `run_skill_script` / `*skill*` | 移除条目；命中脚本工具时 `enableScripts=false` | 避免改为系统工具后失去脚本限制 |
+| 档案 `mode` 已存在 | 跳过 | 幂等 |
+
+迁移在 Web 启动时执行（`SkillBindingMigrator`），转换后重新应用数据库配置并重建运行时；报告中每个档案的语义变化写入 `warnings`，`/api/admin/skills` 返回 `migration`，前端以提示条展示。多个技能同名冲突仍按 `inline > imported > external > builtin > mcp > class` 保留一个。

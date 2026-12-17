@@ -1,6 +1,7 @@
 using System.Text.Json;
 using System.Text.RegularExpressions;
 using AgentHarness.Core.Mcp;
+using AgentHarness.Core.Skills;
 using AgentHarness.Data;
 using AgentHarness.Hosting;
 using AgentHarness.Hosting.Seed;
@@ -257,8 +258,13 @@ public static partial class AdminApi
             }
         }
 
-        IReadOnlyList<string>? mcpSkillSources = request.Skills?.McpSources;
-        if (mcpSkillSources is { Count: > 0 })
+        string? skillMode = request.Skills?.Mode;
+        if (!string.IsNullOrWhiteSpace(skillMode) && !SkillBinding.IsKnownMode(skillMode))
+        {
+            errors.Add("skills.mode 只能是 inherit / all / selected / off。");
+        }
+
+        IReadOnlyList<string>? mcpSkillSources = request.Skills?.McpSources;        if (mcpSkillSources is { Count: > 0 })
         {
             bool noMcpSkills = mcpSkillSources.Any(item =>
                 item.Equals(AgentProfileResolver.NoMcp, StringComparison.OrdinalIgnoreCase));
@@ -314,7 +320,7 @@ public static partial class AdminApi
             : JsonSerializer.Serialize(request.Tools, JsonOptions),
         SkillsJson = request.Skills is null
             ? existing?.SkillsJson ?? "{}"
-            : JsonSerializer.Serialize(request.Skills, JsonOptions),
+            : JsonSerializer.Serialize(NormalizeSkillSelection(request.Skills), JsonOptions),
         McpServersJson = request.McpServers is null
             ? existing?.McpServersJson ?? "[]"
             : JsonSerializer.Serialize(request.McpServers, JsonOptions),
@@ -323,10 +329,28 @@ public static partial class AdminApi
         UpdatedAt = DateTime.UtcNow,
     };
 
+    /// <summary>
+    /// 规范化技能绑定：显式模式（all/selected/off/inherit）优先，旧的 include/exclude 只在模式为空时保留，
+    /// 避免同一个档案里同时存在两套互相冲突的规则。
+    /// </summary>
+    private static AdminSkillSelectionDto NormalizeSkillSelection(AdminSkillSelectionDto skills)
+    {
+        string? mode = SkillBinding.NormalizeMode(skills.Mode);
+        bool legacy = mode is null;
+        return new AdminSkillSelectionDto(
+            legacy ? skills.Include : [],
+            legacy ? skills.Exclude : [],
+            skills.AdditionalPaths ?? [],
+            skills.EnableScripts,
+            skills.McpSources,
+            mode,
+            SkillBinding.NormalizeNames(skills.Names));
+    }
+
     private static AdminAgentDto ToDto(AgentConfigEntity entity)
     {
         AdminToolSelectionDto tools = Deserialize(entity.ToolsJson, new AdminToolSelectionDto([], [], []));
-        AdminSkillSelectionDto skills = Deserialize(entity.SkillsJson, new AdminSkillSelectionDto([], [], [], null, []));
+        AdminSkillSelectionDto skills = Deserialize(entity.SkillsJson, new AdminSkillSelectionDto([], [], [], null, [], null, []));
         return new AdminAgentDto(
             entity.Id,
             entity.Name,

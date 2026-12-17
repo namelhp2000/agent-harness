@@ -336,6 +336,22 @@ public sealed class AgentSkillsSource
         return filtered;
     }
 
+    /// <summary>返回只含指定名称的新来源（绑定为显式清单时使用）。</summary>
+    public AgentSkillsSource FilterNames(IReadOnlyList<string> names)
+    {
+        var allowed = new HashSet<string>(
+            (names ?? []).Select(name => (name ?? string.Empty).Trim()).Where(name => name.Length > 0),
+            StringComparer.OrdinalIgnoreCase);
+        var filtered = new AgentSkillsSource();
+        foreach (AgentSkill skill in this._skills.Where(s => allowed.Contains(s.Name)))
+        {
+            filtered.Add(skill);
+        }
+
+        filtered._conflicts.AddRange(this._conflicts);
+        return filtered;
+    }
+
     /// <summary>剔除某个来源归类的技能（用于“内置技能默认不可见”的规则）。</summary>
     public AgentSkillsSource WithoutOrigin(string origin)
     {

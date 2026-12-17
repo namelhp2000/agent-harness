@@ -129,10 +129,10 @@ CLI 与 Web 共用同一条装配链：
 
 1. 以 `agent`（默认智能体）为基础。
 2. 档案中非空字段覆盖基础值（数值、指令、模式、模块开关等）。
-3. 工具选择：档案 `tools.include/exclude/excludeCategories` 编译为运行时过滤器，作用于**静态工具 + 技能工具 + MCP 工具**的并集。
+3. 工具选择：档案 `tools.include/exclude/excludeCategories` 编译为运行时过滤器，作用于**静态工具 + MCP 工具**；技能调用工具是系统工具（`AITool.IsSystem`），由技能可见性自动注入，不参与该过滤器。
 4. 模型：档案 `model` 引用 `models` 下的具名档案；`default` 使用根 `model`（环境变量覆盖只作用于它）。
 5. MCP：档案 `mcpServers` 为空表示使用全部启用服务器；非空则按名称筛选。`["none"]` 是保留值，表示该档案完全不加载 MCP（与其他名称互斥）。
-6. 技能：全局目录 + 档案追加目录；全局与档案的 include/exclude 合并（include 取并集，exclude 取并集）。
+6. 技能绑定：`agent.skills` 为全局基线，档案 `skills.mode`（`inherit/all/selected/off`）+ `names` 显式清单覆盖或继承基线；旧 `include/exclude` 只在 `mode` 为空时按通配语义生效，并由启动迁移一次性展开。
 
 ### 4.3 配置校验
 
@@ -206,7 +206,14 @@ CLI 校验失败退出码 2；Web 启动失败并打印原因，不会带病运�
 3. `read_skill_resource(name, path)`：读取 `references/` 等资源；
 4. `run_skill_script(name, script, args)`：执行 `scripts/`，可配置为必须审批。
 
-技能来源：目录扫描（`skills.sources` / `skills.paths`）+ 配置内联技能（`skills.inline`）。白/黑名单对所有技能统一过滤。技能内容不做净化，只应加载可信来源。
+技能来源：目录扫描（`skills.sources` / `skills.paths`）+ 配置内联技能（`skills.inline`）。绑定层（`skills.mode/names`）只决定“启用哪些技能”，旧 `include/exclude` 仅在未迁移时生效。
+
+**技能工具是系统工具**：`list_skills / load_skill / read_skill_resource / run_skill_script` 由 `AgentSkillsProvider` 在存在可见技能时注入 `AIContext.Tools`，全部标记 `IsSystem=true`、`Category=skill`：
+
+- 不进入 `ah_tools` 用户工具清单（schema v12 删除历史行，`/api/admin/tools` 也不返回）；
+- 不受档案/全局 `tools.include/exclude/excludeCategories` 影响（`ChatClientAgent` 过滤时跳过系统工具），避免“工具白名单误关技能”；
+- 技能为空或绑定 `off` 时不注入、`/api/meta` 也不暴露；
+- 脚本能力由 `skills.enableScripts`（全局 + 档案覆盖）控制，`/api/meta` 用 `isSystem` 标识这些工具。
 
 开源技能导入：`SkillImporter` 支持 zip 包与 Git 仓库（http/https，浅克隆 depth=1），只提取包含 `SKILL.md` 的目录，复制到第一个扫描路径下的 `imported/<name>`；导入完成后由管理 API 触发运行时重建，因此无需改代码或重启即可被 `AgentSkillsSource` 发现。zip 解压拒绝 `..` 路径逃逸，仓库/压缩包体积与脚本执行时间均有上限。
 

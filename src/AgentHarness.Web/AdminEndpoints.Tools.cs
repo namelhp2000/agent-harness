@@ -19,6 +19,10 @@ public static partial class AdminApi
             }
 
             List<ToolConfigEntity> rows = await new ToolConfigRepository(state.Database).GetAllAsync();
+            // 技能工具是运行时注入的系统工具，不出现在可配置工具清单里（只能由技能模块开关控制）。
+            rows = rows
+                .Where(row => !string.Equals(row.Category, "skill", StringComparison.OrdinalIgnoreCase))
+                .ToList();
             return Results.Ok(new
             {
                 enabled = true,
@@ -146,6 +150,11 @@ public static partial class AdminApi
         if (kind == "module" && !ModuleNames.Contains(name))
         {
             errors.Add("内置模块名只能是 file / shell / http / time / todo。");
+        }
+
+        if (string.Equals((request.Category ?? string.Empty).Trim(), "skill", StringComparison.OrdinalIgnoreCase))
+        {
+            errors.Add("技能工具由运行时自动注入（系统工具），不能作为用户工具维护；请使用「技能」页的开关与绑定。");
         }
 
         if (request.Settings is { ValueKind: JsonValueKind.Object } settings)

@@ -97,7 +97,8 @@ public sealed record ToolInfoDto(
     string Description,
     string Category,
     bool RequiresApproval,
-    JsonElement? Parameters = null);
+    JsonElement? Parameters = null,
+    bool IsSystem = false);
 
 public sealed record SkillInfoDto(
     string Name,

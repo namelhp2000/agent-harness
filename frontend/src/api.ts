@@ -1,7 +1,9 @@
 import type {
   AdminAgent, AdminDatabase, AdminMcp, AdminModel, AdminModelProvider, AdminPlugins, AdminRole, AdminSkill, AdminTool,
-  AdminUser, AgentProfile, AuthAuditEntry, AuthLoginSession, AuthMe, AuthSession, BackgroundTask, MenuCatalogResponse,
-  MenuNode, Meta, MutationResult, PermissionDef, RolePreview, SessionDetail, SessionSummary, SkillCatalogItem,
+  AdminUser, AgentProfile, AgentSkillBinding, AuthAuditEntry, AuthLoginSession, AuthMe, AuthSession, BackgroundTask,
+  MenuCatalogResponse,
+  MenuNode, Meta, MutationResult, PermissionDef, RolePreview, SessionDetail, SessionSummary, SkillBindingMigration,
+  SkillCatalogItem,
   SkillConflict, SkillDetail, SkillFileContent, SkillIntegrationSource, SkillTreeNode,
   LogPage, ErrorLogEntry, OperationLogEntry, LogCenterStats,
 } from './types'
@@ -247,12 +249,16 @@ export const api = {
     scanPaths?: string[]
     scannedAt?: string | null
     integrations?: SkillIntegrationSource[]
+    bindings?: AgentSkillBinding[]
+    migration?: SkillBindingMigration | null
   }>('/api/admin/skills'),
   createSkill: (body: unknown) => request<MutationResult>('/api/admin/skills', json(body)),
   updateSkill: (name: string, body: unknown) => request<MutationResult>(`/api/admin/skills/${encodeURIComponent(name)}`, put(body)),
   deleteSkill: (name: string) => request<MutationResult>(`/api/admin/skills/${encodeURIComponent(name)}`, { method: 'DELETE' }),
   toggleSkill: (name: string, enabled: boolean) =>
     request<MutationResult>(`/api/admin/skills/toggle/${encodeURIComponent(name)}`, json({ enabled })),
+  saveSkillBinding: (agentId: string, body: { mode: string; names: string[]; enableScripts?: boolean | null }) =>
+    request<MutationResult>(`/api/admin/skills/bindings/${encodeURIComponent(agentId)}`, put(body)),
 
   importSkillZip: (file: File) => {
     const form = new FormData()

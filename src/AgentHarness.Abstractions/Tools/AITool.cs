@@ -19,6 +19,12 @@ public abstract class AITool
     public virtual string Category => "general";
 
     /// <summary>
+    /// 系统工具：由运行时按能力可见性自动注入（如技能工具），不进入用户可配置的工具清单，
+    /// 也不受档案/全局工具白名单与黑名单影响；只能通过对应模块开关整体启停。
+    /// </summary>
+    public virtual bool IsSystem => false;
+
+    /// <summary>
     /// 是否允许与其他工具并行执行。只有明确无共享状态、无副作用的只读工具才应返回 true；
     /// 默认 false，避免写文件、命令执行、会话状态类工具在并行批次中互相干扰。
     /// </summary>
@@ -59,7 +65,8 @@ public sealed class AIFunction : AITool
         Func<AIFunctionArguments, CancellationToken, ValueTask<object?>> invoker,
         bool requiresApproval = false,
         string category = "general",
-        bool parallelSafe = false)
+        bool parallelSafe = false,
+        bool isSystem = false)
     {
         this.Name = name;
         this.Description = description;
@@ -67,6 +74,7 @@ public sealed class AIFunction : AITool
         this.RequiresApproval = requiresApproval;
         this.Category = category;
         this.IsParallelSafe = parallelSafe;
+        this.IsSystem = isSystem;
         this._invoker = invoker;
     }
 
@@ -79,6 +87,8 @@ public sealed class AIFunction : AITool
     public override string Category { get; }
 
     public override bool IsParallelSafe { get; }
+
+    public override bool IsSystem { get; }
 
     public JsonElement JsonSchemaValue { get; }
 

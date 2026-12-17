@@ -47,6 +47,7 @@ internal static partial class SelfTestRunner
         List<AITool> tools = context.Tools?.ToList() ?? [];
         Assert(tools.Any(t => t.Name == "load_skill"), "应暴露 load_skill 工具");
         Assert(tools.Any(t => t.Name == "run_skill_script"), "应暴露 run_skill_script 工具");
+        Assert(tools.All(t => t.IsSystem), "技能工具应标记为系统工具（不进入用户工具清单）");
         Assert(context.Instructions?.Contains(skill.Name, StringComparison.Ordinal) == true, "指令中应广告技能名");
 
         var invoker = new ToolInvoker(logger, new ToolInvokerOptions());
@@ -100,6 +101,84 @@ internal static partial class SelfTestRunner
 
         Assert(AgentSkillsSource.GlobMatch("web-search", "web-*"), "include 通配应匹配前缀");
         Assert(!AgentSkillsSource.GlobMatch("answer-format", "web-*"), "include 通配不应误匹配");
+    }
+
+    /// <summary>
+    /// 绑定模型与系统工具：旧 include/exclude 的迁移映射、显式清单语义，
+    /// 以及“技能工具不受普通工具白名单误关”的运行时保证。
+    /// </summary>
+    private static async Task TestSkillBindingModelAsync(string workRoot, IHarnessLogger logger)
+    {
+        string[] catalog = ["workspace-inspector", "web-search", "answer-format"];
+
+        (string mode, List<string> names, List<string> warnings) = SkillBinding.FromLegacy(["workspace-*"], [], catalog);
+        Assert(mode == SkillBinding.ModeSelected && names.SequenceEqual(["workspace-inspector"]),
+            $"通配 include 应展开为显式清单，实际 {mode}/{string.Join(",", names)}");
+        Assert(warnings.Any(item => item.Contains("通配", StringComparison.Ordinal)), "通配展开应给出显式提示");
+
+        (string noneMode, List<string> noneNames, _) = SkillBinding.FromLegacy(["none"], [], catalog);
+        Assert(noneMode == SkillBinding.ModeOff && noneNames.Count == 0, "none 应映射为显式关闭");
+
+        (string excludeMode, List<string> excludeNames, _) = SkillBinding.FromLegacy([], ["web-*"], catalog);
+        Assert(excludeMode == SkillBinding.ModeSelected && excludeNames.Count == 2 &&
+               !excludeNames.Contains("web-search"), "旧 exclude 应展开为“其余技能”的显式清单");
+
+        (string inheritMode, _, _) = SkillBinding.FromLegacy([], [], catalog);
+        Assert(inheritMode == SkillBinding.ModeInherit, "空 include/exclude 应映射为继承");
+
+        static AgentSkill Fake(string name) => new()
+        {
+            Name = name,
+            Description = string.Empty,
+            Body = string.Empty,
+            DirectoryPath = Path.Combine(Path.GetTempPath(), "binding-fixture", name),
+            SkillFilePath = Path.Combine(Path.GetTempPath(), "binding-fixture", name, "SKILL.md"),
+            SourceType = "directory",
+            Origin = "builtin",
+        };
+
+        var source = new AgentSkillsSource();
+        foreach (string name in catalog)
+        {
+            source.Add(Fake(name));
+        }
+
+        Assert(SkillBinding.Apply(source, SkillBinding.ModeSelected, ["web-search"], [], []).Skills.Count == 1,
+            "selected 模式只应保留显式清单中的技能");
+        Assert(SkillBinding.Apply(source, SkillBinding.ModeOff, [], [], []).Skills.Count == 0,
+            "off 模式不应加载任何技能");
+        Assert(SkillBinding.Apply(source, SkillBinding.ModeAll, [], [], []).Skills.Count == 3,
+            "all 模式应加载全部技能");
+        Assert(SkillBinding.Apply(source, null, [], ["workspace-*"], []).Skills.Count == 1,
+            "模式为空时应保持旧 include 通配语义");
+
+        // 运行时保证：技能工具是系统工具，普通工具白名单即使全部排除也不能误关。
+        string skillsRoot = Path.Combine(workRoot, "binding-skills", "bound-skill");
+        Directory.CreateDirectory(skillsRoot);
+        await File.WriteAllTextAsync(
+            Path.Combine(skillsRoot, "SKILL.md"),
+            "---\nname: bound-skill\ndescription: 绑定测试技能\n---\n# Bound\n");
+
+        HarnessOptions options = BaseOptions(workRoot, new PolicyToolApprovalPolicy(ApprovalMode.ApproveAll), skills: true);
+        options.SkillPaths.Add(Path.Combine(workRoot, "binding-skills"));
+        options.SkillMode = SkillBinding.ModeAll;
+        options.ToolFilter = _ => false;
+
+        var client = new ScriptedChatClient();
+        IReadOnlyList<string> seenTools = [];
+        client.Then((_, chatOptions) =>
+        {
+            seenTools = chatOptions?.Tools?.Select(tool => tool.Name).ToList() ?? [];
+            return new ChatResponse(ChatMessage.Assistant("ok"), ChatFinishReason.Stop);
+        });
+
+        await using HarnessRuntime runtime = await HarnessAgentFactory.CreateAsync(client, options, logger);
+        Assert(runtime.Skills.Count == 1, $"绑定后应只剩 1 个技能，实际 {runtime.Skills.Count}");
+        await runtime.Agent.RunAsync([ChatMessage.User("hi")]);
+
+        Assert(seenTools.Contains("load_skill") && seenTools.Contains("list_skills"),
+            $"技能系统工具不应被普通工具过滤器误关，实际 [{string.Join(",", seenTools)}]");
+        Assert(!seenTools.Contains("read_file"), "普通工具仍应受白名单过滤");
     }
 
     private static async Task TestInlineSkillsAsync(string workRoot, IHarnessLogger logger)
