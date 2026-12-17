@@ -383,6 +383,152 @@ internal static partial class SelfTestRunner
         };
     }
 
+    /// <summary>初始管理员密码链路：环境变量 &gt; 配置 &gt; 随机文件；弱密码强制改密；策略边界；失败不吞异常。</summary>
+    private static async Task TestAdminPasswordAsync(string workRoot, string repoRoot, IHarnessLogger logger)
+    {
+        string? previousEnv = Environment.GetEnvironmentVariable("HARNESS_ADMIN_PASSWORD");
+        var created = new List<HarnessDatabase>();
+        var files = new List<string>();
+        try
+        {
+            HarnessConfig config = ConfigLoader.Load(null, repoRoot, validate: false);
+            config.Seed.Profile = SeedProfiles.Minimal;
+            config.Seed.AdminPassword = string.Empty;
+            config.Seed.AdminMustChangePassword = true;
+            Environment.SetEnvironmentVariable("HARNESS_ADMIN_PASSWORD", null);
+
+            async Task<HarnessDatabase> NewDatabaseAsync(string name)
+            {
+                string path = Path.Combine(workRoot, $"admin-pwd-{name}-{Guid.NewGuid():N}.db");
+                HarnessDatabase db = HarnessDatabase.Create(
+                    new DatabaseOptions { Provider = "sqlite", ConnectionString = $"Data Source={path}" },
+                    workRoot,
+                    null);
+                db.Initialize();
+                created.Add(db);
+                return db;
+            }
+
+            UserEntity Admin(HarnessDatabase db) =>
+                new UserRepository(db).FindByUsernameAsync("admin").GetAwaiter().GetResult()!;
+
+            // A) 配置项 123456 + 关闭强制改密 → 弱密码仍强制改密，且不生成随机密码文件。
+            string fileA = Path.Combine(workRoot, $"pwd-a-{Guid.NewGuid():N}.txt");
+            files.Add(fileA);
+            config.Seed.InitialPasswordFile = fileA;
+            config.Seed.AdminPassword = "123456";
+            config.Seed.AdminMustChangePassword = false;
+            HarnessDatabase dbA = await NewDatabaseAsync("config-weak");
+            SeedReport reportA = await SeedService.RunAsync(dbA, config, repoRoot, SeedMode.MissingOnly, logger);
+            Assert(reportA.Category("admin").Inserted == 1, "配置初始密码应创建管理员");
+            UserEntity adminA = Admin(dbA);
+            Assert(PasswordHasher.Verify("123456", adminA.PasswordHash, adminA.PasswordSalt, adminA.PasswordIterations),
+                "应能使用配置的 123456 登录");
+            Assert(adminA.MustChangePassword, "弱密码即使关闭配置也必须强制首登改密");
+            Assert(!File.Exists(fileA), "显式配置密码时不应生成随机密码文件");
+
+            // B) 环境变量优先于配置项。
+            config.Seed.AdminPassword = "ConfigPass@12345";
+            Environment.SetEnvironmentVariable("HARNESS_ADMIN_PASSWORD", "EnvPass@12345");
+            HarnessDatabase dbB = await NewDatabaseAsync("env-priority");
+            await SeedService.RunAsync(dbB, config, repoRoot, SeedMode.MissingOnly, logger);
+            UserEntity adminB = Admin(dbB);
+            Assert(PasswordHasher.Verify("EnvPass@12345", adminB.PasswordHash, adminB.PasswordSalt, adminB.PasswordIterations),
+                "环境变量密码应优先于配置项");
+            Assert(!PasswordHasher.Verify("ConfigPass@12345", adminB.PasswordHash, adminB.PasswordSalt, adminB.PasswordIterations),
+                "配置项密码不应覆盖环境变量");
+            Assert(!File.Exists(fileA), "环境变量密码也不应生成密码文件");
+
+            // C) 都未配置 → 随机生成并可靠落盘；再次启动（admin 已存在）不重复生成。
+            Environment.SetEnvironmentVariable("HARNESS_ADMIN_PASSWORD", null);
+            config.Seed.AdminPassword = string.Empty;
+            config.Seed.AdminMustChangePassword = true;
+            string fileC = Path.Combine(workRoot, "pwd-c-" + Guid.NewGuid().ToString("N") + ".txt");
+            files.Add(fileC);
+            config.Seed.InitialPasswordFile = fileC;
+            HarnessDatabase dbC = await NewDatabaseAsync("random");
+            SeedReport reportC = await SeedService.RunAsync(dbC, config, repoRoot, SeedMode.MissingOnly, logger);
+            Assert(reportC.Category("admin").Inserted == 1, "未配置密码时应创建管理员");
+            Assert(File.Exists(fileC), "随机密码应写入 seed.initialPasswordFile");
+            string randomPassword = (await File.ReadAllTextAsync(fileC)).Trim();
+            UserEntity adminC = Admin(dbC);
+            Assert(PasswordHasher.Verify(randomPassword, adminC.PasswordHash, adminC.PasswordSalt, adminC.PasswordIterations),
+                "随机密码应对应管理员哈希");
+            Assert(adminC.MustChangePassword, "随机密码默认强制首登改密");
+            if (!OperatingSystem.IsWindows())
+            {
+                UnixFileMode mode = File.GetUnixFileMode(fileC);
+                Assert((mode & (UnixFileMode.GroupRead | UnixFileMode.OtherRead)) == 0, "密码文件权限应为 0600");
+            }
+
+            File.Delete(fileC);
+            SeedReport reportC2 = await SeedService.RunAsync(dbC, config, repoRoot, SeedMode.MissingOnly, logger);
+            Assert(reportC2.Category("admin").Skipped == 1, "管理员已存在时应跳过创建");
+            Assert(!File.Exists(fileC), "管理员已存在时不应重新生成密码文件");
+            Assert(Admin(dbC).PasswordHash == adminC.PasswordHash, "已存在管理员密码不得被种子覆盖");
+
+            // D) 密码文件目录不可创建 → 明确报错，不能吞掉异常，也不能留下管理员。
+            string blockingFile = Path.Combine(workRoot, "pwd-block-" + Guid.NewGuid().ToString("N"));
+            await File.WriteAllTextAsync(blockingFile, "x");
+            files.Add(blockingFile);
+            config.Seed.InitialPasswordFile = Path.Combine(blockingFile, "child.txt");
+            HarnessDatabase dbD = await NewDatabaseAsync("write-fail");
+            bool thrown = false;
+            try
+            {
+                await SeedService.RunAsync(dbD, config, repoRoot, SeedMode.MissingOnly, logger);
+            }
+            catch (InvalidOperationException ex)
+            {
+                thrown = ex.Message.Contains("密码文件写入失败", StringComparison.Ordinal);
+            }
+
+            Assert(thrown, "密码文件写入失败应抛出包含路径与处理建议的异常");
+            Assert(await new UserRepository(dbD).FindByUsernameAsync("admin") is null,
+                "密码文件写入失败时不应创建无密码可用的管理员");
+
+            // E) 密码策略边界：123456 被拒绝但不阻断种子；合规密码无告警。
+            Assert(PasswordHasher.Validate("123456", "admin").Count >= 2, "123456 应同时触发长度与字符集两条策略错误");
+            Assert(PasswordHasher.Validate("12345678", "admin").Any(item => item.Contains("字母", StringComparison.Ordinal)),
+                "纯数字密码应被策略拒绝");
+            Assert(PasswordHasher.Validate("Abc12345", "admin").Count == 0, "字母+数字且长度合规应通过策略");
+            Assert(PasswordHasher.Validate("admin", "admin").Any(item => item.Contains("用户名", StringComparison.Ordinal)),
+                "与用户名相同的密码应被拒绝");
+
+            // F) seed.enabled=false 且空库 → 不创建管理员、不生成文件。
+            string fileF = Path.Combine(workRoot, "pwd-f-" + Guid.NewGuid().ToString("N") + ".txt");
+            files.Add(fileF);
+            config.Seed.InitialPasswordFile = fileF;
+            config.Seed.Enabled = false;
+            HarnessDatabase dbF = await NewDatabaseAsync("disabled");
+            SeedReport reportF = await SeedService.RunAsync(dbF, config, repoRoot, SeedMode.MissingOnly, logger);
+            Assert(!reportF.Executed, "关闭种子后不应执行");
+            Assert(await new UserRepository(dbF).FindByUsernameAsync("admin") is null, "关闭种子时不应创建管理员");
+            Assert(!File.Exists(fileF), "关闭种子时不应生成密码文件");
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable("HARNESS_ADMIN_PASSWORD", previousEnv);
+            foreach (HarnessDatabase db in created)
+            {
+                db.Dispose();
+            }
+
+            foreach (string file in files.Where(File.Exists))
+            {
+                try
+                {
+                    File.Delete(file);
+                }
+                catch (IOException)
+                {
+                    // 临时文件清理失败不影响结论。
+                }
+            }
+
+        }
+    }
+
     /// <summary>按分类名汇总新增数（同一实体可能由多个种子类分层声明）。</summary>
     private static int Count(SeedReport report, string name)
         => report.Categories

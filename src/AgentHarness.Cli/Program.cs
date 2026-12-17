@@ -432,15 +432,30 @@ internal static class Program
         string envName = string.IsNullOrWhiteSpace(config.Seed.AdminPasswordEnv)
             ? "HARNESS_ADMIN_PASSWORD"
             : config.Seed.AdminPasswordEnv.Trim();
-        string? configured = Environment.GetEnvironmentVariable(envName);
-        bool generated = string.IsNullOrWhiteSpace(configured);
-        string password = generated ? PasswordHasher.Generate(16) : configured!.Trim();
+        string? fromEnvironment = Environment.GetEnvironmentVariable(envName);
+        string? fromConfig = string.IsNullOrWhiteSpace(config.Seed.AdminPassword) ? null : config.Seed.AdminPassword.Trim();
+        string? configured = string.IsNullOrWhiteSpace(fromEnvironment) ? fromConfig : fromEnvironment.Trim();
+        bool generated = configured is null;
+        string password = generated ? PasswordHasher.Generate(16) : configured!;
+        string source = !string.IsNullOrWhiteSpace(fromEnvironment)
+            ? $"环境变量 {envName}"
+            : fromConfig is not null
+                ? "配置项 seed.adminPassword"
+                : "随机生成";
+        List<string> policy = PasswordHasher.Validate(password, admin.Username);
+        bool weak = policy.Count > 0;
+        if (weak)
+        {
+            Console.WriteLine(
+                "警告：新密码不符合密码策略（" + string.Join(" ", policy) + "），将强制下次登录改密。");
+        }
+
         (string hash, string salt, int iterations) = PasswordHasher.Create(password);
 
         admin.PasswordHash = hash;
         admin.PasswordSalt = salt;
         admin.PasswordIterations = iterations;
-        admin.MustChangePassword = config.Seed.AdminMustChangePassword;
+        admin.MustChangePassword = config.Seed.AdminMustChangePassword || weak;
         admin.Enabled = true;
         admin.FailedCount = 0;
         admin.LockoutUntil = null;
@@ -470,11 +485,11 @@ internal static class Program
                 File.SetUnixFileMode(path, UnixFileMode.UserRead | UnixFileMode.UserWrite);
             }
 
-            Console.WriteLine($"已重置 admin 密码，随机初始密码见 {path}");
+            Console.WriteLine($"已重置 admin 密码（随机生成），初始密码见 {path}");
         }
         else
         {
-            Console.WriteLine($"已重置 admin 密码，使用 {envName} 提供的值。");
+            Console.WriteLine($"已重置 admin 密码，来源 {source}。");
         }
 
         if (admin.MustChangePassword)

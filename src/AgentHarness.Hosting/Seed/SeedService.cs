@@ -70,7 +70,9 @@ public sealed class SeedService
             report.SkippedReason = "seed.enabled=false";
             report.CompletedAt = DateTimeOffset.UtcNow;
             await this.SaveReportAsync(report).ConfigureAwait(false);
-            this._logger.Info("seed", "种子已禁用（seed.enabled=false），跳过。");
+            this._logger.Info(
+                "seed",
+                "种子已禁用（seed.enabled=false），跳过：不会创建初始管理员，也不会生成初始密码文件。");
             return report;
         }
 

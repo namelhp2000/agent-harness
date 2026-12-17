@@ -117,6 +117,12 @@ public sealed class SeedSettings
     /// <summary>种子 profile：minimal（核心）/ standard（核心+平台+内容）/ demo（全部含演示数据）。</summary>
     public string Profile { get; set; } = "standard";
 
+    /// <summary>
+    /// 初始管理员明文密码（仅限首次初始化；优先级：环境变量 &gt; 此处 &gt; 随机生成）。
+    /// 明文只用于创建那一刻写入哈希，不会回写配置文件；生产环境建议留空并改用环境变量。
+    /// </summary>
+    public string AdminPassword { get; set; } = string.Empty;
+
     /// <summary>初始管理员密码来源环境变量名；未设置该变量时随机生成并写入 InitialPasswordFile。</summary>
     public string AdminPasswordEnv { get; set; } = "HARNESS_ADMIN_PASSWORD";
 
@@ -883,11 +889,11 @@ public static class ConfigLoader
                 continue;
             }
 
-            SetJsonPath(rootObject, segments, ParseEnvironmentValue(rawValue));
+            SetJsonPath(rootObject, segments, ParseEnvironmentValue(rawValue), rawValue);
         }
     }
 
-    private static void SetJsonPath(JsonObject root, string[] segments, JsonNode? value)
+    private static void SetJsonPath(JsonObject root, string[] segments, JsonNode? value, string? rawValue = null)
     {
         JsonObject current = root;
         for (int i = 0; i < segments.Length - 1; i++)
@@ -908,6 +914,19 @@ public static class ConfigLoader
         string leaf = current
             .Select(pair => pair.Key)
             .FirstOrDefault(existing => existing.Equals(segments[^1], StringComparison.OrdinalIgnoreCase)) ?? segments[^1];
+
+        // 目标字段在 JSON 里是字符串时，环境变量的数字/布尔字面量必须按字符串写入，
+        // 否则 HARNESS_CFG__SEED__ADMINPASSWORD=123456 会解析成数字导致配置绑定失败。
+        if (rawValue is not null &&
+            current[leaf] is JsonValue existingValue &&
+            existingValue.GetValueKind() == JsonValueKind.String &&
+            value is JsonValue incoming &&
+            incoming.GetValueKind() is JsonValueKind.Number or JsonValueKind.True or JsonValueKind.False)
+        {
+            current[leaf] = JsonValue.Create(rawValue);
+            return;
+        }
+
         current[leaf] = value;
     }
 
@@ -1695,6 +1714,17 @@ public static class ConfigValidator
         if (string.IsNullOrWhiteSpace(config.Seed.AdminPasswordEnv))
         {
             result.Errors.Add("seed.adminPasswordEnv 不能为空（默认 HARNESS_ADMIN_PASSWORD）。");
+        }
+
+        if (!string.IsNullOrWhiteSpace(config.Seed.AdminPassword))
+        {
+            List<string> policy = Security.PasswordHasher.Validate(config.Seed.AdminPassword, "admin");
+            if (policy.Count > 0)
+            {
+                result.Warnings.Add(
+                    "seed.adminPassword 不符合密码策略：" + string.Join(" ", policy) +
+                    " 仍会写入并强制首次登录改密；生产环境建议改用环境变量或留空随机生成。");
+            }
         }
 
         if (string.IsNullOrWhiteSpace(config.Seed.InitialPasswordFile))

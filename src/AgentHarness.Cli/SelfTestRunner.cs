@@ -100,6 +100,7 @@ internal static partial class SelfTestRunner
             await RunTestAsync("种子数据：空库 / 幂等 / 保留用户修改 / force 重置", () => TestSeedAsync(workRoot, repoRoot, logger));
             await RunTestAsync("种子分层：minimal / standard / demo / 损坏文件报错", () => TestSeedProfilesAsync(workRoot, repoRoot, logger));
             await RunTestAsync("代码种子：发现 / 幂等 / force / IgnoreUpdateSeed / 校验", () => TestCodeSeedsAsync(workRoot, repoRoot, logger));
+            await RunTestAsync("初始管理员密码：环境变量 / 配置 / 随机文件 / 弱密码 / 策略边界", () => TestAdminPasswordAsync(workRoot, repoRoot, logger));
             await RunTestAsync("SQL Server 映射静态审计：文本列/默认值/索引宽度", TestSqlServerMappingAsync);
             await RunTestAsync("SQL Server DDL 静态审计：默认值/对象名/约束名", TestSqlServerDdlAsync);
             await RunTestAsync("日志脱敏：JSON / 文本 / 查询串与截断", TestLogMaskingAsync);

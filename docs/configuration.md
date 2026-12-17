@@ -642,6 +642,7 @@ OTLP 导出为批量的 `POST {endpoint}/v1/traces`（JSON），span 来源为 `
 | `seed.enabled` | `true` | 是否自动种子；关闭后不会创建管理员/菜单/角色/基线配置 |
 | `seed.mode` | `missing-only` | `missing-only` 只补缺失；`force` 重置系统内置项 |
 | `seed.profile` | `standard` | `minimal` / `standard` / `demo`，决定加载范围 |
+| `seed.adminPassword` | 空 | 初始管理员明文密码（仅初始化用；优先级低于环境变量、高于随机生成；显式设置时不生成密码文件） |
 | `seed.adminPasswordEnv` | `HARNESS_ADMIN_PASSWORD` | 初始管理员密码来源环境变量名 |
 | `seed.adminMustChangePassword` | `true` | 初始管理员是否必须首次登录改密 |
 | `seed.initialPasswordFile` | `.harness/initial-admin-password.txt` | 未设置密码时随机生成并写入的位置（相对仓库根，权限 0600） |
@@ -704,13 +705,41 @@ OTLP 导出为批量的 `POST {endpoint}/v1/traces`（JSON），span 来源为 `
 
 ### 21.5 初始管理员密码
 
-创建时机：`ah_users` 为空且 `seed.enabled=true` 时，由 `CoreAdminSeed` 创建 `admin`。
+创建时机：`ah_users` 为空、`seed.enabled=true`、profile 包含 core 时，由 `CoreAdminSeed` 创建 `admin`。
 
-密码来源优先级：
+**密码优先级**：环境变量 → `seed.adminPassword`（appsettings）→ 随机生成。
 
-1. `seed.adminPasswordEnv` 指向的环境变量（默认 `HARNESS_ADMIN_PASSWORD`）有值 → 直接使用，不写文件；
-2. 未设置 → 随机生成 16 位，写入 `seed.initialPasswordFile`（默认 `.harness/initial-admin-password.txt`，权限 0600）；
-3. 两种情况下 `MustChangePassword` 都取 `seed.adminMustChangePassword`（默认 `true`，首次登录必须先改密）。
+| 顺序 | 来源 | 行为 |
+| --- | --- | --- |
+| 1 | `seed.adminPasswordEnv` 指向的环境变量（默认 `HARNESS_ADMIN_PASSWORD`） | 使用该值；**不生成**随机密码文件 |
+| 2 | 配置项 `seed.adminPassword`（`appsettings.json` / `HARNESS_CFG__SEED__ADMINPASSWORD`） | 使用该值；**不生成**随机密码文件 |
+| 3 | 以上都为空 | 随机生成 16 位，写入 `seed.initialPasswordFile`（默认 `.harness/initial-admin-password.txt`，权限 0600），目录不存在时自动创建 |
+
+```json
+{
+  "seed": {
+    "adminPassword": "",
+    "adminPasswordEnv": "HARNESS_ADMIN_PASSWORD",
+    "adminMustChangePassword": true,
+    "initialPasswordFile": ".harness/initial-admin-password.txt"
+  }
+}
+```
+
+- `seed.adminPassword` 是**明文**且只用于“创建管理员那一刻”写入哈希，不会回写配置；仅限初始化使用。
+  生产环境建议留空（随机 + 密码文件）或使用环境变量，并保持 `adminMustChangePassword=true`。
+- 例子：把初始密码设为 `123456`，只改一行：
+
+```json
+{ "seed": { "adminPassword": "123456", "adminMustChangePassword": true } }
+```
+
+- **弱密码策略**：`123456` 不满足“8-128 位且含字母与数字”，但**不会阻断种子**：
+  仍按配置写入，同时强制 `mustChangePassword=true`（即使 `seed.adminMustChangePassword=false`），
+  启动日志以 WRN 输出策略明细；文档与日志都提示生产环境改用环境变量或随机生成。
+- 首次登录：登录接口返回 `passwordChangeRequired=true`（HTTP 403 作用于业务 API），
+  改密接口 `POST /api/auth/change-password` 才施加完整密码策略（弱密码会被拒绝）。
+- `force` 种子**不会重置密码**，只保证账号启用且具备 admin 角色。
 
 三种重置方式：
 
@@ -718,13 +747,13 @@ OTLP 导出为批量的 `POST {endpoint}/v1/traces`（JSON），span 来源为 `
 # 1) 环境变量（首次种子 / 重建库时）
 HARNESS_ADMIN_PASSWORD='Admin@123456' dotnet run --project src/AgentHarness.Web
 
-# 2) CLI 重置（HARNESS_ADMIN_PASSWORD 优先；未设置则随机生成并写入初始密码文件）
-HARNESS_ADMIN_PASSWORD='NewPass@123456' dotnet run --project src/AgentHarness.Cli -- --reset-admin-password
+# 2) CLI 重置：环境变量 → seed.adminPassword → 随机生成（未设置时写初始密码文件）
+HARNESS_ADMIN_PASSWORD='123456' dotnet run --project src/AgentHarness.Cli -- --reset-admin-password
 dotnet run --project src/AgentHarness.Cli -- --reset-admin-password   # 随机密码 → .harness/initial-admin-password.txt
 ```
 
 ```bash
-# 3) 管理端重置：先登录拿 token，再调用户重置接口（newPassword 省略/null 表示服务端生成临时密码）
+# 3) 管理端重置（权限 users.reset；newPassword 省略/null 表示服务端生成临时密码）
 TOKEN=$(curl -s -X POST http://localhost:5170/api/auth/login -H 'Content-Type: application/json' \
   -d '{"username":"admin","password":"当前密码"}' | jq -r .token)
 curl -s -X POST http://localhost:5170/api/admin/users/<userId>/reset-password \
@@ -732,9 +761,19 @@ curl -s -X POST http://localhost:5170/api/admin/users/<userId>/reset-password \
   -d '{"newPassword":null}'
 ```
 
-- 管理端接口权限：`users.reset`；重置后 `mustChangePassword=true`，下次登录必须先改密。
-- 已知旧密码时也可用 `POST /api/auth/change-password`（Body：`currentPassword` / `newPassword`）。
-- `force` 种子不会重置密码，只保证管理员启用且具备 admin 角色。
+- 管理端重置会校验密码策略，`123456` 会被拒绝（初始种子阶段是唯一允许弱密码的入口）；
+  重置成功后 `mustChangePassword=true`。
+- CLI 重置允许弱密码，但会打印警告并强制下次登录改密。
+
+**密码文件没有生成？** 按顺序排查（启动日志均有 WRN 提示）：
+
+| 现象/原因 | 日志 | 处理 |
+| --- | --- | --- |
+| `admin` 已存在（最常见） | `内置管理员 admin 已存在，跳过创建（不会生成初始密码文件）` | 忘记密码用 `--reset-admin-password` 或管理端重置 |
+| 设置了环境变量或 `seed.adminPassword` | `初始密码来源 环境变量 …/配置项 seed.adminPassword，显式密码不会生成随机密码文件` | 用配置的值登录 |
+| `seed.enabled=false` | `种子已禁用（seed.enabled=false），跳过：不会创建初始管理员，也不会生成初始密码文件` | 打开种子或手工重置 |
+| 随机文件写入失败 | `初始管理员密码文件写入失败：<路径>（<原因>）` | 启动直接失败并提示改用环境变量/配置项，不会静默吞异常 |
+| 不知道文件位置 | `初始密码来源 随机生成，已写入 <绝对路径>` | 按日志中的绝对路径读取（相对路径基于仓库根） |
 
 ### 21.6 编写代码种子类
 

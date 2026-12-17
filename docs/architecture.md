@@ -652,11 +652,15 @@ SeedService.RunAsync(mode)
 
 ### 16.5 初始管理员密码
 
-- 密码来源：`seed.adminPasswordEnv`（默认 `HARNESS_ADMIN_PASSWORD`）→ 未设置时随机生成 16 位并写入
-  `seed.initialPasswordFile`（默认 `.harness/initial-admin-password.txt`，权限 0600）。
-- 是否强制首次登录改密：`seed.adminMustChangePassword`（默认 true）。
-- 三种重置方式：环境变量重建、`--reset-admin-password` CLI、管理端 `POST /api/admin/users/{id}/reset-password`；
-  命令与示例见 [configuration.md](configuration.md#215-初始管理员密码)。
+- 创建条件：`ah_users` 为空、种子启用、profile 含 core，由 `CoreAdminSeed` 创建 `admin`。
+- 密码优先级：环境变量（`seed.adminPasswordEnv`，默认 `HARNESS_ADMIN_PASSWORD`）→ `seed.adminPassword`（appsettings）
+  → 随机 16 位写入 `seed.initialPasswordFile`（默认 `.harness/initial-admin-password.txt`，0600）。
+- 显式密码（环境变量/配置项）不生成随机密码文件；随机密码必须先落盘再插入管理员行。
+- 弱密码（如 `123456`）不阻断初始化，但强制 `mustChangePassword=true` 并以 WRN 记录策略明细；
+  首次登录业务 API 返回 403，改密接口才施加完整策略。
+- 密码文件写入失败会以 ERR 记录路径与原因并抛出，导致启动失败（不创建“密码无从得知”的管理员）。
+- 管理员已存在时只记录解释性 WRN 并跳过，不覆盖密码、不生成文件；`force` 仅修复启用状态与 admin 角色。
+- 重置三种途径：环境变量重建、CLI `--reset-admin-password`、管理端 `POST /api/admin/users/{id}/reset-password`。
 
 ### 16.6 扩展方式
 

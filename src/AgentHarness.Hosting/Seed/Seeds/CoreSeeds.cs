@@ -336,15 +336,14 @@ public sealed class CoreRoleSeed : ISqlSugarEntitySeedData<RoleEntity>, ISeedRol
 
 /// <summary>
 /// 核心层：初始管理员（profile=minimal，layer=core）。
-/// 密码来源优先级：seed.adminPasswordEnv 指向的环境变量（默认 HARNESS_ADMIN_PASSWORD）→ 随机生成并写入
-/// seed.initialPasswordFile；两种情况下都按 seed.adminMustChangePassword 决定是否强制首次登录改密。
+/// 密码来源优先级：环境变量（seed.adminPasswordEnv，默认 HARNESS_ADMIN_PASSWORD）→ 配置项
+/// seed.adminPassword → 随机生成并写入 seed.initialPasswordFile。
+/// 显式密码不生成随机密码文件；弱密码允许使用但强制首次登录改密并告警；文件写入失败直接阻断启动。
 /// force 不会重置密码，也不会禁用管理员，只保证账号可用且具备 admin 角色。
 /// </summary>
 [SeedData(30, Profile = SeedProfiles.Minimal, Layer = SeedLayers.Core, PruneOnForce = false)]
 public sealed class CoreAdminSeed : ISqlSugarEntitySeedData<UserEntity>, ISeedEntityHooks<UserEntity>
 {
-    private string? _generatedPassword;
-
     public IEnumerable<UserEntity> HasData() =>
     [
         new()
@@ -365,14 +364,32 @@ public sealed class CoreAdminSeed : ISqlSugarEntitySeedData<UserEntity>, ISeedEn
         string envName = string.IsNullOrWhiteSpace(settings.AdminPasswordEnv)
             ? "HARNESS_ADMIN_PASSWORD"
             : settings.AdminPasswordEnv.Trim();
-        string? configured = Environment.GetEnvironmentVariable(envName);
-        bool generated = string.IsNullOrWhiteSpace(configured);
-        string password = generated ? PasswordHasher.Generate(16) : configured!.Trim();
-        if (PasswordHasher.Validate(password, baseline.Username).Count > 0)
+        string? fromEnvironment = Environment.GetEnvironmentVariable(envName);
+        string? fromConfig = string.IsNullOrWhiteSpace(settings.AdminPassword) ? null : settings.AdminPassword.Trim();
+        string? configured = !string.IsNullOrWhiteSpace(fromEnvironment)
+            ? fromEnvironment.Trim()
+            : fromConfig;
+        bool generated = configured is null;
+        string password = configured ?? PasswordHasher.Generate(16);
+        string source = !string.IsNullOrWhiteSpace(fromEnvironment)
+            ? $"环境变量 {envName}"
+            : fromConfig is not null
+                ? "配置项 seed.adminPassword"
+                : "随机生成";
+
+        List<string> policy = PasswordHasher.Validate(password, baseline.Username);
+        if (policy.Count > 0)
         {
+            // 不静默降级：允许初始化使用弱密码，但强制首登改密，并在启动日志明确警告。
+            baseline.MustChangePassword = true;
             context.Logger.Warn(
                 "seed",
-                $"{envName} 提供的初始管理员密码不符合密码策略（长度/字符要求），仍按配置写入，请首次登录后立即修改。");
+                $"初始管理员密码不符合密码策略（{string.Join(" ", policy)}）：来源 {source}；" +
+                "已写入但强制首次登录改密。生产环境请使用环境变量或留空随机生成。");
+        }
+        else
+        {
+            baseline.MustChangePassword = settings.AdminMustChangePassword;
         }
 
         (string hash, string salt, int iterations) = PasswordHasher.Create(password);
@@ -380,13 +397,52 @@ public sealed class CoreAdminSeed : ISqlSugarEntitySeedData<UserEntity>, ISeedEn
         baseline.PasswordHash = hash;
         baseline.PasswordSalt = salt;
         baseline.PasswordIterations = iterations;
-        baseline.MustChangePassword = settings.AdminMustChangePassword;
         baseline.Enabled = true;
         baseline.SecurityStamp = Guid.NewGuid().ToString("N");
         baseline.PasswordChangedAt = DateTime.UtcNow;
         baseline.CreatedAt = DateTime.UtcNow;
         baseline.UpdatedAt = DateTime.UtcNow;
-        this._generatedPassword = generated ? password : null;
+
+        // 随机密码必须先落盘再插入行，避免“账号已创建但密码无从得知”。
+        if (generated)
+        {
+            string path = this.ResolvePasswordFile(context);
+            try
+            {
+                Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+                await File.WriteAllTextAsync(path, password, cancellationToken).ConfigureAwait(false);
+                if (!OperatingSystem.IsWindows())
+                {
+                    File.SetUnixFileMode(path, UnixFileMode.UserRead | UnixFileMode.UserWrite);
+                }
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                context.Logger.Log(
+                    HarnessLogLevel.Error,
+                    "seed",
+                    "初始管理员密码文件写入失败：" + ex.Message + "（路径 " + path +
+                    "）。请改用 HARNESS_ADMIN_PASSWORD 或 seed.adminPassword 指定密码后重试。");
+                throw new InvalidOperationException(
+                    $"初始管理员密码文件写入失败：{path}（{ex.Message}）。" +
+                    "请检查目录权限，或改用 HARNESS_ADMIN_PASSWORD / seed.adminPassword 指定初始密码。", ex);
+            }
+
+            // 用 Warning 级别：Web 控制台默认只显示 Warning 及以上，确保首次初始化可见。
+            context.Logger.Warn(
+                "seed",
+                $"已创建默认管理员 {baseline.Username}：初始密码来源 {source}，已写入 {path}" +
+                (baseline.MustChangePassword ? "（首次登录必须修改）。" : "。"));
+        }
+        else
+        {
+            context.Logger.Warn(
+                "seed",
+                $"已创建默认管理员 {baseline.Username}：初始密码来源 {source}，" +
+                "显式密码不会生成随机密码文件" +
+                (baseline.MustChangePassword ? "；首次登录必须修改。" : "。"));
+        }
+
         return await Task.FromResult<UserEntity?>(baseline).ConfigureAwait(false);
     }
 
@@ -405,35 +461,17 @@ public sealed class CoreAdminSeed : ISqlSugarEntitySeedData<UserEntity>, ISeedEn
             PasswordIterations = inserted.PasswordIterations,
             CreatedAt = DateTime.UtcNow,
         }).ConfigureAwait(false);
+    }
 
-        if (this._generatedPassword is not null)
-        {
-            string path = Path.Combine(
-                context.RepoRoot,
-                (string.IsNullOrWhiteSpace(context.Config.Seed.InitialPasswordFile)
-                    ? ".harness/initial-admin-password.txt"
-                    : context.Config.Seed.InitialPasswordFile).Replace('/', Path.DirectorySeparatorChar));
-            try
-            {
-                Directory.CreateDirectory(Path.GetDirectoryName(path)!);
-                await File.WriteAllTextAsync(path, this._generatedPassword, cancellationToken).ConfigureAwait(false);
-                if (!OperatingSystem.IsWindows())
-                {
-                    File.SetUnixFileMode(path, UnixFileMode.UserRead | UnixFileMode.UserWrite);
-                }
-
-                context.Logger.Info(
-                    "seed",
-                    $"已创建默认管理员 {inserted.Username}，随机初始密码见 {path}" +
-                    (inserted.MustChangePassword ? "（首次登录必须修改）。" : "。"));
-            }
-            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-            {
-                context.Logger.Warn("seed", "初始管理员密码文件写入失败：" + ex.Message);
-            }
-
-            this._generatedPassword = null;
-        }
+    /// <summary>初始密码文件绝对路径：相对路径基于仓库根，绝对路径原样使用。</summary>
+    private string ResolvePasswordFile(SeedContext context)
+    {
+        string configured = string.IsNullOrWhiteSpace(context.Config.Seed.InitialPasswordFile)
+            ? ".harness/initial-admin-password.txt"
+            : context.Config.Seed.InitialPasswordFile.Trim();
+        return Path.IsPathRooted(configured)
+            ? configured
+            : Path.Combine(context.RepoRoot, configured.Replace('/', Path.DirectorySeparatorChar));
     }
 
     public async Task<SeedExistingOutcome?> OnExistingAsync(
@@ -442,9 +480,13 @@ public sealed class CoreAdminSeed : ISqlSugarEntitySeedData<UserEntity>, ISeedEn
         SeedContext context,
         CancellationToken cancellationToken)
     {
-        // force 只保证内置管理员可用与角色正确，不重置密码（避免把现有管理员锁在门外）。
+        // 管理员已存在：绝不覆盖密码，也不再生成初始密码文件。
         if (context.Mode != SeedMode.Force)
         {
+            context.Logger.Warn(
+                "seed",
+                $"内置管理员 {existing.Username} 已存在，跳过创建（不会生成初始密码文件）；" +
+                "如需重置密码：--reset-admin-password 或管理端“重置密码”。");
             return SeedExistingOutcome.Skipped;
         }
 
@@ -468,6 +510,9 @@ public sealed class CoreAdminSeed : ISqlSugarEntitySeedData<UserEntity>, ISeedEn
 
         if (!changed)
         {
+            context.Logger.Warn(
+                "seed",
+                $"内置管理员 {existing.Username} 已存在且状态正常（force 不重置密码、不生成密码文件）。");
             return SeedExistingOutcome.Skipped;
         }
 
