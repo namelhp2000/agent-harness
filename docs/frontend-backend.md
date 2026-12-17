@@ -595,3 +595,40 @@ pnpm run build
 - `scannedAt` 为最近一次 `BuildSkillCatalogAsync` 完成时间；`integrations` 中已被数据库 MCP 行接管的服务器会被排除，避免重复展示。
 - `kind` 新增 `mcp`。`DatabaseConfigStore.ApplySkillsAsync` 合并顺序为：目录行 → 配置文件非目录来源 → 数据库 MCP 行（同服务器覆盖并继承 `enabled`）。删除数据库 MCP 行后，配置文件中的同名来源恢复。
 - 运行时未改动：目录/内联仍走 `DirectorySkillSource` / `InlineSkillSource`，MCP 仍走 `McpSkillSource`；来源启停只影响“是否发现技能”，智能体 `include/exclude` 仍决定“谁能用”。
+
+## 8. 增量契约：项目规则、检查点、上下文占用（2026-12-17）
+
+### 8.1 `/api/meta` 新增字段（只增，兼容旧前端）
+
+| 字段 | 类型 | 说明 |
+| --- | --- | --- |
+| `projectRules` | `[{path,scope,chars}]?` | 已注入的项目规则来源；无规则时为 `null` |
+
+- 该字段在缓存命中时也会重新扫描规则目录，文件新增/删除后刷新页面即可看到，无需重启服务。
+
+### 8.2 会话检查点
+
+| 方法 | 路径 | 说明 |
+| --- | --- | --- |
+| `GET` | `/api/sessions/{id}/checkpoints` | 返回 `{sessionId, checkpoints:[{id,at,messageCount,reason}]}`，最新在前 |
+| `POST` | `/api/sessions/{id}/rollback` | body `{checkpointId?: string}`；省略时回退最近一个与当前历史不同的检查点；返回与 `GET /api/sessions/{id}` 相同的详情 |
+
+- 权限：与会话读取一致（`chat.use`，且只能操作自己的会话）。
+- 运行中（`entry.IsRunning`）返回 409；无可用检查点返回 404；快照损坏/不属于该会话返回 400。
+- 回退只恢复会话历史与 `StateBag`，**不还原工作区文件**。
+
+### 8.3 运行统计与 SSE
+
+- `run_complete` 新增 `contextTokens` / `contextBudget`（估算 token 与压缩预算）。
+- 会话详情的 `run` 时间线条目新增 `contextTokens` / `contextBudget`；旧数据缺失时前端按 0 处理。
+- 运行统计卡片显示「上下文 113/48000（0%）」，窄屏不换行溢出。
+
+### 8.4 工具卡片 diff
+
+- `ToolCard` 识别结果以 `--- a/` 开头且包含 `+++ b/` 的内容，按行渲染 unified diff：新增绿色、删除红色、块头蓝色、文件头灰色。
+- 其它工具结果仍按纯文本展示；`edit_file` 的摘要行放在 diff 之后，避免破坏识别。
+
+### 8.5 前端构建顺序（易踩坑）
+
+- Web 宿主通过静态 Web 资产清单提供 `wwwroot`，`dotnet build` 会把前端产物同步到 `bin/.../wwwroot`。
+- 正确顺序：`cd frontend && npm run build` → `dotnet build src/AgentHarness.Web` → 重启服务；只重建前端而不重建 Web 时，浏览器可能仍拿到旧 `index-*.js`。

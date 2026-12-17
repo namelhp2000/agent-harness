@@ -3,7 +3,7 @@ import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import {
   ArrowDown, ArrowRight, ChatDotRound, Clock, Coin, Connection, Cpu, Delete, Edit, MagicStick, Menu,
-  Monitor, Picture, Plus, Promotion, Refresh, Search, Setting, Tools, User, UserFilled, VideoPause, Warning,
+  Monitor, Picture, Plus, Promotion, Refresh, RefreshLeft, Search, Setting, Tools, User, UserFilled, VideoPause, Warning,
 } from '@element-plus/icons-vue'
 import { api, ApiError, refreshAccessToken } from './api'
 import { auth, can, canAny, logout } from './auth'
@@ -36,7 +36,7 @@ const running = ref(false)
 const models = ref<string[]>([])
 const routePath = ref('')
 const approvalQueue = ref<ApprovalRequest[]>([])
-const stats = ref({ iterations: 0, toolCalls: 0, durationMs: 0, input: 0, output: 0 })
+const stats = ref({ iterations: 0, toolCalls: 0, durationMs: 0, input: 0, output: 0, contextTokens: 0, contextBudget: 0 })
 const chatScroll = ref<HTMLElement | null>(null)
 const autoScroll = ref(true)
 const backgroundTasks = ref<BackgroundTask[]>([])
@@ -93,6 +93,9 @@ const capabilityTags = computed(() => {
     ...meta.value.mcp.map((server) => ({ text: server.name, kind: 'mcp' })),
   ]
 })
+
+/** 已注入的项目规则文件（AGENTS.md / CLAUDE.md / .harness/rules）。 */
+const projectRules = computed(() => meta.value?.projectRules || [])
 
 /** 会话搜索（前端过滤，标题匹配即可，无需新增接口）。 */
 const filteredSessions = computed(() => {
@@ -304,7 +307,7 @@ async function newSession() {
     const detail = await api.createSession()
     session.value = detail
     timeline.value = []
-    stats.value = { iterations: 0, toolCalls: 0, durationMs: 0, input: 0, output: 0 }
+    stats.value = { iterations: 0, toolCalls: 0, durationMs: 0, input: 0, output: 0, contextTokens: 0, contextBudget: 0 }
     sidebarOpen.value = false
     await refreshSessions()
   } catch (error) {
@@ -373,6 +376,36 @@ async function renameSession(item: SessionSummary) {
     }
   } catch (error) {
     if (error !== 'cancel') fail(error)
+  }
+}
+
+/** 回退到最近一个检查点：撤销最近一步的工具改动与会话历史。 */
+async function rollbackSession() {
+  const current = session.value
+  if (!current) {
+    ElMessage.warning('当前没有可回退的会话')
+    return
+  }
+  if (running.value) return
+  try {
+    await ElMessageBox.confirm(
+      '将把会话历史与提供器状态回退到最近一个检查点（撤销最近一步）。已写入工作区的文件不会被还原，是否继续？',
+      '回退会话',
+      { type: 'warning', confirmButtonText: '回退', cancelButtonText: '取消' },
+    )
+  } catch {
+    return
+  }
+  try {
+    const detail = await api.rollbackSession(current.sessionId)
+    session.value = detail
+    timeline.value = detail.items.map(mapTimeline)
+    liveRunId = null
+    stats.value = { iterations: 0, toolCalls: 0, durationMs: 0, input: 0, output: 0, contextTokens: 0, contextBudget: 0 }
+    await refreshSessions()
+    ElMessage.success('已回退到上一个检查点')
+  } catch (error) {
+    fail(error)
   }
 }
 
@@ -530,7 +563,7 @@ async function send() {
   runStartedAt = Date.now()
   running.value = true
   autoScroll.value = true
-  stats.value = { iterations: 0, toolCalls: 0, durationMs: 0, input: 0, output: 0 }
+  stats.value = { iterations: 0, toolCalls: 0, durationMs: 0, input: 0, output: 0, contextTokens: 0, contextBudget: 0 }
   abortController = new AbortController()
   await scrollToBottom()
 
@@ -589,6 +622,8 @@ function finishRun(status: string, error?: string) {
     status,
     error: error || undefined,
     at: new Date().toISOString(),
+    contextTokens: stats.value.contextTokens || 0,
+    contextBudget: stats.value.contextBudget || 0,
   }
   if (liveRunId) {
     const existing = timeline.value.find((item) => item.id === liveRunId)
@@ -757,6 +792,8 @@ function handleEvent(event: string, data: Record<string, any>) {
         durationMs: Number(data.durationMs || 0),
         input: Number(data.usage?.input || 0),
         output: Number(data.usage?.output || 0),
+        contextTokens: Number(data.contextTokens || 0),
+        contextBudget: Number(data.contextBudget || 0),
       }
       finishRun('ok')
       break
@@ -955,6 +992,10 @@ function fail(error: unknown) {
 
       <span class="top-spacer" />
 
+      <el-button
+        size="small" :icon="RefreshLeft" :disabled="running || !can('chat.use')"
+        title="回退到最近一个检查点" @click="rollbackSession"
+      >回退</el-button>
       <el-button size="small" class="top-new-session" :icon="Plus" :disabled="!can('chat.use')" @click="newSession">新会话</el-button>
       <el-dropdown trigger="click" @command="onUserCommand">
         <el-button size="small" :icon="User">{{ auth.user?.displayName || auth.user?.username || '账号' }}</el-button>
@@ -1046,6 +1087,12 @@ function fail(error: unknown) {
           </div>
           <div class="cap-row"><span>技能</span><b>{{ meta.skills.length }}</b></div>
           <div class="cap-row"><span>MCP 工具</span><b>{{ meta.mcp.reduce((sum, item) => sum + item.tools.length, 0) }}</b></div>
+          <div
+            v-if="projectRules.length" class="cap-row"
+            :title="projectRules.map(item => `${item.path}（${item.scope}，${item.chars} 字符）`).join('\n')"
+          >
+            <span>项目规则</span><b>{{ projectRules.length }}</b>
+          </div>
           <div class="cap-tags">
             <span v-for="tag in capabilityTags" :key="tag.kind + tag.text" class="chip">{{ tag.text }}</span>
           </div>

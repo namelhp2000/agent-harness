@@ -88,6 +88,13 @@ public sealed class FileSystemTools
                 requiresApproval: true,
                 category: "file"));
             tools.Add(AIFunctionFactory.Create(
+                this.EditFile,
+                "edit_file",
+                "对工作区内已有文本文件做精确替换：oldString 必须在文件中唯一匹配（多处匹配需显式 replaceAll），" +
+                "返回 unified diff。修改大文件时优先用它，避免整文件重写丢失内容。dryRun=true 只预览 diff。",
+                requiresApproval: true,
+                category: "file"));
+            tools.Add(AIFunctionFactory.Create(
                 this.CreateDirectory,
                 "create_directory",
                 "在工作区内创建目录。",
@@ -179,6 +186,149 @@ public sealed class FileSystemTools
         File.WriteAllText(full, content, new UTF8Encoding(false));
         this._logger.Info("file", $"写入文件 {Path.GetRelativePath(this._root, full)}（{content.Length} 字符）");
         return $"已写入 {Path.GetRelativePath(this._root, full)}（{content.Length} 字符）。";
+    }
+
+    /// <summary>
+    /// 精确替换文件片段：默认要求 oldString 唯一匹配，避免“改错位置”；
+    /// 返回 unified diff 作为工具结果，供模型与前端确认改动。
+    /// </summary>
+    public string EditFile(string path, string oldString, string newString, bool replaceAll = false, bool dryRun = false)
+    {
+        string full = this.Resolve(path);
+        if (!File.Exists(full))
+        {
+            return $"错误：文件不存在：{path}";
+        }
+
+        if (string.IsNullOrEmpty(oldString))
+        {
+            return "错误：oldString 不能为空；如需新建文件请使用 write_file。";
+        }
+
+        string before;
+        try
+        {
+            before = File.ReadAllText(full);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return $"错误：读取文件失败：{ex.Message}";
+        }
+
+        int occurrences = CountOccurrences(before, oldString);
+        if (occurrences == 0)
+        {
+            return $"错误：在 {path} 中未找到 oldString 的精确匹配。请先用 read_file 确认原文（注意缩进与换行）。";
+        }
+
+        if (occurrences > 1 && !replaceAll)
+        {
+            return $"错误：oldString 在 {path} 中匹配 {occurrences} 处，无法确定替换位置。" +
+                   "请提供更长的上下文使其唯一，或显式设置 replaceAll=true。";
+        }
+
+        string after = replaceAll
+            ? before.Replace(oldString, newString, StringComparison.Ordinal)
+            : ReplaceFirst(before, oldString, newString);
+        string diff = BuildDiff(path, before, after);
+
+        if (dryRun)
+        {
+            return $"{diff}\n预览（未写入，共 {occurrences} 处匹配）。";
+        }
+
+        File.WriteAllText(full, after, new UTF8Encoding(false));
+        this._logger.Info("file", $"编辑文件 {Path.GetRelativePath(this._root, full)}（替换 {occurrences} 处）");
+        return $"{diff}\n已更新 {Path.GetRelativePath(this._root, full)}（替换 {occurrences} 处）。";
+    }
+
+    private static string ReplaceFirst(string text, string oldValue, string newValue)
+    {
+        int index = text.IndexOf(oldValue, StringComparison.Ordinal);
+        return index < 0 ? text : text[..index] + newValue + text[(index + oldValue.Length)..];
+    }
+
+    private static int CountOccurrences(string text, string value)
+    {
+        int count = 0;
+        int index = 0;
+        while ((index = text.IndexOf(value, index, StringComparison.Ordinal)) >= 0)
+        {
+            count++;
+            index += value.Length;
+            if (count > 100)
+            {
+                break;
+            }
+        }
+
+        return count;
+    }
+
+    /// <summary>生成紧凑的 unified diff：只展示改动附近 3 行上下文，过长时截断。</summary>
+    private static string BuildDiff(string path, string before, string after)
+    {
+        string[] oldLines = before.Replace("\r\n", "\n").Split('\n');
+        string[] newLines = after.Replace("\r\n", "\n").Split('\n');
+
+        int prefix = 0;
+        int maxPrefix = Math.Min(oldLines.Length, newLines.Length);
+        while (prefix < maxPrefix && string.Equals(oldLines[prefix], newLines[prefix], StringComparison.Ordinal))
+        {
+            prefix++;
+        }
+
+        int suffix = 0;
+        int maxSuffix = Math.Min(oldLines.Length, newLines.Length) - prefix;
+        while (suffix < maxSuffix &&
+               string.Equals(oldLines[oldLines.Length - 1 - suffix], newLines[newLines.Length - 1 - suffix], StringComparison.Ordinal))
+        {
+            suffix++;
+        }
+
+        int context = 3;
+        int start = Math.Max(0, prefix - context);
+        int oldCount = oldLines.Length - suffix - start;
+        int newCount = newLines.Length - suffix - start;
+
+        var builder = new StringBuilder();
+        builder.Append("--- a/").AppendLine(path);
+        builder.Append("+++ b/").AppendLine(path);
+        builder.Append("@@ -").Append(start + 1).Append(',').Append(Math.Max(0, oldCount))
+            .Append(" +").Append(start + 1).Append(',').Append(Math.Max(0, newCount)).AppendLine(" @@");
+
+        int lines = 0;
+        for (int i = start; i < prefix; i++)
+        {
+            builder.Append(' ').AppendLine(oldLines[i]);
+            lines++;
+        }
+
+        for (int i = prefix; i < oldLines.Length - suffix; i++)
+        {
+            builder.Append('-').AppendLine(oldLines[i]);
+            lines++;
+        }
+
+        for (int i = prefix; i < newLines.Length - suffix; i++)
+        {
+            builder.Append('+').AppendLine(newLines[i]);
+            lines++;
+        }
+
+        int tail = Math.Min(oldLines.Length, newLines.Length);
+        for (int i = tail - suffix; i < tail; i++)
+        {
+            builder.Append(' ').AppendLine(oldLines[i]);
+            lines++;
+        }
+
+        if (lines > 80)
+        {
+            builder.AppendLine("...[diff 过长已截断]");
+        }
+
+        return builder.ToString();
     }
 
     public string CreateDirectory(string path)

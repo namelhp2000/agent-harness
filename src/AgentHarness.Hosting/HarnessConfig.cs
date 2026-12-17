@@ -65,6 +65,9 @@ public sealed class HarnessConfig
     /// <summary>多模态图片对话（/api/chat 的 images 字段）。</summary>
     public MultimodalSettings Multimodal { get; set; } = new();
 
+    /// <summary>项目规则文件（AGENTS.md / CLAUDE.md / .harness/rules）的发现与注入。</summary>
+    public ProjectRulesSettings ProjectRules { get; set; } = new();
+
     /// <summary>数据库持久化配置（默认 SQLite；改连接串即可切 MySQL/PostgreSQL）。</summary>
     public DatabaseSettings Database { get; set; } = new();
 
@@ -85,9 +88,33 @@ public sealed class HarnessConfig
     public List<string> ToolExcludes { get; set; } = [];
 }
 
-public sealed class PluginsSettings
+/// <summary>
+/// 项目规则文件：把仓库里的 AGENTS.md / CLAUDE.md / .harness/rules/*.md 分层注入系统指令。
+/// 只读发现，不写入、不执行；文件内容按字符上限截断并标注来源。
+/// </summary>
+public sealed class ProjectRulesSettings
 {
     public bool Enabled { get; set; } = true;
+
+    /// <summary>规则文件名（同一目录内按顺序决定优先级）。</summary>
+    public List<string> FileNames { get; set; } = ["AGENTS.md", "CLAUDE.md"];
+
+    /// <summary>相对各目录的规则目录，其中的 *.md 全部加载。</summary>
+    public List<string> Directories { get; set; } = [".harness/rules"];
+
+    /// <summary>工作区下的扫描深度：0 只扫根目录，1 含一级子目录。</summary>
+    public int MaxDepth { get; set; } = 2;
+
+    /// <summary>是否加载工作区上层目录的规则。</summary>
+    public bool IncludeParentDirectories { get; set; } = true;
+
+    public int MaxFileChars { get; set; } = 12000;
+
+    public int MaxTotalChars { get; set; } = 32000;
+}
+
+public sealed class PluginsSettings
+{    public bool Enabled { get; set; } = true;
 
     /// <summary>显式声明的插件程序集（相对仓库根或绝对路径）。</summary>
     public List<PluginAssemblySettings> Assemblies { get; set; } = [];
@@ -284,7 +311,7 @@ public sealed class AgentSettings
     /// <summary>指令文件（相对仓库根）；与 Instructions 同时存在时 Instructions 优先。</summary>
     public string? InstructionsFile { get; set; }
 
-    /// <summary>初始运行模式：execute | plan。</summary>
+    /// <summary>初始运行模式：execute | plan | readonly。</summary>
     public string Mode { get; set; } = "execute";
 
     public int MaxIterations { get; set; } = 12;
@@ -578,6 +605,15 @@ public sealed class SessionsSettings
 
     /// <summary>每个模型/工具步骤后落盘，支持崩溃恢复（对应 PerServiceCallChatHistoryPersisting）。</summary>
     public bool CheckpointEachStep { get; set; } = true;
+
+    /// <summary>
+    /// 检查点目录：保存每个会话最近若干步的历史快照，支持回退到指定步骤。
+    /// 为空表示只保存在内存（进程重启后丢失）。
+    /// </summary>
+    public string CheckpointDirectory { get; set; } = ".harness/checkpoints";
+
+    /// <summary>每个会话保留的检查点数量（按时间淘汰最旧的）。</summary>
+    public int MaxCheckpoints { get; set; } = 20;
 }
 
 public sealed class ApprovalSettings
@@ -1634,7 +1670,7 @@ public static class ConfigValidator
 
             if (profile.Mode is { Length: > 0 } mode && !IsKnownMode(mode))
             {
-                result.Errors.Add($"agents.{name}.mode 非法：'{mode}'（可选 execute / plan）。");
+                result.Errors.Add($"agents.{name}.mode 非法：'{mode}'（可选 execute / plan / readonly）。");
             }
 
             if (profile.McpServers is { Count: > 0 } servers)
@@ -1683,7 +1719,7 @@ public static class ConfigValidator
 
         if (!IsKnownMode(config.Agent.Mode))
         {
-            result.Errors.Add($"agent.mode 非法：'{config.Agent.Mode}'（可选 execute / plan）。");
+            result.Errors.Add($"agent.mode 非法：'{config.Agent.Mode}'（可选 execute / plan / readonly）。");
         }
 
         ValidateApproval(config.Approval, result);
@@ -2210,7 +2246,8 @@ public static class ConfigValidator
 
     private static bool IsKnownMode(string mode)
         => mode.Equals("execute", StringComparison.OrdinalIgnoreCase) ||
-           mode.Equals("plan", StringComparison.OrdinalIgnoreCase);
+           mode.Equals("plan", StringComparison.OrdinalIgnoreCase) ||
+           mode.Equals("readonly", StringComparison.OrdinalIgnoreCase);
 }
 
 /// <summary>定位仓库根目录（向上查找解决方案文件）。</summary>

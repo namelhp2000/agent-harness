@@ -116,6 +116,11 @@ public sealed class HarnessOptions
 
     public bool EnableMemory { get; set; } = true;
 
+    /// <summary>项目规则文件（AGENTS.md / CLAUDE.md）是否注入（对应 Claude Code / Codex 的项目规则）。</summary>
+    public bool EnableProjectRules { get; set; } = true;
+
+    public ProjectRulesProviderOptions ProjectRules { get; set; } = new();
+
     public string MemoryDirectory { get; set; } = ".harness/memory";
 
     public bool EnableSkills { get; set; } = true;
@@ -387,6 +392,13 @@ public static class HarnessAgentFactory
 
         // 4. 上下文提供器
         var providers = new List<AIContextProvider>();
+
+        // 项目规则优先注入：它是“项目约定”，应排在 todo/记忆等运行期上下文之前。
+        if (options.EnableProjectRules)
+        {
+            options.ProjectRules.WorkspaceRoot = options.WorkspaceRoot;
+            providers.Add(new ProjectRulesProvider(options.ProjectRules));
+        }
 
         if (options.EnableTodo)
         {

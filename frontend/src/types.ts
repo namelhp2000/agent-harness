@@ -100,6 +100,8 @@ export interface Meta {
   showReasoning: boolean
   multimodal?: MultimodalInfo | null
   chatUi?: ChatUiInfo | null
+  /** 已注入的项目规则文件（只含来源与长度） */
+  projectRules?: { path: string; scope: string; chars: number }[] | null
 }
 
 /** 对话页展示开关（后端 web.chat 配置下发）。 */
@@ -119,6 +121,10 @@ export interface RunStats {
   status: 'ok' | 'error' | 'cancelled' | string
   error?: string | null
   at?: string | null
+  /** 运行结束时的会话上下文估算 token */
+  contextTokens?: number
+  /** 压缩预算（0 表示未配置） */
+  contextBudget?: number
 }
 
 export interface SessionSummary {

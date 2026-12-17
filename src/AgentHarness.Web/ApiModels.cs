@@ -75,7 +75,9 @@ public sealed record RunStatsDto(
     long OutputTokens,
     string Status,
     string? Error,
-    DateTimeOffset At);
+    DateTimeOffset At,
+    int ContextTokens = 0,
+    int ContextBudget = 0);
 
 /// <summary>对话页展示开关（默认值保守，无数据时不渲染对应区域）。</summary>
 public sealed record ChatUiInfoDto(
@@ -161,7 +163,11 @@ public sealed record MetaDto(
     bool MessageInjectionEnabled,
     bool ShowReasoning = true,
     MultimodalInfoDto? Multimodal = null,
-    ChatUiInfoDto? ChatUi = null);
+    ChatUiInfoDto? ChatUi = null,
+    IReadOnlyList<ProjectRuleDto>? ProjectRules = null);
+
+/// <summary>已注入的项目规则文件（只含来源与长度，避免把规则正文暴露给所有查看者）。</summary>
+public sealed record ProjectRuleDto(string Path, string Scope, int Chars);
 
 /// <summary>多模态能力与限制（前端据此显示图片入口与提示）。</summary>
 public sealed record MultimodalInfoDto(
@@ -174,6 +180,9 @@ public sealed record MultimodalInfoDto(
     bool VisionSupported);
 
 public sealed record PendingApprovalDto(string CallId, string ToolName, string Category, string ArgumentsJson, string? SessionId, DateTimeOffset CreatedAt);
+
+/// <summary>会话回退请求：CheckpointId 为空时回退到最近一个检查点。</summary>
+public sealed record RollbackRequest(string? CheckpointId);
 
 /// <summary>把会话历史转换成前端时间线。</summary>
 public static class TimelineBuilder
@@ -299,7 +308,9 @@ public static class TimelineBuilder
             run.OutputTokens,
             run.Status,
             run.Error,
-            run.At),
+            run.At,
+            run.ContextTokens,
+            run.ContextBudget),
     };
 
     /// <summary>合并工具元数据：历史恢复时补齐类别、耗时、状态与审批拒绝标记。</summary>

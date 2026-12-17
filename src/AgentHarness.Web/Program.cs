@@ -240,6 +240,85 @@ app.MapGet("/api/sessions/{sessionId}", async (string sessionId, HttpContext con
         : Results.Json(new { error = "无权访问其他用户的会话。" }, statusCode: 403);
 });
 
+// 检查点：列出当前会话可回退的步骤（最新在前）。
+app.MapGet("/api/sessions/{sessionId}/checkpoints", async (string sessionId, HttpContext context, CancellationToken cancellationToken) =>
+{
+    if (!SessionManager.IsValidId(sessionId))
+    {
+        return Results.BadRequest(new { error = "非法的会话 ID。" });
+    }
+
+    SessionEntry? entry = await state.Sessions.FindAsync(sessionId, cancellationToken);
+    if (entry is null)
+    {
+        return Results.NotFound(new { error = "会话不存在。" });
+    }
+
+    if (!CanAccessSession(context, entry))
+    {
+        return Results.Json(new { error = "无权访问其他用户的会话。" }, statusCode: 403);
+    }
+
+    IReadOnlyList<SessionCheckpointInfo> checkpoints = await state.Sessions
+        .ListCheckpointsAsync(entry, cancellationToken);
+    return Results.Ok(new
+    {
+        sessionId,
+        checkpoints = checkpoints.Reverse().ToList(),
+    });
+});
+
+// 回退：把会话历史与提供器状态恢复到指定检查点，可撤销一轮错误的工具操作。
+app.MapPost("/api/sessions/{sessionId}/rollback", async (string sessionId, RollbackRequest? request, HttpContext context, CancellationToken cancellationToken) =>
+{
+    if (!SessionManager.IsValidId(sessionId))
+    {
+        return Results.BadRequest(new { error = "非法的会话 ID。" });
+    }
+
+    SessionEntry? entry = await state.Sessions.FindAsync(sessionId, cancellationToken);
+    if (entry is null)
+    {
+        return Results.NotFound(new { error = "会话不存在。" });
+    }
+
+    if (!CanAccessSession(context, entry))
+    {
+        return Results.Json(new { error = "无权操作其他用户的会话。" }, statusCode: 403);
+    }
+
+    if (entry.IsRunning)
+    {
+        return Results.Conflict(new { error = "会话正在运行，请先停止本轮运行再回退。" });
+    }
+
+    await entry.Gate.WaitAsync(cancellationToken);
+    try
+    {
+        IReadOnlyList<SessionCheckpointInfo> checkpoints = await state.Sessions
+            .ListCheckpointsAsync(entry, cancellationToken);
+        // 不指定 ID 时回退“最近一个与当前历史不同的检查点”，即撤销最近一步；
+        // 最新检查点通常与当前状态等价，直接用它会让“回退”看起来没有效果。
+        SessionCheckpointInfo? target = string.IsNullOrWhiteSpace(request?.CheckpointId)
+            ? checkpoints.LastOrDefault(item => item.MessageCount < entry.Session.ChatHistory.Count)
+              ?? checkpoints.LastOrDefault()
+            : checkpoints.FirstOrDefault(item => item.Id == request!.CheckpointId);
+        if (target is null)
+        {
+            return Results.NotFound(new { error = "没有可用的检查点（会话可能尚未执行过工具步骤）。" });
+        }
+
+        bool restored = await state.Sessions.RestoreCheckpointAsync(entry, target.Id, cancellationToken);
+        return restored
+            ? Results.Ok(BuildSessionDetail(entry))
+            : Results.BadRequest(new { error = "检查点已损坏或不属于该会话，回退失败。" });
+    }
+    finally
+    {
+        entry.Gate.Release();
+    }
+});
+
 app.MapPatch("/api/sessions/{sessionId}", async (string sessionId, RenameRequest request, HttpContext context, CancellationToken cancellationToken) =>
 {
     if (!SessionManager.IsValidId(sessionId))
@@ -412,7 +491,7 @@ app.MapPost("/api/chat", async (HttpContext context, ChatRequest request, Cancel
                 ApprovalPolicy = state.Approvals,
                 MessageProvider = current.MessageInjection.Enabled ? entry.DrainInjections : null,
                 CheckpointAsync = current.Sessions.CheckpointEachStep
-                    ? (_, ct) => state.Sessions.SaveAsync(entry, ct)
+                    ? (_, ct) => state.Sessions.SaveWithCheckpointAsync(entry, "step", ct)
                     : null,
             };
 

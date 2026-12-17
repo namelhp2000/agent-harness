@@ -34,7 +34,7 @@ internal static partial class SelfTestRunner
             Assert(first.Category("admin").Inserted == 1, "应创建初始管理员");
             Assert(first.Category("models").Inserted == 6, $"应补齐 default+5 个模型档案，实际 {first.Category("models").Inserted}");
             Assert(first.Category("agents").Inserted == 4, "应补齐 default/researcher/coder/planner");
-            Assert(Count(first, "tools") == 24, $"应补齐内置工具，实际 {Count(first, "tools")}");
+            Assert(Count(first, "tools") == 25, $"应补齐内置工具，实际 {Count(first, "tools")}");
             Assert(first.Category("mcp").Inserted == 1, "应补齐 demo MCP");
             Assert(first.Category("skills").Inserted == 2, "应补齐目录与内联技能");
             Assert(first.Category("approvalRules").Inserted == 7, "应补齐 7 条审批白名单");

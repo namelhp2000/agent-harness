@@ -1158,3 +1158,51 @@ python3 /tmp/e2e/matrix.py live
 python3 /tmp/e2e/matrix.py isolate   # 临时档案：四态 / mcpSources / 交叉 / plan / 热更新
 python3 /tmp/e2e/matrix.py mcp       # stdio + HTTP MCP 连通与调用
 ```
+
+## 25. Harness 完善：P0 正确性、项目规则、编辑工具、检查点（2026-12-17）
+
+差距审计与取舍见 [harness-gap-matrix.md](harness-gap-matrix.md)。本节记录落到代码结构的部分。
+
+### 25.1 P0：历史可重放（悬空工具调用）
+
+- **不变式**：会话历史里「助手消息携带 `FunctionCalls`」必须有对应的 tool 结果，否则 OpenAI 兼容接口会拒绝整段历史，会话从此不可用。
+- `SessionHistoryRepair.Repair` 在 `ChatClientAgent.PrepareAsync` 装配前扫描历史，为缺失结果补一条 `isError=true` 的工具消息（保持「调用 → 连续结果」结构）。
+- `HandleToolCallsAsync` 在工具调用数超过 `maxToolCalls` 时不再静默丢弃：为整批调用回填「达到上限，未执行」错误结果后结束本轮。取消/进程退出留下的残缺历史由同一修复器兜底。
+
+### 25.2 P0：运行中上下文预算
+
+- 原有压缩只在整轮结束时执行；单轮内多次大工具结果可击穿模型窗口。
+- 现在每次模型调用前执行 `EnsureContextBudgetAsync`：
+  1. 估算「消息 + 系统指令 + 工具 schema」token；
+  2. 超过 `min(compaction.tokenBudget, 模型窗口 - maxOutputTokens - reserveTokens)` 时先压缩会话历史；
+  3. 用压缩后的历史重建本轮请求消息；
+  4. 压缩后仍超限时只在**本次请求副本**上截断超长工具结果（不改写历史）。
+- `run_complete` 增加 `contextTokens` / `contextBudget`，运行统计卡片展示占用比例。
+
+### 25.3 P1：项目规则文件（对齐 CLAUDE.md / AGENTS.md）
+
+- `ProjectRulesProvider`（Core/Providers）在每次运行时装配发现并注入：
+  - 优先级（低→高）：工作区上层目录（最多 3 层）→ 工作区根 → 子目录（`maxDepth`）；
+  - 每个目录按 `fileNames` 顺序加载 `AGENTS.md`、`CLAUDE.md`，并加载 `.harness/rules/*.md`；
+  - 跳过 `.git`/`bin`/`obj`/`node_modules`/`dist`/`target`/符号链接，按文件与总量截断；
+  - 注入内容带来源与作用域标注，并声明「项目约定不代表本轮用户指令」。
+- 配置 `projectRules`（见配置文档）；`/api/meta` 返回 `projectRules`（仅路径/作用域/长度），缓存命中时也会重新扫描，文件增删无需重启即可反映。
+
+### 25.4 P1：`edit_file` 精确替换 + diff
+
+- 新工具 `edit_file(path, oldString, newString, replaceAll=false, dryRun=false)`，需审批、分类 `file`，与 `write_file` 共用工作区路径约束。
+- 语义：唯一匹配才替换；多处匹配默认拒绝并提示补充上下文或 `replaceAll`；`dryRun` 只返回 diff；返回 unified diff（前 3 行上下文，超长截断）。
+- 工具结果以 `--- a/` 开头，前端 `ToolCard` 识别为 diff 并高亮新增/删除/块头。
+- 内置工具清单由 24 增至 25（`ah_tools` 种子自动补缺失行）。
+
+### 25.5 P1：检查点与回退
+
+- `SessionManager.SaveWithCheckpointAsync` 在每步（助手消息/工具结果）保存后写快照：内存列表 + `.harness/checkpoints/{sessionId}/{ticks}.json`，按 `sessions.maxCheckpoints` 淘汰。
+- `GET /api/sessions/{id}/checkpoints` 列出快照（最新在前）；`POST /api/sessions/{id}/rollback` 恢复历史与 `StateBag`（待办/记忆/模式/运行统计）。
+- 不指定 `checkpointId` 时回退「最近一个与当前历史不同的检查点」，即撤销最近一步。
+- **边界**：只回退会话状态，不回滚已写入的工作区文件；文件级回退需快照工作区，见差距矩阵 P2。
+
+### 25.6 P1：只读档位
+
+- `AgentModeProvider` 新增 `readonly`：与 `plan` 一样，`ToolInvoker` 在运行时拒绝所有 `RequiresApproval` 工具；区别在提示语（readonly 不要求输出计划）。
+- 初始模式由档案 `mode` 配置，仅在新会话（无模式状态）上生效；运行中切换仍由 `set_agent_mode` 或前端控制。

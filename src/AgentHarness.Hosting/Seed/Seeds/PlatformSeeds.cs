@@ -220,6 +220,7 @@ public sealed class PlatformToolSeed : ISqlSugarEntitySeedData<ToolConfigEntity>
         Tool("search_files", "file", "按文件名搜索"),
         Tool("grep", "file", "按内容搜索"),
         Tool("write_file", "file", "写入文本文件"),
+        Tool("edit_file", "file", "精确替换文件片段并返回 diff"),
         Tool("create_directory", "file", "创建目录"),
         Tool("delete_file", "file", "删除文件"),
         Tool("run_command", "shell", "执行受限 shell 命令"),

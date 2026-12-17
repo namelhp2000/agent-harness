@@ -13,7 +13,9 @@ public sealed record RunStatsRecord(
     long OutputTokens,
     string Status,
     string? Error,
-    DateTimeOffset At);
+    DateTimeOffset At,
+    int ContextTokens = 0,
+    int ContextBudget = 0);
 
 /// <summary>持久化的工具调用元数据：历史恢复时补回类别、耗时与状态。</summary>
 public sealed record ToolMetaRecord(string? Category, double? DurationMs, string Status);
@@ -38,6 +40,11 @@ public sealed class ChatRunRecorder : IAgentEventSink
     public double DurationMs { get; private set; }
 
     public UsageDetails? Usage { get; private set; }
+
+    /// <summary>运行结束时的会话上下文估算 token 与预算（用于前端占用展示）。</summary>
+    public int ContextTokens { get; private set; }
+
+    public int ContextBudget { get; private set; }
 
     public IReadOnlyDictionary<string, ToolMetaRecord> Tools => this._tools;
 
@@ -86,6 +93,8 @@ public sealed class ChatRunRecorder : IAgentEventSink
                 this.ToolCalls = Math.Max(this.ToolCalls, run.ToolCalls);
                 this.DurationMs = Math.Round(run.Duration.TotalMilliseconds, 1);
                 this.Usage = run.Usage;
+                this.ContextTokens = run.ContextTokens;
+                this.ContextBudget = run.ContextBudget;
                 this._watch.Stop();
                 break;
         }
@@ -139,7 +148,9 @@ public static class ChatRunStore
             recorder.Usage?.OutputTokens ?? 0,
             status,
             recorder.Error,
-            DateTimeOffset.UtcNow));
+            DateTimeOffset.UtcNow,
+            recorder.ContextTokens,
+            recorder.ContextBudget));
         if (runs.Count > MaxRuns)
         {
             runs.RemoveRange(0, runs.Count - MaxRuns);

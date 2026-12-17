@@ -73,7 +73,7 @@ public sealed class WebHostState : IAsyncDisposable
         this._backgroundAgents = backgroundAgents;
         this._ruleRepository = database is null ? null : new ApprovalRuleRepository(database);
         this.Approvals = approvals;
-        this.Sessions = new SessionManager(store, config);
+        this.Sessions = new SessionManager(store, config, repoRoot);
         this.ConfigReload = new ConfigReloadService(this);
         this.JournalSink = journal is null
             ? null
@@ -500,7 +500,7 @@ public sealed class WebHostState : IAsyncDisposable
 
         if (this._metaByAgent.TryGetValue(key, out MetaDto? cached))
         {
-            return this.WithDynamicApproval(cached);
+            return this.WithDynamicApproval(cached) with { ProjectRules = this.DescribeProjectRules(entry) };
         }
 
         await this._metaGate.WaitAsync(cancellationToken).ConfigureAwait(false);
@@ -508,7 +508,7 @@ public sealed class WebHostState : IAsyncDisposable
         {
             if (this._metaByAgent.TryGetValue(key, out cached))
             {
-                return this.WithDynamicApproval(cached);
+                return this.WithDynamicApproval(cached) with { ProjectRules = this.DescribeProjectRules(entry) };
             }
 
             var tools = new List<ToolInfoDto>();
@@ -583,6 +583,9 @@ public sealed class WebHostState : IAsyncDisposable
                 mcp.Add(await this.DescribeMcpAsync(toolset, entry, cancellationToken).ConfigureAwait(false));
             }
 
+            // 项目规则在提供器探测阶段已经加载，这里只回传来源清单（不暴露正文）。
+            List<ProjectRuleDto>? projectRules = this.DescribeProjectRules(entry)?.ToList();
+
             var meta = new MetaDto(
                 this.Config.Web.Title,
                 entry.Profile.Model.Provider,
@@ -613,7 +616,8 @@ public sealed class WebHostState : IAsyncDisposable
                 new ChatUiInfoDto(
                     this.Config.Web.Chat.ShowTokenUsage,
                     this.Config.Web.Chat.ShowRunStats,
-                    this.Config.Web.Chat.CollapseToolDetails));
+                    this.Config.Web.Chat.CollapseToolDetails),
+                projectRules is { Count: > 0 } ? projectRules : null);
 
             this._metaByAgent[key] = meta;
             return meta;
@@ -629,6 +633,23 @@ public sealed class WebHostState : IAsyncDisposable
         ApprovalMode = this.Approvals.ModeName,
         ApprovalRules = this.DescribeRules(),
     };
+
+    /// <summary>刷新并返回项目规则来源清单（文件变化无需重启即可在 /api/meta 看到）。</summary>
+    private IReadOnlyList<ProjectRuleDto>? DescribeProjectRules(AgentRuntimeEntry entry)
+    {
+        ProjectRulesProvider? provider = entry.Runtime.ContextProviders
+            .OfType<ProjectRulesProvider>()
+            .FirstOrDefault();
+        if (provider is null)
+        {
+            return null;
+        }
+
+        List<ProjectRuleFile> files = provider.Refresh().ToList();
+        return files.Count == 0
+            ? null
+            : files.Select(file => new ProjectRuleDto(file.RelativePath, file.Scope, file.Chars)).ToList();
+    }
 
     private IReadOnlyList<AgentProfileDto> DescribeAgents()
         => this._entries.Values

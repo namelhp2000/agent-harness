@@ -47,6 +47,10 @@ internal static partial class SelfTestRunner
             await RunTestAsync("工具超时：取消并按错误回填", () => TestToolTimeoutAsync(workRoot, logger));
             await RunTestAsync("工具异常：类型与信息按错误回填", () => TestToolErrorAsync(workRoot, logger));
             await RunTestAsync("工具过滤：未绑定工具不可见且强行调用被拒绝", () => TestUnboundToolRejectedAsync(workRoot, logger));
+            await RunTestAsync("历史修复：工具调用超限/中断后补齐结果", () => TestToolLimitHistoryAsync(workRoot, logger));
+            await RunTestAsync("运行中压缩：模型调用前按预算收敛历史", () => TestMidRunCompactionAsync(workRoot, logger));
+            await RunTestAsync("项目规则：AGENTS.md / CLAUDE.md 分层注入", () => TestProjectRulesAsync(workRoot, logger));
+            await RunTestAsync("编辑工具：精确替换 / 多匹配拒绝 / diff 预览", () => TestEditFileAsync(workRoot));
             await RunTestAsync("审批拒绝：写文件被策略拦截", () => TestApprovalDenyAsync(workRoot, logger));
             await RunTestAsync("审批允许：写文件成功落盘", () => TestApprovalApproveAsync(workRoot, logger));
             await RunTestAsync("路径安全：阻止逃逸工作区", () => TestPathEscapeAsync(workRoot, logger));
@@ -167,6 +171,8 @@ internal static partial class SelfTestRunner
             EnableTodo = false,
             EnableHttpTool = false,
             EnableShellTool = false,
+            // 自测工作区没有项目规则文件；需要验证时由用例显式开启，避免扫描 /tmp 的无关文件。
+            EnableProjectRules = false,
             ApprovalPolicy = approval,
         };
 

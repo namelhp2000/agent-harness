@@ -24,6 +24,13 @@ const statusText = computed(() => ({
 }[status.value] || status.value))
 const durationText = computed(() => formatDuration(props.run.durationMs))
 const hasTokens = computed(() => Boolean(props.run.inputTokens || props.run.outputTokens))
+/** 上下文占用：结束时会话历史估算 token / 压缩预算。 */
+const contextText = computed(() => {
+  const tokens = props.run.contextTokens || 0
+  const budget = props.run.contextBudget || 0
+  if (!tokens) return ''
+  return budget > 0 ? `${tokens}/${budget}（${Math.min(100, Math.round((tokens / budget) * 100))}%）` : String(tokens)
+})
 const timeText = computed(() => {
   if (!props.run.at) return ''
   const date = new Date(props.run.at)
@@ -49,6 +56,7 @@ function formatDuration(ms: number) {
         <span>工具 {{ run.toolCalls }}</span>
         <span><el-icon><Clock /></el-icon>{{ durationText }}</span>
         <span v-if="showTokens && hasTokens">token {{ run.inputTokens }}/{{ run.outputTokens }}</span>
+        <span v-if="contextText" :title="'会话上下文估算 / 压缩预算'">上下文 {{ contextText }}</span>
       </span>
       <span class="run-status">{{ statusText }}</span>
       <el-icon><ArrowDown v-if="!open" /><ArrowRight v-else /></el-icon>
@@ -61,6 +69,7 @@ function formatDuration(ms: number) {
       <div v-if="showTokens && hasTokens" class="run-kv">
         <span>token（入/出）</span><b>{{ run.inputTokens }} / {{ run.outputTokens }}</b>
       </div>
+      <div v-if="contextText" class="run-kv"><span>上下文占用</span><b>{{ contextText }}</b></div>
       <div v-if="timeText" class="run-kv"><span>结束时间</span><b>{{ timeText }}</b></div>
       <div v-if="run.error" class="run-error">{{ run.error }}</div>
     </div>

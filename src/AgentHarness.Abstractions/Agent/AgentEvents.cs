@@ -45,7 +45,14 @@ public sealed record MessageInjectedEvent(string Text, ChatRole Role = ChatRole.
 
 public sealed record WarningEvent(string Message) : AgentEvent;
 
-public sealed record RunCompletedEvent(string AgentId, string? SessionId, int Iterations, int ToolCalls, TimeSpan Duration, UsageDetails? Usage) : AgentEvent;
+public sealed record RunCompletedEvent(string AgentId, string? SessionId, int Iterations, int ToolCalls, TimeSpan Duration, UsageDetails? Usage) : AgentEvent
+{
+    /// <summary>运行结束时会话历史的估算 token（与下一次请求的上下文规模接近）。</summary>
+    public int ContextTokens { get; init; }
+
+    /// <summary>压缩预算（token）；0 表示未配置预算。</summary>
+    public int ContextBudget { get; init; }
+}
 
 /// <summary>事件接收器。</summary>
 public interface IAgentEventSink

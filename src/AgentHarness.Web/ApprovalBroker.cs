@@ -419,6 +419,8 @@ public sealed class SseEventSink : IAgentEventSink
             iterations = e.Iterations,
             toolCalls = e.ToolCalls,
             durationMs = Math.Round(e.Duration.TotalMilliseconds, 1),
+            contextTokens = e.ContextTokens,
+            contextBudget = e.ContextBudget,
             usage = new
             {
                 input = e.Usage?.InputTokens ?? 0,

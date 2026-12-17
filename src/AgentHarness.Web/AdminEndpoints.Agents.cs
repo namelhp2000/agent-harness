@@ -223,9 +223,9 @@ public static partial class AdminApi
         }
 
         string mode = (request.Mode ?? existing?.Mode ?? "execute").Trim().ToLowerInvariant();
-        if (mode is not ("execute" or "plan"))
+        if (mode is not ("execute" or "plan" or "readonly"))
         {
-            errors.Add("mode 只能是 execute 或 plan。");
+            errors.Add("mode 只能是 execute、plan 或 readonly。");
         }
 
         CheckRange(errors, "maxIterations", request.MaxIterations ?? existing?.MaxIterations, 1, 100);

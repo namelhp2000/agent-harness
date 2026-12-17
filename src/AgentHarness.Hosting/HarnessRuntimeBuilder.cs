@@ -3,6 +3,7 @@ using AgentHarness.Abstractions.Tools;
 using AgentHarness.Core.Agent;
 using AgentHarness.Core.ChatClients;
 using AgentHarness.Core.Diagnostics;
+using AgentHarness.Core.Providers;
 using AgentHarness.Core.Sessions;
 using AgentHarness.Core.Skills;
 using AgentHarness.Data;
@@ -67,6 +68,17 @@ public static class HarnessRuntimeBuilder
             EnableAgentMode = agent.EnableAgentMode,
             EnableMemory = config.Memory.Enabled && agent.EnableMemory,
             MemoryDirectory = config.Memory.Directory,
+            EnableProjectRules = config.ProjectRules.Enabled,
+            ProjectRules = new ProjectRulesProviderOptions
+            {
+                WorkspaceRoot = config.Tools.WorkspaceRoot,
+                FileNames = [.. config.ProjectRules.FileNames],
+                RuleDirectories = [.. config.ProjectRules.Directories],
+                MaxDepth = config.ProjectRules.MaxDepth,
+                IncludeParentDirectories = config.ProjectRules.IncludeParentDirectories,
+                MaxFileChars = config.ProjectRules.MaxFileChars,
+                MaxTotalChars = config.ProjectRules.MaxTotalChars,
+            },
             EnableSkills = config.Skills.Enabled && agent.EnableSkills,
             BuiltinSkillsVisibleToAgents = config.Skills.BuiltinVisibleToAgents,
             EnableSkillScripts = config.Skills.EnableScripts && (agent.Skills.EnableScripts ?? true),

@@ -206,6 +206,11 @@ export const api = {
   renameSession: (id: string, title: string) =>
     request<SessionDetail>(`/api/sessions/${encodeURIComponent(id)}`, { method: 'PATCH', body: JSON.stringify({ title }) }),
   deleteSession: (id: string) => request<{ deleted: boolean }>(`/api/sessions/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  rollbackSession: (id: string, checkpointId?: string) =>
+    request<SessionDetail>(`/api/sessions/${encodeURIComponent(id)}/rollback`, json({ checkpointId: checkpointId || null })),
+  sessionCheckpoints: (id: string) =>
+    request<{ sessionId: string; checkpoints: { id: string; at: string; messageCount: number; reason: string }[] }>(
+      `/api/sessions/${encodeURIComponent(id)}/checkpoints`),
   inject: (id: string, message: string) =>
     request<{ queued: boolean }>(`/api/sessions/${encodeURIComponent(id)}/inject`, json({ message })),
 

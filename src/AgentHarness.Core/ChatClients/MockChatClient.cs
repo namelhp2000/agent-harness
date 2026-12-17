@@ -179,6 +179,21 @@ public sealed class MockChatClient : IChatClient
             }
         }
 
+        // 精确替换：先执行“写文件”生成 mock-demo.txt，再发“演示精确替换”即可验证 edit_file 与 diff 链路。
+        if (Contains(text, "精确替换", "编辑文件", "edit file", "替换文件"))
+        {
+            AITool? editTool = FindTool(options, "edit_file");
+            if (editTool is not null)
+            {
+                return Task.FromResult(ToolCall(editTool.Name, JsonSerializer.Serialize(new
+                {
+                    path = "mock-demo.txt",
+                    oldString = "离线 Mock",
+                    newString = "离线 Mock（已精确替换）",
+                })));
+            }
+        }
+
         if (Contains(text, "写文件", "写入文件", "保存文件", "写个文件", "写一个文件", "创建文件", "新建文件", "write file"))
         {
             AITool? writeTool = FindTool(options, "write_file");

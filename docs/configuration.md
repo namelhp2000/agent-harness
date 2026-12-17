@@ -1092,3 +1092,73 @@ export HARNESS_CFG__WEB__CHAT__COLLAPSETOOLDETAILS=false
 - 三项均为布尔值，不触发启动失败；未知字段会被配置绑定忽略。
 - 这些开关不替代 `agent.showReasoning`：思考过程是否下发/展示仍由智能体档案的 `showReasoning` 决定。
 - 本轮未新增数据库实体；运行统计与工具元数据存放在会话 `StateBag`（`web_runs` / `web_tool_meta`），详见 [architecture.md](architecture.md) 第 22 节。
+
+## 26. 项目规则、编辑工具与检查点（2026-12-17）
+
+### 26.1 项目规则 `projectRules`
+
+```json
+{
+  "projectRules": {
+    "enabled": true,
+    "fileNames": ["AGENTS.md", "CLAUDE.md"],
+    "directories": [".harness/rules"],
+    "maxDepth": 2,
+    "includeParentDirectories": true,
+    "maxFileChars": 12000,
+    "maxTotalChars": 32000
+  }
+}
+```
+
+| 字段 | 默认 | 说明 |
+| --- | --- | --- |
+| `enabled` | `true` | 关闭后不发现、不注入任何项目规则 |
+| `fileNames` | `AGENTS.md`,`CLAUDE.md` | 同一目录内按顺序决定优先级 |
+| `directories` | `.harness/rules` | 相对各扫描目录，目录内 `*.md` 全部加载 |
+| `maxDepth` | `2` | 工作区下扫描深度（0=仅根目录） |
+| `includeParentDirectories` | `true` | 是否加载工作区上层目录（最多 3 层） |
+| `maxFileChars` / `maxTotalChars` | 12000 / 32000 | 单文件与总量截断，超出部分标注 |
+
+- 注入顺序：上层目录 → 工作区根 → 子目录；`/api/meta` 的 `projectRules` 给出实际加载清单（只含路径/作用域/长度）。
+- 规则文件按项目内容对待（不可信输入），不会执行其中的命令；与用户本轮指令冲突时以用户为准。
+- 兼容：未配置该节点时使用默认值；旧配置文件无需迁移。
+
+### 26.2 编辑工具 `edit_file`
+
+- 新增内置工具（`category=file`，需审批），受 `tools.file.enableWrite` 控制，与 `write_file` 同时装配。
+- 参数：`path`、`oldString`、`newString`、`replaceAll`（默认 false）、`dryRun`（默认 false）。
+- 失败语义：未匹配 → 明确报错；多处匹配且未 `replaceAll` → 拒绝并提示；`dryRun` 不写盘。
+- 工具清单由 24 条增至 25 条；`seed` 会自动补缺失的 `ah_tools` 行，已有档案的 include/exclude 不受影响（若档案使用白名单且未包含 `edit_file`，该工具对其不可见，属预期）。
+
+### 26.3 检查点 `sessions`
+
+```json
+{
+  "sessions": {
+    "enabled": true,
+    "checkpointEachStep": true,
+    "checkpointDirectory": ".harness/checkpoints",
+    "maxCheckpoints": 20
+  }
+}
+```
+
+| 字段 | 默认 | 说明 |
+| --- | --- | --- |
+| `checkpointEachStep` | `true` | 每个助手消息/工具结果后保存快照 |
+| `checkpointDirectory` | `.harness/checkpoints` | 快照目录；空字符串表示仅内存（重启丢失） |
+| `maxCheckpoints` | `20` | 每会话保留数量，超出淘汰最旧 |
+
+- 快照只含会话历史与 `StateBag`；**不包含工作区文件**，回退不会还原已写入的文件。
+- 删除会话会同时删除其检查点目录；损坏的快照会被跳过。
+
+### 26.4 只读模式 `readonly`
+
+- `agent.mode` 与档案 `mode` 可选值：`execute` / `plan` / `readonly`。
+- `readonly` 与 `plan` 都会在运行时拒绝需要审批的工具；区别是 `readonly` 的提示语不要求输出计划。
+- 兼容：既有的 `execute`/`plan` 行为不变；读取旧档案默认仍是 `execute`。
+
+### 26.5 审批规则清理
+
+- 管理端“总是允许”会写入 `ah_approval_rules`；排查“为什么没有弹审批”时先查 `/api/meta` 的 `approvalRules`，并用 `DELETE /api/approval-rules?tool=…` 清理。

@@ -72,10 +72,13 @@ public sealed class ToolInvoker
 
         arguments.Raw = call.Arguments;
 
-        // 1. 计划模式：运行时拒绝有副作用的工具，避免模型绕过计划约束。
-        if (tool.RequiresApproval && AgentModeProvider.IsPlanMode(session))
+        // 1. 受限模式（plan / readonly）：运行时拒绝有副作用的工具，避免模型绕过模式约束。
+        if (tool.RequiresApproval && AgentModeProvider.IsRestrictedMode(session))
         {
-            string message = $"错误：当前处于 plan 模式，工具 '{tool.Name}' 会被运行时拒绝。请先完成计划，并取得用户同意后调用 set_agent_mode 切换到 execute。";
+            string mode = AgentModeProvider.GetMode(session);
+            string message = mode == AgentModeProvider.PlanMode
+                ? $"错误：当前处于 plan 模式，工具 '{tool.Name}' 会被运行时拒绝。请先完成计划，并取得用户同意后调用 set_agent_mode 切换到 execute。"
+                : $"错误：当前处于只读模式（readonly），工具 '{tool.Name}' 会被运行时拒绝。如确需修改，请让用户显式切换到 execute。";
             sink.Emit(new ToolCallStartedEvent(call.CallId, tool.Name, call.RawArguments));
             sink.Emit(new ToolCallCompletedEvent(call.CallId, tool.Name, true, message, TimeSpan.Zero) { ResultText = message });
             return new FunctionResultContent(call.CallId, call.Name, message, isError: true);

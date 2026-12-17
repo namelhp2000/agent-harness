@@ -63,6 +63,24 @@ const statusText = computed(() => ({
 
 const hasResult = computed(() => props.item.result !== undefined && props.item.result !== null)
 
+/** edit_file 返回 unified diff：按行着色渲染，便于确认改动位置。 */
+const diffLines = computed(() => {
+  const text = props.item.result || ''
+  if (!text.startsWith('--- a/') || !text.includes('\n+++ b/')) return null
+  return text.split('\n').slice(0, 400).map((line) => ({
+    text: line,
+    kind: line.startsWith('+++') || line.startsWith('---')
+      ? 'meta'
+      : line.startsWith('@@')
+        ? 'hunk'
+        : line.startsWith('+')
+          ? 'add'
+          : line.startsWith('-')
+            ? 'del'
+            : 'ctx',
+  }))
+})
+
 function truncate(text: string, max = 88) {
   return text.length <= max ? text : `${text.slice(0, max)}…`
 }
@@ -109,8 +127,34 @@ async function copyResult() {
           结果
           <button type="button" class="tool-copy" @click.stop="copyResult">复制</button>
         </div>
-        <pre :class="{ 'is-error': status === 'error' }">{{ item.result }}</pre>
+        <pre v-if="diffLines" class="tool-diff"><span
+          v-for="(line, index) in diffLines" :key="index" :class="line.kind"
+        >{{ line.text }}</span></pre>
+        <pre v-else :class="{ 'is-error': status === 'error' }">{{ item.result }}</pre>
       </template>
     </template>
   </div>
 </template>
+
+<style scoped>
+/* edit_file 的 unified diff 预览：新增/删除/块头分别着色。 */
+.tool-diff span {
+  display: block;
+}
+
+.tool-diff .add {
+  color: #34d399;
+}
+
+.tool-diff .del {
+  color: #fb7185;
+}
+
+.tool-diff .hunk {
+  color: #60a5fa;
+}
+
+.tool-diff .meta {
+  color: #94a3b8;
+}
+</style>

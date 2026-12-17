@@ -3014,3 +3014,68 @@ CDP（`Emulation.setDeviceMetricsOverride`）逐宽度执行：切五个页签 �
 - HTTP MCP 使用自建最小桩，未覆盖第三方实现的长连接、鉴权头与会话恢复。
 - `/api/mcp/{server}/…` 调试接口（`mcp.debug` 权限）直连服务器，不套用档案工具过滤；关闭 `web.enableMcpDebugApi` 可完全禁用。
 - 既有库与 seed 存在漂移（如 `planner.mode`），数据库为可编辑配置源，seed 不覆盖既有行。
+
+## 50. Harness 差距矩阵：P0/P1 落地与三轮验证（2026-12-17，本轮）
+
+审计与取舍见 [harness-gap-matrix.md](harness-gap-matrix.md)。本轮新增/修改：历史悬空调用修复、运行中上下文压缩、项目规则注入、`edit_file`、检查点回退、只读档位、上下文占用可视化。
+
+### 50.1 第一轮：离线自测 + 静态矩阵
+
+| 项 | 结果 |
+| --- | --- |
+| `dotnet run --project src/AgentHarness.Cli -- --self-test` | **79/79 通过**（新增 4 条；原 75 条回归通过） |
+| 新增用例 | 历史修复（超限批次 + 直接构造悬空调用）、运行中压缩（首轮请求前压缩）、项目规则分层（根/子目录/.harness/rules 顺序与数量）、编辑工具（多匹配拒绝、dryRun、diff、replaceAll） |
+| 种子断言 | 内置工具清单 24 → 25（新增 `edit_file`），断言同步更新 |
+
+### 50.2 第二轮：在线 API / SSE 全档案矩阵
+
+服务：`http://localhost:5183`，数据库 `/tmp/agentux.db`，Mock 模型（无真实密钥）。
+
+| 相位 | 结果 |
+| --- | --- |
+| `matrix.py static` | 6/6 |
+| `matrix.py live` | 14/14（四档案工具/技能/MCP 真实调用、审批、脚本） |
+| `matrix.py isolate` | 7/7（四态、mcpSources、交叉、plan、热更新） |
+| `matrix.py cross` | 1/1（窄白名单 + 技能 + MCP 共存） |
+| `matrix.py mcp` | 2/2（stdio + Streamable HTTP） |
+| `gap_matrix.py`（本轮新增） | 16/16 |
+
+`gap_matrix.py` 覆盖：
+
+1. **项目规则**：写入 `AGENTS.md` → `/api/meta.projectRules` 含该文件且 `scope=工作区根`；删除后再次请求立即消失（无需重启）。
+2. **edit_file**：对话内 `write_file` 落盘 → “演示精确替换” 触发 `edit_file`；`tool_end.result` 以 `--- a/mock-demo.txt` 开头且包含新增行；磁盘内容已替换。
+3. **检查点/回退**：`GET /checkpoints` 非空；`POST /rollback` 后 `messageCount` 下降。
+4. **上下文占用**：`run_complete.contextTokens > 0` 且 `contextBudget > 0`。
+5. **只读档位**：临时档案 `mode=readonly` + `write_file` 可见；对话调用返回 `isError=true`（“只读模式”），文件未落盘。
+6. **工具表**：`edit_file` 出现在 `/api/meta.tools` 且 `isSystem=false`。
+
+### 50.3 第三轮：浏览器 / 窄屏 / 旧功能回归
+
+CDP + Chrome 157（`DISPLAY=:99`），脚本 `browser_gap.py`：
+
+| 检查 | 结果 |
+| --- | --- |
+| 登录进入对话页、侧栏“项目规则”数量 | PASS |
+| `write_file` / `edit_file` 工具卡片出现 | PASS |
+| `edit_file` 卡片渲染 diff 并高亮新增行 | PASS（详情含 `+……（已精确替换）`） |
+| 运行统计显示「上下文 113/48000（0%）」 | PASS |
+| 本轮结束后输入框恢复 | PASS |
+| “回退”按钮可用 → 确认后提示“已回退到上一个检查点” | PASS |
+| 720px 窄屏无横向溢出（scrollWidth=720, 新会话按钮在视口内） | PASS |
+| 控制台无错误 | PASS |
+
+回归：`matrix.py live` 在清理审批规则后 14/14；自测 79/79。
+
+### 50.4 过程中发现并修复的验证环境问题
+
+1. **审批规则污染**：浏览器脚本点“允许”时误命中“总是允许”，把 `write_file` / `edit_file` 写入会话/数据库自动批准规则，导致后续 `live` 用例“未触发审批”失败。已改为只点主按钮“允许”，并清理 `ah_approval_rules` 中两条记录后复测通过。这是测试脚本缺陷，不是运行时回归。
+2. **前端产物未生效**：只执行 `npm run build` 而未 `dotnet build`，Web 静态资产清单仍指向旧 `index-*.js`，导致浏览器验证的是旧代码。正确顺序已写入 frontend-backend.md §8.5。
+
+### 50.5 阻塞与未验证
+
+| 项 | 原因 | 影响 |
+| --- | --- | --- |
+| 真实模型调用 | 环境无真实密钥 | 项目规则与 `edit_file` 的“真实模型是否会主动使用”未验证；当前证据为 Mock 确定性路径 + 离线单测 |
+| 第三方 MCP | 仅有仓库内 `demo` 与本地 HTTP 桩 | 与公开 MCP 服务器的兼容性未验证 |
+| OS 级沙箱 | 无容器运行时 | `run_command` 仍为路径约束 + 黑名单 + 审批 |
+| 文件级回退 | 本轮只做会话历史快照 | 回退不会还原已写文件；已在 UI 与文档显式提示 |
