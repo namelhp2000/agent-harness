@@ -405,3 +405,25 @@ set HARNESS_API_TARGET=http://localhost:5180&& npm run dev     # Windows CMD
 - 工具分组：连续 `tool` 条目合并为一组；组头显示数量与总耗时，卡片状态与结果独立展示。
 - 无数据不渲染：无 `run` 记录不显示统计卡；token 为 0 或开关关闭时不显示 token；无工具不显示分组。
 - 关闭 `web.chat.showRunStats` 后历史 `run` 条目不渲染，但数据仍保留在会话中。
+
+### 5.7 技能导入结果与生效校验（2026-12-17）
+
+接口路径不变：`POST /api/admin/skills/import/zip`、`POST /api/admin/skills/import/git`。
+
+响应语义：
+
+| 情况 | HTTP | `applied` | `entity.verified` | 前端表现 |
+| --- | --- | --- | --- | --- |
+| 导入并生效 | 200 | true | true | 绿色成功提示；若有 `filteredAgents` 则改警告色 |
+| 已写入但运行时未加载 | 409 | true | false | 错误提示，内容含冲突来源/未启用目录/检查建议 |
+| 运行期重载失败（有运行中会话等） | 200 | false | — | 警告提示，保留 `entity.imported` 便于重试 |
+| zip 无 SKILL.md、非法路径、无启用目录 | 400 | — | — | 错误提示，直接展示后端原因 |
+
+`entity` 新增字段：`verified`、`conflicts`、`filteredAgents`、`scanPaths`。
+
+前端（`ConfigCenter.vue`）：
+
+- 每次点击「开始导入」先清空上次结果，避免失败时仍显示旧的成功提示。
+- 导入结果 alert 按 `applied/verified/filteredAgents/conflicts` 选择 success/warning/error 类型。
+- 目录类型技能行首列显示「N 个已加载」，并在导入结果中提示到「目录行 → 已加载技能」查看。
+- 导入后仍调用 `loadAll()` 刷新 `/api/admin/skills`，并 emit `changed` 让外层刷新 `/api/meta`。

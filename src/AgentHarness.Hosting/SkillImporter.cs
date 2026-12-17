@@ -34,16 +34,29 @@ public static class SkillImporter
 
     public const int GitCloneTimeoutSeconds = 180;
 
-    /// <summary>导入目录固定为第一个技能扫描路径下的 imported 子目录。</summary>
+    /// <summary>
+    /// 导入目录固定为第一个“已启用”的技能目录扫描路径下的 imported 子目录。
+    /// 没有启用目录时直接报错：否则文件会写到一个运行时不会扫描的位置，
+    /// 出现“导入成功但列表/对话里看不到”的假成功。
+    /// </summary>
     public static string ResolveImportRoot(HarnessConfig config, string repoRoot)
     {
-        string first = config.Skills.Paths.FirstOrDefault()
-            ?? config.Skills.Sources
+        string? first = config.Skills.Paths.FirstOrDefault();
+        if (string.IsNullOrWhiteSpace(first))
+        {
+            first = config.Skills.Sources
                 .Where(source => source.Enabled &&
-                                 source.Type.Equals("directory", StringComparison.OrdinalIgnoreCase))
+                                 source.Type.Equals("directory", StringComparison.OrdinalIgnoreCase) &&
+                                 !string.IsNullOrWhiteSpace(source.Path))
                 .Select(source => source.Path)
-                .FirstOrDefault(path => !string.IsNullOrWhiteSpace(path))
-            ?? "skills";
+                .FirstOrDefault();
+        }
+
+        if (string.IsNullOrWhiteSpace(first))
+        {
+            throw new InvalidOperationException(
+                "没有启用的技能目录扫描路径，无法导入：请先在配置中心启用或新增目录来源，再重试。");
+        }
 
         string absolute = Path.GetFullPath(Path.IsPathRooted(first) ? first : Path.Combine(repoRoot, first));
         return Path.Combine(absolute, "imported");

@@ -176,6 +176,33 @@ internal static partial class SelfTestRunner
 
         string symlinkRoot = Path.Combine(SkillImporter.ResolveImportRoot(config, workRoot), "sym-skill");
         Assert(!File.Exists(Path.Combine(symlinkRoot, "leak.txt")), "zip 内的符号链接条目不应被解压");
+
+        // zip 根目录直接放 SKILL.md（没有外层技能目录）也应被识别。
+        string flatRoot = Path.Combine(workRoot, "flat-skill-src");
+        Directory.CreateDirectory(flatRoot);
+        File.WriteAllText(
+            Path.Combine(flatRoot, "SKILL.md"),
+            "---\nname: flat-skill\ndescription: 根目录技能\n---\n# Flat\n");
+        string flatZip = Path.Combine(workRoot, "flat-skill.zip");
+        ZipFile.CreateFromDirectory(flatRoot, flatZip, CompressionLevel.Fastest, includeBaseDirectory: false);
+        using (FileStream stream = File.OpenRead(flatZip))
+        {
+            SkillImportResult result = SkillImporter.ImportZip(stream, workRoot, config);
+            Assert(result.Imported.Contains("flat-skill"), "zip 根目录的 SKILL.md 应被识别");
+        }
+
+        // 没有任何启用目录来源时必须明确报错，而不是写到不会被扫描的位置。
+        bool noPathRejected = false;
+        try
+        {
+            SkillImporter.ResolveImportRoot(new HarnessConfig { Skills = new SkillsSettings() }, workRoot);
+        }
+        catch (InvalidOperationException ex)
+        {
+            noPathRejected = ex.Message.Contains("没有启用", StringComparison.Ordinal);
+        }
+
+        Assert(noPathRejected, "无启用技能目录时应拒绝导入并给出明确原因");
         return Task.CompletedTask;
     }
 

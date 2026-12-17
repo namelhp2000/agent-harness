@@ -2250,3 +2250,60 @@ HARNESS_MODEL_PROVIDER=mock dotnet run --project src/AgentHarness.Cli -c Debug -
 4. **一键重试、引用/产物**：分别列为 P1/P2，本轮未实现。
 5. Markdown 渲染禁用原始 HTML（`html:false`），代码块高亮仅注册常用语言；未知语言按纯文本展示。
 6. 运行统计锚点依赖消息顺序，若后续引入历史裁剪/重写，需要改为稳定 runId 关联。
+
+## 37. 技能 zip 导入“成功但未生效”排查与修复（2026-12-17 本轮）
+
+### 37.1 结论
+
+在本地按 Agent Skills 目录结构（`web-search/SKILL.md + scripts/`）复现时，导入、运行时重建、`/api/admin/skills`、`/api/meta`、`/api/skills/{name}` 与对话 `list_skills` 均正常，说明主链路可用。排查发现三类会造成“提示成功但看不到/用不了”的路径，本轮全部改为**以运行时实际加载结果判定成功**：
+
+1. **没有启用的技能目录**：旧实现会回退写入 `skills/imported`，但该目录不在扫描路径，文件写入成功、运行时为空。
+2. **同名技能冲突**：运行时按名称去重且先加载者优先，导入版本可能被内联/其它目录的同名技能覆盖。
+3. **智能体过滤**：技能全局已加载，但当前档案的 `skills.include/exclude` 未包含，对话与 `/api/meta` 自然看不到；旧前端仍用绿色“已导入”。
+4. **前端误导**：导入失败时弹窗仍保留上一次的成功结果；目录行只把已加载技能放在右侧标签列，容易被横向滚动遮住。
+
+### 37.2 第一轮：离线构建与自测
+
+| 验证项 | 结果 |
+| --- | --- |
+| `dotnet build AgentHarness.sln -c Debug` | ✓ 0 警告 0 错误 |
+| `--self-test`（mock） | ✓ 73/73 |
+| 新增断言：zip 根目录直接放 `SKILL.md` | ✓ 识别为 `flat-skill` |
+| 新增断言：无启用目录调用 `ResolveImportRoot` | ✓ 抛出含“没有启用”的明确错误 |
+| `npm run build` | ✓ 通过（仅 chunk 体积告警） |
+
+### 37.3 第二轮：在线 API 链路（fresh DB，`http://localhost:5182`）
+
+| 场景 | 结果 |
+| --- | --- |
+| 正常导入 `web-search.zip` | ✓ HTTP 200，`verified=true`，`directory=skills/imported`，`scanPaths=["/workspace/skills"]` |
+| 正常导入的技能列表 | ✓ `/api/admin/skills` 的 `skills` 目录行 `resolvedSkills` 含 `web-search`；`/api/meta` 含 `web-search` |
+| 技能详情/文件树/资源读取 | ✓ `GET /api/skills/web-search`（directory=`skills/imported/web-search`，scripts=`scripts/search.sh`）；`/tree` 含 `SKILL.md` 与 `scripts/search.sh`；`/file?path=scripts/search.sh` 返回 12 字节内容 |
+| 对话 `list_skills` | ✓ 返回结果包含 `web-search`（source=directory，scripts=`scripts/search.sh`） |
+| 目录行禁用后导入 | ✓ HTTP 400：`没有启用的技能目录扫描路径，无法导入…`（不再写盘假成功） |
+| 同名冲突（预置 `skills/web-search`） | ✓ HTTP 409：`技能已写入 skills/imported，但未生效：同名技能已存在且优先加载：web-search ← directory（/workspace/skills/web-search）。未生效：web-search` |
+| 智能体过滤 | ✓ HTTP 200，`filteredAgents=["只读研究员(researcher)"]`，message 附带说明；default 档案仍可见 |
+| 重载失败分支 | 未构造运行中会话场景；`applied=false` 时前端按警告处理（代码路径） |
+
+### 37.4 第三轮：浏览器实测（配置中心 → 技能）
+
+| 验证项 | 结果 |
+| --- | --- |
+| 上传 zip 并导入 | ✓ 文件选择、开始导入、弹窗结果正常 |
+| 成功/警告态 | ✓ alert 为 `el-alert--warning`（存在被过滤的档案），标题「已导入 1 个技能并生效 · skills/imported」，正文列出 `web-search` 与 `只读研究员(researcher)`，并提示查看位置 |
+| 列表可见性 | ✓ 关闭弹窗后目录行显示「目录 · 2 个已加载」，标签含 `web-search`、`workspace-inspector` |
+| 冲突失败态 | ✓ 再次导入同名冲突包时 toast 为 error，内容即 409 原因；弹窗不再显示旧的成功 alert |
+
+证据：[导入成功/警告](computer:///workspace/screenshots/skill-import-success.png)、[列表已加载](computer:///workspace/screenshots/skill-import-list.png)、[冲突失败](computer:///workspace/screenshots/skill-import-conflict.png)。
+
+### 37.5 回归
+
+- 原有 `workspace-inspector` 目录技能、`answer-format` 内联技能、MCP 技能均正常；目录行仍可浏览/编辑/启用/删除。
+- 技能隔离：`researcher` 的 `workspace-*` 白名单未受影响，导入结果会显式提示被过滤的档案。
+- 配置重载、会话、审批、对话时间线等既有功能未改动；离线自测全部通过。
+
+### 37.6 仍需用户提供的信息
+
+- 原始 `web-search.zip` 与导入时的 `skills` 目录结构（可用 `find skills -maxdepth 3 -name 'SKILL.md'`）。
+- 导入时配置中心「技能」页中 `skills` 目录行是否启用，以及当前智能体档案的 `skills.include/exclude`。
+- 若 zip 内文件名为 `skill.md`（小写），当前实现会返回 400 而不是成功；如实际是这种包，请提供 zip 以便决定是否兼容大小写。

@@ -94,7 +94,25 @@ const importPath = ref('')
 const importFile = ref<File | null>(null)
 const importFileName = ref('')
 const importing = ref(false)
-const importResult = ref<{ imported: string[]; skipped: string[]; directory: string } | null>(null)
+const importResult = ref<{
+  imported: string[]
+  skipped: string[]
+  directory: string
+  verified?: boolean
+  conflicts?: string[]
+  filteredAgents?: string[]
+  scanPaths?: string[]
+  applied?: boolean
+} | null>(null)
+
+/** 导入结果提示：未生效/部分智能体不可见时不能用绿色成功态。 */
+const importAlertType = computed(() => {
+  const result = importResult.value
+  if (!result) return 'success'
+  if (result.applied === false || result.verified === false) return 'error'
+  if ((result.filteredAgents?.length || 0) > 0 || (result.conflicts?.length || 0) > 0) return 'warning'
+  return 'success'
+})
 
 const agentForm = reactive<Record<string, any>>({})
 const modelForm = reactive<Record<string, any>>({})
@@ -518,18 +536,35 @@ async function submitImport() {
   }
 
   importing.value = true
+  // 每次导入先清空上次结果，避免失败时仍显示旧的“已导入”提示。
+  importResult.value = null
   try {
     const result = importMode.value === 'zip'
       ? await api.importSkillZip(importFile.value as File)
       : await api.importSkillGit(importUrl.value.trim(), importPath.value.trim())
-    const entity = (result.entity || {}) as { imported?: string[]; skipped?: string[]; directory?: string }
+    const entity = (result.entity || {}) as {
+      imported?: string[]
+      skipped?: string[]
+      directory?: string
+      verified?: boolean
+      conflicts?: string[]
+      filteredAgents?: string[]
+      scanPaths?: string[]
+    }
+    const filteredAgents = entity.filteredAgents || []
     importResult.value = {
       imported: entity.imported || [],
       skipped: entity.skipped || [],
       directory: entity.directory || '',
+      verified: entity.verified,
+      conflicts: entity.conflicts || [],
+      filteredAgents,
+      scanPaths: entity.scanPaths || [],
+      applied: result.applied,
     }
-    if (result.applied) ElMessage.success(result.message || '技能已导入')
-    else ElMessage.warning(result.message || '技能已导入，但运行期应用失败')
+    if (!result.applied) ElMessage.warning(result.message || '技能已写入，但运行期应用失败')
+    else if (filteredAgents.length) ElMessage.warning(result.message || '技能已导入，但部分智能体的过滤规则未包含它')
+    else ElMessage.success(result.message || '技能已导入并生效')
     emit('changed')
     loadAll()
   } catch (error) {
@@ -1296,6 +1331,7 @@ function emptyDescription(kind: TabName) {
               <div class="cell-main">{{ row.name }}</div>
               <div class="cell-sub">
                 <el-tag size="small" effect="plain">{{ row.kind === 'inline' ? '内联' : '目录' }}</el-tag>
+                <span v-if="row.kind === 'directory'">{{ row.resolvedSkills.length }} 个已加载</span>
               </div>
             </template>
           </el-table-column>
@@ -1920,12 +1956,25 @@ function emptyDescription(kind: TabName) {
         </el-form>
 
         <el-alert
-          v-if="importResult" type="success" :closable="false" show-icon class="import-result"
-          :title="`已导入 ${importResult.imported.length} 个技能${importResult.directory ? ` · ${importResult.directory}` : ''}`"
+          v-if="importResult" :type="importAlertType" :closable="false" show-icon class="import-result"
+          :title="importResult.applied === false
+            ? `已写入 ${importResult.imported.length} 个技能，但运行期应用失败`
+            : importResult.verified === false
+              ? `已写入 ${importResult.imported.length} 个技能，但未生效`
+              : `已导入 ${importResult.imported.length} 个技能并生效${importResult.directory ? ` · ${importResult.directory}` : ''}`"
         >
           <div class="import-list">
             <el-tag v-for="name in importResult.imported" :key="name" size="small" effect="plain">{{ name }}</el-tag>
             <span v-if="importResult.skipped.length" class="cell-sub">跳过：{{ importResult.skipped.join('；') }}</span>
+          </div>
+          <div v-if="importResult.filteredAgents?.length" class="import-warn">
+            以下智能体的技能过滤规则未包含：{{ importResult.filteredAgents.join('、') }}
+          </div>
+          <div v-if="importResult.conflicts?.length" class="import-warn">
+            同名冲突：{{ importResult.conflicts.join('；') }}
+          </div>
+          <div v-if="importResult.directory" class="import-hint">
+            关闭后可在技能列表的目录行「已加载技能」中查看；文件位于 {{ importResult.directory }}。
           </div>
         </el-alert>
       </div>

@@ -110,11 +110,15 @@ public static partial class AdminApi
         }
     }
 
-    private static object ImportSummary(SkillImportResult result) => new
+    private static object ImportSummary(SkillImportResult result, ImportVerification? verification = null) => new
     {
         imported = result.Imported,
         skipped = result.Skipped,
         directory = result.RelativeRoot,
+        verified = verification?.Verified,
+        conflicts = verification?.Conflicts ?? new List<string>(),
+        filteredAgents = verification?.FilteredAgents ?? new List<string>(),
+        scanPaths = verification?.ScanPaths ?? new List<string>(),
     };
 
     private static void CheckRange(List<string> errors, string field, int? value, int min, int max)

@@ -1037,3 +1037,53 @@ Approval*Event   ┘      └─ callId → { category, durationMs, status }
 - 旧版会话的工具卡片没有耗时/类别，历史恢复仍可渲染名称、参数、结果与错误状态。
 - `web_runs` 与工具元数据随会话保存，不写入独立表；如需跨会话分析，应另建运行记录表（P1）。
 - 运行统计锚点依赖消息顺序；若未来在运行结束后重写历史（如手动裁剪），锚点可能偏移，届时需要改为稳定的 runId 关联。
+
+## 23. 技能 ZIP/Git 导入的生效校验（2026-12-17）
+
+### 23.1 全链路
+
+```
+配置中心「技能」页
+  → POST /api/admin/skills/import/zip（或 /import/git）
+  → SkillImporter：校验 zip/路径穿越/符号链接、查找 SKILL.md、解压到
+      第一个“已启用”目录扫描路径下的 imported/<name>
+  → ApplyImportAsync：保存配置 + 重载 HarnessConfig + 重建运行时（技能重新扫描）
+  → VerifyImport：以重建后的运行时为准，逐个核对导入技能是否真的被加载
+  → 返回 200 / 409；前端刷新 /api/admin/skills 与 /api/meta
+  → /api/skills/{name}、/api/skills/{name}/tree|file、对话 list_skills/load_skill
+```
+
+### 23.2 修复的“假成功”场景
+
+| 场景 | 原行为 | 现行为 |
+| --- | --- | --- |
+| 没有启用的技能目录（目录行被禁用/未配置） | 回退写入 `skills/imported`，但运行时根本不扫描 → 提示成功 | `ResolveImportRoot` 直接抛错，HTTP 400：「没有启用的技能目录扫描路径…」 |
+| 同名技能已由内联/其它目录提供 | 文件覆盖写入，运行时按名字去重“先到先得”，导入版本被忽略 → 提示成功 | 校验发现导入路径未被加载，HTTP 409，错误信息包含冲突来源与路径 |
+| 技能被智能体 `skills.include/exclude` 过滤 | 全局已加载，但当前档案看不到 → 用户以为失败 | HTTP 200，`entity.filteredAgents` 列出不可见档案，前端用警告色提示 |
+| SKILL.md 在 zip 根目录（没有外层技能目录） | 已支持 | 保持支持，并新增离线用例 |
+| 运行期重载失败（如存在运行中会话） | `applied=false`，但导入弹窗仍显示上次成功 | 每次导入先清空旧结果，弹窗按 `applied` 显示错误态 |
+| 列表看不到导入结果 | 只作为目录行右侧「已加载技能」标签，列可能被横向滚动遮住 | 目录行首列显示「N 个已加载」，并在导入结果里说明查看位置 |
+
+### 23.3 响应字段（`AdminMutationResult.entity`）
+
+```json
+{
+  "imported": ["web-search"],
+  "skipped": [],
+  "directory": "skills/imported",
+  "verified": true,
+  "conflicts": [],
+  "filteredAgents": ["只读研究员(researcher)"],
+  "scanPaths": ["/workspace/skills"]
+}
+```
+
+- `verified=false` 时接口返回 409，`error` 为可直接展示的原因；`saved/applied` 仍表示文件与配置写入状态。
+- `verified=true` 但 `filteredAgents` 非空时接口返回 200，`message` 附带过滤提示；前端显示警告而不是绿色成功。
+- `scanPaths` 为本次重载后实际生效的技能扫描路径，便于排查相对路径/工作目录问题。
+
+### 23.4 运维限制
+
+- `skills/imported` 属于运行期数据，不在代码仓库管理范围。容器/发布环境必须把它放在持久化卷中，否则重新部署会丢失。
+- 导入目标固定为**第一个启用的目录扫描路径**；禁用该目录时导入会明确失败，需要先启用或新增目录来源。
+- 校验以运行时实际加载结果为准，不依赖“文件已写入”这一单一条件。

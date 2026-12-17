@@ -787,3 +787,12 @@ button, input, textarea { font-family: inherit; }
   .markdown-body pre.hljs { max-height: 260px; }
   .tool-args-summary { display: none; }
 }
+
+/* 技能导入结果：未生效/过滤时的明确提示 */
+.import-warn {
+  margin-top: 6px; font-size: 11.5px; line-height: 1.6;
+  color: var(--warn); white-space: pre-wrap; word-break: break-word;
+}
+.import-hint {
+  margin-top: 6px; font-size: 11px; line-height: 1.6; color: var(--muted);
+}

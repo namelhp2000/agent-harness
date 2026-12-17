@@ -1,6 +1,7 @@
 using System.Text.Json;
 using System.Text.RegularExpressions;
 using AgentHarness.Core.Mcp;
+using AgentHarness.Core.Skills;
 using AgentHarness.Data;
 using AgentHarness.Hosting;
 using AgentHarness.Hosting.Seed;
@@ -154,7 +155,7 @@ public static partial class AdminApi
             {
                 await using Stream stream = file.OpenReadStream();
                 SkillImportResult result = SkillImporter.ImportZip(stream, state.RepoRoot, state.Config);
-                return await ApplyAndRespondAsync(state, $"已导入 {result.Imported.Count} 个技能", ImportSummary(result));
+                return await ApplyImportAsync(state, result);
             }
             catch (InvalidDataException)
             {
@@ -181,13 +182,145 @@ public static partial class AdminApi
                     state.RepoRoot,
                     state.Config,
                     cancellationToken);
-                return await ApplyAndRespondAsync(state, $"已导入 {result.Imported.Count} 个技能", ImportSummary(result));
+                return await ApplyImportAsync(state, result);
             }
             catch (InvalidOperationException ex)
             {
                 return Invalid(ex.Message);
             }
         });
+    }
+
+    /// <summary>
+    /// 导入后验证运行时是否真的加载到这些技能：
+    /// 文件写入成功但目录未被扫描、同名技能抢先加载、被智能体过滤，都会给出明确结论而不是假成功。
+    /// </summary>
+    private static async Task<IResult> ApplyImportAsync(WebHostState state, SkillImportResult result)
+    {
+        AdminMutationResult mutation = await state.ConfigReload.ApplyEffectiveAsync(
+            $"已导入 {result.Imported.Count} 个技能", ImportSummary(result));
+        if (!mutation.Applied)
+        {
+            return Results.Ok(mutation);
+        }
+
+        ImportVerification verification = VerifyImport(state, result);
+        object entity = ImportSummary(result, verification);
+        if (!verification.Verified)
+        {
+            return Results.Json(new
+            {
+                ok = false,
+                saved = true,
+                applied = true,
+                error = verification.Message,
+                entity,
+            }, statusCode: StatusCodes.Status409Conflict);
+        }
+
+        string message = $"已导入 {result.Imported.Count} 个技能并生效";
+        if (verification.FilteredAgents.Count > 0)
+        {
+            message += $"；以下智能体的技能过滤规则未包含：{string.Join("、", verification.FilteredAgents)}";
+        }
+
+        return Results.Ok(new AdminMutationResult(true, true, true, message, entity));
+    }
+
+    private sealed record ImportVerification(
+        bool Verified,
+        string? Message,
+        List<string> Conflicts,
+        List<string> Missing,
+        List<string> FilteredAgents,
+        List<string> ScanPaths);
+
+    private static ImportVerification VerifyImport(WebHostState state, SkillImportResult result)
+    {
+        string importRoot = Path.GetFullPath(result.ImportRoot);
+        string prefix = importRoot.TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar;
+        bool UnderImportRoot(string directory)
+        {
+            string full = Path.GetFullPath(directory);
+            return full.Equals(importRoot, StringComparison.OrdinalIgnoreCase) ||
+                   full.StartsWith(prefix, StringComparison.OrdinalIgnoreCase);
+        }
+
+        List<string> scanPaths = state.Config.Skills.Paths
+            .Where(path => !string.IsNullOrWhiteSpace(path))
+            .Select(Path.GetFullPath)
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToList();
+
+        var loaded = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var conflicts = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        foreach (AgentRuntimeEntry entry in state.Entries)
+        {
+            foreach (string name in result.Imported)
+            {
+                AgentSkill? match = entry.Runtime.Skills.FirstOrDefault(
+                    skill => string.Equals(skill.Name, name, StringComparison.OrdinalIgnoreCase));
+                if (match is null)
+                {
+                    continue;
+                }
+
+                if (UnderImportRoot(match.DirectoryPath))
+                {
+                    loaded.Add(name);
+                }
+                else
+                {
+                    conflicts[name] = $"{name} ← {match.SourceType}（{match.DirectoryPath}）";
+                }
+            }
+        }
+
+        List<string> missing = result.Imported.Where(name => !loaded.Contains(name)).ToList();
+        var filteredAgents = new List<string>();
+        foreach (AgentRuntimeEntry entry in state.Entries)
+        {
+            bool filtered = result.Imported.Any(name =>
+                loaded.Contains(name) &&
+                !entry.Runtime.Skills.Any(skill => string.Equals(skill.Name, name, StringComparison.OrdinalIgnoreCase)));
+            if (filtered)
+            {
+                filteredAgents.Add($"{entry.Profile.Name}({entry.Profile.Id})");
+            }
+        }
+
+        if (missing.Count == 0)
+        {
+            return new ImportVerification(true, null, conflicts.Values.ToList(), [], filteredAgents, scanPaths);
+        }
+
+        bool covered = scanPaths.Any(path =>
+            importRoot.Equals(path, StringComparison.OrdinalIgnoreCase) ||
+            importRoot.StartsWith(
+                path.TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar,
+                StringComparison.OrdinalIgnoreCase));
+        string reason;
+        if (!covered)
+        {
+            reason = "导入目录不在当前启用的技能扫描路径内（检查目录来源是否启用）";
+        }
+        else if (missing.Any(conflicts.ContainsKey))
+        {
+            reason = "同名技能已存在且优先加载：" +
+                     string.Join("；", missing.Where(conflicts.ContainsKey).Select(name => conflicts[name]));
+        }
+        else
+        {
+            reason = "运行时未加载到该技能（检查 SKILL.md 格式、目录读权限与全局 skills.include/exclude）";
+        }
+
+        return new ImportVerification(
+            false,
+            $"技能已写入 {result.RelativeRoot}，但未生效：{reason}。未生效：{string.Join("、", missing)}",
+            conflicts.Values.ToList(),
+            missing,
+            filteredAgents,
+            scanPaths);
     }
 
     private static List<string> ValidateSkill(
