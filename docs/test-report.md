@@ -2534,3 +2534,51 @@ pnpm run dev        # http://localhost:5173
 ```
 
 若公司网络/策略仍拦截构建脚本，可执行 `pnpm approve-builds` 勾选 `esbuild`，或临时 `pnpm install --ignore-scripts` 后手动 `node node_modules/esbuild/install.js`（不推荐，优先使用仓库配置）。
+
+## 42. 智能体配置页交互改造验证（2026-12-17）
+
+设计文档：[agent-config-ux.md](agent-config-ux.md)。测试实例：5183（SQLite `/tmp/agentux.db`，模型缺密钥时自动回退 Mock），浏览器通过 CDP 驱动本机 Chrome。
+
+### 42.1 第一轮：构建与离线自测
+
+| 项 | 命令 | 结果 |
+| --- | --- | --- |
+| 后端构建 | `dotnet build AgentHarness.sln -c Debug` | 0 警告 0 错误 |
+| 前端构建 | `cd frontend && npm run build`（含 `vue-tsc -b`） | 通过，产物 `index-OvN39Uos.js` |
+| 离线自测 | `--self-test`（mock） | 73/73 通过 |
+
+### 42.2 第二轮：在线配置 CRUD 与热重载
+
+| 场景 | 操作 | 结果 |
+| --- | --- | --- |
+| 模型视觉能力 | `PUT /api/admin/models/default` 传 `supportsVision=true` | `{ok,saved,applied}=true`，GET 回读 `supportsVision=true` |
+| 视觉能力生效 | `GET /api/meta?agent=ux-none` | `multimodal.visionSupported=true` |
+| `none` 语义 | 创建 `ux-none`：tools/skills/mcp 均选 `none` | `effective.tools.count=0`、`skills.count=0`、`mcp.count=0` |
+| 覆盖语义 | 改为 `tools.include=["read_file"]` | `/api/meta` 工具只剩 `read_file` |
+| 热重载 | 上述变更后直接请求 meta | 无需重启即生效 |
+| 校验分支 | `mcpServers=["none","default"]` | 400，返回两条可执行错误 |
+| 校验分支 | `maxIterations=0` | 400，`maxIterations 必须在 1-100 之间。` |
+| 删除 | `DELETE /api/admin/agents/ux-none` | 200，列表恢复 4 条 |
+
+### 42.3 第三轮：浏览器交互与回归
+
+| 场景 | 结果 |
+| --- | --- |
+| 新增/编辑抽屉 | 7 个分区（基本信息 / 模型与模式 / 系统指令 / 能力范围 / 运行参数 / 模块开关 / 高级选项）正常渲染，宽度 760px |
+| 模型下拉 | 按「模型档案」分组，选项显示 `provider · model · 密钥状态` 与「默认 / 视觉 / 无视觉 / 已禁用」徽标；能力卡显示视觉=支持图片输入、工具调用、思考过程、endpoint |
+| 三种语义 | 工具标签从 `12 项` → 点「显式关闭工具」→ `显式关闭` → 点「留空继承全局」→ `继承全局`；技能 / MCP 标签页同步 |
+| 指令区 | 字数计数出现（模板插入后 89 字符），4 个模板插入到光标处 |
+| 实时校验 | 打开新增表单不飘红；清空名称后立即出现「名称不能为空」；点保存后展示 2 条字段错误、底部「还有 2 项需要修正」与「定位错误」按钮 |
+| 差异摘要 | 改最大迭代 12→5 后保存，弹出摘要含 `系统指令 48→89 字符`、`最大迭代 12→5`；点「返回修改」不落库；确认后 toast「智能体已更新」且 API 回读 `maxIterations=5` |
+| 生效预览 | 抽屉头部「预览生效配置」打开 `researcher` 最终配置（指令来源、继承来源表、工具 12、技能 1） |
+| 窄屏 390px | 抽屉宽度 = 390，`form-grid` 单列 328px，横向溢出 0，页脚按钮纵向排列 |
+| 回归：对话页 | 输入框存在；`POST /api/chat`（researcher）SSE 200，收到 `run_start / model_request / delta` |
+| 回归：技能页 | 2 行正常渲染 |
+| 控制台 | 无 JS error / unhandled rejection |
+
+### 42.4 未落地项
+
+- 工具「是否需要审批」、技能来源目录等元数据未在多选里展示（需后端补字段）。
+- 模型 tools / reasoning 能力仍无真实探测，UI 只标注“跟随运行时”，不伪造徽标。
+- 差异摘要为字段级，未提供完整 JSON diff；指令只比较字符数。
+- 指令模板固定为 4 个内置项，不支持用户自定义与持久化。

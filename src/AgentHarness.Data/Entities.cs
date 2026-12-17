@@ -302,6 +302,10 @@ public sealed class ModelConfigEntity
     [SugarColumn(ColumnName = nameof(IsSystem), DefaultValue = "0", ColumnDescription = "是否系统内置")]
     public bool IsSystem { get; set; }
 
+    /// <summary>是否支持图片输入；null 表示按 provider 默认（mock=true，其它=false）。</summary>
+    [SugarColumn(ColumnName = nameof(SupportsVision), IsNullable = true, ColumnDescription = "是否支持图片输入（null 表示按厂商默认）")]
+    public bool? SupportsVision { get; set; }
+
     /// <summary>种子来源：json（分层文件）或 code:完整类名；用于 force 时区分归属。</summary>
     [SugarColumn(ColumnName = nameof(SeedSource), Length = 192, IsNullable = true, ColumnDescription = "种子来源：json / code:类名")]
     public string? SeedSource { get; set; }

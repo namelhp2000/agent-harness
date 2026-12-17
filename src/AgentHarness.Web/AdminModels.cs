@@ -157,7 +157,8 @@ public sealed record AdminModelDto(
     bool HasCredentials,
     string? KeySource,
     DateTime UpdatedAt,
-    bool IsSystem = false);
+    bool IsSystem = false,
+    bool? SupportsVision = null);
 
 public sealed record ModelUpsertRequest(
     string? Name,
@@ -171,7 +172,8 @@ public sealed record ModelUpsertRequest(
     Dictionary<string, string>? ExtraHeaders,
     string? Description,
     bool? Enabled,
-    bool? IsDefault);
+    bool? IsDefault,
+    bool? SupportsVision = null);
 
 public sealed record AdminModelProviderDto(
     string Name,

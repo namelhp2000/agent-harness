@@ -152,6 +152,7 @@ public static class DatabaseConfigStore
         ApiKeyEnv = row.ApiKeyEnv,
         ExtraHeaders = Deserialize(row.ExtraHeadersJson, new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)),
         Description = row.Description,
+        SupportsVision = row.SupportsVision,
     };
 
     private static async Task ApplyToolsAsync(HarnessDatabase database, HarnessConfig config)

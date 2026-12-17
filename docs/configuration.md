@@ -63,6 +63,8 @@
 
 模型档案同时持久化到数据库表 `ah_models`，可在配置中心「模型」页或 `/api/admin/models` 增删改；密钥本身永不入库，只保存 `apiKeyEnv`。数据库存在模型档案时以数据库为准，`appsettings` 负责首次 seed 与兜底。
 
+`supportsVision` 也随档案入库（`ah_models.SupportsVision`，可空）：null 表示按 provider 默认（mock=true，其它=false），true/false 为显式声明。配置中心「模型」页的「图片输入能力」与智能体页的模型下拉徽标读取同一字段，`/api/admin/models` 会原样返回。
+
 ### 密钥引用与解析顺序
 
 1. `model.apiKeyEnv` / `models.<name>.apiKeyEnv` 指定的环境变量；

@@ -19,7 +19,7 @@
 | `ah_tools` | 工具配置 | 9 | 2 |
 | `ah_mcp_servers` | MCP 服务器配置 | 18 | 2 |
 | `ah_skills` | 技能配置 | 9 | 2 |
-| `ah_models` | 模型档案 | 15 | 2 |
+| `ah_models` | 模型档案 | 16 | 2 |
 | `ah_sessions` | 会话 | 8 | 2 |
 | `ah_approval_rules` | 审批规则 | 7 | 2 |
 | `ah_meta` | 元数据 | 3 | 0 |
@@ -191,6 +191,7 @@
 | `Enabled` | bit | 否 | 1 | — | 是否启用 | ix_ah_models_enabled（普通） |
 | `IsDefault` | bit | 否 | 0 | — | 是否默认模型 | — |
 | `IsSystem` | bit | 否 | 0 | — | 是否系统内置 | — |
+| `SupportsVision` | bit | 是 | — | — | 是否支持图片输入（null 表示按厂商默认） | — |
 | `SeedSource` | varchar(192) | 是 | — | — | 种子来源：json / code:类名 | — |
 | `UpdatedAt` | datetime | 否 | —（应用写入） | — | 更新时间（UTC，应用写入） | — |
 

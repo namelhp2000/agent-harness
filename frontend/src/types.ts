@@ -288,6 +288,8 @@ export interface AdminModel {
   isDefault: boolean
   hasCredentials: boolean
   keySource?: string | null
+  /** 是否支持图片输入；null 表示按厂商默认（mock 为 true，其它为 false）。 */
+  supportsVision?: boolean | null
   updatedAt: string
 }
 

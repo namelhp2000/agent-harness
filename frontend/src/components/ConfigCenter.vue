@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, reactive, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { ElDialog, ElMessage, ElMessageBox } from 'element-plus'
 import {
   Close, Cpu, Coin, Connection, Delete, Document, Edit, Files, FolderOpened, MagicStick,
@@ -136,19 +136,23 @@ const effectiveLoading = ref(false)
 const effectiveAgent = ref('')
 const effectiveData = ref<any>(null)
 
-async function openEffective(row: AdminAgent) {
-  effectiveAgent.value = row.id
+async function openEffectiveById(id: string) {
+  effectiveAgent.value = id
   effectiveData.value = null
   effectiveVisible.value = true
   effectiveLoading.value = true
   try {
-    effectiveData.value = await api.agentEffective(row.id)
+    effectiveData.value = await api.agentEffective(id)
   } catch (error) {
     ElMessage.error(error instanceof ApiError ? error.message : '读取生效配置失败')
     effectiveVisible.value = false
   } finally {
     effectiveLoading.value = false
   }
+}
+
+function openEffective(row: AdminAgent) {
+  void openEffectiveById(row.id)
 }
 
 const modelOptions = computed(() => Array.from(new Set([
@@ -159,6 +163,148 @@ const modelOptions = computed(() => Array.from(new Set([
 const selectedModel = computed(() => models.value.find((item) => item.name === agentForm.model) || null)
 const modelProviderOptions = computed(() => providers.value.map((item) => item.name))
 const mcpOptions = computed(() => mcps.value.map((item) => item.name))
+
+/* ---------------- 智能体表单：选择器与校验辅助 ---------------- */
+/** 编辑时的原始快照，用于保存前差异摘要。 */
+const agentOriginal = ref<AdminAgent | null>(null)
+/** 已交互字段：校验只在动过的字段上提示，避免打开表单就满屏红。 */
+const touched = reactive(new Set<string>())
+const capabilityTab = ref<'tools' | 'skills' | 'mcp'>('tools')
+const advancedOpen = ref<string[]>([])
+const instructionsRef = ref<{ textarea?: HTMLTextAreaElement } | null>(null)
+const diffVisible = ref(false)
+const diffRows = ref<{ label: string; before: string; after: string }[]>([])
+let pendingSave: (() => Promise<void>) | null = null
+const isNarrow = ref(typeof window !== 'undefined' && window.innerWidth <= 720)
+
+function syncViewport() {
+  isNarrow.value = window.innerWidth <= 720
+}
+
+const instructionTemplates = [
+  { name: '只读研究员', text: '你是只读研究员：只使用读取类工具，先给结论，再列证据与不确定点；不要修改任何文件。' },
+  { name: '工具优先', text: '优先使用工具获取事实，不要凭记忆回答；工具失败时说明失败原因，并给出可执行的替代方案。' },
+  { name: '简洁回答', text: '回答保持简洁：先给结论，再列关键要点；不要重复用户的问题。' },
+  { name: '结构化输出', text: '按「结论 / 依据 / 风险 / 下一步」四段输出，每段不超过 5 条。' },
+]
+
+interface ChoiceOption { value: string; hint: string; group: string }
+
+function groupChoices(options: ChoiceOption[]) {
+  const groups = new Map<string, ChoiceOption[]>()
+  options.forEach((option) => {
+    const list = groups.get(option.group) || []
+    list.push(option)
+    groups.set(option.group, list)
+  })
+  return Array.from(groups, ([label, items]) => ({
+    label,
+    items: items.sort((a, b) => a.value.localeCompare(b.value)),
+  }))
+}
+
+const toolChoiceGroups = computed(() => groupChoices(tools.value.map((tool) => ({
+  value: tool.name,
+  hint: tool.description || '',
+  group: tool.category || '未分类',
+}))))
+const toolCategoryChoices = computed(() => Array.from(new Set(
+  tools.value.map((tool) => tool.category).filter((value): value is string => Boolean(value)),
+)).sort())
+const skillChoiceGroups = computed(() => groupChoices(skills.value.map((skill) => ({
+  value: skill.name,
+  hint: skill.description || skill.path || '',
+  group: skill.kind === 'inline' ? '内联技能' : '目录技能',
+}))))
+const mcpChoiceGroups = computed(() => groupChoices(mcps.value.map((server) => ({
+  value: server.name,
+  hint: server.transport === 'http' ? (server.url || 'http') : (server.command || 'stdio'),
+  group: server.transport === 'http' ? 'HTTP 服务器' : 'stdio 服务器',
+}))))
+
+/** `none` 必须独占：多选里最后点的那个生效。 */
+function normalizeNone(values: string[]): string[] {
+  if (values.includes('none') && values.length > 1) {
+    return values[values.length - 1] === 'none' ? ['none'] : values.filter((value) => value !== 'none')
+  }
+  return values
+}
+
+function listField(key: string) {
+  return computed<string[]>({
+    get: () => parseList(agentForm[key]),
+    set: (value) => {
+      agentForm[key] = normalizeNone(value).join(', ')
+    },
+  })
+}
+
+const toolIncludeValues = listField('toolsInclude')
+const toolExcludeValues = listField('toolsExclude')
+const categoryExcludeValues = listField('toolsExcludeCategories')
+const skillIncludeValues = listField('skillsInclude')
+const skillExcludeValues = listField('skillsExclude')
+const additionalPathValues = listField('skillsAdditionalPaths')
+const mcpSourceValues = listField('skillsMcpSources')
+const mcpServerValues = computed<string[]>({
+  get: () => normalizeNone(agentForm.mcpServers || []),
+  set: (value) => {
+    agentForm.mcpServers = normalizeNone(value)
+  },
+})
+
+/** 温度可空（null = 模型默认），滑块需要一个数值兜底。 */
+const temperatureValue = computed<number>({
+  get: () => (typeof agentForm.temperature === 'number' ? agentForm.temperature : 0),
+  set: (value) => {
+    agentForm.temperature = value
+  },
+})
+const temperatureIsDefault = computed(() =>
+  agentForm.temperature === null || agentForm.temperature === undefined)
+
+/** 技能脚本开关是三态（继承 / 允许 / 禁用），用字符串值避免 clearable 写出空串。 */
+const skillScriptsValue = computed<string>({
+  get: () => agentForm.skillsEnableScripts === true
+    ? 'true'
+    : agentForm.skillsEnableScripts === false ? 'false' : 'inherit',
+  set: (value) => {
+    agentForm.skillsEnableScripts = value === 'inherit' ? null : value === 'true'
+  },
+})
+
+/** 模型档案的视觉能力三态：自动（null）/ 支持 / 不支持。 */
+const modelVisionValue = computed<string>({
+  get: () => modelForm.supportsVision === true
+    ? 'true'
+    : modelForm.supportsVision === false ? 'false' : 'auto',
+  set: (value) => {
+    modelForm.supportsVision = value === 'auto' ? null : value === 'true'
+  },
+})
+
+function scopeLabel(values: string[]): string {
+  if (!values.length) return '继承全局'
+  if (values.includes('none')) return '显式关闭'
+  return `${values.length} 项`
+}
+
+function visionLabel(model: AdminModel): string {
+  if (model.supportsVision === true) return '支持图片输入'
+  if (model.supportsVision === false) return '不支持图片'
+  return '按厂商默认（未声明）'
+}
+
+function visionClass(model: AdminModel): string {
+  if (model.supportsVision === true) return 'ok'
+  if (model.supportsVision === false) return 'warn'
+  return 'muted'
+}
+
+/** 仅存在于运行期（未落库）的模型引用，仍允许选择，但提示「未在模型页维护」。 */
+const orphanModelOptions = computed(() => modelOptions.value.filter((name) =>
+  name !== 'default' && !models.value.some((model) => model.name === name)))
+
 const activeTab = computed(() => tabs.find((item) => item.name === tab.value) || tabs[0])
 const currentListCount = computed(() => ({
   agents: agents.value.length,
@@ -185,6 +331,10 @@ watch(() => [visible.value, props.inline] as const, ([open]) => {
 })
 onMounted(() => {
   if (props.inline) void loadAll()
+  window.addEventListener('resize', syncViewport)
+})
+onBeforeUnmount(() => {
+  window.removeEventListener('resize', syncViewport)
 })
 
 function filterList<T>(items: T[], selector: (item: T) => unknown[]): T[] {
@@ -260,6 +410,57 @@ function clearError(key: string) {
   if (errors[key]) delete errors[key]
 }
 
+/** 标记字段已交互，并立刻重算校验结果（只影响已交互字段的提示）。 */
+function touch(key: string) {
+  touched.add(key)
+  if (editorType.value === 'agents') validateAgent()
+  else clearError(key)
+}
+
+/** 模板只展示已交互字段的错误，避免一打开表单就到处飘红。 */
+function shownError(key: string): string | undefined {
+  return touched.has(key) ? errors[key] : undefined
+}
+
+const agentErrorCount = computed(() => editorType.value === 'agents'
+  ? Object.keys(errors).filter((key) => touched.has(key)).length
+  : 0)
+
+/** 保存被拦下时把焦点带到第一个错误字段。 */
+function focusFirstError() {
+  const keys = Object.keys(errors)
+  if (!keys.length) return
+  const first = keys.find((key) => touched.has(key)) || keys[0]
+  keys.forEach((key) => touched.add(key))
+  nextTick(() => {
+    const target = document.querySelector<HTMLElement>(`[data-field="${first}"]`)
+    target?.scrollIntoView({ behavior: 'smooth', block: 'center' })
+    target?.querySelector<HTMLElement>('input, textarea, button')?.focus()
+  })
+}
+
+function insertInstructionTemplate(name: string) {
+  const template = instructionTemplates.find((item) => item.name === name)
+  if (!template) return
+  const current = String(agentForm.instructions || '')
+  const textarea = instructionsRef.value?.textarea
+  if (textarea && typeof textarea.selectionStart === 'number') {
+    const start = textarea.selectionStart
+    const end = textarea.selectionEnd
+    agentForm.instructions = `${current.slice(0, start)}${template.text}${current.slice(end)}`
+    nextTick(() => {
+      textarea.focus()
+      const caret = start + template.text.length
+      textarea.selectionStart = caret
+      textarea.selectionEnd = caret
+    })
+  } else {
+    agentForm.instructions = current ? `${current}\n\n${template.text}` : template.text
+  }
+  clearError('instructions')
+}
+
+
 function parseList(text: string | null | undefined): string[] {
   return String(text || '')
     .split(/[,，\n]/)
@@ -298,6 +499,13 @@ function checkNumber(key: string, value: number | null | undefined, min: number,
 
 function openAgent(row?: AdminAgent) {
   clearErrors()
+  touched.clear()
+  diffRows.value = []
+  diffVisible.value = false
+  pendingSave = null
+  agentOriginal.value = row || null
+  capabilityTab.value = 'tools'
+  advancedOpen.value = []
   editingId.value = row?.id || ''
   editorType.value = 'agents'
   reset(agentForm)
@@ -328,6 +536,11 @@ function openAgent(row?: AdminAgent) {
   editorVisible.value = true
 }
 
+/** 表单变更即校验（提示仍按 touched 过滤），保存前不依赖一次集中校验。 */
+watch(agentForm, () => {
+  if (editorVisible.value && editorType.value === 'agents') validateAgent()
+}, { deep: true })
+
 function openModel(row?: AdminModel) {
   clearErrors()
   editingId.value = row?.name || ''
@@ -342,6 +555,7 @@ function openModel(row?: AdminModel) {
     Object.assign(modelForm, {
       name: '', provider: providers.value[0]?.name || 'openai', model: '', baseUrl: '', apiVersion: '',
       timeoutSeconds: 180, maxRetries: 2, apiKeyEnv: '', extraHeadersText: '{}', description: '',
+      supportsVision: null,
       enabled: true, isDefault: models.value.length === 0,
     })
     applyProviderDefault()
@@ -601,12 +815,26 @@ function validateAgent(): boolean {
   }
   if (!String(agentForm.name || '').trim()) errors.name = '名称不能为空'
   if (!agentForm.model) errors.model = '请选择模型档案'
+  else {
+    const target = models.value.find((item) => item.name === agentForm.model)
+    if (target && !target.enabled) errors.model = '该模型档案已禁用，无法被智能体引用'
+    else if (!target && models.value.length > 0 && !modelOptions.value.includes(agentForm.model)) {
+      errors.model = '模型档案不存在，请重新选择'
+    }
+  }
+  if (String(agentForm.instructions || '').length > 8000) {
+    errors.instructions = `系统指令最多 8000 字符，当前 ${String(agentForm.instructions || '').length}`
+  }
   if (!['execute', 'plan'].includes(agentForm.mode)) errors.mode = '模式只能是 execute 或 plan'
   checkNumber('maxIterations', agentForm.maxIterations, 1, 100, '最大迭代')
   checkNumber('maxToolCalls', agentForm.maxToolCalls, 1, 1000, '最大工具调用')
   checkNumber('maxToolResultChars', agentForm.maxToolResultChars, 1000, 10000000, '工具结果上限')
   checkNumber('toolTimeoutSeconds', agentForm.toolTimeoutSeconds, 1, 3600, '工具超时')
   checkNumber('compactionTokenBudget', agentForm.compactionTokenBudget, 1000, 2000000, '压缩预算')
+  if (agentForm.maxOutputTokens !== null && agentForm.maxOutputTokens !== undefined &&
+      agentForm.maxOutputTokens !== '') {
+    checkNumber('maxOutputTokens', agentForm.maxOutputTokens, 1, 2000000, '最大输出 Token')
+  }
   if (agentForm.temperature !== null && agentForm.temperature !== undefined &&
       (agentForm.temperature < 0 || agentForm.temperature > 2)) {
     errors.temperature = '温度需在 0 - 2 之间'
@@ -615,6 +843,12 @@ function validateAgent(): boolean {
   const mcpValue: string[] = agentForm.mcpServers || []
   if (mcpValue.includes('none') && mcpValue.length > 1) {
     errors.mcpServers = "none（不使用 MCP）必须单独选择"
+  }
+  if (toolIncludeValues.value.includes('none') && toolIncludeValues.value.length > 1) {
+    errors.toolsInclude = 'none（不使用任何工具）必须单独选择'
+  }
+  if (skillIncludeValues.value.includes('none') && skillIncludeValues.value.length > 1) {
+    errors.skillsInclude = 'none（不使用任何技能）必须单独选择'
   }
   return Object.keys(errors).length === 0
 }
@@ -756,6 +990,55 @@ function agentPayload() {
   }
 }
 
+/** 保存前差异摘要：只比较关键字段，指令按字符数对比（正文 diff 留给“生效配置”页）。 */
+function agentDiff(payload: Record<string, any>, row: AdminAgent) {
+  const rows: { label: string; before: string; after: string }[] = []
+  const fmt = (value: unknown): string => {
+    if (value === null || value === undefined || value === '') return '（空）'
+    if (Array.isArray(value)) return value.length ? value.join(', ') : '（空）'
+    if (typeof value === 'boolean') return value ? '开' : '关'
+    return String(value)
+  }
+  const add = (label: string, before: unknown, after: unknown) => {
+    const previous = fmt(before)
+    const next = fmt(after)
+    if (previous !== next) rows.push({ label, before: previous, after: next })
+  }
+  const flags = (source: Record<string, any>) => [
+    source.enableAgentMode ? '计划/执行' : '',
+    source.enableTodo ? '待办' : '',
+    source.enableMemory ? '记忆' : '',
+    source.enableSkills ? '技能' : '',
+    source.enableCompaction ? '压缩' : '',
+  ].filter(Boolean).join(' · ')
+
+  add('名称', row.name, payload.name)
+  add('模型档案', row.model, payload.model)
+  add('运行模式', row.mode, payload.mode)
+  add('描述', row.description, payload.description)
+  add('系统指令', `${(row.instructions || '').length} 字符`, `${(payload.instructions || '').length} 字符`)
+  add('工具白名单', row.tools.include, payload.tools.include)
+  add('工具黑名单', row.tools.exclude, payload.tools.exclude)
+  add('排除类别', row.tools.excludeCategories, payload.tools.excludeCategories)
+  add('技能白名单', row.skills.include, payload.skills.include)
+  add('技能黑名单', row.skills.exclude, payload.skills.exclude)
+  add('额外技能目录', row.skills.additionalPaths, payload.skills.additionalPaths)
+  add('技能脚本', row.skills.enableScripts, payload.skills.enableScripts)
+  add('MCP 技能源', row.skills.mcpSources || [], payload.skills.mcpSources)
+  add('MCP 服务器', row.mcpServers, payload.mcpServers)
+  add('最大迭代', row.maxIterations, payload.maxIterations)
+  add('最大工具调用', row.maxToolCalls, payload.maxToolCalls)
+  add('工具结果上限', row.maxToolResultChars, payload.maxToolResultChars)
+  add('工具超时（秒）', row.toolTimeoutSeconds, payload.toolTimeoutSeconds)
+  add('压缩预算', row.compactionTokenBudget, payload.compactionTokenBudget)
+  add('温度', row.temperature, payload.temperature)
+  add('最大输出 Token', row.maxOutputTokens, payload.maxOutputTokens)
+  add('模块开关', flags(row), flags(payload))
+  add('启用状态', row.enabled, payload.enabled)
+  add('默认档案', row.isDefault, payload.isDefault)
+  return rows
+}
+
 function modelPayload() {
   return {
     name: modelForm.name,
@@ -768,6 +1051,7 @@ function modelPayload() {
     apiKeyEnv: modelForm.apiKeyEnv || '',
     extraHeaders: parseObject(modelForm.extraHeadersText, '附加请求头'),
     description: modelForm.description || null,
+    supportsVision: modelForm.supportsVision ?? null,
     enabled: modelForm.enabled,
     isDefault: modelForm.isDefault,
   }
@@ -822,10 +1106,37 @@ async function submit() {
         : editorType.value === 'mcp' ? validateMcp()
           : validateSkill()
   if (!valid) {
-    ElMessage.error('请检查表单中标记的字段')
+    Object.keys(errors).forEach((key) => touched.add(key))
+    ElMessage.error(Object.keys(errors).length
+      ? `还有 ${Object.keys(errors).length} 项需要修正，已定位到第一个错误字段`
+      : '请检查表单中标记的字段')
+    focusFirstError()
     return
   }
 
+  if (editorType.value === 'agents' && editingId.value && agentOriginal.value) {
+    const rows = agentDiff(agentPayload(), agentOriginal.value)
+    if (!rows.length) {
+      ElMessage.info('未检测到修改，无需保存')
+      return
+    }
+    diffRows.value = rows
+    pendingSave = performSave
+    diffVisible.value = true
+    return
+  }
+
+  await performSave()
+}
+
+async function confirmDiffSave() {
+  diffVisible.value = false
+  const save = pendingSave
+  pendingSave = null
+  if (save) await save()
+}
+
+async function performSave() {
   saving.value = true
   try {
     let result: MutationResult
@@ -885,6 +1196,7 @@ function modelRowPayload(row: AdminModel, enabledValue = row.enabled) {
     name: row.name, provider: row.provider, model: row.model, baseUrl: row.baseUrl || '',
     apiVersion: row.apiVersion || '', timeoutSeconds: row.timeoutSeconds, maxRetries: row.maxRetries,
     apiKeyEnv: row.apiKeyEnv || '', extraHeaders: row.extraHeaders || {}, description: row.description,
+    supportsVision: row.supportsVision ?? null,
     enabled: enabledValue, isDefault: row.isDefault,
   }
 }
@@ -1387,7 +1699,7 @@ function emptyDescription(kind: TabName) {
     </div>
 
     <el-drawer
-      v-model="editorVisible" class="form-drawer" size="760px" :with-header="false"
+      v-model="editorVisible" class="form-drawer" :size="isNarrow ? '100%' : '760px'" :with-header="false"
       destroy-on-close append-to-body
     >
       <div class="drawer-shell">
@@ -1397,50 +1709,41 @@ function emptyDescription(kind: TabName) {
             <h2>{{ editorTitle() }}</h2>
             <p>{{ editorSubtitle() }}</p>
           </div>
-          <el-button text circle :icon="Close" aria-label="关闭表单" @click="editorVisible = false" />
+          <div class="drawer-head-actions">
+            <el-button
+              v-if="editorType === 'agents' && isEditing"
+              size="small" text :icon="View"
+              @click="openEffectiveById(editingId)"
+            >预览生效配置</el-button>
+            <el-button text circle :icon="Close" aria-label="关闭表单" @click="editorVisible = false" />
+          </div>
         </div>
 
         <div class="drawer-body">
           <el-form label-position="top" class="config-form" @submit.prevent>
             <template v-if="editorType === 'agents'">
-              <el-alert
-                type="info" :closable="false" show-icon
-                title="继承规则"
-                description="工具/技能列表留空表示继承全局；工具白名单非空时覆盖全局，黑名单与全局合并。数值项保存后成为档案覆盖值，可在“生效配置”中查看最终结果。"
-              />
+              <el-alert type="info" :closable="false" show-icon title="继承与覆盖">
+                <template #default>
+                  <p class="alert-line">工具 / 技能 / MCP 留空 = 继承全局；选中具体项 = 只暴露这些；选 <code>none</code> = 显式关闭。</p>
+                  <p class="alert-line">数值项填写后即覆盖档案默认值，可点右上角「预览生效配置」核对合并结果。</p>
+                </template>
+              </el-alert>
+
               <section class="config-section">
                 <div class="section-head">
                   <span class="section-index">01</span>
-                  <div><h3>基本信息</h3><p>用于识别档案与选择模型。</p></div>
+                  <div><h3>基本信息</h3><p>标识、展示名与用途说明。</p></div>
                 </div>
                 <div class="form-grid">
-                  <el-form-item label="档案 ID" :error="errors.id">
-                    <el-input v-model="agentForm.id" :disabled="isEditing" placeholder="例如 researcher" @input="clearError('id')" />
+                  <el-form-item label="档案 ID" :error="shownError('id')" data-field="id">
+                    <el-input v-model="agentForm.id" :disabled="isEditing" placeholder="例如 researcher" @input="touch('id')" />
                     <p class="field-hint">仅创建时填写；用于 API、URL 与档案引用。</p>
                   </el-form-item>
-                  <el-form-item label="显示名称" :error="errors.name">
-                    <el-input v-model="agentForm.name" placeholder="例如 只读研究员" @input="clearError('name')" />
-                  </el-form-item>
-                  <el-form-item label="模型档案" :error="errors.model">
-                    <el-select v-model="agentForm.model" style="width: 100%" @change="clearError('model')">
-                      <el-option v-for="name in modelOptions" :key="name" :label="name === 'default' ? 'default（根模型）' : name" :value="name" />
-                    </el-select>
-                    <p v-if="selectedModel" class="field-hint">
-                      {{ selectedModel.provider }} / {{ selectedModel.model }}
-                      <span v-if="selectedModel.isDefault"> · 默认</span>
-                      <br />
-                      {{ selectedModel.baseUrl || '厂商默认 endpoint' }}
-                    </p>
-                    <p v-else class="field-hint">default 使用根模型；其他档案在「模型」页维护。</p>
-                  </el-form-item>
-                  <el-form-item label="运行模式" :error="errors.mode">
-                    <el-select v-model="agentForm.mode" style="width: 100%">
-                      <el-option label="execute · 可执行工具" value="execute" />
-                      <el-option label="plan · 只读计划" value="plan" />
-                    </el-select>
+                  <el-form-item label="显示名称" :error="shownError('name')" data-field="name">
+                    <el-input v-model="agentForm.name" placeholder="例如 只读研究员" @input="touch('name')" />
                   </el-form-item>
                   <el-form-item label="描述" class="full">
-                    <el-input v-model="agentForm.description" type="textarea" :rows="2" placeholder="一句话说明档案用途" />
+                    <el-input v-model="agentForm.description" type="textarea" :rows="2" :maxlength="512" show-word-limit placeholder="一句话说明档案用途" />
                   </el-form-item>
                 </div>
               </section>
@@ -1448,30 +1751,48 @@ function emptyDescription(kind: TabName) {
               <section class="config-section">
                 <div class="section-head">
                   <span class="section-index">02</span>
-                  <div><h3>运行参数</h3><p>控制单轮迭代、工具调用与上下文预算。</p></div>
+                  <div><h3>模型与模式</h3><p>模型档案决定厂商、endpoint 与视觉能力；模式决定能否执行工具。</p></div>
                 </div>
-                <div class="form-grid form-grid-3">
-                  <el-form-item label="最大迭代" :error="errors.maxIterations">
-                    <el-input-number v-model="agentForm.maxIterations" :min="1" :max="100" style="width: 100%" />
+                <div class="form-grid">
+                  <el-form-item label="模型档案" :error="shownError('model')" data-field="model" class="full">
+                    <el-select v-model="agentForm.model" filterable style="width: 100%" @change="touch('model')">
+                      <el-option label="default · 跟随根模型" value="default" />
+                      <el-option-group v-if="models.length" label="模型档案">
+                        <el-option v-for="model in models" :key="model.name" :label="model.name" :value="model.name">
+                          <div class="model-option">
+                            <div class="model-option-main">
+                              <span class="model-option-name">{{ model.name }}</span>
+                              <el-tag v-if="model.isDefault" size="small" type="info" effect="plain">默认</el-tag>
+                              <el-tag v-if="model.supportsVision === true" size="small" type="success" effect="plain">视觉</el-tag>
+                              <el-tag v-else-if="model.supportsVision === false" size="small" effect="plain">无视觉</el-tag>
+                              <el-tag v-if="!model.enabled" size="small" type="warning" effect="plain">已禁用</el-tag>
+                            </div>
+                            <div class="model-option-sub">
+                              {{ model.provider }} · {{ model.model }} · {{ model.hasCredentials ? '密钥就绪' : '缺少密钥' }}
+                            </div>
+                          </div>
+                        </el-option>
+                      </el-option-group>
+                      <el-option-group v-if="orphanModelOptions.length" label="仅运行期模型">
+                        <el-option v-for="name in orphanModelOptions" :key="name" :label="name" :value="name" />
+                      </el-option-group>
+                    </el-select>
                   </el-form-item>
-                  <el-form-item label="最大工具调用" :error="errors.maxToolCalls">
-                    <el-input-number v-model="agentForm.maxToolCalls" :min="1" :max="1000" style="width: 100%" />
-                  </el-form-item>
-                  <el-form-item label="工具超时（秒）" :error="errors.toolTimeoutSeconds">
-                    <el-input-number v-model="agentForm.toolTimeoutSeconds" :min="1" :max="3600" style="width: 100%" />
-                  </el-form-item>
-                  <el-form-item label="工具结果上限（字符）" :error="errors.maxToolResultChars">
-                    <el-input-number v-model="agentForm.maxToolResultChars" :min="1000" :max="10000000" :step="1000" style="width: 100%" />
-                  </el-form-item>
-                  <el-form-item label="压缩预算（Token）" :error="errors.compactionTokenBudget">
-                    <el-input-number v-model="agentForm.compactionTokenBudget" :min="1000" :max="2000000" :step="1000" style="width: 100%" />
-                  </el-form-item>
-                  <el-form-item label="温度" :error="errors.temperature">
-                    <el-input-number v-model="agentForm.temperature" :min="0" :max="2" :step="0.1" style="width: 100%" />
-                  </el-form-item>
-                  <el-form-item label="最大输出 Token">
-                    <el-input-number v-model="agentForm.maxOutputTokens" :min="1" :max="2000000" style="width: 100%" placeholder="不限制" />
-                    <p class="field-hint">留空表示由模型默认决定。</p>
+                  <div v-if="selectedModel" class="model-capability full">
+                    <div class="cap-item"><span>厂商</span><b>{{ selectedModel.provider }}</b></div>
+                    <div class="cap-item"><span>模型</span><b>{{ selectedModel.model }}</b></div>
+                    <div class="cap-item"><span>视觉输入</span><b :class="visionClass(selectedModel)">{{ visionLabel(selectedModel) }}</b></div>
+                    <div class="cap-item"><span>工具调用</span><b>{{ agentForm.mode === 'execute' ? '可用（受白名单约束）' : 'plan 模式只读' }}</b></div>
+                    <div class="cap-item"><span>思考过程</span><b class="muted">跟随全局展示开关</b></div>
+                    <div class="cap-item"><span>Endpoint</span><b>{{ selectedModel.baseUrl || '厂商默认' }}</b></div>
+                  </div>
+                  <p v-else class="field-hint full">default 使用根模型（appsettings 或模型页的默认档案）。</p>
+                  <el-form-item label="运行模式" :error="shownError('mode')" data-field="mode" class="full">
+                    <el-radio-group v-model="agentForm.mode" @change="touch('mode')">
+                      <el-radio-button value="execute">execute · 可执行工具</el-radio-button>
+                      <el-radio-button value="plan">plan · 只读计划</el-radio-button>
+                    </el-radio-group>
+                    <p class="field-hint">plan 模式只读：即使白名单包含写工具，运行时也不会执行。</p>
                   </el-form-item>
                 </div>
               </section>
@@ -1479,66 +1800,246 @@ function emptyDescription(kind: TabName) {
               <section class="config-section">
                 <div class="section-head">
                   <span class="section-index">03</span>
-                  <div><h3>指令与能力范围</h3><p>系统指令、工具/技能白名单与 MCP 选择。</p></div>
+                  <div><h3>系统指令</h3><p>该档案的系统提示词；留空继承默认智能体。</p></div>
                 </div>
-                <el-form-item label="系统指令">
-                  <el-input v-model="agentForm.instructions" type="textarea" :rows="4" placeholder="留空则继承默认智能体的指令" />
-                  <p class="field-hint">作为该档案的系统提示词；支持普通文本。</p>
+                <el-form-item :error="shownError('instructions')" data-field="instructions">
+                  <template #label>
+                    <div class="instruction-toolbar">
+                      <span>指令正文</span>
+                      <el-dropdown trigger="click" @command="insertInstructionTemplate">
+                        <el-button size="small" text :icon="MagicStick">插入模板</el-button>
+                        <template #dropdown>
+                          <el-dropdown-menu>
+                            <el-dropdown-item v-for="item in instructionTemplates" :key="item.name" :command="item.name">
+                              {{ item.name }}
+                            </el-dropdown-item>
+                          </el-dropdown-menu>
+                        </template>
+                      </el-dropdown>
+                    </div>
+                  </template>
+                  <el-input
+                    ref="instructionsRef" v-model="agentForm.instructions" type="textarea" :rows="7"
+                    maxlength="8000" show-word-limit class="instruction-input"
+                    placeholder="例如：你是只读研究员，先给结论，再列证据与不确定点。"
+                    @input="touch('instructions')"
+                  />
+                  <p class="field-hint">支持 Markdown；模板插入到光标处。留空表示沿用默认智能体的指令。</p>
                 </el-form-item>
-                <div class="form-grid">
-                  <el-form-item label="工具 include">
-                    <el-input v-model="agentForm.toolsInclude" placeholder="read_file, now" />
-                    <p class="field-hint">逗号分隔，支持 * 通配；留空表示不限制。</p>
+              </section>
+
+              <section class="config-section">
+                <div class="section-head">
+                  <span class="section-index">04</span>
+                  <div><h3>能力范围</h3><p>按对象分组选择；留空继承全局，选 none 显式关闭。</p></div>
+                </div>
+                <el-tabs v-model="capabilityTab" class="capability-tabs">
+                  <el-tab-pane name="tools" :label="`工具 · ${scopeLabel(toolIncludeValues)}`">
+                    <el-form-item label="工具白名单 include" :error="shownError('toolsInclude')" data-field="toolsInclude">
+                      <el-select
+                        v-model="toolIncludeValues" multiple filterable allow-create default-first-option
+                        collapse-tags collapse-tags-tooltip :max-collapse-tags="6"
+                        placeholder="留空 = 继承全局工具" style="width: 100%"
+                      >
+                        <el-option label="none · 显式关闭（不加载任何工具）" value="none" />
+                        <el-option-group v-for="group in toolChoiceGroups" :key="group.label" :label="`${group.label}（${group.items.length}）`">
+                          <el-option v-for="item in group.items" :key="item.value" :label="item.value" :value="item.value">
+                            <div class="choice-option"><span>{{ item.value }}</span><em>{{ item.hint }}</em></div>
+                          </el-option>
+                        </el-option-group>
+                      </el-select>
+                      <div class="scope-actions">
+                        <el-button size="small" @click="agentForm.toolsInclude = ''">留空继承全局</el-button>
+                        <el-button size="small" @click="agentForm.toolsInclude = 'none'">显式关闭工具</el-button>
+                        <span class="field-hint">支持直接输入 <code>workspace-*</code> 这类通配。</span>
+                      </div>
+                    </el-form-item>
+                  </el-tab-pane>
+
+                  <el-tab-pane name="skills" :label="`技能 · ${scopeLabel(skillIncludeValues)}`">
+                    <el-form-item label="技能白名单 include" :error="shownError('skillsInclude')" data-field="skillsInclude">
+                      <el-select
+                        v-model="skillIncludeValues" multiple filterable allow-create default-first-option
+                        collapse-tags collapse-tags-tooltip :max-collapse-tags="6"
+                        placeholder="留空 = 继承全局技能" style="width: 100%"
+                      >
+                        <el-option label="none · 显式关闭（不加载任何技能）" value="none" />
+                        <el-option-group v-for="group in skillChoiceGroups" :key="group.label" :label="`${group.label}（${group.items.length}）`">
+                          <el-option v-for="item in group.items" :key="item.value" :label="item.value" :value="item.value">
+                            <div class="choice-option"><span>{{ item.value }}</span><em>{{ item.hint }}</em></div>
+                          </el-option>
+                        </el-option-group>
+                      </el-select>
+                      <div class="scope-actions">
+                        <el-button size="small" @click="agentForm.skillsInclude = ''">留空继承全局</el-button>
+                        <el-button size="small" @click="agentForm.skillsInclude = 'none'">显式关闭技能</el-button>
+                        <span class="field-hint">额外目录与 MCP 技能源在「高级选项」中。</span>
+                      </div>
+                    </el-form-item>
+                  </el-tab-pane>
+
+                  <el-tab-pane name="mcp" :label="`MCP · ${scopeLabel(mcpServerValues)}`">
+                    <el-form-item label="可用 MCP 服务器" :error="shownError('mcpServers')" data-field="mcpServers">
+                      <el-select
+                        v-model="mcpServerValues" multiple filterable
+                        collapse-tags collapse-tags-tooltip :max-collapse-tags="6"
+                        placeholder="留空 = 继承全局启用的服务器" style="width: 100%"
+                      >
+                        <el-option label="none · 不使用任何 MCP" value="none" />
+                        <el-option-group v-for="group in mcpChoiceGroups" :key="group.label" :label="group.label">
+                          <el-option v-for="item in group.items" :key="item.value" :label="item.value" :value="item.value">
+                            <div class="choice-option"><span>{{ item.value }}</span><em>{{ item.hint }}</em></div>
+                          </el-option>
+                        </el-option-group>
+                      </el-select>
+                      <div class="scope-actions">
+                        <el-button size="small" @click="agentForm.mcpServers = []">留空继承全局</el-button>
+                        <el-button size="small" @click="agentForm.mcpServers = ['none']">显式关闭 MCP</el-button>
+                        <span class="field-hint">只列出已注册服务器；连接与审批在「MCP」页维护。</span>
+                      </div>
+                    </el-form-item>
+                  </el-tab-pane>
+                </el-tabs>
+              </section>
+
+              <section class="config-section">
+                <div class="section-head">
+                  <span class="section-index">05</span>
+                  <div><h3>运行参数</h3><p>控制单轮迭代、工具调用与上下文预算；提示行给出允许范围。</p></div>
+                </div>
+                <div class="form-grid form-grid-3">
+                  <el-form-item label="最大迭代" :error="shownError('maxIterations')" data-field="maxIterations">
+                    <el-input-number v-model="agentForm.maxIterations" :min="1" :max="100" style="width: 100%" @change="touch('maxIterations')" />
+                    <p class="field-hint">1 - 100 · 默认 12</p>
                   </el-form-item>
-                  <el-form-item label="工具 exclude">
-                    <el-input v-model="agentForm.toolsExclude" placeholder="write_file, run_command" />
+                  <el-form-item label="最大工具调用" :error="shownError('maxToolCalls')" data-field="maxToolCalls">
+                    <el-input-number v-model="agentForm.maxToolCalls" :min="1" :max="1000" style="width: 100%" @change="touch('maxToolCalls')" />
+                    <p class="field-hint">1 - 1000 · 默认 40</p>
                   </el-form-item>
-                  <el-form-item label="排除类别">
-                    <el-input v-model="agentForm.toolsExcludeCategories" placeholder="shell, network" />
+                  <el-form-item label="工具超时（秒）" :error="shownError('toolTimeoutSeconds')" data-field="toolTimeoutSeconds">
+                    <el-input-number v-model="agentForm.toolTimeoutSeconds" :min="1" :max="3600" style="width: 100%" @change="touch('toolTimeoutSeconds')" />
+                    <p class="field-hint">1 - 3600 · 默认 120</p>
                   </el-form-item>
-                  <el-form-item label="技能 include">
-                    <el-input v-model="agentForm.skillsInclude" placeholder="workspace-*" />
+                  <el-form-item label="工具结果上限（字符）" :error="shownError('maxToolResultChars')" data-field="maxToolResultChars">
+                    <el-input-number v-model="agentForm.maxToolResultChars" :min="1000" :max="10000000" :step="1000" style="width: 100%" @change="touch('maxToolResultChars')" />
+                    <p class="field-hint">1000 - 10000000 · 默认 32000</p>
                   </el-form-item>
-                  <el-form-item label="技能 exclude">
-                    <el-input v-model="agentForm.skillsExclude" placeholder="answer-format" />
+                  <el-form-item label="压缩预算（Token）" :error="shownError('compactionTokenBudget')" data-field="compactionTokenBudget">
+                    <el-input-number v-model="agentForm.compactionTokenBudget" :min="1000" :max="2000000" :step="1000" style="width: 100%" @change="touch('compactionTokenBudget')" />
+                    <p class="field-hint">1000 - 2000000 · 默认 48000</p>
                   </el-form-item>
-                  <el-form-item label="额外技能目录">
-                    <el-input v-model="agentForm.skillsAdditionalPaths" placeholder="skills/extra" />
+                  <el-form-item label="最大输出 Token" :error="shownError('maxOutputTokens')" data-field="maxOutputTokens">
+                    <el-input-number v-model="agentForm.maxOutputTokens" :min="1" :max="2000000" style="width: 100%" placeholder="不限制" @change="touch('maxOutputTokens')" />
+                    <p class="field-hint">1 - 2000000 · 留空由模型默认决定</p>
                   </el-form-item>
-                  <el-form-item label="MCP 技能源">
-                    <el-input v-model="agentForm.skillsMcpSources" placeholder="demo, skills-server；留空继承全局，none 表示禁用" />
-                    <p class="field-hint">限制该档案可用的 MCP 技能服务器；与 skills.sources 中 type=mcp 的来源配合使用。</p>
-                  </el-form-item>
-                  <el-form-item label="可用 MCP 服务器" class="full" :error="errors.mcpServers">
-                    <el-select v-model="agentForm.mcpServers" multiple clearable style="width: 100%" placeholder="留空表示全部启用的服务器">
-                      <el-option label="none · 不使用任何 MCP" value="none" />
-                      <el-option v-for="name in mcpOptions" :key="name" :label="name" :value="name" />
-                    </el-select>
-                    <p class="field-hint">留空继承全局启用的服务器；选择 none 表示该智能体完全不加载 MCP，且需单独使用。</p>
+                  <el-form-item label="温度" class="full" :error="shownError('temperature')" data-field="temperature">
+                    <div class="temperature-row">
+                      <el-slider v-model="temperatureValue" :min="0" :max="2" :step="0.1" show-input :show-input-controls="false" />
+                      <el-button v-if="!temperatureIsDefault" size="small" text @click="agentForm.temperature = null">恢复默认</el-button>
+                      <span v-else class="field-hint">当前使用模型默认温度</span>
+                    </div>
+                    <p class="field-hint">0 - 2 · 越高越发散；0 表示尽量确定。</p>
                   </el-form-item>
                 </div>
               </section>
 
               <section class="config-section">
                 <div class="section-head">
-                  <span class="section-index">04</span>
-                  <div><h3>模块开关与状态</h3><p>关闭模块后对应提供器不会注入该档案。</p></div>
+                  <span class="section-index">06</span>
+                  <div><h3>模块开关</h3><p>关闭后对应提供器不会向该档案注入内容。</p></div>
                 </div>
-                <div class="switch-grid">
-                  <el-checkbox v-model="agentForm.enableAgentMode">计划/执行模式</el-checkbox>
-                  <el-checkbox v-model="agentForm.enableTodo">待办</el-checkbox>
-                  <el-checkbox v-model="agentForm.enableMemory">记忆</el-checkbox>
-                  <el-checkbox v-model="agentForm.enableSkills">技能</el-checkbox>
-                  <el-checkbox v-model="agentForm.enableCompaction">历史压缩</el-checkbox>
+                <div class="switch-group">
+                  <div class="switch-group-title">对话能力</div>
+                  <div class="switch-grid">
+                    <el-checkbox v-model="agentForm.enableAgentMode">计划/执行模式</el-checkbox>
+                    <el-checkbox v-model="agentForm.enableTodo">待办</el-checkbox>
+                    <el-checkbox v-model="agentForm.enableSkills">技能</el-checkbox>
+                  </div>
                 </div>
-                <div class="form-grid" style="margin-top: 14px">
-                  <el-form-item label="启用状态" :error="errors.enabled">
+                <div class="switch-group">
+                  <div class="switch-group-title">上下文管理</div>
+                  <div class="switch-grid">
+                    <el-checkbox v-model="agentForm.enableMemory">记忆</el-checkbox>
+                    <el-checkbox v-model="agentForm.enableCompaction">历史压缩</el-checkbox>
+                  </div>
+                </div>
+                <div class="form-grid">
+                  <el-form-item label="启用状态" :error="shownError('enabled')" data-field="enabled">
                     <el-switch v-model="agentForm.enabled" :disabled="agentForm.isDefault" />
                     <p class="field-hint">
                       {{ agentForm.isDefault ? '默认智能体必须保持启用；如需停用请先切换默认档案。' : '禁用后该档案不会出现在选择器中。' }}
                     </p>
                   </el-form-item>
                 </div>
+              </section>
+
+              <section class="config-section">
+                <div class="section-head">
+                  <span class="section-index">07</span>
+                  <div><h3>高级选项</h3><p>排除规则、额外目录与脚本开关；日常配置通常不需要改。</p></div>
+                </div>
+                <el-collapse v-model="advancedOpen" class="advanced-collapse">
+                  <el-collapse-item name="advanced" title="展开排除规则与额外来源">
+                    <div class="form-grid">
+                      <el-form-item label="工具黑名单 exclude">
+                        <el-select
+                          v-model="toolExcludeValues" multiple filterable allow-create default-first-option
+                          collapse-tags collapse-tags-tooltip :max-collapse-tags="4"
+                          placeholder="与全局黑名单合并" style="width: 100%"
+                        >
+                          <el-option-group v-for="group in toolChoiceGroups" :key="group.label" :label="group.label">
+                            <el-option v-for="item in group.items" :key="item.value" :label="item.value" :value="item.value" />
+                          </el-option-group>
+                        </el-select>
+                      </el-form-item>
+                      <el-form-item label="排除类别">
+                        <el-select
+                          v-model="categoryExcludeValues" multiple filterable allow-create default-first-option
+                          collapse-tags placeholder="选择工具类别" style="width: 100%"
+                        >
+                          <el-option v-for="category in toolCategoryChoices" :key="category" :label="category" :value="category" />
+                        </el-select>
+                      </el-form-item>
+                      <el-form-item label="技能黑名单 exclude">
+                        <el-select
+                          v-model="skillExcludeValues" multiple filterable allow-create default-first-option
+                          collapse-tags placeholder="与全局黑名单合并" style="width: 100%"
+                        >
+                          <el-option-group v-for="group in skillChoiceGroups" :key="group.label" :label="group.label">
+                            <el-option v-for="item in group.items" :key="item.value" :label="item.value" :value="item.value" />
+                          </el-option-group>
+                        </el-select>
+                      </el-form-item>
+                      <el-form-item label="额外技能目录">
+                        <el-select
+                          v-model="additionalPathValues" multiple filterable allow-create default-first-option
+                          collapse-tags placeholder="输入相对路径后回车，例如 skills/extra" style="width: 100%"
+                        >
+                          <el-option v-for="skill in skills" :key="skill.path || skill.name" :label="skill.path || skill.name" :value="skill.path || skill.name" />
+                        </el-select>
+                        <p class="field-hint">相对工作区根目录；目录下需要有 SKILL.md。</p>
+                      </el-form-item>
+                      <el-form-item label="MCP 技能源">
+                        <el-select
+                          v-model="mcpSourceValues" multiple filterable allow-create default-first-option
+                          collapse-tags placeholder="留空继承全局，none 关闭" style="width: 100%"
+                        >
+                          <el-option label="none · 不加载 MCP 技能" value="none" />
+                          <el-option v-for="server in mcps" :key="server.name" :label="server.name" :value="server.name" />
+                        </el-select>
+                        <p class="field-hint">限制该档案可用的 MCP 技能服务器，需与 skills.sources 中 type=mcp 的来源配合。</p>
+                      </el-form-item>
+                      <el-form-item label="技能脚本">
+                        <el-select v-model="skillScriptsValue" style="width: 100%">
+                          <el-option label="继承全局" value="inherit" />
+                          <el-option label="允许执行脚本" value="true" />
+                          <el-option label="禁用脚本" value="false" />
+                        </el-select>
+                        <p class="field-hint">仅对技能附带的 scripts/ 生效。</p>
+                      </el-form-item>
+                    </div>
+                  </el-collapse-item>
+                </el-collapse>
               </section>
             </template>
 
@@ -1567,6 +2068,14 @@ function emptyDescription(kind: TabName) {
                   </el-form-item>
                   <el-form-item label="说明">
                     <el-input v-model="modelForm.description" placeholder="用途、限速或部署环境" />
+                  </el-form-item>
+                  <el-form-item label="图片输入能力">
+                    <el-select v-model="modelVisionValue" style="width: 100%">
+                      <el-option label="按厂商默认（mock 支持，其它不支持）" value="auto" />
+                      <el-option label="支持图片输入" value="true" />
+                      <el-option label="不支持图片输入" value="false" />
+                    </el-select>
+                    <p class="field-hint">智能体选择该档案时会展示对应徽标；也会影响 /api/chat 的多模态校验。</p>
                   </el-form-item>
                 </div>
               </section>
@@ -1786,8 +2295,12 @@ function emptyDescription(kind: TabName) {
         </div>
 
         <div class="drawer-foot">
-          <span class="foot-hint">保存后写入数据库，并尝试热重载运行时。</span>
+          <span class="foot-hint">
+            <template v-if="agentErrorCount">还有 {{ agentErrorCount }} 项需要修正 · </template>
+            保存后写入数据库，并尝试热重载运行时。
+          </span>
           <div>
+            <el-button v-if="agentErrorCount" text type="danger" @click="focusFirstError">定位错误</el-button>
             <el-button @click="editorVisible = false">取消</el-button>
             <PermissionButton :code="editorSaveCode" type="primary" :loading="saving" @click="submit">保存配置</PermissionButton>
           </div>
@@ -1855,6 +2368,29 @@ function emptyDescription(kind: TabName) {
       <template #footer>
         <span class="foot-hint">文件读取限制在技能目录内，单文件预览上限 512 KB。</span>
         <el-button @click="browserVisible = false">关闭</el-button>
+      </template>
+    </el-dialog>
+
+    <el-dialog
+      v-model="diffVisible" class="diff-dialog" width="min(680px, 94vw)"
+      title="确认保存 · 变更摘要" append-to-body destroy-on-close
+    >
+      <p class="diff-intro">以下字段将发生变化，确认后才会写入并热重载。</p>
+      <el-table :data="diffRows" size="small" max-height="380" class="diff-table">
+        <el-table-column prop="label" label="字段" width="150" />
+        <el-table-column prop="before" label="当前">
+          <template #default="{ row }"><span class="diff-before">{{ row.before }}</span></template>
+        </el-table-column>
+        <el-table-column prop="after" label="将改为">
+          <template #default="{ row }"><span class="diff-after">{{ row.after }}</span></template>
+        </el-table-column>
+      </el-table>
+      <template #footer>
+        <span class="foot-hint">共 {{ diffRows.length }} 项改动</span>
+        <div>
+          <el-button @click="diffVisible = false">返回修改</el-button>
+          <el-button type="primary" :loading="saving" @click="confirmDiffSave">确认保存</el-button>
+        </div>
       </template>
     </el-dialog>
 

@@ -116,9 +116,9 @@ seed 标记（`seed.agents` / `seed.models` / `seed.tools` / `seed.mcp` / `seed.
 | PUT | `/api/admin/agents/{id}` | 更新（ID 不可改） |
 | DELETE | `/api/admin/agents/{id}` | 删除；默认智能体不可删，至少保留一个启用档案 |
 | POST | `/api/admin/agents/{id}/default` | 切换默认档案 |
-| GET | `/api/admin/models` | `{enabled,providers[],models[]}`；含 `hasCredentials` / `keySource`（变量名） |
+| GET | `/api/admin/models` | `{enabled,providers[],models[]}`；含 `hasCredentials` / `keySource`（变量名）与 `supportsVision`（可空，视觉能力） |
 | POST | `/api/admin/models` | 创建模型档案；校验 provider 注册、endpoint、密钥环境变量名 |
-| PUT | `/api/admin/models/{name}` | 更新；默认档案不可禁用或取消默认 |
+| PUT | `/api/admin/models/{name}` | 更新；默认档案不可禁用或取消默认；`supportsVision` 不传时保持原值 |
 | DELETE | `/api/admin/models/{name}` | 被智能体引用或最后一个启用档案时拒绝 |
 | POST | `/api/admin/models/{name}/default` | 切换默认模型 |
 | GET | `/api/admin/plugins` | 插件、模型 Provider、工具插件、MCP 传输、技能来源的注册与发现结果 |
@@ -316,14 +316,14 @@ set HARNESS_API_TARGET=http://localhost:5180&& npm run dev     # Windows CMD
 3. 工具栏：关键词搜索（名称、模型、说明、已加载技能等）、刷新、新增；窄屏下自动换行，搜索框占满一行；
 4. 列表：`el-table` + `v-loading`，加载中显示“正在加载…”，无数据时显示图标、标题、说明与“新增”快捷按钮（搜索无结果时仅提示换关键词）；
 5. 行操作：编辑、启用/禁用（开关带 loading）、设为默认（智能体/模型）、删除（二次确认）；内置工具模块隐藏删除，默认智能体/默认模型不可删除或停用；
-6. 表单抽屉：头部显示“新增/编辑 + 实体类型”与说明，表单按 `01/02/03/04` 分区（基本信息、连接与鉴权、指令与能力范围、模块开关），双列 / 三列网格，字段下方 `field-hint` 说明取值来源；底部固定“取消 / 保存配置”与落库提示；智能体表单的模型下拉会实时显示所选档案的 provider / model / endpoint；
-7. 校验反馈：字段级 `error` 直接显示在对应控件下方（ID 模式、必填、数字范围、JSON 对象、stdio 命令、http URL、provider 注册、密钥环境变量名、内联技能正文等），提交前拦截并提示“请检查表单中标记的字段”；服务端校验仍为最终依据，`ApiError.fields` 会以消息形式展示；
+6. 表单抽屉：头部显示“新增/编辑 + 实体类型”、说明与（编辑智能体时）「预览生效配置」；智能体表单按 `01-07` 分区（基本信息、模型与模式、系统指令、能力范围、运行参数、模块开关、高级选项），模型为带 provider/模型/视觉徽标的下拉，工具/技能/MCP 为可搜索分组多选，数值项带范围提示，温度用滑块+数字，排除规则与额外目录收进「高级选项」折叠区；底部固定“取消 / 保存配置”与落库提示；
+7. 校验反馈：字段级 `error` 直接显示在对应控件下方（ID 模式、必填、数字范围、JSON 对象、stdio 命令、http URL、provider 注册、密钥环境变量名、内联技能正文等）；智能体表单随输入实时校验，但只对已交互字段飘红，底部显示“还有 N 项需要修正”并可「定位错误」滚动聚焦；服务端校验仍为最终依据，`ApiError.fields` 会以消息形式展示；
 8. 技能导入：技能标签页“导入技能”弹窗支持上传 zip 与填写 Git 地址（可选子目录）；导入后展示 `imported / skipped / directory`，并刷新列表与运行时；
 9. 技能浏览：技能行“浏览”打开文件弹窗，左侧 `el-tree` 展示 `SKILL.md`、`references/`、`scripts/` 等真实目录结构，右侧等宽字体预览文件内容；支持多技能来源切换、大小/语言/截断/二进制标记；后端对路径做目录内约束与 512 KB 预览上限；
-10. 保存成功 → 提示 `message`，刷新列表并触发父组件重新加载 `/api/agents`、`/api/meta` 与配置快照，实现运行时热更新；
-11. 响应式：≤900px 工具栏换行、表头信息精简；≤820px 抽屉占满宽度、技能浏览改为上下布局；≤720px 表单改为单列、页脚按钮纵向排列。
+10. 保存成功 → 提示 `message`，刷新列表并触发父组件重新加载 `/api/agents`、`/api/meta` 与配置快照，实现运行时热更新；编辑智能体时先弹「变更摘要」（字段级 `原值 → 新值`），确认后才 `PUT`；
+11. 响应式：≤900px 工具栏换行、表头信息精简、表单双列改单列；≤820px 抽屉占满宽度、技能浏览改为上下布局；≤720px 表单单列、能力卡两列、页脚按钮纵向排列、标签页压缩内边距。
 
-智能体的 MCP 选择：`mcpServers` 留空表示继承全局启用的服务器，选择 `none` 表示该档案完全不加载 MCP（必须单独使用）；服务端校验与运行时解析均支持。
+智能体能力范围的三种语义（详见 [agent-config-ux.md](agent-config-ux.md)）：**留空 = 继承全局**；**选中具体项 = 只暴露这些**（`tools.include` / `skills.include` 非空即覆盖全局）；**选 `none` = 显式关闭**。`mcpServers` 的 `none` 由 `AgentProfileResolver.NoMcp` 直接清空，tools/skills 的 `none` 走“匹配不到任何项”路径，效果一致且不需要改后端契约。
 
 ### 5.4 API 契约兼容与迁移说明
 
@@ -466,5 +466,25 @@ cd frontend
 pnpm install
 pnpm run build
 ```
+
+### 5.9 智能体配置页交互改造（2026-12-17）
+
+设计依据与开源对比见 [agent-config-ux.md](agent-config-ux.md)。本次仅改前端交互，后端只新增一个**可空**字段：
+
+| 变化 | 位置 | 兼容性 |
+| --- | --- | --- |
+| `models[].supportsVision`（bool?） | `GET/POST/PUT /api/admin/models`、`AdminModelDto`、`ah_models` | 新增可空字段；旧前端忽略、旧请求不传时保持原值；CodeFirst 自动加列，无回填 |
+| 模型档案「图片输入能力」 | 配置中心 → 模型 → 编辑 | 三态：按厂商默认 / 支持 / 不支持 |
+| 智能体表单重排与多选 | 配置中心 → 智能体 → 新增/编辑 | 提交的 `AgentUpsertRequest` 结构与取值完全不变 |
+
+行为约定：
+
+- 模型下拉按「根模型 / 模型档案 / 仅运行期模型」分组，每项显示 `provider · model · 密钥状态`，并用徽标标注「默认 / 视觉 / 无视觉 / 已禁用」；选中后展示能力卡（厂商、模型、视觉、工具调用、思考过程、endpoint）。工具与思考过程没有按模型声明的字段，UI 只写“受白名单约束 / 跟随全局展示开关”，不伪造能力。
+- 工具、技能、MCP 都是 `filterable + multiple`，按类别 / 类型 / 传输分组；工具与技能保留 `allow-create` 以支持 `workspace-*` 通配。每个多选下方提供「留空继承全局 / 显式关闭」两个快捷动作，标签页标题实时显示 `继承全局 / N 项 / 显式关闭`。
+- 指令区 `maxlength=8000` + 字数统计，内置四个模板（只读研究员、工具优先、简洁回答、结构化输出），插入到光标位置。
+- 运行参数统一给出 `最小值 - 最大值 · 默认值`；温度改为滑块 + 数字双通道，可「恢复默认」写回 `null`。
+- 排除规则、额外技能目录、MCP 技能源、技能脚本开关收进「高级选项」`el-collapse`。
+- 编辑已有智能体时，保存前弹「变更摘要」逐项列出 `原值 → 新值`（指令按字符数对比），确认后才发 `PUT`；无变更直接提示“未检测到修改”。
+- 抽屉头部「预览生效配置」直接复用 `GET /api/admin/agents/{id}/effective`，保存前即可核对合并结果。
 
 如仍被拦截，可执行 `pnpm approve-builds` 并勾选 `esbuild`。使用 npm 时保持原流程：`npm install && npm run build`。

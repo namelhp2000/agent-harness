@@ -342,6 +342,7 @@ internal static class ModelAdminApi
             Description = request.Description ?? existing?.Description,
             Enabled = request.Enabled ?? existing?.Enabled ?? true,
             IsDefault = isDefault,
+            SupportsVision = request.SupportsVision ?? existing?.SupportsVision,
             UpdatedAt = DateTime.UtcNow,
         };
     }
@@ -376,7 +377,8 @@ internal static class ModelAdminApi
             connection.HasCredentials,
             connection.ApiKeySource,
             entity.UpdatedAt,
-            entity.IsSystem);
+            entity.IsSystem,
+            entity.SupportsVision);
     }
 
     private static Dictionary<string, string> DeserializeHeaders(string? json)
