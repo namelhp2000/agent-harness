@@ -53,7 +53,13 @@ public static partial class AdminApi
                             string.Equals(item.Name, skill.Name, StringComparison.OrdinalIgnoreCase)))
                         .Select(entry => entry.Profile.Id)
                         .OrderBy(id => id, StringComparer.OrdinalIgnoreCase)
-                        .ToList()))
+                        .ToList(),
+                    AgentSkillsSource.IsSelected(
+                        skill.Name,
+                        state.Config.Skills.Include,
+                        state.Config.Skills.Exclude) &&
+                    (state.Config.Skills.BuiltinVisibleToAgents ||
+                     !string.Equals(skill.Origin, "builtin", StringComparison.OrdinalIgnoreCase))))
                 .OrderBy(item => item.Origin, StringComparer.OrdinalIgnoreCase)
                 .ThenBy(item => item.Name, StringComparer.OrdinalIgnoreCase)
                 .ToList();

@@ -213,6 +213,8 @@ dotnet run --project src/AgentHarness.Cli -- --prompt "你好"
 | `mcpSources` | 该档案可用的 MCP 技能服务器；留空继承全局，`["none"]` 显式清空；`none` 必须单独使用（服务端校验） |
 | `enableScripts` | 覆盖全局脚本开关（可空） |
 
+> 配置中心把 `include` 呈现为三态：继承全局（空）、自定义绑定（非空集合）、显式关闭（`["none"]`）。自定义绑定使用双栏穿梭面板，右栏写入的就是 `include`；它是集合语义，顺序不影响运行时、`/api/meta` 或 `list_skills`。
+
 ## 4. 智能体档案 `agents`
 
 ```json

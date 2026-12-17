@@ -2629,3 +2629,46 @@ pnpm run dev        # http://localhost:5173
 - MCP 技能不在全局扫描阶段加载（需要活连接），其冲突只能来自各档案运行时并集。
 - `builtinVisibleToAgents` 只能通过配置文件/环境变量调整，尚未做配置中心开关。
 - 技能卡片暂不支持就地重命名/删除冲突副本，需要走文件系统或导入流程。
+
+## 44. 技能绑定双栏穿梭验证（2026-12-17）
+
+交互规范见 [skills-pipeline.md](skills-pipeline.md) 第 4 节。测试实例：5183（SQLite `/tmp/agentux.db`，Mock 模型）。
+
+### 44.1 第一轮：构建与离线自测
+
+| 项 | 命令 | 结果 |
+| --- | --- | --- |
+| 后端构建 | `dotnet build AgentHarness.sln -c Debug` | 0 警告 0 错误 |
+| 前端构建 | `pnpm run build`（含 `vue-tsc -b`） | 通过，产物 `index-CWv1LGs_.js` |
+| 离线自测 | `--self-test`（mock） | 73/73 |
+
+### 44.2 第二轮：在线 API 保存与运行时可见性
+
+| 场景 | 结果 |
+| --- | --- |
+| `catalog[].defaultVisible` | 5 个技能均为 true（全局无 include/exclude、builtin 可见） |
+| 自定义绑定 | `include=["web-search","workspace-inspector","answer-format"]` → meta 返回这 3 项 |
+| 顺序无关 | 同一集合倒序保存 → meta 结果完全一致 |
+| 继承 | `include=[]` → meta 返回全部 5 个 |
+| 显式关闭 | `include=["none"]` → meta 技能数 0 |
+| 对话一致 | `POST /api/chat`（agent=transfer-probe，消息“列出技能”）→ `list_skills` 只返回 `answer-format`、`web-search`，无 `workspace-inspector` |
+| 保存差异 | 界面保存后 diff 行为 `技能绑定：继承全局 → 自定义 2 项：release-notes, web-search`；确认后 meta 与右栏一致 |
+
+### 44.3 第三轮：浏览器交互
+
+| 场景 | 结果 |
+| --- | --- |
+| 三态初始化 | HarnessAgent 默认「继承全局」；切自定义右栏以 `defaultVisible` 初始化 5 项；切关闭显示 `include=none` 且保留草稿，点「恢复草稿」回到自定义 |
+| 通配展示 | researcher 的 `workspace-*` 在右栏显示为「通配模式 · 当前匹配 1 个」，左栏 `workspace-inspector` 标注「由通配覆盖」 |
+| 添加/移除 | 双击左栏添加、右栏单条移除均即时生效；移除到 0 时模式自动回到「继承全局」；「撤销」恢复原值并清除脏标记 |
+| 搜索/筛选 | 搜索 `web` 只剩 `web-search`；「添加当前结果（1）」可用，已绑定项置灰不可重复添加 |
+| 未保存提示 | 有改动时底部黄色提示；点「取消」弹出“技能绑定有未保存的修改，确定放弃？”，选「继续编辑」保持抽屉 |
+| 差异摘要 | 保存前弹出变更摘要，技能行显示三种模式文案 |
+| 窄屏 390px | 双栏降级为上下排列（单列 328px），横向溢出 0，右栏 2 项正常显示 |
+| 回归 | 技能页 5 张卡片正常；对话页输入框正常；无 JS 错误 |
+
+### 44.4 未落地项
+
+- 右栏不提供拖拽排序（集合语义，已用界面文案说明），也不支持自定义排序持久化。
+- 批量操作仅「添加当前结果」，未提供批量移除（可全部清空）。
+- 切换模式时的草稿只保存在当前抽屉会话，关闭抽屉后不保留。

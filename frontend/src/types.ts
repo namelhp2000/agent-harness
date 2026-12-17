@@ -282,6 +282,8 @@ export interface SkillCatalogItem {
   scripts: string[]
   /** 当前能看到该技能的智能体档案 ID。 */
   agents: string[]
+  /** 按全局 include/exclude 与内置可见性规则，该技能是否默认对档案可见（用于初始化自定义绑定）。 */
+  defaultVisible?: boolean
 }
 
 /** 同名技能冲突：kept* 为实际生效版本，ignored* 为被覆盖版本。 */
