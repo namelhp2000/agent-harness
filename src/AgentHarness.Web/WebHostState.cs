@@ -206,6 +206,14 @@ public sealed class WebHostState : IAsyncDisposable
         {
             foreach (AgentSkill skill in entry.Runtime.Skills)
             {
+                // 运行时快照可能包含磁盘上已删除的技能（删除后尚未热重载），
+                // 目录类技能以扫描结果为准；MCP 技能没有本地目录，才从运行时补齐。
+                if (!string.Equals(skill.Origin, "mcp", StringComparison.OrdinalIgnoreCase) &&
+                    !Directory.Exists(skill.DirectoryPath))
+                {
+                    continue;
+                }
+
                 catalog.Add(skill);
             }
         }
@@ -624,6 +632,24 @@ public sealed class WebHostState : IAsyncDisposable
         }
 
         return null;
+    }
+
+    /// <summary>技能实体查找：先查档案运行时，再回退到全量目录扫描（覆盖未被任何档案引用的技能）。</summary>
+    public async Task<AgentSkill?> FindSkillEntityAsync(
+        string name,
+        string? agentId,
+        CancellationToken cancellationToken = default)
+    {
+        AgentSkill? skill = this.FindSkillEntity(name, agentId);
+        if (skill is not null || !string.IsNullOrWhiteSpace(agentId))
+        {
+            return skill;
+        }
+
+        (IReadOnlyList<AgentSkill> catalog, _) = await this.BuildSkillCatalogAsync(cancellationToken)
+            .ConfigureAwait(false);
+        return catalog.FirstOrDefault(item =>
+            string.Equals(item.Name, name, StringComparison.OrdinalIgnoreCase));
     }
 
     public async Task<(bool Success, string Text)> CallMcpAsync(

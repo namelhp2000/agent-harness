@@ -323,6 +323,17 @@ export interface AdminModel {
   updatedAt: string
 }
 
+/** 单个技能详情（/api/skills/{name}）。 */
+export interface SkillDetail {
+  name: string
+  description: string
+  directory: string
+  body: string
+  resources: string[]
+  scripts: string[]
+  sourceType: string
+}
+
 export interface SkillTreeNode {
   name: string
   path: string

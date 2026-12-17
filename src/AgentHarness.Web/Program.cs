@@ -633,16 +633,25 @@ app.MapPost("/api/background-tasks/{taskId}/cancel", async (string taskId, HttpC
     return Results.Ok(new { cancelled = cancelled is not null, task = cancelled });
 });
 
-app.MapGet("/api/skills/{name}", (string name, string? agent) =>
+app.MapGet("/api/skills/{name}", async (string name, string? agent, CancellationToken cancellationToken) =>
 {
-    SkillDetailDto? skill = state.FindSkill(name, agent);
-    return skill is null ? Results.NotFound(new { error = "技能不存在。" }) : Results.Ok(skill);
+    AgentSkill? skill = await state.FindSkillEntityAsync(name, agent, cancellationToken).ConfigureAwait(false);
+    return skill is null
+        ? Results.NotFound(new { error = "技能不存在。" })
+        : Results.Ok(new SkillDetailDto(
+            skill.Name,
+            skill.Description,
+            state.RelativePath(skill.DirectoryPath),
+            skill.Body,
+            skill.Resources.ToList(),
+            skill.Scripts.ToList(),
+            skill.SourceType));
 });
 
 // 技能文件浏览：文件树 + 单文件内容预览。路径严格限制在技能目录内。
-app.MapGet("/api/skills/{name}/tree", (string name, string? agent) =>
+app.MapGet("/api/skills/{name}/tree", async (string name, string? agent, CancellationToken cancellationToken) =>
 {
-    AgentSkill? skill = state.FindSkillEntity(name, agent);
+    AgentSkill? skill = await state.FindSkillEntityAsync(name, agent, cancellationToken).ConfigureAwait(false);
     if (skill is null)
     {
         return Results.NotFound(new { error = $"技能 '{name}' 不存在或当前智能体不可用。" });
@@ -660,7 +669,7 @@ app.MapGet("/api/skills/{name}/tree", (string name, string? agent) =>
 
 app.MapGet("/api/skills/{name}/file", async (string name, string? agent, string? path, CancellationToken cancellationToken) =>
 {
-    AgentSkill? skill = state.FindSkillEntity(name, agent);
+    AgentSkill? skill = await state.FindSkillEntityAsync(name, agent, cancellationToken).ConfigureAwait(false);
     if (skill is null)
     {
         return Results.NotFound(new { error = $"技能 '{name}' 不存在或当前智能体不可用。" });

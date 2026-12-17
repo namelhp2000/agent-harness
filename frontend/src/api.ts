@@ -2,7 +2,7 @@ import type {
   AdminAgent, AdminDatabase, AdminMcp, AdminModel, AdminModelProvider, AdminPlugins, AdminRole, AdminSkill, AdminTool,
   AdminUser, AgentProfile, AuthAuditEntry, AuthLoginSession, AuthMe, AuthSession, BackgroundTask, MenuCatalogResponse,
   MenuNode, Meta, MutationResult, PermissionDef, RolePreview, SessionDetail, SessionSummary, SkillCatalogItem,
-  SkillConflict, SkillFileContent, SkillTreeNode,
+  SkillConflict, SkillDetail, SkillFileContent, SkillTreeNode,
   LogPage, ErrorLogEntry, OperationLogEntry, LogCenterStats,
 } from './types'
 import { clearToken, getRefreshToken, getToken, setRefreshToken, setToken } from './token'
@@ -269,6 +269,8 @@ export const api = {
     request<MutationResult>(`/api/admin/models/${encodeURIComponent(name)}/toggle`, json({ enabled })),
   adminPlugins: () => request<AdminPlugins>('/api/admin/plugins'),
 
+  skillDetail: (name: string, agent?: string) =>
+    request<SkillDetail>(`/api/skills/${encodeURIComponent(name)}${agent ? `?agent=${encodeURIComponent(agent)}` : ''}`),
   skillTree: (name: string, agent?: string) =>
     request<SkillTreeNode>(`/api/skills/${encodeURIComponent(name)}/tree${agent ? `?agent=${encodeURIComponent(agent)}` : ''}`),
   skillFile: (name: string, path: string, agent?: string) =>

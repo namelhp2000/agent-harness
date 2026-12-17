@@ -9,7 +9,7 @@ import { api, ApiError } from '../api'
 import { can } from '../auth'
 import type {
   AdminAgent, AdminDatabase, AdminMcp, AdminModel, AdminModelProvider, AdminPlugins,
-  AdminSkill, AdminTool, MutationResult, SkillCatalogItem, SkillConflict, SkillFileContent, SkillTreeNode,
+  AdminSkill, AdminTool, MutationResult, SkillCatalogItem, SkillConflict, SkillDetail, SkillFileContent, SkillTreeNode,
 } from '../types'
 import PermissionButton from './PermissionButton.vue'
 
@@ -359,13 +359,94 @@ const skillCatalogGroups = computed(() => {
   })).sort((a, b) => a.label.localeCompare(b.label))
 })
 
+/* ---------------- 技能页：紧凑列表 + 详情 ---------------- */
+const skillPageOrigin = ref<string[]>([])
+const skillLoadError = ref('')
+const skillDetailVisible = ref(false)
+const skillDetailRow = ref<SkillCatalogItem | null>(null)
+const skillDetailData = ref<SkillDetail | null>(null)
+const skillDetailLoading = ref(false)
+const skillDetailError = ref('')
+const skillDetailFile = ref<SkillFileContent | null>(null)
+const skillDetailFileLoading = ref(false)
+
 const filteredCatalog = computed(() => {
   const keywordValue = normalizedKeyword.value
-  if (!keywordValue) return skillCatalog.value
-  return skillCatalog.value.filter((skill) =>
-    [skill.name, skill.path, skill.description, skill.origin ?? '']
-      .filter(Boolean).join(' ').toLowerCase().includes(keywordValue))
+  const origins = skillPageOrigin.value
+  const items = skillCatalog.value.filter((skill) => {
+    const origin = (skill.origin || 'external').toLowerCase()
+    if (origins.length && !origins.includes(origin)) return false
+    if (!keywordValue) return true
+    return [skill.name, skill.path, skill.description, originLabel(skill.origin)]
+      .filter(Boolean).join(' ').toLowerCase().includes(keywordValue)
+  })
+  return items.sort((a, b) => {
+    const orderA = ORIGIN_ORDER.indexOf((a.origin || 'external').toLowerCase())
+    const orderB = ORIGIN_ORDER.indexOf((b.origin || 'external').toLowerCase())
+    return orderA - orderB || a.name.localeCompare(b.name)
+  })
 })
+
+function skillReferencedAgents(skill: SkillCatalogItem) {
+  return agents.value.filter((agent) => skill.agents.includes(agent.id))
+}
+
+function skillFilteredAgents(skill: SkillCatalogItem) {
+  return agents.value.filter((agent) => !skill.agents.includes(agent.id))
+}
+
+function openSkillDetail(row: SkillCatalogItem) {
+  skillDetailRow.value = row
+  skillDetailVisible.value = true
+  skillDetailData.value = null
+  skillDetailError.value = ''
+  skillDetailFile.value = null
+  void loadSkillDetail(row.name)
+}
+
+async function loadSkillDetail(name: string) {
+  skillDetailLoading.value = true
+  skillDetailError.value = ''
+  try {
+    skillDetailData.value = await api.skillDetail(name)
+  } catch (error) {
+    skillDetailError.value = error instanceof ApiError ? error.message : '读取技能详情失败'
+  } finally {
+    skillDetailLoading.value = false
+  }
+}
+
+async function readSkillDetailFile(path: string) {
+  const row = skillDetailRow.value
+  if (!row) return
+  skillDetailFileLoading.value = true
+  try {
+    skillDetailFile.value = await api.skillFile(row.name, path)
+  } catch (error) {
+    ElMessage.error(error instanceof ApiError ? error.message : '读取文件失败')
+  } finally {
+    skillDetailFileLoading.value = false
+  }
+}
+
+async function browseFromDetail() {
+  const row = skillDetailRow.value
+  if (!row) return
+  browserCandidates.value = [row.name]
+  browserVisible.value = true
+  browserTree.value = null
+  browserFile.value = null
+  browserFilePath.value = ''
+  browserSkill.value = ''
+  await selectBrowserSkill(row.name)
+}
+
+const skillDetailBody = computed(() =>
+  skillDetailData.value?.body || skillDetailRow.value?.description || '')
+
+const skillDetailConflict = computed(() =>
+  skillDetailRow.value ? conflictFor(skillDetailRow.value.name) : undefined)
+
 
 const skillCatalogStats = computed(() => {
   const stats: Record<string, number> = {}
@@ -681,6 +762,11 @@ async function loadAll() {
       skillConflicts.value = skillRes.value.conflicts || []
       skillScanPaths.value = skillRes.value.scanPaths || []
       builtinVisibleToAgents.value = skillRes.value.builtinVisibleToAgents !== false
+      skillLoadError.value = ''
+    } else {
+      skillLoadError.value = skillRes.reason instanceof ApiError
+        ? skillRes.reason.message
+        : '技能列表加载失败，请检查服务端日志后重试。'
     }
     plugins.value = pluginRes.status === 'fulfilled' ? pluginRes.value : null
     database.value = dbRes.status === 'fulfilled' ? dbRes.value : null
@@ -1714,17 +1800,13 @@ function emptyDescription(kind: TabName) {
         <div class="toolbar-actions">
           <el-tag v-if="!canManage" size="small" type="info">只读权限：操作按钮已禁用</el-tag>
           <el-input
+            v-if="tab !== 'skills'"
             v-model="keyword" class="search-input" clearable :prefix-icon="Search"
             placeholder="搜索名称、模型或说明"
           />
-          <el-button :icon="Refresh" :loading="loading" @click="loadAll">刷新</el-button>
+          <el-button v-if="tab !== 'skills'" :icon="Refresh" :loading="loading" @click="loadAll">刷新</el-button>
           <PermissionButton
-            v-if="tab === 'skills'" code="skills.import" :icon="Upload" @click="openImport"
-          >
-            导入技能
-          </PermissionButton>
-          <PermissionButton
-            :code="`${tab}.create`" type="primary" :icon="Plus" :disabled="!enabled[tab]" @click="openCreate"
+            v-if="tab !== 'skills'" :code="`${tab}.create`" type="primary" :icon="Plus" :disabled="!enabled[tab]" @click="openCreate"
           >
             新增{{ activeTab.label }}
           </PermissionButton>
@@ -1958,66 +2040,131 @@ function emptyDescription(kind: TabName) {
         </el-table>
       </div>
 
-      <div v-else>
-        <div class="skill-catalog">
-          <div class="skill-catalog-head">
-            <div>
-              <b>已加载技能</b>
-              <span class="cell-sub">全量扫描结果，不受智能体档案过滤影响</span>
-            </div>
-            <div class="skill-catalog-stats">
-              <el-tag size="small" effect="plain">共 {{ skillCatalog.length }}</el-tag>
-              <el-tag
+      <div v-else class="skill-page">
+        <div class="skill-toolbar">
+          <div class="skill-stats">
+            <b>{{ skillCatalog.length }}</b><span class="cell-sub">个技能</span>
+            <el-tag
+              v-for="item in skillOriginStats" :key="item.key" size="small"
+              :type="originTagType(item.key)" effect="plain" class="skill-stat-tag"
+              :class="{ active: skillPageOrigin.includes(item.key) }"
+              @click="skillPageOrigin = skillPageOrigin.includes(item.key) ? skillPageOrigin.filter(k => k !== item.key) : [...skillPageOrigin, item.key]"
+            >{{ item.label }} {{ item.count }}</el-tag>
+            <el-tag v-if="skillConflicts.length" size="small" type="warning" effect="plain">
+              冲突 {{ skillConflicts.length }}
+            </el-tag>
+            <span class="cell-sub">扫描 {{ skillScanPaths.length }} 个目录</span>
+          </div>
+          <div class="skill-tools">
+            <el-input
+              v-model="keyword" class="search-input" clearable :prefix-icon="Search"
+              placeholder="搜索技能名 / 描述 / 路径"
+            />
+            <el-select
+              v-model="skillPageOrigin" multiple collapse-tags collapse-tags-tooltip
+              placeholder="全部来源" style="width: 132px"
+            >
+              <el-option
                 v-for="item in skillOriginStats" :key="item.key"
-                size="small" :type="originTagType(item.key)" effect="plain"
-              >{{ item.label }} {{ item.count }}</el-tag>
-            </div>
+                :label="`${item.label} (${item.count})`" :value="item.key"
+              />
+            </el-select>
+            <el-button :icon="Refresh" :loading="loading" @click="loadAll">刷新</el-button>
+            <PermissionButton code="skills.import" :icon="Upload" @click="openImport">导入</PermissionButton>
+            <PermissionButton code="skills.create" :icon="Plus" @click="openSkill()">新增来源</PermissionButton>
           </div>
+        </div>
 
-          <el-alert
-            v-if="skillConflicts.length" type="warning" :closable="false" show-icon class="skill-conflict-alert"
-            :title="`检测到 ${skillConflicts.length} 个同名技能：按「内联 > 导入 > 外部 > 内置 > MCP > 类技能」只保留优先级最高者`"
+        <el-alert
+          v-if="skillLoadError" type="error" :closable="false" show-icon class="skill-load-error"
+          title="技能列表加载失败"
+        >
+          <div class="skill-error-body">
+            <span>{{ skillLoadError }}</span>
+            <el-button size="small" text @click="loadAll">重试</el-button>
+          </div>
+        </el-alert>
+
+        <div v-if="skillConflicts.length" class="skill-conflict-bar">
+          <div class="skill-conflict-head">
+            <b>同名冲突 {{ skillConflicts.length }}</b>
+            <span class="cell-sub">按「内联 &gt; 导入 &gt; 外部 &gt; 内置 &gt; MCP &gt; 类」只保留一个生效版本</span>
+          </div>
+          <div
+            v-for="conflict in skillConflicts.slice(0, 3)" :key="`${conflict.name}-${conflict.ignoredPath}`"
+            class="skill-conflict-row"
           >
-            <div v-for="conflict in skillConflicts" :key="`${conflict.name}-${conflict.ignoredPath}`" class="skill-conflict-row">
-              <b>{{ conflict.name }}</b>
-              <span>生效：{{ originLabel(conflict.keptOrigin) }} · <code>{{ conflict.keptPath }}</code></span>
-              <span>被覆盖：{{ originLabel(conflict.ignoredOrigin) }} · <code>{{ conflict.ignoredPath }}</code></span>
-            </div>
-          </el-alert>
-
-          <div v-if="!filteredCatalog.length" class="skill-catalog-empty">
-            未发现技能。扫描路径：{{ skillScanPaths.join('、') || '未配置' }}
+            <b>{{ conflict.name }}</b>
+            <span>生效：{{ originLabel(conflict.keptOrigin) }} · <code>{{ conflict.keptPath }}</code></span>
+            <span>被覆盖：{{ originLabel(conflict.ignoredOrigin) }} · <code>{{ conflict.ignoredPath }}</code></span>
           </div>
+          <p v-if="skillConflicts.length > 3" class="field-hint">另有 {{ skillConflicts.length - 3 }} 个冲突，修改磁盘文件后重新加载即可消除。</p>
+        </div>
 
-          <div v-for="group in skillCatalogGroups" :key="group.label" class="skill-origin-group">
-            <div class="skill-origin-title">{{ group.label }}<span>{{ group.items.length }}</span></div>
-            <div class="skill-chip-grid">
-              <div v-for="skill in group.items" :key="skill.name" class="skill-chip">
-                <div class="skill-chip-head">
-                  <b>{{ skill.name }}</b>
-                  <el-tag size="small" :type="originTagType(skill.origin)" effect="plain">{{ skill.sourceType }}</el-tag>
-                </div>
-                <div class="skill-chip-path" :title="skill.path">{{ skill.path }}</div>
-                <div class="skill-chip-foot">
-                  <span v-if="skill.agents.length" class="cell-sub">{{ skill.agents.length }} 个档案可见</span>
-                  <span v-else class="skill-chip-warn">无档案可见（被过滤）</span>
-                  <span v-if="skill.scripts.length" class="cell-sub">{{ skill.scripts.length }} 个脚本</span>
-                </div>
-              </div>
+        <el-table
+          v-loading="loading" element-loading-text="正在扫描技能…" :data="filteredCatalog"
+          row-key="name" size="small" class="config-table skill-table" max-height="420"
+          @row-click="openSkillDetail"
+        >
+          <el-table-column label="技能" min-width="200">
+            <template #default="{ row }">
+              <div class="cell-main">{{ row.name }}</div>
+              <div class="cell-sub cell-ellipsis">{{ row.description || '（无描述）' }}</div>
+            </template>
+          </el-table-column>
+          <el-table-column label="来源" width="132">
+            <template #default="{ row }">
+              <el-tag size="small" :type="originTagType(row.origin)" effect="plain">{{ originLabel(row.origin) }}</el-tag>
+            </template>
+          </el-table-column>
+          <el-table-column label="状态" width="176">
+            <template #default="{ row }">
+              <el-tag size="small" type="success" effect="plain">已加载</el-tag>
+              <el-tag v-if="conflictFor(row.name)" size="small" type="warning" effect="plain">冲突</el-tag>
+              <span v-if="!row.agents.length" class="skill-status-warn">无档案引用</span>
+              <span v-else class="cell-sub">{{ row.agents.length }} 个档案</span>
+            </template>
+          </el-table-column>
+          <el-table-column label="资源 / 脚本" width="104" align="center">
+            <template #default="{ row }">
+              <span class="cell-sub">{{ row.resources.length }} / {{ row.scripts.length }}</span>
+            </template>
+          </el-table-column>
+          <el-table-column label="路径" min-width="180">
+            <template #default="{ row }">
+              <code class="cell-code cell-ellipsis">{{ row.path }}</code>
+            </template>
+          </el-table-column>
+          <el-table-column label="操作" width="96" align="right">
+            <template #default="{ row }">
+              <el-button text type="primary" size="small" @click.stop="openSkillDetail(row)">详情</el-button>
+            </template>
+          </el-table-column>
+          <template #empty>
+            <div class="config-empty">
+              <el-icon :size="30"><Files /></el-icon>
+              <b>{{ skillCatalog.length ? '没有匹配的技能' : '还没有扫描到技能' }}</b>
+              <span v-if="skillCatalog.length">清空搜索或来源筛选后再试。</span>
+              <span v-else-if="!skillScanPaths.length">未配置技能扫描目录，请先在「新增来源」中添加目录或使用「导入」。</span>
+              <span v-else>扫描目录：{{ skillScanPaths.join('、') }}。请确认每个技能目录下存在 <code>SKILL.md</code>，或直接导入 zip / Git 技能包。</span>
+              <PermissionButton code="skills.import" v-if="!skillCatalog.length" type="primary" plain size="small" :icon="Upload" @click="openImport">导入技能</PermissionButton>
             </div>
-          </div>
+          </template>
+        </el-table>
 
-          <p class="field-hint">
-            内置技能{{ builtinVisibleToAgents ? '默认随全局可见' : '默认不自动可见，需在档案 include 中显式选择' }}；
-            同名冲突时只保留一个生效版本，被覆盖的版本仍保留在磁盘上，可改名后重载。
-          </p>
+        <div class="skill-source-head">
+          <div>
+            <b>来源配置</b>
+            <span class="cell-sub">目录与内联技能来源；启用状态决定下一轮扫描是否包含它们</span>
+          </div>
+          <span class="cell-sub">共 {{ filteredSkills.length }} 个来源</span>
         </div>
 
         <el-table
           v-loading="loading" element-loading-text="正在加载技能配置…" :data="filteredSkills"
-          row-key="name" size="small" class="config-table" max-height="460"
+          row-key="name" size="small" class="config-table" max-height="300"
         >
-          <el-table-column label="技能" min-width="170">
+          <el-table-column label="来源" min-width="170">
             <template #default="{ row }">
               <div class="cell-main">{{ row.name }}</div>
               <div class="cell-sub">
@@ -2027,12 +2174,12 @@ function emptyDescription(kind: TabName) {
               </div>
             </template>
           </el-table-column>
-          <el-table-column label="来源 / 正文" min-width="260">
+          <el-table-column label="路径 / 正文" min-width="240">
             <template #default="{ row }">
-              <code class="cell-code">{{ row.kind === 'directory' ? row.path : row.body }}</code>
+              <code class="cell-code cell-ellipsis">{{ row.kind === 'directory' ? row.path : row.body }}</code>
             </template>
           </el-table-column>
-          <el-table-column label="已加载技能" min-width="160">
+          <el-table-column label="已加载技能" min-width="150">
             <template #default="{ row }">
               <el-tag v-for="name in row.resolvedSkills" :key="name" size="small" effect="plain" style="margin: 0 4px 4px 0">
                 {{ name }}
@@ -2040,7 +2187,7 @@ function emptyDescription(kind: TabName) {
               <span v-if="!row.resolvedSkills.length" class="cell-sub">—</span>
             </template>
           </el-table-column>
-          <el-table-column label="启用" width="78" align="center">
+          <el-table-column label="启用" width="70" align="center">
             <template #default="{ row }">
               <el-switch
                 :model-value="row.enabled" :loading="switching.has(`skill:${row.name}`)"
@@ -2048,7 +2195,7 @@ function emptyDescription(kind: TabName) {
               />
             </template>
           </el-table-column>
-          <el-table-column label="操作" width="230" fixed="right" align="right">
+          <el-table-column label="操作" width="210" fixed="right" align="right">
             <template #default="{ row }">
               <PermissionButton code="skills.browse" text type="primary" :icon="FolderOpened" @click="openBrowser(row)">浏览</PermissionButton>
               <PermissionButton code="skills.edit" text type="primary" :icon="Edit" @click="openSkill(row)">编辑</PermissionButton>
@@ -2060,7 +2207,7 @@ function emptyDescription(kind: TabName) {
               <el-icon :size="30"><Files /></el-icon>
               <b>{{ emptyTitle('skills') }}</b>
               <span>{{ emptyDescription('skills') }}</span>
-              <PermissionButton code="skills.create" v-if="!normalizedKeyword" type="primary" plain size="small" :icon="Plus" @click="openSkill()">新增技能</PermissionButton>
+              <PermissionButton code="skills.create" v-if="!normalizedKeyword" type="primary" plain size="small" :icon="Plus" @click="openSkill()">新增技能来源</PermissionButton>
             </div>
           </template>
         </el-table>
@@ -2785,6 +2932,129 @@ function emptyDescription(kind: TabName) {
             <el-button v-if="agentErrorCount" text type="danger" @click="focusFirstError">定位错误</el-button>
             <el-button @click="requestCloseEditor">取消</el-button>
             <PermissionButton :code="editorSaveCode" type="primary" :loading="saving" @click="submit">保存配置</PermissionButton>
+          </div>
+        </div>
+      </div>
+    </el-drawer>
+
+    <el-drawer
+      v-model="skillDetailVisible" class="skill-detail-drawer"
+      :size="isNarrow ? '100%' : '600px'" :with-header="false" append-to-body destroy-on-close
+    >
+      <div v-if="skillDetailRow" class="drawer-shell">
+        <div class="drawer-head">
+          <div>
+            <div class="drawer-eyebrow">技能详情 · {{ originLabel(skillDetailRow.origin) }}</div>
+            <h2>{{ skillDetailRow.name }}</h2>
+            <p class="cell-ellipsis">{{ skillDetailRow.description || '（无描述）' }}</p>
+          </div>
+          <div class="drawer-head-actions">
+            <el-button size="small" text :icon="FolderOpened" @click="browseFromDetail">浏览文件</el-button>
+            <el-button text circle :icon="Close" aria-label="关闭详情" @click="skillDetailVisible = false" />
+          </div>
+        </div>
+
+        <div class="drawer-body">
+          <div class="skill-detail-meta">
+            <div><span>来源</span><b><el-tag size="small" :type="originTagType(skillDetailRow.origin)" effect="plain">{{ originLabel(skillDetailRow.origin) }}</el-tag></b></div>
+            <div><span>资源 / 脚本</span><b>{{ skillDetailRow.resources.length }} / {{ skillDetailRow.scripts.length }}</b></div>
+            <div><span>引用档案</span><b>{{ skillDetailRow.agents.length }} / {{ agents.length }}</b></div>
+            <div class="skill-detail-path"><span>路径</span><code>{{ skillDetailRow.path }}</code></div>
+          </div>
+
+          <el-alert
+            v-if="skillDetailConflict" type="warning" :closable="false" show-icon
+            :title="`同名冲突：当前生效 ${originLabel(skillDetailConflict.keptOrigin)}`"
+          >
+            <div class="skill-conflict-row">
+              <span>生效：<code>{{ skillDetailConflict.keptPath }}</code></span>
+              <span>被覆盖：{{ originLabel(skillDetailConflict.ignoredOrigin) }} · <code>{{ skillDetailConflict.ignoredPath }}</code></span>
+            </div>
+          </el-alert>
+
+          <section class="config-section">
+            <div class="section-head">
+              <span class="section-index">01</span>
+              <div><h3>SKILL.md</h3><p>技能正文；运行时按需加载，不进入系统提示词。</p></div>
+            </div>
+            <div v-if="skillDetailLoading" class="skill-detail-loading">正在读取 SKILL.md…</div>
+            <el-alert
+              v-else-if="skillDetailError" type="error" :closable="false" show-icon
+              title="读取 SKILL.md 失败"
+            >
+              <div class="skill-error-body">
+                <span>{{ skillDetailError }}</span>
+                <el-button size="small" text @click="loadSkillDetail(skillDetailRow.name)">重试</el-button>
+              </div>
+            </el-alert>
+            <pre v-else class="skill-body">{{ skillDetailBody || '（SKILL.md 为空）' }}</pre>
+          </section>
+
+          <section class="config-section">
+            <div class="section-head">
+              <span class="section-index">02</span>
+              <div><h3>资源与脚本</h3><p>点击文件名读取内容，便于确认渐进披露的附加材料。</p></div>
+            </div>
+            <div class="skill-file-list">
+              <button
+                v-for="path in skillDetailRow.resources" :key="`r-${path}`" type="button"
+                class="skill-file-item" @click="readSkillDetailFile(path)"
+              >
+                <el-icon><Document /></el-icon><span>{{ path }}</span><em>资源</em>
+              </button>
+              <button
+                v-for="path in skillDetailRow.scripts" :key="`s-${path}`" type="button"
+                class="skill-file-item" @click="readSkillDetailFile(path)"
+              >
+                <el-icon><Cpu /></el-icon><span>{{ path }}</span><em>脚本</em>
+              </button>
+            </div>
+            <p v-if="!skillDetailRow.resources.length && !skillDetailRow.scripts.length" class="field-hint">
+              该技能没有附带资源或脚本，只有 SKILL.md。
+            </p>
+            <div v-if="skillDetailFileLoading" class="skill-detail-loading">正在读取文件…</div>
+            <div v-else-if="skillDetailFile" class="skill-file-preview">
+              <div class="skill-file-preview-head">
+                <code>{{ skillDetailFile.path }}</code>
+                <el-button text size="small" @click="skillDetailFile = null">关闭预览</el-button>
+              </div>
+              <pre>{{ skillDetailFile.content || '（空文件）' }}</pre>
+            </div>
+          </section>
+
+          <section class="config-section">
+            <div class="section-head">
+              <span class="section-index">03</span>
+              <div><h3>引用情况</h3><p>只读；绑定关系在「智能体 → 能力范围 → 技能」中维护。</p></div>
+            </div>
+            <div class="skill-ref">
+              <div class="skill-ref-row">
+                <span>可见档案</span>
+                <div>
+                  <el-tag v-for="agent in skillReferencedAgents(skillDetailRow)" :key="agent.id" size="small" effect="plain" style="margin: 0 4px 4px 0">
+                    {{ agent.name }}
+                  </el-tag>
+                  <span v-if="!skillDetailRow.agents.length" class="cell-sub">没有档案可见（被 include/exclude 过滤）</span>
+                </div>
+              </div>
+              <div class="skill-ref-row">
+                <span>被过滤</span>
+                <div>
+                  <el-tag v-for="agent in skillFilteredAgents(skillDetailRow)" :key="agent.id" size="small" type="info" effect="plain" style="margin: 0 4px 4px 0">
+                    {{ agent.name }}
+                  </el-tag>
+                  <span v-if="!skillFilteredAgents(skillDetailRow).length" class="cell-sub">所有档案都可见</span>
+                </div>
+              </div>
+            </div>
+          </section>
+        </div>
+
+        <div class="drawer-foot">
+          <span class="foot-hint">技能文件在磁盘维护；此面板只读预览。</span>
+          <div>
+            <el-button @click="skillDetailVisible = false">关闭</el-button>
+            <el-button type="primary" :icon="FolderOpened" @click="browseFromDetail">浏览文件</el-button>
           </div>
         </div>
       </div>
