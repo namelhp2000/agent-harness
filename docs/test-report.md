@@ -2403,3 +2403,53 @@ HARNESS_MODEL_PROVIDER=mock dotnet run --project src/AgentHarness.Cli -c Debug -
 
 - 若希望 `researcher` 使用该技能，需要把 `web-search` 加入其 `skills.include`（当前为 `workspace-*`）；这是预期隔离，不是导入缺陷。
 - 若截图对应的实际 HTTP 状态不是 200（例如 409/400），请提供浏览器 Network 响应或弹窗完整截图，以便定位到具体分支。
+
+## 40. pnpm install 报错 ERR_PNPM_IGNORED_BUILDS（2026-12-17）
+
+### 40.1 截图信息
+
+| 项目 | 内容 |
+| --- | --- |
+| 位置 | Windows PowerShell，`D:\private\agent-harness\frontend` |
+| 命令 | `pnpm install`（上一行还有 `FullyQualifiedErrorId : CommandNotFoundException`，说明 pnpm 起初未安装/不在 PATH） |
+| 错误码 | `ERR_PNPM_IGNORED_BUILDS` |
+| 错误原文 | `× installing dependencies` / `└─ Ignored build scripts: esbuild@0.25.12` / `help: Run "pnpm approve-builds" to pick which dependencies should be allowed to run scripts.` |
+| HTTP/接口 | 不涉及；属于本地 Node 包管理器安装阶段 |
+
+### 40.2 根因
+
+- pnpm 10 默认阻止依赖执行生命周期脚本；`esbuild` 是 `vite` 的传递依赖，需要 postinstall。
+- 当前环境启用了 `strict-dep-builds`（pnpm 10.12 下实测同样报错），因此“忽略构建脚本”从警告升级为安装失败。
+- 仓库此前只提供 `package-lock.json`，没有声明 pnpm 允许列表，用户直接 `pnpm install` 必然踩到。
+
+### 40.3 复现与修复
+
+复现（离线）：
+
+```bash
+mkdir /tmp/pnpm-test && cp frontend/package.json /tmp/pnpm-test/
+cd /tmp/pnpm-test && pnpm install --config.strict-dep-builds=true
+# → ERR_PNPM_IGNORED_BUILDS  Ignored build scripts: esbuild
+```
+
+修复：`frontend/package.json` 增加
+
+```json
+"pnpm": { "onlyBuiltDependencies": ["esbuild"] }
+```
+
+修复后在干净目录执行 `pnpm install --config.strict-dep-builds=true` 成功，`pnpm run build` 通过。文档补充了 `corepack` 安装 pnpm、`pnpm approve-builds` 备选方案（见 frontend-backend.md 5.8）。
+
+### 40.4 三轮验证
+
+| 轮次 | 结果 |
+| --- | --- |
+| 离线 | 干净副本 pnpm 严格模式安装成功；`pnpm run build` 通过；`npm run build` 保持通过；`dotnet build` 0 警告 0 错误；自测 73/73 |
+| 在线 API/SSE | `/api/meta` 200；对话 SSE 顺序 `run_start → model_request → reasoning_delta → delta → run_complete → done` 正常 |
+| 浏览器 | 控制台与技能页正常：页面标题、会话列表、输入框渲染成功，技能表 2 行，`web-search` 已加载，无 console error |
+
+### 40.5 回归与说明
+
+- 仅修改前端包管理配置，不影响运行时、接口、技能导入与权限。
+- 旧 `npm install` 流程不受影响；使用 pnpm 的开发者不再需要手工执行 `pnpm approve-builds`。
+- 若用户机器上 pnpm 仍未安装，需先执行 `corepack enable` 或 `npm install -g pnpm`，这不是仓库代码问题。
