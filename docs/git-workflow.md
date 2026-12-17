@@ -66,7 +66,29 @@ feat(logs): 补齐异常/操作/登录日志与日志中心
 4. 不把多个互不相关的任务混在同一条提交里；
 5. 纯咨询、无文件变更的问答不需要空提交。
 
-## 4. 提交前检查
+## 4. 远端仓库与推送约定
+
+- 远端名称：`gitee`
+- 仓库地址：`https://gitee.com/namelhp/agent-harness.git`
+- 网页地址：https://gitee.com/namelhp/agent-harness
+- 主分支：`main`
+- 可见性：私有
+
+约定：
+
+1. **每次修改代码或文档，任务收尾时必须提交一条对应 commit，并推送到 Gitee `main`**；纯咨询、无文件变更的问答不需要空提交。
+2. 新增 tag 时随本次推送一并推送，例如 `git push gitee main --tags`；只推代码时至少执行 `git push gitee main`。
+3. 推送后验证远端 HEAD 与本地一致：
+
+   ```bash
+   git ls-remote gitee refs/heads/main
+   git rev-parse HEAD
+   ```
+
+4. 凭据不得写入仓库、`.git/config`、remote URL、脚本或文档；使用 askpass、临时 credential helper 或环境变量，命令结束后清理。
+5. 推送失败时报告 HTTP 状态或 Git 错误信息、未推送的提交与 tag，不要反复盲重试，也不要强制推送 `main`。
+
+## 5. 提交前检查
 
 ```bash
 git status --short
@@ -83,13 +105,13 @@ cd frontend && npm run build
 - `.env`、`*.key`、`*.pem`、本地 `appsettings.*.local.json`
 - `.dotnet11/`、`.dotnet-home/`、`.npm/`、`.uploads/`、`*.zip`
 
-## 5. 密钥与配置
+## 6. 密钥与配置
 
 - 仓库只保存 `appsettings.json` 中的**环境变量名**（如 `apiKeyEnv`），不保存密钥值。
 - 密钥通过环境变量注入：`OPENAI_API_KEY`、`AZURE_OPENAI_API_KEY`、`DEEPSEEK_API_KEY` 等。
 - 本地覆盖配置使用未纳入版本管理的 `appsettings.*.local.json` 或环境变量。
 
-## 6. 源码分发包
+## 7. 源码分发包
 
 `AgentHarness-src.zip` 是完整源码包，**包含 `.git` 目录**（提交历史、分支、标签），
 解压后可直接执行 `git log`、`git status`、`git tag` 查看演进记录，无需重新初始化仓库。
@@ -97,7 +119,7 @@ cd frontend && npm run build
 打包仍排除 `bin/`、`obj/`、`node_modules/`、`dist/`、`wwwroot/`、`.harness/`、
 `.dotnet11/`、`.dotnet-home/`、`.npm/`、`.uploads/`、数据库、日志和 zip 包本身。
 
-## 7. 常用命令
+## 8. 常用命令
 
 ```bash
 git status
