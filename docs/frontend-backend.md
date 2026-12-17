@@ -214,17 +214,84 @@ seed 标记（`seed.agents` / `seed.models` / `seed.tools` / `seed.mcp` / `seed.
 
 ### 5.2 开发态与生产态
 
+**结论：开发态只在浏览器访问 `http://localhost:5173`，接口不要配成 `http://localhost:5170` 绝对地址。** 前端所有请求都写相对路径 `/api/...`，由 Vite 开发服务器代理到后端；把 5170 写死到前端会变成跨源请求，而默认配置下后端不返回 CORS 头，浏览器会拦截。
+
 ```bash
 # 开发态：两个进程
-dotnet run --project src/AgentHarness.Web      # http://localhost:5170
-cd frontend && npm run dev                     # http://localhost:5173，/api 代理到 5170
+dotnet run --project src/AgentHarness.Web      # 后端 http://localhost:5170
+cd frontend && npm run dev                     # 前端 http://localhost:5173，/api 代理到 5170
+# 浏览器只访问 http://localhost:5173
 
 # 生产态：构建一次，之后只需 dotnet run
 cd frontend && npm install && npm run build    # 输出到 src/AgentHarness.Web/wwwroot
-dotnet run --project src/AgentHarness.Web      # 直接访问 http://localhost:5170
+dotnet run --project src/AgentHarness.Web      # 直接访问 http://localhost:5170（前端与 API 同源）
 ```
 
-`vite.config.ts` 的代理目标默认 `http://localhost:5170`，可用 `HARNESS_API_TARGET` 覆盖。后端只提供 `/api/*` 与静态文件；非 API 的未知路径回退到 `index.html`，未命中的 `/api/*` 返回 JSON 404。
+请求链路与配置位置：
+
+| 环节 | 取值 | 位置 |
+| --- | --- | --- |
+| 开发服务器端口 | `5173`（`strictPort: true`，被占用直接失败，不会静默换端口） | `frontend/vite.config.ts:8-10` |
+| 代理规则 | `'/api'` → `process.env.HARNESS_API_TARGET \|\| 'http://localhost:5170'`，`changeOrigin: true` | `frontend/vite.config.ts:11-16` |
+| 前端请求基址 | 全部相对路径 `/api/...`，没有 `VITE_API_BASE` / `VITE_API_BASE_URL` 之类的基址变量 | `frontend/src/api.ts`（`refreshAccessToken`、`request`、`requestBlob`） |
+| 构建输出 | `../src/AgentHarness.Web/wwwroot`（生产由 ASP.NET Core 静态托管） | `frontend/vite.config.ts:18-21` |
+| 后端 CORS | 仅当 `web.allowedOrigins` 非空才注册并启用；默认空数组 → 不下发任何 `Access-Control-Allow-*` 头 | `src/AgentHarness.Web/Program.cs:72-78`、`130-133`；`src/AgentHarness.Web/appsettings.json:322-330` |
+
+浏览器 → `http://localhost:5173` → Vite（`changeOrigin` 改写 Host）→ `http://localhost:5170/api/*`。对浏览器而言始终是同源，因此开发态既不需要前端 API 基址，也不需要后端 CORS。
+
+#### 后端不在 5170 时
+
+代理目标已经支持环境变量覆盖，无需改代码：
+
+```bash
+# 后端跑在 5180
+HARNESS_API_TARGET=http://localhost:5180 npm run dev          # Linux / macOS / Git Bash
+$env:HARNESS_API_TARGET="http://localhost:5180"; npm run dev   # Windows PowerShell
+set HARNESS_API_TARGET=http://localhost:5180&& npm run dev     # Windows CMD
+```
+
+- 变量名：**`HARNESS_API_TARGET`**，只影响开发态代理，生产构建不读取它。
+- 必须是**进程环境变量**（命令行前置、`export`、PowerShell/CMD 赋值）。`vite.config.ts` 读 `process.env`，未使用 Vite 的 `loadEnv`，因此写在 `frontend/.env`、`.env.local` 里的同名变量**不会生效**。
+- 后端自身端口由 `web.port`（默认 5170）或 `HARNESS_CFG__WEB__PORT` / `HARNESS_WEB_PORT` 决定，两边要一致。
+
+#### 前端直接跨源请求后端（不使用代理）
+
+当前前端只支持相对 `/api`，没有内置直连模式；若确实要让 5173 直接请求 `http://localhost:5170/api`，需要同时做两件事：
+
+1. 前端补基址能力：在 `frontend/src/api.ts` 里引入 `const API_BASE = import.meta.env.VITE_API_BASE_URL ?? ''`，并让 `request` / `refreshAccessToken` / `requestBlob` 的 `fetch` 都拼 `API_BASE + path`；用 `VITE_API_BASE_URL=http://localhost:5170 npm run dev` 启用，默认空串保持原来的相对路径行为。
+2. 后端放行来源：`web.allowedOrigins` 加入 `http://localhost:5173`。
+
+```json
+{
+  "web": {
+    "port": 5170,
+    "allowedOrigins": ["http://localhost:5173"]
+  }
+}
+```
+
+或环境变量（数组用 JSON）：`HARNESS_CFG__WEB__ALLOWEDORIGINS='["http://localhost:5173"]'`。改完需重启后端。
+
+约束（`HarnessConfig` 校验，`src/AgentHarness.Hosting/HarnessConfig.cs:1630-1642`）：
+
+- 只接受 `http` / `https` 绝对来源，**不允许 `*`**、路径、查询串或片段；非法值直接让配置校验失败。
+- 只按来源匹配，不开放凭据共享（未启用 `AllowCredentials`）。前端使用 `Authorization: Bearer`，不依赖 Cookie，因此够用。
+- 来源必须写浏览器地址栏里的那一份（`localhost` 与 `127.0.0.1` 视为不同来源，要按实际访问地址填）。
+
+后端只提供 `/api/*` 与静态文件；非 API 的未知路径回退到 `index.html`，未命中的 `/api/*` 返回 JSON 404。
+
+#### 实测（2026-12-17）
+
+后端 `dotnet run --project src/AgentHarness.Web`（5170）+ `cd frontend && npm run dev`（5173）：
+
+| 检查 | 命令 | 结果 |
+| --- | --- | --- |
+| 开发页面 | `curl -o /dev/null -w '%{http_code}' http://127.0.0.1:5173/` | `200` |
+| 代理健康检查（无鉴权） | `curl http://127.0.0.1:5173/api/health` | `200`，返回 `status/time/instance/database` 等字段 |
+| 代理业务接口（需登录） | 先 `POST http://127.0.0.1:5173/api/auth/login` 取 token，再 `curl -H "Authorization: Bearer $TOKEN" http://127.0.0.1:5173/api/agents` | `200`，返回 `defaultAgent` 与 `agents` 列表；未带 token 为 `401` |
+| 代理变量生效 | `HARNESS_API_TARGET=http://127.0.0.1:5999 npm run dev -- --port 5174` 后请求 `http://127.0.0.1:5174/api/health` | `500`，Vite 日志 `http proxy error: /api/health ... ECONNREFUSED 127.0.0.1:5999`，证明读取的是环境变量而非默认值 |
+| `.env` 不生效 | 在 `frontend/.env.probe` 写同名变量后启动 | 仍走默认 5170，返回 `200`，与上文“必须是进程环境变量”一致 |
+| 跨源默认被拦 | `curl -H 'Origin: http://localhost:5173' http://127.0.0.1:5170/api/health` | 响应无 `Access-Control-Allow-Origin`；`OPTIONS /api/agents` 预检返回 `401` |
 
 ### 5.3 配置中心交互
 

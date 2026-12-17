@@ -98,8 +98,10 @@ dotnet run --project src/AgentHarness.Cli -- --agent researcher --prompt "盘点
 # 9) Web 控制台（默认 http://localhost:5170/，直接托管已构建前端）
 HARNESS_MODEL_PROVIDER=mock dotnet run --project src/AgentHarness.Web
 
-# 9.1) 前端开发态（Vite 5173，/api 代理到 5170）
+# 9.1) 前端开发态（Vite 5173，/api 代理到 5170；浏览器只访问 http://localhost:5173）
 cd frontend && npm run dev
+#     后端不在 5170 时用 HARNESS_API_TARGET 覆盖代理目标（必须是进程环境变量，不读 frontend/.env）
+HARNESS_API_TARGET=http://localhost:5180 npm run dev
 ```
 
 > MCP 示例服务器编译产物位于 `mcp-servers/AgentHarness.DemoMcpServer/bin/<Configuration>/net11.0/`，配置中的相对 `.dll` 会自动解析为最新构建。
@@ -261,9 +263,10 @@ cd frontend && npm install && npm run build && cd ..
 HARNESS_MODEL_PROVIDER=mock dotnet run --project src/AgentHarness.Web
 # 浏览器打开 http://localhost:5170/
 
-# 开发态：后端 5170 + Vite 5173（/api 自动代理）
+# 开发态：后端 5170 + Vite 5173（/api 自动代理，浏览器只开 5173）
 dotnet run --project src/AgentHarness.Web
 cd frontend && npm run dev   # http://localhost:5173
+# 后端换端口：HARNESS_API_TARGET=http://localhost:5180 npm run dev（详见 docs/frontend-backend.md 5.2）
 ```
 
 界面能力：
