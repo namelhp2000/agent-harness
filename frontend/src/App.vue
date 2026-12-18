@@ -2,8 +2,8 @@
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import {
-  ArrowDown, ArrowRight, ChatDotRound, Clock, Coin, Connection, Cpu, Delete, Edit, MagicStick, Menu,
-  Monitor, Picture, Plus, Promotion, Refresh, RefreshLeft, Search, Setting, Tools, User, UserFilled, VideoPause, Warning,
+  ArrowDown, ChatDotRound, Clock, Coin, Connection, Cpu, Delete, Edit, Grid, MagicStick, Menu,
+  Monitor, Plus, Refresh, Search, Setting, Tools, User, UserFilled, Warning,
 } from '@element-plus/icons-vue'
 import { api, ApiError, refreshAccessToken } from './api'
 import { auth, can, canAny, logout } from './auth'
@@ -13,9 +13,10 @@ import type {
   AgentProfile, ApprovalRequest, BackgroundTask, ChatImage, MenuNode, Meta, RunStats, SessionDetail, SessionSummary,
   SlashCommand, TimelineGroup, TimelineItem,
 } from './types'
-import ToolCard from './components/ToolCard.vue'
-import MarkdownView from './components/MarkdownView.vue'
-import RunStatsCard from './components/RunStatsCard.vue'
+import ChatMessage from './components/ChatMessage.vue'
+import ChatComposer from './components/ChatComposer.vue'
+import ToolTimeline from './components/ToolTimeline.vue'
+import ChatRightPanel from './components/ChatRightPanel.vue'
 import ConfigCenter from './components/ConfigCenter.vue'
 import UserAdmin from './components/UserAdmin.vue'
 import RoleAdmin from './components/RoleAdmin.vue'
@@ -44,11 +45,15 @@ const backgroundTasksError = ref('')
 const backgroundTaskDetail = ref<BackgroundTask | null>(null)
 const pendingImages = ref<ChatImage[]>([])
 const commands = ref<SlashCommand[]>([])
-const commandIndex = ref(0)
 const imageError = ref('')
-const filePicker = ref<HTMLInputElement | null>(null)
 const sessionSearch = ref('')
 const sidebarOpen = ref(false)
+const sidebarCollapsed = ref(false)
+const rightPanelOpen = ref(false)
+const rightPanelTab = ref('tools')
+const panelRef = ref<{ refreshCheckpoints: () => void } | null>(null)
+const sessionLoading = ref(false)
+const online = ref(typeof navigator === 'undefined' ? true : navigator.onLine)
 const showJump = ref(false)
 const pendingNewCount = ref(0)
 let backgroundTimer: number | null = null
@@ -73,14 +78,6 @@ const currentTitle = computed(() => session.value?.title || '新会话')
 /** 多模态能力：后端下发限制，前端据此显示入口与提示。 */
 const multimodal = computed(() => meta.value?.multimodal || null)
 const imagesSupported = computed(() => Boolean(multimodal.value?.enabled && multimodal.value?.visionSupported))
-/** 斜杠命令选择：仅在输入以 / 开头且尚未输入空格时展示。 */
-const slashVisible = computed(() =>
-  !running.value && commands.value.length > 0 && /^\/[^\s]*$/.test(input.value))
-const slashMatches = computed(() => {
-  const token = input.value.slice(1).toLowerCase()
-  return commands.value.filter(item => item.name.toLowerCase().startsWith(token)).slice(0, 6)
-})
-watch(slashMatches, () => { commandIndex.value = 0 })
 /** 思考过程展示开关（agent.showReasoning，可按档案覆盖）；关闭时不渲染思考区。 */
 const showReasoning = computed(() => meta.value?.showReasoning !== false)
 /** 对话页展示开关（web.chat.*）；后端缺省时使用保守默认值。 */
@@ -90,22 +87,6 @@ const chatUi = computed(() => meta.value?.chatUi || {
   collapseToolDetails: true,
 })
 const canSend = computed(() => !running.value && Boolean(input.value.trim() || pendingImages.value.length))
-const capabilityTags = computed(() => {
-  if (!meta.value) return []
-  return [
-    ...meta.value.tools.slice(0, 10).map((tool) => ({ text: tool.name, kind: 'tool' })),
-    ...meta.value.skills.map((skill) => ({
-      text: skill.sourceType && skill.sourceType !== 'directory'
-        ? `${skill.name} [${skill.sourceType}]`
-        : skill.name,
-      kind: 'skill',
-    })),
-    ...meta.value.mcp.map((server) => ({ text: server.name, kind: 'mcp' })),
-  ]
-})
-
-/** 已注入的项目规则文件（AGENTS.md / CLAUDE.md / .harness/rules）。 */
-const projectRules = computed(() => meta.value?.projectRules || [])
 
 /** 会话搜索（前端过滤，标题匹配即可，无需新增接口）。 */
 const filteredSessions = computed(() => {
@@ -159,10 +140,21 @@ const timelineGroups = computed<TimelineGroup[]>(() => {
   return groups
 })
 
-function groupDuration(items?: TimelineItem[]) {
-  const total = (items || []).reduce((sum, item) => sum + (item.durationMs || 0), 0)
-  return total >= 1000 ? `${(total / 1000).toFixed(2)} s` : `${Math.round(total)} ms`
+function formatDurationMs(ms?: number) {
+  if (!ms) return '0 ms'
+  return ms >= 1000 ? `${(ms / 1000).toFixed(2)} s` : `${Math.round(ms)} ms`
 }
+
+function runStatusText(run: RunStats) {
+  return ({ ok: '已完成', error: '失败', cancelled: '已取消' } as Record<string, string>)[run.status] || run.status
+}
+
+/** 最后一条消息且本轮仍在运行：思考区自动展开。 */
+function isLiveItem(item: TimelineItem) {
+  return running.value && timeline.value[timeline.value.length - 1]?.id === item.id
+}
+
+const agentName = computed(() => meta.value?.agentName || currentAgent.value)
 
 const iconMap: Record<string, unknown> = {
   ChatDotRound, Setting, Cpu, Coin, Tools, Connection, MagicStick, User, UserFilled, Monitor, Menu,
@@ -199,6 +191,11 @@ watch(() => auth.menuTree, () => {
 
 onMounted(async () => {
   window.addEventListener('hashchange', applyRoute)
+  window.addEventListener('online', onOnline)
+  window.addEventListener('offline', onOffline)
+  window.addEventListener('keydown', onGlobalKeydown)
+  // 1024/1280 等较窄桌面默认收起会话栏，让正文保持接近 760-880px 的阅读宽度。
+  sidebarCollapsed.value = window.innerWidth < 1100
   applyRoute()
   if (can('chat.use')) {
     await Promise.all([loadAgents(), refreshSessions()])
@@ -219,8 +216,45 @@ onMounted(async () => {
 
 onUnmounted(() => {
   window.removeEventListener('hashchange', applyRoute)
+  window.removeEventListener('online', onOnline)
+  window.removeEventListener('offline', onOffline)
+  window.removeEventListener('keydown', onGlobalKeydown)
   if (backgroundTimer !== null) window.clearInterval(backgroundTimer)
 })
+
+function onOnline() {
+  online.value = true
+  ElMessage.success('网络已恢复')
+}
+
+function onOffline() {
+  online.value = false
+  ElMessage.warning('网络已断开，流式输出可能中断')
+}
+
+/** Esc 优先关闭覆盖层（审批弹窗打开时不抢占）。 */
+function onGlobalKeydown(event: KeyboardEvent) {
+  if (event.key !== 'Escape' || activeApproval.value) return
+  if (rightPanelOpen.value) {
+    rightPanelOpen.value = false
+    return
+  }
+  if (sidebarOpen.value) sidebarOpen.value = false
+}
+
+function toggleSidebar() {
+  if (window.matchMedia('(max-width: 720px)').matches) sidebarOpen.value = !sidebarOpen.value
+  else sidebarCollapsed.value = !sidebarCollapsed.value
+}
+
+function toggleRightPanel() {
+  rightPanelOpen.value = !rightPanelOpen.value
+}
+
+function openPanel(tab: 'tools' | 'capabilities' | 'stats' | 'session') {
+  rightPanelTab.value = tab
+  rightPanelOpen.value = true
+}
 
 /** Hash 路由守卫：路由表来自后端菜单树，未授权的路径不在表中，直接回退到第一个可见页面。 */
 function applyRoute() {
@@ -294,25 +328,6 @@ async function loadCommands() {
   }
 }
 
-function pickCommand(command: SlashCommand) {
-  input.value = `/${command.name} `
-  commandIndex.value = 0
-}
-
-function onComposerEnter() {
-  if (slashVisible.value && slashMatches.value.length > 0) {
-    pickCommand(slashMatches.value[Math.min(commandIndex.value, slashMatches.value.length - 1)])
-    return
-  }
-  void send()
-}
-
-function moveCommand(delta: number) {
-  if (!slashVisible.value || slashMatches.value.length === 0) return
-  const count = slashMatches.value.length
-  commandIndex.value = (commandIndex.value + delta + count) % count
-}
-
 async function changeAgent() {
   await loadMeta()
   if (session.value) await openSession(session.value.sessionId)
@@ -332,6 +347,15 @@ async function changeApprovalMode(mode: string) {
 async function refreshSessions() {
   try {
     sessions.value = await api.sessions()
+    // 首轮消息后后端会自动生成标题：同步到当前会话，避免头部仍显示“新会话”。
+    if (session.value) {
+      const current = sessions.value.find((item) => item.sessionId === session.value?.sessionId)
+      if (current) {
+        session.value.title = current.title
+        session.value.messageCount = current.messageCount
+        session.value.tokenEstimate = current.tokenEstimate
+      }
+    }
   } catch (error) {
     fail(error)
   }
@@ -359,6 +383,7 @@ async function openSession(id: string) {
     ElMessage.warning('本轮运行中，暂不能切换会话')
     return
   }
+  sessionLoading.value = true
   try {
     const detail = await api.session(id)
     session.value = detail
@@ -367,8 +392,11 @@ async function openSession(id: string) {
     sidebarOpen.value = false
     await scrollToBottom()
     await refreshBackgroundTasks()
+    void panelRef.value?.refreshCheckpoints()
   } catch (error) {
     fail(error)
+  } finally {
+    sessionLoading.value = false
   }
 }
 
@@ -418,8 +446,8 @@ async function renameSession(item: SessionSummary) {
   }
 }
 
-/** 回退到最近一个检查点：撤销最近一步的工具改动与会话历史。 */
-async function rollbackSession() {
+/** 回退到指定（缺省为最近一个）检查点：撤销工具改动与会话历史。 */
+async function rollbackSession(checkpointId: string | null = null) {
   const current = session.value
   if (!current) {
     ElMessage.warning('当前没有可回退的会话')
@@ -428,7 +456,9 @@ async function rollbackSession() {
   if (running.value) return
   try {
     await ElMessageBox.confirm(
-      '将把会话历史与提供器状态回退到最近一个检查点，并还原本轮被工具修改的文件。' +
+      (checkpointId
+        ? '将把会话历史与提供器状态回退到选中的检查点，并还原该检查点之后被工具修改的文件。'
+        : '将把会话历史与提供器状态回退到最近一个检查点，并还原本轮被工具修改的文件。') +
       '检测到工具执行后又被外部修改的文件会默认跳过，是否继续？',
       '回退会话',
       { type: 'warning', confirmButtonText: '回退', cancelButtonText: '取消' },
@@ -437,12 +467,13 @@ async function rollbackSession() {
     return
   }
   try {
-    const detail = await api.rollbackSession(current.sessionId)
+    const detail = await api.rollbackSession(current.sessionId, checkpointId || undefined)
     session.value = detail
     timeline.value = detail.items.map(mapTimeline)
     liveRunId = null
     stats.value = { iterations: 0, toolCalls: 0, durationMs: 0, input: 0, output: 0, contextTokens: 0, contextBudget: 0 }
     await refreshSessions()
+    void panelRef.value?.refreshCheckpoints()
     const files = detail.rollback
     if (files && (files.restored > 0 || files.skipped > 0)) {
       ElMessage.success(`已回退：恢复 ${files.restored} 个文件${files.skipped ? `，跳过 ${files.skipped} 个` : ''}`)
@@ -514,27 +545,7 @@ function formatBytes(bytes?: number | null) {
 function pickImages() {
   if (!imagesSupported.value) {
     ElMessage.warning(multimodal.value?.enabled ? '当前模型不支持图片输入' : '多模态图片对话已关闭')
-    return
   }
-  filePicker.value?.click()
-}
-
-function onFilesSelected(event: Event) {
-  const target = event.target as HTMLInputElement
-  const files = Array.from(target.files || [])
-  target.value = ''
-  void addFiles(files)
-}
-
-/** 粘贴板中的图片（截图）直接进入待发送列表。 */
-function onPaste(event: ClipboardEvent) {
-  const files = Array.from(event.clipboardData?.items || [])
-    .filter((item) => item.kind === 'file' && item.type.startsWith('image/'))
-    .map((item) => item.getAsFile())
-    .filter((file): file is File => Boolean(file))
-  if (!files.length) return
-  event.preventDefault()
-  void addFiles(files)
 }
 
 async function addFiles(files: File[]) {
@@ -635,6 +646,7 @@ async function send() {
     assistantDraft = null
     await refreshSessions()
     await refreshBackgroundTasks()
+    void panelRef.value?.refreshCheckpoints()
   }
 }
 
@@ -656,6 +668,10 @@ function markRunningToolsCancelled() {
 
 /** 汇总本轮统计并写入时间线；同一轮重复调用（run_complete/error）会更新同一张卡片。 */
 function finishRun(status: string, error?: string) {
+  // 本轮结束：思考过程回到一行细条，正文只保留结论。
+  for (const entry of timeline.value) {
+    if (entry.type === 'assistant' && entry.reasoning) entry.reasoningCollapsed = true
+  }
   const toolCalls = stats.value.toolCalls || timeline.value.filter((item) => item.type === 'tool').length
   const durationMs = runStartedAt ? Date.now() - runStartedAt : 0
   const run: RunStats = {
@@ -1007,50 +1023,67 @@ function fail(error: unknown) {
         <div class="brand-mark">AH</div>
         <div>
           <div class="brand-title">Agent Harness</div>
-          <div class="brand-sub">Console · Config</div>
+          <div class="brand-sub">Console</div>
         </div>
       </div>
 
-      <nav class="main-nav">
+      <template v-if="isChatPage">
+        <div class="top-controls">
+          <el-select v-model="currentAgent" size="small" class="agent-select" @change="changeAgent">
+            <el-option v-for="agent in agents" :key="agent.id" :label="agent.name" :value="agent.id" />
+          </el-select>
+          <el-select
+            :model-value="meta?.approvalMode" size="small" class="mode-select"
+            :disabled="!can('approval.mode')"
+            @change="(value: string) => changeApprovalMode(value)"
+          >
+            <el-option v-for="mode in meta?.approvalModes || []" :key="mode" :label="`模式：${mode}`" :value="mode" />
+          </el-select>
+          <span v-if="meta" class="conn" :class="{ off: !online }">
+            <i class="conn-dot" />
+            <span>{{ online ? `${meta.provider} / ${meta.model}` : '连接已断开' }}</span>
+            <em v-if="meta.isMock && online">Mock</em>
+          </span>
+        </div>
+      </template>
+      <nav v-else class="main-nav">
         <span class="route-chip">{{ currentPage?.name || '工作台' }}</span>
       </nav>
 
-      <el-button v-if="isChatPage" class="mobile-only" size="small" :icon="Menu" @click="sidebarOpen = !sidebarOpen">
-        会话
-      </el-button>
-
-      <div class="top-controls">
-        <el-select v-model="currentAgent" size="small" style="width: 150px" @change="changeAgent">
-          <el-option v-for="agent in agents" :key="agent.id" :label="`${agent.name} (${agent.id})`" :value="agent.id" />
-        </el-select>
-        <el-select
-          :model-value="meta?.approvalMode" size="small" style="width: 130px"
-          :disabled="!can('approval.mode')"
-          @change="(value: string) => changeApprovalMode(value)"
-        >
-          <el-option v-for="mode in meta?.approvalModes || []" :key="mode" :label="`审批: ${mode}`" :value="mode" />
-        </el-select>
-        <span v-if="meta" class="chip" :class="meta.isMock ? 'warn dot' : 'ok dot'">
-          {{ meta.provider }} / {{ meta.model }}
-        </span>
-      </div>
-
       <span class="top-spacer" />
 
-      <el-button
-        size="small" :icon="RefreshLeft" :disabled="running || !can('chat.use')"
-        title="回退到最近一个检查点" @click="rollbackSession"
-      >回退</el-button>
-      <el-button size="small" class="top-new-session" :icon="Plus" :disabled="!can('chat.use')" @click="newSession">新会话</el-button>
-      <el-dropdown trigger="click" @command="onUserCommand">
-        <el-button size="small" :icon="User">{{ auth.user?.displayName || auth.user?.username || '账号' }}</el-button>
-        <template #dropdown>
-          <el-dropdown-menu>
-            <el-dropdown-item v-if="can('profile')" command="profile">个人中心</el-dropdown-item>
-            <el-dropdown-item command="logout" :divided="can('profile')">退出登录</el-dropdown-item>
-          </el-dropdown-menu>
-        </template>
-      </el-dropdown>
+      <div class="top-actions">
+        <el-button
+          v-if="isChatPage" size="small" :icon="Menu" class="session-toggle"
+          :title="sidebarCollapsed ? '展开会话栏' : '收起会话栏'"
+          :aria-label="sidebarCollapsed ? '展开会话栏' : '收起会话栏'"
+          :aria-expanded="!sidebarCollapsed"
+          @click="toggleSidebar"
+        >
+          <span class="session-toggle-text">会话</span>
+        </el-button>
+        <el-button
+          v-if="isChatPage" size="small" :icon="Grid"
+          :type="rightPanelOpen ? 'primary' : ''"
+          :title="rightPanelOpen ? '关闭运行面板' : '打开运行面板'"
+          :aria-label="rightPanelOpen ? '关闭运行面板' : '打开运行面板'"
+          :aria-expanded="rightPanelOpen"
+          @click="toggleRightPanel"
+        >面板</el-button>
+        <el-button
+          v-if="isChatPage" size="small" class="top-new-session" :icon="Plus"
+          :disabled="!can('chat.use')" title="新建会话" @click="newSession"
+        />
+        <el-dropdown trigger="click" @command="onUserCommand">
+          <el-button size="small" :icon="User">{{ auth.user?.displayName || auth.user?.username || '账号' }}</el-button>
+          <template #dropdown>
+            <el-dropdown-menu>
+              <el-dropdown-item v-if="can('profile')" command="profile">个人中心</el-dropdown-item>
+              <el-dropdown-item command="logout" :divided="can('profile')">退出登录</el-dropdown-item>
+            </el-dropdown-menu>
+          </template>
+        </el-dropdown>
+      </div>
     </header>
 
     <div class="workspace">
@@ -1089,10 +1122,10 @@ function fail(error: unknown) {
         </div>
       </aside>
 
-      <aside v-if="isChatPage" class="sidebar" :class="{ open: sidebarOpen }">
+      <aside v-if="isChatPage" class="sidebar" :class="{ open: sidebarOpen, collapsed: sidebarCollapsed }">
         <div class="sidebar-head">
           <el-button style="flex: 1" type="primary" plain :icon="Plus" @click="newSession">新建会话</el-button>
-          <el-button :icon="Refresh" circle @click="refreshSessions" />
+          <el-button :icon="Refresh" circle title="刷新会话列表" @click="refreshSessions" />
         </div>
         <div class="session-search">
           <el-input
@@ -1115,8 +1148,8 @@ function fail(error: unknown) {
                   <template v-if="chatUi.showTokenUsage"> · {{ item.tokenEstimate }} tok</template>
                 </span>
                 <span v-if="can('chat.use')" class="session-actions" @click.stop>
-                  <el-button text size="small" :icon="Edit" @click="renameSession(item)" />
-                  <el-button text size="small" type="danger" :icon="Delete" @click="deleteSession(item)" />
+                  <el-button text size="small" :icon="Edit" title="重命名" @click="renameSession(item)" />
+                  <el-button text size="small" type="danger" :icon="Delete" title="删除" @click="deleteSession(item)" />
                 </span>
               </div>
             </div>
@@ -1125,143 +1158,83 @@ function fail(error: unknown) {
             {{ sessions.length ? '没有匹配的会话' : '暂无历史会话' }}
           </div>
         </div>
-        <div v-if="meta" class="sidebar-foot">
-          <div class="cap-row"><span>工具</span><b>{{ meta.tools.length }}</b></div>
-          <div class="cap-row" :title="meta.tools.filter(tool => tool.isSystem).map(tool => tool.name).join('、')">
-            <span>其中系统工具</span><b>{{ meta.tools.filter(tool => tool.isSystem).length }}</b>
-          </div>
-          <div class="cap-row"><span>技能</span><b>{{ meta.skills.length }}</b></div>
-          <div class="cap-row"><span>MCP 工具</span><b>{{ meta.mcp.reduce((sum, item) => sum + item.tools.length, 0) }}</b></div>
-          <div
-            v-if="projectRules.length" class="cap-row"
-            :title="projectRules.map(item => `${item.path}（${item.scope}，${item.chars} 字符）`).join('\n')"
-          >
-            <span>项目规则</span><b>{{ projectRules.length }}</b>
-          </div>
-          <div class="cap-tags">
-            <span v-for="tag in capabilityTags" :key="tag.kind + tag.text" class="chip">{{ tag.text }}</span>
-          </div>
-          <div class="bg-panel">
-            <div class="bg-head">
-              <span>后台任务 · {{ backgroundTasks.length }}</span>
-              <el-button text size="small" :icon="Refresh" @click="refreshBackgroundTasks" />
-            </div>
-            <div v-if="backgroundTasksError" class="bg-empty">{{ backgroundTasksError }}</div>
-            <div v-else-if="backgroundTasks.length === 0" class="bg-empty">暂无后台任务</div>
-            <div
-              v-for="task in backgroundTasks" :key="task.id" class="bg-item"
-              @click="openBackgroundTask(task)"
-            >
-              <span class="bg-name" :title="task.prompt">{{ task.title }}</span>
-              <el-tag size="small" :type="backgroundStatusType[task.status] || 'info'">
-                {{ backgroundStatusText[task.status] || task.status }}
-              </el-tag>
-              <el-button
-                v-if="task.status === 'queued' || task.status === 'running'"
-                text size="small" type="danger" @click.stop="cancelBackgroundTask(task)"
-              >取消</el-button>
-            </div>
-          </div>
+        <div class="sidebar-foot-note">
+          能力、运行统计与检查点在右侧面板
         </div>
       </aside>
 
       <main v-if="isChatPage" class="chat-panel">
         <div class="chat-head">
           <el-icon><ChatDotRound /></el-icon>
-          <span>{{ currentTitle }}</span>
-          <span v-if="session">· {{ session.messageCount }} 条消息</span>
+          <span class="chat-head-title">{{ currentTitle }}</span>
+          <span v-if="session" class="chat-head-sub">{{ session.messageCount }} 条</span>
+          <span v-if="sessionLoading" class="chat-head-loading">加载中…</span>
           <span class="top-spacer" />
-          <span v-if="running">
+          <span v-if="running" class="chat-head-live">
             <el-icon class="is-loading"><Clock /></el-icon>
-            迭代 {{ stats.iterations }} · 工具 {{ stats.toolCalls }}
+            运行中 · 迭代 {{ stats.iterations }} · 工具 {{ stats.toolCalls }}
           </span>
-          <span v-else-if="stats.durationMs">
-            上轮 {{ stats.iterations }} 迭代 / {{ stats.toolCalls }} 工具 / {{ stats.durationMs }} ms
-            <template v-if="chatUi.showTokenUsage && (stats.input || stats.output)"> · {{ stats.input }}/{{ stats.output }} tok</template>
-          </span>
+          <span v-else-if="!online" class="chat-head-offline">连接已断开</span>
         </div>
 
         <div ref="chatScroll" class="chat-scroll" @scroll="onScroll">
-          <div v-if="!timeline.length" class="empty-state">
-            <el-icon :size="42" color="#6d7cff"><MagicStick /></el-icon>
-            <h2>开始一次智能体运行</h2>
-            <p>
-              当前档案 <b>{{ meta?.agentName || currentAgent }}</b>，
-              可用工具 {{ meta?.tools.length || 0 }} 个、技能 {{ meta?.skills.length || 0 }} 个。
-              输入问题后，思考过程、工具调用、审批与流式输出会实时展示在这里。
-            </p>
-            <div class="quick-prompts">
-              <el-button size="small" @click="quickPrompt('请介绍你的能力与当前可用工具')">介绍能力</el-button>
-              <el-button size="small" @click="quickPrompt('现在几点了？')">查看时间</el-button>
-              <el-button size="small" @click="quickPrompt('列出工作目录的文件')">列目录</el-button>
-              <el-button size="small" @click="quickPrompt('用表格对比三种排序算法的时间复杂度')">Markdown 表格</el-button>
+          <div class="chat-column">
+            <div v-if="!timeline.length" class="empty-state">
+              <el-icon :size="42" color="#6d7cff"><MagicStick /></el-icon>
+              <h2>开始一次智能体运行</h2>
+              <p>
+                当前档案 <b>{{ agentName }}</b>，
+                可用工具 {{ meta?.tools.length || 0 }} 个、技能 {{ meta?.skills.length || 0 }} 个。
+                输入问题后，思考过程、工具调用、审批与流式输出会实时展示在这里。
+              </p>
+              <div class="quick-prompts">
+                <el-button size="small" @click="quickPrompt('请介绍你的能力与当前可用工具')">介绍能力</el-button>
+                <el-button size="small" @click="quickPrompt('现在几点了？')">查看时间</el-button>
+                <el-button size="small" @click="quickPrompt('列出工作目录的文件')">列目录</el-button>
+                <el-button size="small" @click="quickPrompt('用表格对比三种排序算法的时间复杂度')">Markdown 表格</el-button>
+              </div>
+              <div class="empty-hints">
+                <span>Enter 发送</span>
+                <span>Shift + Enter 换行</span>
+                <span v-if="imagesSupported">支持粘贴图片</span>
+                <span>运行统计与检查点在右侧面板</span>
+              </div>
             </div>
-            <div class="empty-hints">
-              <span>Enter 发送</span>
-              <span>Shift + Enter 换行</span>
-              <span v-if="imagesSupported">支持粘贴图片</span>
-              <span>历史会话在左侧按时间分组</span>
-            </div>
-          </div>
 
-          <template v-for="group in timelineGroups" :key="group.id">
-            <div v-if="group.kind === 'tools'" class="tool-group">
-              <div class="tool-group-head">
-                <el-icon><Tools /></el-icon>
-                <span>工具调用 · {{ group.items?.length || 0 }}</span>
-                <span class="tool-group-duration">{{ groupDuration(group.items) }}</span>
-                <span class="top-spacer" />
-                <span class="tool-group-hint">按执行顺序</span>
-              </div>
-              <div class="tool-group-body">
-                <ToolCard
-                  v-for="tool in group.items" :key="tool.id" :item="tool"
-                  :default-open="!chatUi.collapseToolDetails"
-                />
-              </div>
-            </div>
-            <template v-else-if="group.item">
-              <div
-                v-if="group.item.type === 'user' || group.item.type === 'assistant'"
-                class="msg" :class="group.item.type"
-              >
-                <div class="msg-avatar">{{ group.item.type === 'user' ? '你' : 'AI' }}</div>
-                <div class="msg-body">
-                  <div
-                    v-if="group.item.type === 'assistant' && group.item.reasoning && showReasoning"
-                    class="reasoning"
-                  >
-                    <button class="reasoning-head" type="button" @click="toggleReasoning(group.item)">
-                      <el-icon><component :is="group.item.reasoningCollapsed ? ArrowRight : ArrowDown" /></el-icon>
-                      <span>{{ running && !group.item.text ? '思考中…' : '思考过程' }}</span>
-                      <span class="reasoning-meta">{{ group.item.reasoning.length }} 字</span>
-                      <span class="reasoning-toggle">{{ group.item.reasoningCollapsed ? '展开' : '收起' }}</span>
-                    </button>
-                    <div v-show="!group.item.reasoningCollapsed" class="reasoning-body">{{ group.item.reasoning }}</div>
-                  </div>
-                  <div v-if="group.item.images && group.item.images.length" class="msg-images">
-                    <el-image
-                      v-for="(image, index) in group.item.images" :key="`${group.item.id}-img-${index}`"
-                      class="msg-image" :src="image.url" fit="cover"
-                      :title="`${image.name || '图片'} ${image.mediaType || ''} ${formatBytes(image.sizeBytes)}`"
-                      :preview-src-list="group.item.images.map((entry) => entry.url)"
-                      :initial-index="index" preview-teleported hide-on-click-modal
-                    />
-                  </div>
-                  <div v-if="group.item.text" class="bubble">
-                    <MarkdownView :text="group.item.text" :collapsible="true" />
-                  </div>
-                </div>
-              </div>
-              <RunStatsCard
-                v-else-if="group.item.type === 'run' && group.item.run && chatUi.showRunStats"
-                :run="group.item.run" :show-tokens="chatUi.showTokenUsage"
+            <template v-for="group in timelineGroups" :key="group.id">
+              <ToolTimeline
+                v-if="group.kind === 'tools'"
+                :items="group.items || []"
+                :default-open="!chatUi.collapseToolDetails"
               />
-              <div v-else-if="group.item.type === 'system'" class="note" :class="group.item.noteKind">
-                {{ group.item.text }}
-              </div>
+              <template v-else-if="group.item">
+                <ChatMessage
+                  v-if="group.item.type === 'user' || group.item.type === 'assistant'"
+                  :item="group.item" :show-reasoning="showReasoning"
+                  :live="isLiveItem(group.item)"
+                  @toggle-reasoning="toggleReasoning(group.item)"
+                />
+                <button
+                  v-else-if="group.item.type === 'run' && group.item.run && chatUi.showRunStats"
+                  type="button" class="run-footer" :class="group.item.run.status"
+                  title="在右侧面板查看本轮运行统计"
+                  @click="openPanel('stats')"
+                >
+                  <el-icon><Clock /></el-icon>
+                  <span class="run-footer-title">本轮运行</span>
+                  <span class="run-footer-meta">
+                    迭代 {{ group.item.run.iterations }} · 工具 {{ group.item.run.toolCalls }} ·
+                    {{ formatDurationMs(group.item.run.durationMs) }}
+                  </span>
+                  <span class="run-footer-status">{{ runStatusText(group.item.run) }}</span>
+                  <span class="run-footer-link">详情</span>
+                </button>
+                <div v-else-if="group.item.type === 'system'" class="note" :class="group.item.noteKind">
+                  {{ group.item.text }}
+                </div>
+              </template>
             </template>
-          </template>
+          </div>
         </div>
 
         <button v-if="showJump" type="button" class="jump-bottom" @click="scrollToBottom">
@@ -1270,67 +1243,47 @@ function fail(error: unknown) {
           <span v-if="pendingNewCount" class="jump-dot">新内容</span>
         </button>
 
-        <div class="composer">
-          <div v-if="running" class="inject-row">
-            <el-icon color="#fbbf24"><Promotion /></el-icon>
-            <el-input
-              v-model="injection" size="small" placeholder="运行中插话：将在下一次模型调用前注入"
-              @keydown.enter.exact.prevent="inject"
-            />
-            <el-button size="small" :disabled="!injection.trim() || !can('chat.use')" @click="inject">插话</el-button>
-          </div>
-          <div v-if="pendingImages.length || imageError" class="image-strip">
-            <div v-for="(image, index) in pendingImages" :key="`pending-${index}`" class="image-chip">
-              <img :src="image.url" :alt="image.name || '待发送图片'" />
-              <button type="button" class="image-remove" title="移除图片" @click="removeImage(index)">×</button>
-              <span class="image-name">{{ image.name || '图片' }} {{ formatBytes(image.sizeBytes) }}</span>
-            </div>
-            <div v-if="imageError" class="image-error">{{ imageError }}</div>
-          </div>
-          <div class="composer-box" @paste="onPaste">
-            <div v-if="slashVisible && slashMatches.length" class="command-menu">
-              <button
-                v-for="(command, index) in slashMatches" :key="command.name" type="button"
-                :class="['command-item', { active: index === commandIndex }]"
-                @mousedown.prevent="pickCommand(command)"
-              >
-                <span class="command-name">/{{ command.name }}</span>
-                <span class="command-desc">{{ command.description }}</span>
-              </button>
-              <div class="command-hint">Enter 选择 · Esc 关闭 · 参数写在命令后</div>
-            </div>
-            <input
-              ref="filePicker" class="file-picker" type="file" accept="image/png,image/jpeg,image/webp,image/gif"
-              multiple @change="onFilesSelected"
-            />
-            <el-button
-              class="image-button" :icon="Picture" :disabled="running || !can('chat.use')"
-              :title="imagesSupported ? '添加图片（也支持直接粘贴）' : '当前模型不支持图片'"
-              @click="pickImages"
-            />
-            <el-input
-              v-model="input" type="textarea" :autosize="{ minRows: 2, maxRows: 6 }"
-              resize="none"
-              :placeholder="imagesSupported ? '输入消息，Enter 发送，Shift+Enter 换行；可直接粘贴图片' : '输入消息，Enter 发送，Shift+Enter 换行'"
-              :disabled="running || !can('chat.use')" @keydown.enter.exact.prevent="onComposerEnter"
-              @keydown.up.prevent="moveCommand(-1)" @keydown.down.prevent="moveCommand(1)"
-              @keydown.esc="slashVisible ? (input = '') : undefined"
-            />
-            <el-button v-if="!running" type="primary" size="large" :icon="Promotion" :disabled="!canSend || !can('chat.use')" @click="send">
-              发送
-            </el-button>
-            <el-button v-else type="danger" size="large" :icon="VideoPause" :disabled="!can('chat.use')" @click="stop">停止</el-button>
-          </div>
-          <div class="composer-hint">
-            <span>模型输出与工具调用通过 SSE 实时推送</span>
-            <span v-if="commands.length">输入 / 选择命令（{{ commands.length }}）</span>
-            <span v-if="meta?.repoMap">仓库地图：{{ meta.repoMap.files }} 文件</span>
-            <span v-if="meta?.hooks?.enabled">Hooks 已启用（{{ meta.hooks.count }}）</span>
-            <span v-if="meta?.messageInjectionEnabled">支持运行中插话</span>
-            <span v-if="imagesSupported">支持图片：最多 {{ multimodal?.maxImagesPerMessage }} 张 / 单张 {{ formatBytes(multimodal?.maxImageBytes) }}</span>
-          </div>
-        </div>
+        <ChatComposer
+          v-model="input"
+          v-model:injection="injection"
+          :running="running"
+          :can-use="can('chat.use')"
+          :can-send="canSend"
+          :images-supported="imagesSupported"
+          :multimodal="multimodal"
+          :pending-images="pendingImages"
+          :image-error="imageError"
+          :commands="commands"
+          @send="send"
+          @stop="stop"
+          @inject="inject"
+          @files="addFiles"
+          @remove-image="removeImage"
+          @image-unsupported="pickImages"
+        />
       </main>
+
+      <div v-if="isChatPage && rightPanelOpen" class="panel-backdrop" @click="rightPanelOpen = false" />
+      <ChatRightPanel
+        v-if="isChatPage" v-show="rightPanelOpen" ref="panelRef"
+        :tab="rightPanelTab"
+        :meta="meta"
+        :session="session"
+        :timeline="timeline"
+        :stats="stats"
+        :running="running"
+        :agent-id="currentAgent"
+        :background-tasks="backgroundTasks"
+        :background-tasks-error="backgroundTasksError"
+        :show-run-stats="chatUi.showRunStats"
+        :show-token-usage="chatUi.showTokenUsage"
+        @update:tab="(value: string) => rightPanelTab = value"
+        @close="rightPanelOpen = false"
+        @rollback="rollbackSession"
+        @refresh-tasks="refreshBackgroundTasks"
+        @open-task="openBackgroundTask"
+        @cancel-task="cancelBackgroundTask"
+      />
 
       <section v-if="!isChatPage" class="page-area">
         <ConfigCenter
@@ -1461,68 +1414,5 @@ function fail(error: unknown) {
   color: var(--muted);
   margin: 10px 0 4px;
 }
-/* 斜杠命令选择：浮在输入框上方，窄屏不撑破布局。 */
-.composer-box {
-  position: relative;
-}
-
-.command-menu {
-  position: absolute;
-  left: 8px;
-  right: 8px;
-  bottom: calc(100% + 6px);
-  z-index: 20;
-  padding: 6px;
-  border: 1px solid var(--border);
-  border-radius: 10px;
-  background: var(--panel);
-  box-shadow: 0 12px 30px rgba(0, 0, 0, 0.35);
-  max-height: 240px;
-  overflow-y: auto;
-}
-
-.command-item {
-  display: flex;
-  gap: 10px;
-  align-items: baseline;
-  width: 100%;
-  padding: 6px 8px;
-  border: 0;
-  border-radius: 8px;
-  background: transparent;
-  color: var(--text);
-  text-align: left;
-  cursor: pointer;
-}
-
-.command-item.active,
-.command-item:hover {
-  background: var(--panel-2);
-}
-
-.command-name {
-  font-family: var(--mono);
-  color: var(--accent);
-  white-space: nowrap;
-}
-
-.command-desc {
-  color: var(--muted);
-  font-size: 12px;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.command-hint {
-  padding: 4px 8px;
-  color: var(--muted);
-  font-size: 11px;
-}
-
-@media (max-width: 720px) {
-  .command-desc {
-    display: none;
-  }
-}
+/* 斜杠命令与输入区样式在 styles.css 全局维护（组件内 DOM 需要全局作用域）。 */
 </style>
