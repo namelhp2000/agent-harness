@@ -83,7 +83,7 @@ seed 标记（`seed.agents` / `seed.models` / `seed.tools` / `seed.mcp` / `seed.
 | --- | --- | --- | --- | --- |
 | GET | `/api/health` | — | `{status,time,provider,model,mock,approvalMode,profiles,database}` | 健康检查，不需要鉴权 |
 | GET | `/api/agents` | — | `{defaultAgent,agents[]}` | 智能体档案列表 |
-| GET | `/api/meta?agent=` | — | `MetaDto` | 工具/技能/MCP/审批/档案元数据；技能系统工具带 `isSystem=true` |
+| GET | `/api/meta?agent=` | — | `MetaDto`；档案不存在/已禁用时 400 `{error}` | 工具/技能/MCP/审批/档案元数据；技能系统工具带 `isSystem=true`；与 `/api/chat` 一致，不再对无效档案静默回退默认档案 |
 | PUT | `/api/admin/skills/bindings/{agentId}` | `{mode,names,enableScripts?}` | `MutationResult` | 技能页直接维护“该智能体启用哪些技能”；`mode` 为 `inherit/all/selected/off`；RBAC 复用 `skills.edit` |
 | GET | `/api/config?agent=` | — | 生效配置 + 能力诊断 | 可由 `web.enableConfigApi=false` 关闭 |
 | GET | `/api/sessions` | — | `SessionListItemDto[]` | 会话列表（数据库或文件） |
