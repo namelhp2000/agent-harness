@@ -26,7 +26,7 @@ internal static partial class SelfTestRunner
         }, directory);
         database.Initialize();
 
-        Assert(HarnessDatabase.SchemaVersion == 15, "字典/参数上线后 schema 版本应为 15");
+        Assert(HarnessDatabase.SchemaVersion == 16, "字典/参数菜单补授后 schema 版本应为 16");
         Assert(database.Db.DbMaintenance.IsAnyTable("ah_dict_types", false), "应创建 ah_dict_types");
         Assert(database.Db.DbMaintenance.IsAnyTable("ah_dict_items", false), "应创建 ah_dict_items");
         Assert(database.Db.DbMaintenance.IsAnyTable("ah_sys_params", false), "应创建 ah_sys_params");
@@ -38,7 +38,41 @@ internal static partial class SelfTestRunner
         DictTypeEntity? levelType = await repository.FindTypeAsync("notification.level");
         Assert(levelType is not null, "种子应写入 notification.level 字典类型");
         Assert(levelType!.IsSystem, "内置字典类型应标记 IsSystem");
+        Assert(await repository.CountTypesAsync(null) == 13, "字典类型种子应为 13 个");
+        Assert(await repository.CountItemsAsync(null, null) == 81, "字典项种子应为 81 个");
         Assert(await repository.CountItemsAsync("notification.level", null) == 3, "通知级别应有 3 个内置字典项");
+
+        // 菜单与角色授权：2 个页面 + 9 个按钮，admin/operator 全量、viewer 只读。
+        string[] configMenuCodes =
+        [
+            "config.dicts", "dicts.view", "dicts.create", "dicts.edit", "dicts.delete", "dicts.toggle",
+            "config.params", "params.view", "params.create", "params.edit", "params.delete",
+        ];
+        Assert(database.Db.Queryable<MenuEntity>().Count(item => configMenuCodes.Contains(item.Code)) == 11,
+            "字典/参数菜单与按钮种子应为 11 个");
+        var roleMenus = database.Db.Queryable<RoleEntity>()
+            .Where(item => item.IsBuiltin)
+            .ToList()
+            .Select(role => new
+            {
+                role.Name,
+                Codes = database.Db.Queryable<RoleMenuEntity>()
+                    .Where(item => item.RoleId == role.Id && configMenuCodes.Contains(item.MenuCode))
+                    .Select(item => item.MenuCode)
+                    .ToList(),
+            })
+            .ToDictionary(item => item.Name, item => item.Codes, StringComparer.OrdinalIgnoreCase);
+        Assert(roleMenus["admin"].Count == 11, "admin 应拥有全部字典/参数菜单");
+        Assert(roleMenus["operator"].Count == 11, "operator 应拥有全部字典/参数菜单");
+        Assert(roleMenus["viewer"].Count == 4 && roleMenus["viewer"].Contains("dicts.view") &&
+               roleMenus["viewer"].Contains("params.view"), "viewer 应只有字典/参数查看权限");
+
+        // 重复执行种子应保持幂等，不重复插入类型/字典项/菜单/授权。
+        await DatabaseConfigStore.SeedAsync(database, config, repoRoot);
+        Assert(await repository.CountTypesAsync(null) == 13 &&
+               await repository.CountItemsAsync(null, null) == 81 &&
+               database.Db.Queryable<MenuEntity>().Count(item => configMenuCodes.Contains(item.Code)) == 11,
+            "重复种子不应插入重复字典类型/字典项/菜单");
 
         var service = new DictionaryService(database);
         IReadOnlyDictionary<string, DictTypeView> snapshot = await service.GetSnapshotAsync();
@@ -103,17 +137,38 @@ internal static partial class SelfTestRunner
         ]);
         Assert(builder.Count == 1 && builder[0].Children.Count == 1, "BuildTree 应把子节点挂到父节点下");
 
-        // 升级兼容：模拟 v14 数据库（字典表不存在）升级到 v15 时应自动建表并补齐种子。
+        // 升级兼容：模拟 v14 数据库（字典表不存在）升级时自动建表、补种子，并到达最新 schema。
         database.Db.DbMaintenance.DropTable("ah_dict_items");
         database.Db.DbMaintenance.DropTable("ah_dict_types");
         database.SetMeta("schema.version", "14");
         database.Initialize();
-        Assert(database.Db.DbMaintenance.IsAnyTable("ah_dict_types", false), "v14 → v15 应自动创建字典类型表");
-        Assert(await database.GetMetaAsync("schema.version") == "15", "升级后 schema.version 应为 15");
+        Assert(database.Db.DbMaintenance.IsAnyTable("ah_dict_types", false), "v14 → v16 应自动创建字典类型表");
+        Assert(await database.GetMetaAsync("schema.version") == "16", "升级后 schema.version 应为 16");
         await DatabaseConfigStore.SeedAsync(database, config, repoRoot);
         service.Invalidate();
         Assert((await service.GetItemsAsync("notification.level")).Count >= 3,
             "升级后重新种子应恢复内置字典项");
+
+        // v15 → v16：既有 operator/viewer 缺少字典/参数授权时，Initialize 只补缺失行。
+        List<string> viewerRoleIds = database.Db.Queryable<RoleEntity>()
+            .Where(item => item.Name == "operator" || item.Name == "viewer")
+            .Select(item => item.Id)
+            .ToList();
+        database.Db.Deleteable<RoleMenuEntity>()
+            .Where(item => viewerRoleIds.Contains(item.RoleId) && configMenuCodes.Contains(item.MenuCode))
+            .ExecuteCommand();
+        database.SetMeta("schema.version", "15");
+        database.Initialize();
+        Assert(await database.GetMetaAsync("schema.version") == "16", "v15 → v16 应更新 schema.version");
+        foreach (RoleEntity role in database.Db.Queryable<RoleEntity>()
+                     .Where(item => item.Name == "operator" || item.Name == "viewer")
+                     .ToList())
+        {
+            int expected = role.Name == "viewer" ? 4 : 11;
+            int actual = database.Db.Queryable<RoleMenuEntity>()
+                .Count(item => item.RoleId == role.Id && configMenuCodes.Contains(item.MenuCode));
+            Assert(actual == expected, $"v15 → v16 应为 {role.Name} 补授 {expected} 个字典/参数菜单");
+        }
     }
 
     /// <summary>
@@ -137,6 +192,12 @@ internal static partial class SelfTestRunner
 
         HarnessConfig config = ConfigLoader.Load(null, repoRoot, validate: false);
         await DatabaseConfigStore.SeedAsync(database, config, repoRoot);
+
+        var seedRepository = new SystemParameterRepository(database);
+        List<SystemParameterEntity> seeded = await seedRepository.ListAllAsync();
+        Assert(seeded.Count == 4, "系统参数种子应为 4 个");
+        Assert(seeded.All(item => item.IsSystem && item.IsEditable), "内置参数应标记 IsSystem 且允许运行时修改");
+        Assert(seeded.Count(item => item.ValueType == "secret") == 1, "内置参数应包含 1 个 secret 类型");
 
         SecretProtector protector = SecretProtector.FromSecret("self-test-param-secret");
         string cipher = protector.Protect("hello-secret");

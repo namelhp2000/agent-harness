@@ -65,7 +65,9 @@ config               目录
 ├─ config.models     页面  /config/models         Coin
 ├─ config.tools      页面  /config/tools          Tools
 ├─ config.mcp        页面  /config/mcp            Connection（含 mcp.debug）
-└─ config.skills     页面  /config/skills         MagicStick（含 import / browse）
+├─ config.skills     页面  /config/skills         MagicStick（含 import / browse）
+├─ config.dicts      页面  /config/dicts          Collection（dicts.view/create/edit/delete/toggle）
+└─ config.params     页面  /config/params         SetUp（params.view/create/edit/delete）
 system               目录
 ├─ system.users      页面  /system/users          User（users.view/create/edit/reset/toggle/grant）
 ├─ system.menus      页面  /system/menus          Menu（menus.view/create/edit/delete）
@@ -79,7 +81,7 @@ system.notices       页面  /system/notices        Bell（notices.view/create/e
 profile              页面  /profile               User
 ```
 
-共 2 个目录、14 个页面、62 个按钮码（合计 78 个节点）。
+共 2 个目录、16 个页面、71 个按钮码（合计 89 个节点）。
 
 ### 2.3 授权规则（v6）
 
@@ -93,8 +95,8 @@ profile              页面  /profile               User
 - **页面码**负责导航与读取接口，**按钮码**与操作一一对应（`system.maintenance` 读取用 `system.database`，对话页用 `chat.use`，审计查询用 `system.audit`）。
 - **祖先自动补齐**：授予任意子节点时自动补齐父页面与目录；**能操作必能查看**：授予按钮时补同页面的读取码。
 - **自定义节点可参与授权**：菜单管理页面新建的目录/页面/按钮同样走“数据库 → 角色/用户授权 → 有效权限”，不要求预先登记在代码目录中。
-- **内置角色**：`admin` 全部 78 个节点；`operator` 43 个（对话 + 配置五个页面及全部按钮 + 工作台 + 个人中心，无系统管理，日志中心仅 admin）；
-  `viewer` 16 个（对话、工作台、五个配置页面与读码、技能文件浏览、个人中心）。
+- **内置角色**：`admin` 全部 89 个节点；`operator` 54 个（对话 + 配置七个页面及全部按钮 + 工作台 + 个人中心，无系统管理，日志中心仅 admin）；
+  `viewer` 20 个（对话、工作台、七个配置页面与读码、技能文件浏览、个人中心）。
 - 权限码未登记在菜单表中时，角色或用户授权保存返回 400（避免拼写漂移）。
 - **默认拒绝**：`RbacMiddleware` 对未登记权限码的 `/api/*` 路径直接返回 403 `unmapped_endpoint`，只放行公开的 `/api/auth/login`、`/api/auth/refresh` 与 `/api/health`；`/api/auth/*` 其余接口要求已登录但不要求额外权限码；`/api/notifications*` 同样只需登录，但仓储只返回当前用户的可见通知与已读状态。
 

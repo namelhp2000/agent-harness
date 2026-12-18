@@ -3656,6 +3656,8 @@ Chrome CDP 实际登录，桌面 1920/1440/1280：
 
 ## 25. 字典配置与系统参数（2026-12-18，schema v15）
 
+> 本节记录 v15 首次交付；随后发现既有 operator/viewer 升级后缺少新菜单授权，已在 **schema v16** 中一次性补授，复核结果见 [§26](#26-字典与系统参数种子完整性复核2026-12-18schema-v16)。
+
 ### 25.1 交付范围
 
 - 新增 `ah_dict_types` / `ah_dict_items` / `ah_sys_params` 三张表，schema 从 v14 升到 v15；旧库启动自动建表。
@@ -3726,3 +3728,73 @@ Chrome CDP 实际登录，桌面 1920/1440/1280：
 - 敏感参数只加密“值”，键名/分组/说明仍会进入管理与操作日志。
 - `docs/sqlserver-schema.sql` 仍是 21 张表的历史 DDL 快照，未包含 v15 新增的 3 张表；以实体注解和 `data-dictionary.md` 为准。
 - 窄屏验证使用无头 Chromium 固定视口截图；未在真实移动设备上做触摸手势测试。
+
+---
+
+## 26. 字典与系统参数种子完整性复核（2026-12-18，schema v16）
+
+### 26.1 检查清单
+
+| 对象 | 种子位置 | 数量/内容 | 幂等键 | admin / operator / viewer | 结论 |
+| --- | --- | --- | --- | --- | --- |
+| 字典管理菜单 | `CoreMenuSeed`（`SeedData(10)`） | `config.dicts`，页面，父级 `config`，路由 `/config/dicts`，排序 26 | `Code` | 三者均有；viewer 仅页面+读码 | 通过 |
+| 字典按钮 | 同上 | `dicts.view/create/edit/delete/toggle` 共 5 个 | `Code` | admin/operator 5 个；viewer 仅 `dicts.view` | 通过 |
+| 系统参数菜单 | 同上 | `config.params`，页面，父级 `config`，路由 `/config/params`，排序 27 | `Code` | 三者均有；viewer 仅页面+读码 | 通过 |
+| 参数按钮 | 同上 | `params.view/create/edit/delete` 共 4 个（无启停按钮） | `Code` | admin/operator 4 个；viewer 仅 `params.view` | 通过 |
+| 字典类型 | `CoreDictTypeSeed`（`SeedData(40, Minimal, Core)`） | 13 个：通知类型/级别、公告状态、日志级别/结果/模块/动作、登录动作、审批结论/模式、智能体模式、参数值类型、行政区划 | `Code` | 登录用户可读启用项 | 通过 |
+| 字典项 | `CoreDictItemSeed`（`SeedData(41, Minimal, Core)`） | 81 个；分类型 2/3/2/4/2/21/17/12/2/3/2/5/6 | `TypeCode + Value` 唯一 | 同上 | 通过 |
+| 树形字典 | 同上 | `org.region` 6 项：2 个根、3 个二级、1 个三级，`level/path` 与父级一致 | 同上 | 同上 | 通过 |
+| 系统参数 | `CoreSystemParameterSeed`（`SeedData(42, Minimal, Core)`） | 4 个：`system.site.name`(string)、`notifications.pageSize.default`(number)、`features.dicts.enabled`(bool)、`integration.webhook.secret`(secret)，均 `IsSystem=true`、`IsEditable=true` | `Key` | admin/operator 可维护；viewer 只读 | 通过 |
+| 种子注册 | `CodeSeedCatalog.Keys` | 三类实体均登记自然键与报告分类 `dictTypes/dictItems/sysParams` | — | — | 通过 |
+
+菜单合计 11 个节点（2 页面 + 9 按钮）。角色授权：admin=11、operator=11、viewer=4（两个页面 + 两个读码）。
+
+### 26.2 全新数据库（未预跑 `--seed`，直接启动 Web）
+
+删除数据库文件后，以 `HARNESS_DB_CONNECTION` 指向新路径启动 Web：
+
+| 检查项 | 结果 |
+| --- | --- |
+| 自动建表并写 schema | `schema.version=16`，`ah_dict_types` / `ah_dict_items` / `ah_sys_params` 均存在 |
+| 自动种子 | 13 类型 / 81 项 / 4 参数 / 11 个菜单节点 |
+| 角色授权 | admin=11、operator=11、viewer=4 |
+| admin 登录 | `POST /api/auth/login` 200，无强制改密 |
+| 登录菜单树 | `config.dicts`、`config.params` 及 9 个按钮齐全 |
+| 接口 | `/api/dicts` 13 类型；`/api/admin/dicts/items` total=81；`/api/admin/sys-params` total=4 |
+| 二次 `--seed` | `inserted=0`，总数不变 |
+
+### 26.3 现有 v15 数据库升级
+
+先用 `sqlite3 .backup` 复制真实 v15 库，再启动新版本：
+
+| 检查项 | 结果 |
+| --- | --- |
+| schema 升级 | 15 → **16** |
+| 字典/参数数据 | 13 / 81 / 4，升级前后数量一致 |
+| 种子重复执行 | 两次均 `inserted=0, updated=0, skipped=236`；无重复类型/项/参数/菜单 |
+| 授权重复检查 | `(RoleId, MenuCode)` 重复分组为 0 |
+| 既有 operator/viewer 授权 | 真实库已有 11/4，保持不重复；模拟缺失时 v16 补授后恢复 11/4，再次启动不重复 |
+| admin 登录与页面 | 侧边栏同时显示「字典管理」「系统参数」；字典 13 类型/81 项，参数 4 项 |
+
+**本轮修复**：v15 只建表，新菜单在 `Initialize()` 之后才由代码种子写入；`CoreRoleSeed` 的 missing-only 仅给 admin 补新菜单，导致既有 operator/viewer 升级后没有入口。新增 `HarnessDatabase.BackfillVersion16()`，按内置角色基线一次性补齐缺失的 `(RoleId, MenuCode)`，只插入缺失行；schema 常量升到 16，并补充自测断言（13 类型、81 项、11 菜单、三角色授权、重复种子、v14→v16 建表、v15→v16 补授）。
+
+### 26.4 运行与回归
+
+| 项目 | 结果 |
+| --- | --- |
+| `dotnet build AgentHarness.sln` | **0 警告 / 0 错误** |
+| `dotnet run --project src/AgentHarness.Cli -- --self-test` | **95/95 通过**（字典/参数用例已含新增种子与角色断言） |
+| 全新库直接启动 Web | 登录、菜单、字典、参数、通知默认分页均正常 |
+| 现有 v15 库启动升级 | 无报错，数据不重复，登录与两个页面正常 |
+| RBAC 实测 | viewer 读字典/参数 200、新增字典 403；operator 读 200、新增 200 |
+| 前端构建 | 本轮未改前端；沿用上一轮 `vue-tsc + vite` 通过结果 |
+
+截图：
+- [seed-dicts-check.jpg](../screenshots/seed-dicts-check.jpg)：升级后字典管理页，13 类型 / 81 项，通知级别中文标签
+- [seed-params-check.jpg](../screenshots/seed-params-check.jpg)：升级后系统参数页，4 个内置参数
+
+### 26.5 仍存在的限制
+
+- schema v16 的授权回填只覆盖本轮新增的 11 个字典/参数菜单码；后续新增系统菜单仍需按同样方式补一版回填，或由管理员在角色管理中手工授权。
+- missing-only 模式不会覆盖管理员对 operator/viewer 的手工删减；本次回填是一次性迁移，不回滚后续人工调整。
+- 其余限制同 [§25.5](#255-仍存在的限制)（单进程缓存、树形移动不级联、secret 仅保护值、历史 DDL 快照未含新表）。

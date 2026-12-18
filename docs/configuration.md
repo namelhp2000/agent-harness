@@ -436,7 +436,7 @@ SQL Server 专项处理：
    SQLite/MySQL/PostgreSQL 不受影响。
 8. 读取 `schema.version` 前先用 `DbMaintenance.IsAnyTable` 判断 `ah_meta` 是否存在，
    全新 SQL Server 库不再产生“对象名 'ah_meta' 无效”的多余异常。
-9. 静态 DDL 快照见 [sqlserver-schema.sql](sqlserver-schema.sql)：21 张历史表、主键、默认值、描述与索引；v15 新增的字典/参数 3 张表以 [data-dictionary.md](data-dictionary.md) 为准；
+9. 静态 DDL 快照见 [sqlserver-schema.sql](sqlserver-schema.sql)：21 张历史表、主键、默认值、描述与索引；v15 新增的字典/参数 3 张表以 [data-dictionary.md](data-dictionary.md) 为准（v16 仅补授菜单，无表结构变更）；
    生成过程不连接数据库，实体变更后需同步更新。
 
 > 验证状态：已在 Debian 13 上安装 SQL Server 2022 Developer Edition（16.0.4315.2）并完成真实实例验证：
@@ -1297,7 +1297,7 @@ export HARNESS_CFG__WEB__CHAT__COLLAPSETOOLDETAILS=false
 
 仅内置 `admin` 角色默认拥有；`operator`、`viewer` 均无公告管理权限。所有登录用户都可以读取自己的通知。
 
-## 29. 字典配置与系统参数（2026-12-18，schema v15）
+## 29. 字典配置与系统参数（2026-12-18，schema v16）
 
 ### 29.1 数据表
 
@@ -1307,7 +1307,7 @@ export HARNESS_CFG__WEB__CHAT__COLLAPSETOOLDETAILS=false
 | `ah_dict_items` | `Id`（自增） | 字典项，唯一约束 `(TypeCode, Value)`；含 `ParentValue / Level / Path` 树形字段、`TagColor`、排序、启停、备注 |
 | `ah_sys_params` | `Key` | 系统参数，含分组、名称、值、值类型、说明、`IsPublic`、`IsEditable`、`UpdatedBy` |
 
-schema 版本从 v14 升到 **v15**；`HarnessDatabase.Initialize()` 自动建表，旧库升级不需要手工 DDL。
+schema 版本从 v14 升到 **v15**（建表），再升到 **v16**（为既有内置角色补授字典/参数菜单）；`HarnessDatabase.Initialize()` 自动建表与回填，旧库升级不需要手工 DDL。
 完整字段与索引见 [data-dictionary.md](data-dictionary.md)。
 
 ### 29.2 字典
@@ -1337,9 +1337,13 @@ schema 版本从 v14 升到 **v15**；`HarnessDatabase.Initialize()` 自动建�
 ### 29.4 种子与升级
 
 - 代码种子（`SeedData(40/41/42)`，`profile=minimal`）写入 13 个字典类型与 81 个字典项、4 个系统参数；自然键分别为 `Code` 与 `TypeCode|Value`、`Key`。
-- 菜单新增 `config.dicts`、`config.params` 及按钮权限；admin 自动获得全部权限，operator 获得字典/参数维护权限，viewer 只读。
+- 菜单新增 `config.dicts`、`config.params` 及 9 个按钮权限；admin/operator 获得全部 11 个节点，viewer 只读 4 个（两个页面 + `dicts.view` / `params.view`）。
+- 升级时会话内菜单由 `CoreMenuSeed`（order=10）写入；角色授权由 `CoreRoleSeed`（order=20）写入。missing-only 模式只给 admin 补新菜单，
+  因此 **v16 回填** `BackfillVersion16()` 会为既有内置 admin/operator/viewer 一次性补授缺失的字典/参数菜单，只插入缺失 `(RoleId, MenuCode)`，重复启动不产生重复行。
+- 全新库启动（不预跑 `--seed`）：`Initialize()` 建表 → 代码种子写入菜单、角色、字典/参数与管理员；实测 schema=16、13 类型、81 项、4 参数、11 个菜单。
+- 现有 v15 库启动：自动升级到 v16，字典/参数数据与菜单不重复插入；种子报告应为 `inserted=0`、`skipped=236`。
 - `force` 只重置内置项，管理员新增/修改的数据保留；禁用/删除行为与既有配置模块一致。
-- 自测：`--self-test` 新增“字典配置”“系统参数”两组用例，覆盖种子、树形、缓存失效、内置回退、v14→v15 升级、AES 加解密、掩码、类型校验、热更新与删除保护。
+- 自测：`--self-test` 的“字典配置”“系统参数”用例覆盖 13/81/4 种子计数、11 个菜单、三角色授权、重复种子幂等、v14→v16 建表、v15→v16 补授、树形、缓存失效、内置回退、AES 加解密、掩码、类型校验、热更新与删除保护。
 
 ### 29.5 已知限制
 

@@ -24,7 +24,7 @@ public sealed record TransactionProbeResult(bool RolledBack, bool Committed, int
 /// </summary>
 public sealed class HarnessDatabase : IDisposable
 {
-    public const int SchemaVersion = 15;
+    public const int SchemaVersion = 16;
 
     private static readonly Regex PasswordPattern = new(
         @"(?i)\b(password|pwd)\s*=\s*[^;]*",
@@ -243,6 +243,12 @@ public sealed class HarnessDatabase : IDisposable
         if (previousVersion < 15)
         {
             this.Log?.Invoke("数据库已升级到 schema v15：字典与系统参数表已就绪。");
+        }
+
+        // v16：为既有内置角色补授字典/参数菜单（v15 建表早于新菜单种子，missing-only 不会扩展 operator/viewer）。
+        if (previousVersion < 16)
+        {
+            this.BackfillVersion16();
         }
 
         this.SetMeta("schema.version", SchemaVersion.ToString());
@@ -653,6 +659,78 @@ public sealed class HarnessDatabase : IDisposable
         catch (Exception ex)
         {
             this.Warning = "schema v14 首页授权初始化失败：" + ex.Message;
+            this.Log?.Invoke(this.Warning);
+        }
+    }
+
+    /// <summary>
+    /// v16：v15 只建了字典/参数表，新菜单由代码种子在 Initialize 之后写入；
+    /// 角色种子的 missing-only 只会给 admin 补新菜单，既有 operator/viewer 不会自动获得入口。
+    /// 这里按内置角色基线一次性补授 11 个菜单/按钮码，只插入缺失行，重复执行不会产生重复授权。
+    /// </summary>
+    private void BackfillVersion16()
+    {
+        try
+        {
+            if (!this._db.DbMaintenance.IsAnyTable("ah_roles", false) ||
+                !this._db.DbMaintenance.IsAnyTable("ah_role_menus", false))
+            {
+                return;
+            }
+
+            string[] configCodes =
+            [
+                "config.dicts", "dicts.view", "dicts.create", "dicts.edit", "dicts.delete", "dicts.toggle",
+                "config.params", "params.view", "params.create", "params.edit", "params.delete",
+            ];
+            string[] viewerCodes =
+            [
+                "config.dicts", "dicts.view", "config.params", "params.view",
+            ];
+
+            List<RoleEntity> roles = this._db.Queryable<RoleEntity>()
+                .Where(item => item.IsBuiltin)
+                .ToList();
+            if (roles.Count == 0)
+            {
+                return;
+            }
+
+            List<RoleMenuEntity> grants = this._db.Queryable<RoleMenuEntity>().ToList();
+            var additions = new List<RoleMenuEntity>();
+            foreach (RoleEntity role in roles)
+            {
+                string[] expected = role.Name.ToLowerInvariant() switch
+                {
+                    "admin" => configCodes,
+                    "operator" => configCodes,
+                    "viewer" => viewerCodes,
+                    _ => [],
+                };
+                if (expected.Length == 0)
+                {
+                    continue;
+                }
+
+                HashSet<string> existing = grants
+                    .Where(item => item.RoleId == role.Id)
+                    .Select(item => item.MenuCode)
+                    .ToHashSet(StringComparer.OrdinalIgnoreCase);
+                additions.AddRange(expected
+                    .Where(code => !existing.Contains(code))
+                    .Select(code => new RoleMenuEntity { RoleId = role.Id, MenuCode = code }));
+            }
+
+            if (additions.Count > 0)
+            {
+                this._db.Insertable(additions).ExecuteCommand();
+            }
+
+            this.Log?.Invoke($"数据库已升级到 schema v16：为内置角色补授字典/参数菜单 {additions.Count} 条。");
+        }
+        catch (Exception ex)
+        {
+            this.Warning = "schema v16 字典/参数菜单授权初始化失败：" + ex.Message;
             this.Log?.Invoke(this.Warning);
         }
     }

@@ -604,7 +604,7 @@ Kestrel
      `DEFAULT ''default''` 触发 SQL Server 错误 142（“约束 'TABLE' 的定义中有语法错误”）；
   8. `ReadSchemaVersion()` 先判断 `ah_meta` 是否存在，全新库不再查询不存在的表。
 - 兼容边界：CodeFirst 只增表/列/索引，不重建表；SQL Server 首次升级需要 `ALTER TABLE` 权限。
-- 静态 DDL 快照：[sqlserver-schema.sql](sqlserver-schema.sql)（21 张表的历史快照；v15 新增的 3 张字典/参数表以 [data-dictionary.md](data-dictionary.md) 为准）。
+- 静态 DDL 快照：[sqlserver-schema.sql](sqlserver-schema.sql)（21 张表的历史快照；v15 新增的 3 张字典/参数表以 [data-dictionary.md](data-dictionary.md) 为准；v16 仅补授内置角色的字典/参数菜单，无表结构变更）。
 - 真实实例验证：SQL Server 2022 Developer Edition（Debian 13、单 CPU）已完成建表、种子、登录、
   配置/会话/日志读写与重启恢复；启动步骤与连接串见 [sqlserver-runbook.md](sqlserver-runbook.md)。
 - 验证：静态审计 + SQLite 全量回归 + SQL Server 在线回归；
