@@ -4330,7 +4330,7 @@ R2 关键事件：`tool_start {name:"", category:"unknown"}` → `tool_end {isEr
 
 ### 63.5 提交
 
-本轮提交 SHA：`待回填`。
+本轮提交 SHA：`425f25f`（`fix(skills): 修复 planner 切换 execute 后缺 run_skill_script，web-search 可执行`）。
 
 ### 63.6 限制
 
