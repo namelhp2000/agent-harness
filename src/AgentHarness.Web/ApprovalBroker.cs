@@ -415,12 +415,22 @@ public sealed class SseEventSink : IAgentEventSink
             allowFreeText = e.AllowFreeText,
             timeoutSeconds = e.TimeoutSeconds,
             source = e.Source,
+            reason = e.Reason,
+            multiple = e.Multiple,
+            required = e.Required,
+            minSelections = e.MinSelections,
+            maxSelections = e.MaxSelections,
+            minLength = e.MinLength,
+            maxLength = e.MaxLength,
+            defaultValue = e.DefaultValue,
+            placeholder = e.Placeholder,
         }),
         ElicitationAnsweredEvent e => new SseMessage("elicitation_answered", new
         {
             id = e.Id,
             answer = e.Answer,
             source = e.Source,
+            selected = e.Selected ?? Array.Empty<string>(),
         }),
         ElicitationCancelledEvent e => new SseMessage("elicitation_cancelled", new
         {

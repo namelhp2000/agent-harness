@@ -161,6 +161,21 @@ public sealed class MockChatClient : IChatClient
             }
         }
 
+        // 多选 + 约束演示：用于离线验证结构化问题契约（多选、默认值、长度上限）。
+        if (FindTool(options, "ask_user") is AITool multiAskTool && Contains(text, "多选澄清"))
+        {
+            return Task.FromResult(ToolCall(multiAskTool.Name, JsonSerializer.Serialize(new
+            {
+                question = "请选择要包含的章节（可多选）",
+                options = new[] { "安装", "配置", "使用", "FAQ" },
+                allowFreeText = true,
+                multiple = true,
+                maxLength = 20,
+                defaultValue = "安装",
+                placeholder = "也可以补充说明",
+            })));
+        }
+
         // 反问 / 澄清演示：仅当运行时装了 ask_user 工具时触发，便于离线验证挂起-回答-恢复链路。
         if (FindTool(options, "ask_user") is AITool askTool &&
             Contains(text, "信息不全", "先问我", "向我提问", "澄清一下"))

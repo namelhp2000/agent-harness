@@ -129,6 +129,8 @@ internal static partial class SelfTestRunner
             await RunTestAsync("反问工具：ask_user 挂起与工具结果回填", () => TestElicitationToolAsync(workRoot, logger));
             await RunTestAsync("反问超时：未回答结束本轮且不调用模型", () => TestElicitationTimeoutAsync(logger));
             await RunTestAsync("反问关闭：不判定 / 不提问 / 直接回答", () => TestElicitationDisabledAsync(logger));
+            await RunTestAsync("反问 schema：必填 / 多选上限 / 选项合法性 / 长度 / 规范化", TestElicitationSchemaAsync);
+            await RunTestAsync("反问工具兜底：乱填参数 / 空问题 / 关闭时不提问", () => TestElicitationToolGuardsAsync(logger));
         }
         finally
         {
