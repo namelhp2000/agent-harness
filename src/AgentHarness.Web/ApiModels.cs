@@ -13,8 +13,17 @@ public sealed record ChatRequest(
     IReadOnlyList<ChatImageInput>? Images = null,
     string? ResumeElicitationId = null);
 
-/// <summary>回答一个反问；dismissed=true 表示跳过（不回答，结束本轮）。</summary>
-public sealed record ElicitationAnswerRequest(string? Answer, IReadOnlyList<string>? Selected = null, bool Dismissed = false);
+/// <summary>
+/// 回答一个反问；dismissed=true 表示跳过（不回答，结束本轮）。
+/// Answer 是自由输入框文本，Selected 是候选项值，OtherSelected/OtherText 是「其他」及其内容；
+/// 三者分开传输，由服务端统一组合后写回模型。
+/// </summary>
+public sealed record ElicitationAnswerRequest(
+    string? Answer,
+    IReadOnlyList<string>? Selected = null,
+    bool Dismissed = false,
+    bool OtherSelected = false,
+    string? OtherText = null);
 
 /// <summary>会话时间线中的图片（前端直接渲染缩略图）。</summary>
 public sealed record ChatImageDto(string Url, string? Name, string? MediaType, int? SizeBytes);

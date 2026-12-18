@@ -17,7 +17,8 @@ public static class ElicitationTools
         AskUserAsync,
         AskUserToolName,
         "向用户提出一个澄清问题并等待回答。仅当缺少完成任务所必需的信息（目标、范围、文件、选项）时使用；" +
-        "不要用它确认显而易见的事情。可以提供若干选项（单选或多选），也允许用户自由输入。",
+        "不要用它确认显而易见的事情。可以提供若干选项（单选或多选），也允许用户自由输入；" +
+        "需要用户给出候选项之外的自定义答案时，设置 allowOther=true 追加一个「其他」项（选中后必须填写内容）。",
         requiresApproval: false,
         category: "elicitation",
         isSystem: true);
@@ -27,6 +28,8 @@ public static class ElicitationTools
         bool allowFreeText = true,
         string[]? options = null,
         bool multiple = false,
+        bool allowOther = false,
+        string? otherLabel = null,
         int? maxLength = null,
         string? defaultValue = null,
         string? placeholder = null,
@@ -55,8 +58,13 @@ public static class ElicitationTools
         IReadOnlyList<string> normalizedOptions = ElicitationValidation.NormalizeOptionValues(options);
 
         // 没有选项就无法只靠选择回答，必须允许自由输入；只有一个选项时多选没有意义。
+        // 「其他」同理：没有候选项时它等同于自由输入，不单独呈现。
         bool effectiveFreeText = allowFreeText || normalizedOptions.Count == 0;
         bool effectiveMultiple = multiple && normalizedOptions.Count > 1;
+        bool effectiveOther = allowOther && normalizedOptions.Count > 0;
+        string? normalizedOtherLabel = effectiveOther && !string.IsNullOrWhiteSpace(otherLabel)
+            ? otherLabel.Trim()[..Math.Min(otherLabel.Trim().Length, 16)]
+            : null;
 
         int? effectiveMaxLength = maxLength is int limit && limit > 0
             ? Math.Min(limit, ElicitationValidation.MaxAnswerLength)
@@ -78,10 +86,12 @@ public static class ElicitationTools
             Multiple = effectiveMultiple,
             Required = true,
             MinSelections = effectiveMultiple ? 1 : 0,
-            MaxSelections = effectiveMultiple ? normalizedOptions.Count : 1,
+            MaxSelections = effectiveMultiple ? normalizedOptions.Count + (effectiveOther ? 1 : 0) : 1,
             MaxLength = effectiveMaxLength,
             DefaultValue = string.IsNullOrWhiteSpace(defaultValue) ? null : defaultValue.Trim(),
             Placeholder = string.IsNullOrWhiteSpace(placeholder) ? null : placeholder.Trim(),
+            AllowOther = effectiveOther,
+            OtherLabel = normalizedOtherLabel,
         };
 
         ElicitationTicket ticket = broker.Begin(request, session, sink);
@@ -97,11 +107,10 @@ public static class ElicitationTools
             return $"错误：用户回答未通过校验（{invalid}）。请基于已有信息继续，或重新提问。";
         }
 
-        string selected = answer.Selected is { Count: > 0 }
-            ? string.Join(", ", answer.Selected)
-            : string.Empty;
-        return string.IsNullOrEmpty(selected)
-            ? $"用户回答：{answer.Answer}"
-            : $"用户回答：{answer.Answer}\n已选选项：{selected}";
+        // 选中项 / 其他内容 / 自由补充由同一套组合逻辑生成，模型看到的文本与前端提交的结构一致。
+        string composed = ElicitationValidation.ComposeAnswerText(request, answer);
+        return composed.Contains('\n', StringComparison.Ordinal)
+            ? $"用户回答：\n{composed}"
+            : $"用户回答：{composed}";
     }
 }

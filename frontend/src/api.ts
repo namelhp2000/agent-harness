@@ -218,7 +218,15 @@ export const api = {
   answerElicitation: (
     sessionId: string,
     elicitationId: string,
-    body: { answer?: string; selected?: string[]; dismissed?: boolean },
+    body: {
+      answer?: string
+      selected?: string[]
+      dismissed?: boolean
+      /** 是否选择了「其他」 */
+      otherSelected?: boolean
+      /** 「其他」里填写的内容 */
+      otherText?: string
+    },
   ) => request<{ accepted: boolean; live: boolean; dismissed?: boolean; resume?: boolean; sessionId?: string }>(
     `/api/sessions/${encodeURIComponent(sessionId)}/elicitations/${encodeURIComponent(elicitationId)}`, json(body)),
   dismissElicitation: (sessionId: string, elicitationId: string) =>

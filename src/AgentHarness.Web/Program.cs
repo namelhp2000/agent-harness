@@ -743,17 +743,16 @@ app.MapPost("/api/sessions/{sessionId}/elicitations/{elicitationId}", async (
 
     string answerText = (request.Answer ?? string.Empty).Trim();
     IReadOnlyList<string> selected = ElicitationValidation.NormalizeSelected(request.Selected);
-    if (answerText.Length == 0 && selected.Count > 0)
+    var answer = new ElicitationAnswer(elicitationId, answerText, selected)
     {
-        answerText = string.Join(", ", selected);
-    }
+        OtherSelected = request.OtherSelected,
+        OtherText = (request.OtherText ?? string.Empty).Trim(),
+    };
 
-    if (!request.Dismissed && answerText.Length == 0)
+    if (!request.Dismissed && answer.IsEmpty)
     {
         return Results.BadRequest(new { error = "回答不能为空。" });
     }
-
-    var answer = new ElicitationAnswer(elicitationId, answerText, selected);
 
     if (state.Elicitations.TryGetPending(elicitationId, out PendingElicitation? pending) && pending is not null)
     {
@@ -821,10 +820,33 @@ app.MapPost("/api/sessions/{sessionId}/elicitations/{elicitationId}", async (
         if (!request.Dismissed)
         {
             // 问题已在历史中（前置路径）或工具调用参数中（ask_user 路径），这里只追加回答。
-            entry.Session.ChatHistory.Add(ChatMessage.User(answerText));
+            // 选中项 / 其他内容 / 自由补充由服务端统一组合，前端不需要自己拼接文本。
+            string composed = ElicitationValidation.ComposeAnswerText(stored.ToRequest(), answer);
+
+            // 工具路径断流时，历史末尾是带 tool_calls 的助手消息；直接追加用户消息会违反
+            // 「tool_calls 后必须紧跟 tool 消息」的协议约束，真实模型会直接拒绝。这里把回答补成工具结果。
+            IReadOnlyList<FunctionCallContent> dangling = string.Equals(
+                    stored.Source, "tool", StringComparison.Ordinal)
+                ? FindDanglingToolCalls(entry.Session)
+                : [];
+            if (dangling.Count > 0)
+            {
+                foreach (FunctionCallContent call in dangling)
+                {
+                    var toolMessage = new ChatMessage(ChatRole.Tool);
+                    toolMessage.Contents.Add(new FunctionResultContent(
+                        call.CallId, call.Name, $"用户回答：{composed}"));
+                    entry.Session.ChatHistory.Add(toolMessage);
+                }
+            }
+            else
+            {
+                entry.Session.ChatHistory.Add(ChatMessage.User(composed));
+            }
+
             entry.Session.StateBag.SetValue(
                 ElicitationBroker.ResumeStateKey,
-                new ElicitationResumeState(elicitationId, answerText, DateTimeOffset.UtcNow));
+                new ElicitationResumeState(elicitationId, composed, DateTimeOffset.UtcNow));
         }
 
         await state.Sessions.SaveAsync(entry, cancellationToken);
@@ -1255,6 +1277,36 @@ static SessionDetailDto BuildSessionDetail(SessionEntry entry, FileRollbackDto? 
             ChatRunStore.GetToolMeta(entry.Session)),
         rollback,
         ReadPendingElicitation(entry));
+}
+
+/// <summary>
+/// 找出历史中最后一个助手消息里尚未拿到结果的工具调用。
+/// 工具路径反问在断流后需要把回答补成这些调用的结果，否则历史是
+/// 「assistant(tool_calls) → user」，OpenAI 兼容服务会直接拒绝。
+/// </summary>
+static IReadOnlyList<FunctionCallContent> FindDanglingToolCalls(AgentSession session)
+{
+    var answered = new HashSet<string>(StringComparer.Ordinal);
+    foreach (ChatMessage message in session.ChatHistory)
+    {
+        foreach (FunctionResultContent result in message.FunctionResults)
+        {
+            answered.Add(result.CallId);
+        }
+    }
+
+    for (int index = session.ChatHistory.Count - 1; index >= 0; index--)
+    {
+        ChatMessage message = session.ChatHistory[index];
+        if (message.Role != ChatRole.Assistant)
+        {
+            continue;
+        }
+
+        return message.FunctionCalls.Where(call => !answered.Contains(call.CallId)).ToList();
+    }
+
+    return [];
 }
 
 /// <summary>

@@ -424,6 +424,8 @@ public sealed class SseEventSink : IAgentEventSink
             maxLength = e.MaxLength,
             defaultValue = e.DefaultValue,
             placeholder = e.Placeholder,
+            allowOther = e.AllowOther,
+            otherLabel = e.OtherLabel,
         }),
         ElicitationAnsweredEvent e => new SseMessage("elicitation_answered", new
         {
@@ -431,6 +433,8 @@ public sealed class SseEventSink : IAgentEventSink
             answer = e.Answer,
             source = e.Source,
             selected = e.Selected ?? Array.Empty<string>(),
+            otherSelected = e.OtherSelected,
+            otherText = e.OtherText,
         }),
         ElicitationCancelledEvent e => new SseMessage("elicitation_cancelled", new
         {

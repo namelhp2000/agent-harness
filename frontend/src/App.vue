@@ -39,9 +39,13 @@ const approvalQueue = ref<ApprovalRequest[]>([])
 const elicitationQueue = ref<ElicitationPrompt[]>([])
 const elicitationAnswer = ref('')
 const elicitationSelected = ref<string[]>([])
+const elicitationOther = ref(false)
+const elicitationOtherText = ref('')
 const elicitationSubmitting = ref(false)
 const elicitationError = ref('')
 const elicitInput = ref<{ focus?: () => void } | null>(null)
+const elicitOtherInput = ref<{ focus?: () => void } | null>(null)
+const elicitCard = ref<HTMLElement | null>(null)
 const elicitTick = ref(Date.now())
 const stats = ref({ iterations: 0, toolCalls: 0, durationMs: 0, input: 0, output: 0, contextTokens: 0, contextBudget: 0 })
 const chatScroll = ref<HTMLElement | null>(null)
@@ -71,6 +75,11 @@ const nowId = (prefix: string) => `${prefix}-${Date.now()}-${sequence++}`
 const activeApproval = computed(() => approvalQueue.value[0])
 /** 反问卡片：一次只展示一个，按到达顺序排队。 */
 const activeElicitation = computed(() => elicitationQueue.value[0])
+/** 「其他」的展示名：后端可定制，缺省为「其他」。 */
+const otherLabel = computed(() => activeElicitation.value?.otherLabel || '其他')
+/** 选中数量：与后端一致，「其他」也占用一个名额。 */
+const elicitationSelectionCount = computed(() =>
+  elicitationSelected.value.length + (elicitationOther.value ? 1 : 0))
 /** 剩余秒数：以服务端创建时间为准，刷新后不会重置倒计时（超时仍由后端判定）。 */
 const elicitationRemaining = computed(() => {
   const prompt = activeElicitation.value
@@ -368,6 +377,8 @@ async function newSession() {
     elicitationQueue.value = []
     elicitationAnswer.value = ''
     elicitationSelected.value = []
+    elicitationOther.value = false
+    elicitationOtherText.value = ''
     elicitationError.value = ''
     stats.value = { iterations: 0, toolCalls: 0, durationMs: 0, input: 0, output: 0, contextTokens: 0, contextBudget: 0 }
     sidebarOpen.value = false
@@ -465,6 +476,8 @@ async function rollbackSession() {
     session.value = detail
     timeline.value = detail.items.map(mapTimeline)
     elicitationQueue.value = []
+    elicitationOther.value = false
+    elicitationOtherText.value = ''
     elicitationError.value = ''
     liveRunId = null
     stats.value = { iterations: 0, toolCalls: 0, durationMs: 0, input: 0, output: 0, contextTokens: 0, contextBudget: 0 }
@@ -938,15 +951,23 @@ function removeElicitation(id: string) {
   if (wasActive) applyPromptDefaults()
 }
 
-/** 切换卡片时重置输入态：默认值只作用于当前问题，错误态不跨问题残留。 */
+/** 切换卡片时重置输入态：默认值只作用于当前问题，错误态与「其他」不跨问题残留。 */
 function applyPromptDefaults() {
   const prompt = activeElicitation.value
   elicitationAnswer.value = prompt?.defaultValue ? String(prompt.defaultValue) : ''
   elicitationSelected.value = []
+  elicitationOther.value = false
+  elicitationOtherText.value = ''
   elicitationError.value = ''
   nextTick(() => {
-    if (prompt?.allowFreeText) elicitInput.value?.focus?.()
+    // 有选项时焦点落在选项组：单选/多选都能全程键盘完成；纯文本问题直接聚焦输入框。
+    if (prompt?.options.length) focusFirstOption()
+    else if (prompt?.allowFreeText) elicitInput.value?.focus?.()
   })
+}
+
+function focusFirstOption() {
+  elicitCard.value?.querySelector<HTMLElement>('.elicit-option')?.focus()
 }
 
 /** 契约里的可选字段做一次收敛，避免后端字段缺失时前端出现 undefined 展示。 */
@@ -977,6 +998,9 @@ function normalizeElicitationPrompt(raw: Record<string, any>): ElicitationPrompt
     maxLength: raw.maxLength == null ? null : Number(raw.maxLength),
     defaultValue: raw.defaultValue == null ? null : String(raw.defaultValue),
     placeholder: raw.placeholder == null ? null : String(raw.placeholder),
+    // 没有候选选项时「其他」等同于自由输入，不单独渲染。
+    allowOther: raw.allowOther === true && options.length > 0,
+    otherLabel: raw.otherLabel ? String(raw.otherLabel) : '其他',
     reason: raw.reason == null ? null : String(raw.reason),
     receivedAt: Number.isFinite(createdAt) ? createdAt : Date.now(),
   }
@@ -990,70 +1014,153 @@ function restoreElicitation(detail: SessionDetail) {
 }
 
 /** 前端预校验：与服务端校验同源，减少一次往返；绕过时服务端仍会拒绝。 */
-function validateElicitation(prompt: ElicitationPrompt, text: string, selected: string[]): string {
-  if (!text && selected.length === 0) {
+function validateElicitation(
+  prompt: ElicitationPrompt,
+  text: string,
+  selected: string[],
+  otherSelected: boolean,
+  otherText: string,
+): string {
+  const count = selected.length + (otherSelected ? 1 : 0)
+  if (!text && count === 0) {
     return prompt.required ? '请先选择或输入回答。' : ''
   }
 
-  if (prompt.maxSelections && selected.length > prompt.maxSelections) {
-    return `最多选择 ${prompt.maxSelections} 项。`
+  // 选了「其他」却没填：这是唯一允许出现但必须拦下的半空状态。
+  if (otherSelected && !otherText) {
+    return `选择了「${prompt.otherLabel}」后需要填写具体内容。`
   }
 
-  if (selected.length > 0 && prompt.minSelections > 0 && selected.length < prompt.minSelections) {
-    return `至少选择 ${prompt.minSelections} 项。`
+  if (otherText.length > 200) {
+    return `「${prompt.otherLabel}」内容最多 200 个字符（当前 ${otherText.length}）。`
   }
 
-  const joined = selected.join(', ')
-  const derived = selected.length > 0 && (!text || text === joined || (selected.length === 1 && text === selected[0]))
-  if (!prompt.allowFreeText && text && !derived &&
-      !prompt.options.some((option) => (option.label || option.value) === text)) {
-    return '该问题只接受给定选项，请直接选择。'
+  if (!prompt.multiple && count > 1) {
+    return '该问题只允许选择一个选项。'
+  }
+
+  if (prompt.maxSelections && count > prompt.maxSelections) {
+    return `最多选择 ${prompt.maxSelections} 项（当前 ${count} 项）。`
+  }
+
+  if (count > 0 && prompt.minSelections > 0 && count < prompt.minSelections) {
+    return `至少选择 ${prompt.minSelections} 项（当前 ${count} 项）。`
   }
 
   if (text.length > 4000) return '回答过长，最多 4000 个字符。'
 
-  if (!derived) {
-    if (prompt.minLength && text.length < prompt.minLength) return `回答至少需要 ${prompt.minLength} 个字符。`
-    if (prompt.maxLength && text.length > prompt.maxLength) return `回答最多 ${prompt.maxLength} 个字符。`
+  if (text && !prompt.allowFreeText &&
+      !prompt.options.some((option) => (option.label || option.value) === text)) {
+    return '该问题只接受给定选项，请直接选择。'
+  }
+
+  if (text && prompt.minLength && text.length < prompt.minLength) {
+    return `回答至少需要 ${prompt.minLength} 个字符（当前 ${text.length}）。`
+  }
+
+  if (text && prompt.maxLength && text.length > prompt.maxLength) {
+    return `回答最多 ${prompt.maxLength} 个字符（当前 ${text.length}）。`
   }
 
   return ''
 }
 
-/** 多选切换；单选保持「点选即提交」。 */
+/** 选项切换：单选先选中再提交（有明确选中态）；多选即时累计并检查上限。 */
 function toggleElicitationOption(option: ElicitationOption) {
   const prompt = activeElicitation.value
   if (!prompt || elicitationSubmitting.value) return
-  if (!prompt.multiple) {
-    void submitElicitation(option)
-    return
-  }
 
   const index = elicitationSelected.value.indexOf(option.value)
-  if (index >= 0) {
-    elicitationSelected.value.splice(index, 1)
-    elicitationError.value = ''
+  elicitationError.value = ''
+  if (!prompt.multiple) {
+    // 再点一次取消；选普通选项会取消「其他」的选中，但已填内容保留在输入框里。
+    elicitationSelected.value = index >= 0 ? [] : [option.value]
+    if (index < 0) elicitationOther.value = false
     return
   }
 
-  if (prompt.maxSelections && elicitationSelected.value.length >= prompt.maxSelections) {
+  if (index >= 0) {
+    elicitationSelected.value.splice(index, 1)
+    return
+  }
+
+  if (prompt.maxSelections && elicitSelectionCount() >= prompt.maxSelections) {
     elicitationError.value = `最多选择 ${prompt.maxSelections} 项。`
     return
   }
 
   elicitationSelected.value.push(option.value)
-  elicitationError.value = ''
 }
 
-/** 提交回答：单选项直接提交；多选/自由输入走统一预校验。 */
-async function submitElicitation(option?: ElicitationOption) {
+/** 选中 / 取消「其他」；切换其它选项时输入内容不会丢。 */
+function toggleElicitationOther() {
+  const prompt = activeElicitation.value
+  if (!prompt?.allowOther || elicitationSubmitting.value) return
+
+  if (elicitationOther.value) {
+    elicitationOther.value = false
+    elicitationError.value = ''
+    return
+  }
+
+  if (!prompt.multiple) {
+    elicitationSelected.value = []
+  } else if (prompt.maxSelections && elicitSelectionCount() >= prompt.maxSelections) {
+    elicitationError.value = `最多选择 ${prompt.maxSelections} 项。`
+    return
+  }
+
+  elicitationOther.value = true
+  elicitationError.value = ''
+  nextTick(() => elicitOtherInput.value?.focus?.())
+}
+
+function elicitSelectionCount() {
+  return elicitationSelected.value.length + (elicitationOther.value ? 1 : 0)
+}
+
+/** 选项组键盘操作：方向键移动焦点（单选同时改变选中），Home/End 跳到首尾。 */
+function onOptionKeydown(event: KeyboardEvent, index: number) {
+  const prompt = activeElicitation.value
+  const keys = ['ArrowRight', 'ArrowDown', 'ArrowLeft', 'ArrowUp', 'Home', 'End']
+  if (!prompt || !prompt.options.length || !keys.includes(event.key)) return
+
+  event.preventDefault()
+  const last = prompt.options.length - 1
+  let next = index
+  if (event.key === 'Home') next = 0
+  else if (event.key === 'End') next = last
+  else if (event.key === 'ArrowRight' || event.key === 'ArrowDown') next = index >= last ? 0 : index + 1
+  else next = index <= 0 ? last : index - 1
+
+  if (!prompt.multiple) {
+    elicitationSelected.value = [prompt.options[next].value]
+    elicitationOther.value = false
+  }
+
+  elicitCard.value?.querySelectorAll<HTMLElement>('.elicit-option')[next]?.focus()
+}
+
+/** 单选组用 roving tabindex：只有当前选中项（没有则第一项）能被 Tab 聚焦。 */
+function optionTabIndex(index: number) {
+  const prompt = activeElicitation.value
+  if (!prompt) return -1
+  if (prompt.multiple) return 0
+  const selected = prompt.options.findIndex((option) => elicitationSelected.value.includes(option.value))
+  return index === (selected >= 0 ? selected : 0) ? 0 : -1
+}
+
+/** 提交回答：选中项 / 其他内容 / 自由补充分开上传，服务端负责组合、校验与写回。 */
+async function submitElicitation() {
   const prompt = activeElicitation.value
   const current = session.value
   if (!prompt || !current || elicitationSubmitting.value) return
 
-  const single = option && !prompt.multiple ? [option.value] : [...elicitationSelected.value]
-  const text = (option && !prompt.multiple ? option.value : elicitationAnswer.value).trim()
-  const invalid = validateElicitation(prompt, text, single)
+  const text = elicitationAnswer.value.trim()
+  const selected = [...elicitationSelected.value]
+  const otherSelected = elicitationOther.value
+  const otherText = elicitationOtherText.value.trim()
+  const invalid = validateElicitation(prompt, text, selected, otherSelected, otherText)
   if (invalid) {
     elicitationError.value = invalid
     return
@@ -1064,18 +1171,21 @@ async function submitElicitation(option?: ElicitationOption) {
   try {
     const result = await api.answerElicitation(current.sessionId, prompt.id, {
       answer: text,
-      selected: single,
+      selected,
+      otherSelected,
+      otherText,
     })
     removeElicitation(prompt.id)
 
     // 有活等待者时，运行会继续并通过 elicitation_answered 事件回流；
     // 无活等待者（刷新/断流）时不会再有事件，这里本地补气泡并续跑。
     if (!result.live) {
+      const summary = describeElicitationAnswer(prompt, text, selected, otherSelected, otherText)
       if (prompt.source === 'preflight') {
-        timeline.value.push({ id: nowId('user'), type: 'user', text })
+        timeline.value.push({ id: nowId('user'), type: 'user', text: summary })
         scheduleScroll()
       } else {
-        addNote(`你的回答：${text}`, 'info')
+        addNote(`你的回答：${summary}`, 'info')
       }
 
       if (result.resume) {
@@ -1096,6 +1206,21 @@ async function submitElicitation(option?: ElicitationOption) {
   } finally {
     elicitationSubmitting.value = false
   }
+}
+
+/** 本地回显摘要：结构性回答按「已选 / 其他 / 补充」分行，避免多段信息挤成一句。 */
+function describeElicitationAnswer(
+  prompt: ElicitationPrompt,
+  text: string,
+  selected: string[],
+  otherSelected: boolean,
+  otherText: string,
+) {
+  const parts: string[] = []
+  if (selected.length) parts.push(`已选：${selected.join('、')}`)
+  if (otherSelected) parts.push(`${prompt.otherLabel}：${otherText}`)
+  if (text) parts.push(`补充：${text}`)
+  return parts.join('\n') || text
 }
 
 async function dismissElicitation() {
@@ -1550,7 +1675,7 @@ function fail(error: unknown) {
           </template>
 
           <div
-            v-if="activeElicitation" class="elicit-card" role="group"
+            v-if="activeElicitation" ref="elicitCard" class="elicit-card" role="group"
             :aria-labelledby="`elicit-q-${activeElicitation.id}`"
           >
             <div class="elicit-head">
@@ -1569,23 +1694,66 @@ function fail(error: unknown) {
             </p>
             <div
               v-if="activeElicitation.options.length"
-              class="elicit-options" role="group"
+              class="elicit-options"
+              :role="activeElicitation.multiple ? 'group' : 'radiogroup'"
               :aria-label="activeElicitation.multiple ? '可多选' : '单选'"
             >
-              <el-button
-                v-for="option in activeElicitation.options" :key="option.value"
-                :type="elicitationSelected.includes(option.value) ? 'primary' : 'default'"
-                :aria-pressed="elicitationSelected.includes(option.value)"
-                :disabled="elicitationSubmitting" @click="toggleElicitationOption(option)"
+              <button
+                v-for="(option, index) in activeElicitation.options" :key="option.value"
+                type="button" class="elicit-option"
+                :class="{ 'is-selected': elicitationSelected.includes(option.value) }"
+                :role="activeElicitation.multiple ? 'checkbox' : 'radio'"
+                :aria-checked="elicitationSelected.includes(option.value)"
+                :tabindex="optionTabIndex(index)"
+                :disabled="elicitationSubmitting"
+                @click="toggleElicitationOption(option)"
+                @keydown="onOptionKeydown($event, index)"
               >
-                {{ option.label || option.value }}
-                <span v-if="option.description" class="elicit-option-desc">{{ option.description }}</span>
-              </el-button>
+                <span class="elicit-option-mark" aria-hidden="true">
+                  {{ elicitationSelected.includes(option.value) ? '✓' : '' }}
+                </span>
+                <span class="elicit-option-body">
+                  <span class="elicit-option-label">{{ option.label || option.value }}</span>
+                  <span v-if="option.description" class="elicit-option-desc">{{ option.description }}</span>
+                </span>
+              </button>
+              <button
+                v-if="activeElicitation.allowOther"
+                type="button" class="elicit-option elicit-option-other"
+                :class="{ 'is-selected': elicitationOther }"
+                :role="activeElicitation.multiple ? 'checkbox' : 'radio'"
+                :aria-checked="elicitationOther"
+                :tabindex="activeElicitation.multiple ? 0 : -1"
+                :disabled="elicitationSubmitting"
+                @click="toggleElicitationOther"
+              >
+                <span class="elicit-option-mark" aria-hidden="true">{{ elicitationOther ? '✓' : '' }}</span>
+                <span class="elicit-option-body">
+                  <span class="elicit-option-label">{{ otherLabel }}</span>
+                </span>
+              </button>
             </div>
+
+            <el-input
+              v-if="activeElicitation.allowOther && elicitationOther"
+              ref="elicitOtherInput"
+              v-model="elicitationOtherText"
+              class="elicit-other-input"
+              maxlength="200" show-word-limit
+              :placeholder="`请填写「${otherLabel}」的具体内容`"
+              :aria-label="`${otherLabel}：${activeElicitation.question}`"
+              :disabled="elicitationSubmitting"
+              @keydown.enter.exact.prevent="submitElicitation()"
+            />
+
             <p v-if="activeElicitation.multiple" class="elicit-hint">
-              可多选<template v-if="activeElicitation.maxSelections">（最多 {{ activeElicitation.maxSelections }} 项）</template>，
-              选好后点「提交回答」
+              已选 {{ elicitationSelectionCount }} 项<template v-if="activeElicitation.maxSelections"> ·
+              最多 {{ activeElicitation.maxSelections }} 项</template>，选好后点「提交回答」
             </p>
+            <p v-else-if="activeElicitation.options.length" class="elicit-hint">
+              单选，选中后点「提交回答」<template v-if="activeElicitation.allowOther">；「{{ otherLabel }}」需要填写内容</template>
+            </p>
+
             <el-input
               v-if="activeElicitation.allowFreeText"
               ref="elicitInput"
@@ -1597,15 +1765,26 @@ function fail(error: unknown) {
               :placeholder="activeElicitation.placeholder || '也可以直接输入补充信息，Enter 提交'"
               :aria-label="'回答：' + activeElicitation.question"
               :aria-invalid="Boolean(elicitationError)"
+              :aria-describedby="`elicit-count-${activeElicitation.id}`"
               :disabled="elicitationSubmitting"
               @keydown.enter.exact.prevent="submitElicitation()"
             />
+            <p
+              v-if="activeElicitation.allowFreeText"
+              :id="`elicit-count-${activeElicitation.id}`"
+              class="elicit-hint elicit-count"
+            >
+              已输入 {{ elicitationAnswer.length }} 字符<template v-if="activeElicitation.maxLength"> ·
+              上限 {{ activeElicitation.maxLength }}</template><template v-if="activeElicitation.minLength"> ·
+              至少 {{ activeElicitation.minLength }}</template>
+            </p>
             <p v-if="elicitationError" class="elicit-error" role="alert">{{ elicitationError }}</p>
             <div class="elicit-actions">
               <el-button
                 type="primary" :loading="elicitationSubmitting"
                 :disabled="elicitationSubmitting || !can('chat.use') ||
-                  (activeElicitation.required && !elicitationAnswer.trim() && !elicitationSelected.length)"
+                  (activeElicitation.required && !elicitationAnswer.trim() &&
+                    !elicitationSelected.length && !elicitationOther)"
                 @click="submitElicitation()"
               >
                 提交回答
