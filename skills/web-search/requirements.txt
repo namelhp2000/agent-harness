@@ -1,0 +1,2 @@
+# 本技能仅使用 Python 标准库（urllib/http.client/xml/re/json/concurrent.futures）。
+# 无需安装第三方依赖。

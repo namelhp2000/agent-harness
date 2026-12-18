@@ -644,11 +644,15 @@ internal static partial class SelfTestRunner
         await File.WriteAllTextAsync(Path.Combine(scripts, "netfail.py"),
             "import sys\nprint('错误：无网络连接（测试桩）')\nsys.exit(2)\n").ConfigureAwait(false);
         await File.WriteAllTextAsync(Path.Combine(workRoot, "outside.py"), "print('should-not-run')\n").ConfigureAwait(false);
+        Directory.CreateDirectory(Path.Combine(scripts, "__pycache__"));
+        await File.WriteAllTextAsync(Path.Combine(scripts, "__pycache__", "ok.cpython-313.pyc"), "cache").ConfigureAwait(false);
 
         AgentSkillsSource source = AgentSkillsSource.FromDirectories([root], logger);
         Assert(source.Skills.Count == 1, $"脚本自测技能应加载 1 个，实际 {source.Skills.Count}");
         AgentSkill skill = source.Skills[0];
         Assert(skill.Scripts.Contains("scripts/slow.py"), "scripts/ 下的文件应被识别为脚本");
+        Assert(skill.Scripts.All(path => !path.Contains("__pycache__") && !path.EndsWith(".pyc")),
+            "Python 缓存不应被当成可执行脚本暴露");
 
         var provider = new AgentSkillsProvider(
             source,

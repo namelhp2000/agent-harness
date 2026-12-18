@@ -1,0 +1,18 @@
+{
+  "name": "web-search",
+  "version": "2.3.0",
+  "description": "Fast, deduplicated web search with Bing primary/backup sources and optional GitHub technical search.",
+  "runtime": "python",
+  "entry": "scripts/search.py",
+  "timeoutSeconds": 8,
+  "requirements": "requirements.txt",
+  "permissions": {
+    "network": true,
+    "filesystem": "skill-directory-read"
+  },
+  "exitCodes": {
+    "0": "success",
+    "2": "invalid query or all sources failed",
+    "3": "no results"
+  }
+}

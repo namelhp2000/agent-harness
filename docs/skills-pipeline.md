@@ -312,3 +312,20 @@ Anthropic Agent Skills 规范要点：
 脚本执行边界：工作目录固定为技能目录、路径逃逸拒绝、按解释器白名单启动（无 shell）、
 默认 60s 超时且超时会杀掉整棵进程树、stdout/stderr 各限制 200k 字符；非零退出码转换为
 `错误：脚本退出码 N`，确保工具运行时按 `isError` 回传。
+
+## 10. web-search v2.3.0 性能优化（2026-12-19）
+
+工作区没有用户那份 v2.2.0 原件，以上一轮同结构技能（单 Bing、20s 超时、无排序/去重）
+作为基线，按同一接口重写为 v2.3.0：
+
+- **单次调用契约**：SKILL.md 明确“只调用一次 `run_skill_script`，拿到 JSON 直接回答”，
+  禁止反复试探；失败最多重试一次。
+- **有界快路径**：cn.bing 主源、国际站备份；主源 top3 查询词覆盖率不足且域名不命中时才回退；
+  单请求 3.5s、整体默认 6s（可 2–8s）；无自动重试。
+- **轻量解析**：只解析搜索结果块，输出 top 5–8 的 title/url/snippet/score；snippet 截断 220；
+  去除 utm 等跟踪参数；URL 去重。
+- **轻量重排**：以搜索引擎顺序为强先验，token 命中只做 tie-breaker，避免把好结果挤下去。
+- **可选增强**：`--source github` 技术查询；`--deep` 抓前 2 条正文描述（默认关闭）。
+- **安全**：http/https only、拒绝 localhost/内网（SSRF）、查询 ≤200 字符、无 shell 拼接、
+  单次读取 ≤800 KB。
+- **交付**：`dist/web-search-skill.zip`（SKILL.md、manifest、scripts、tests、README、requirements）。

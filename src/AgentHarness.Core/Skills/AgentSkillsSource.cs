@@ -396,6 +396,16 @@ public sealed class AgentSkillsSource
                 continue;
             }
 
+            // 跳过 Python/构建缓存，避免 __pycache__/*.pyc 被当成可执行脚本暴露给模型。
+            if (relative.Contains("/__pycache__/", StringComparison.OrdinalIgnoreCase) ||
+                relative.StartsWith("__pycache__/", StringComparison.OrdinalIgnoreCase) ||
+                relative.Contains("/node_modules/", StringComparison.OrdinalIgnoreCase) ||
+                relative.EndsWith(".pyc", StringComparison.OrdinalIgnoreCase) ||
+                relative.EndsWith(".pyo", StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
             if (relative.StartsWith("scripts/", StringComparison.OrdinalIgnoreCase))
             {
                 skill.Scripts.Add(relative);
