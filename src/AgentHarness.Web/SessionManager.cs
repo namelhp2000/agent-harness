@@ -21,6 +21,12 @@ public sealed class SessionEntry
     /// <summary>同一会话的多次运行串行化，避免并发写乱历史。</summary>
     public SemaphoreSlim Gate { get; } = new(1, 1);
 
+    /// <summary>
+    /// 会话状态的短临界区（回答反问、跳过等）。与 <see cref="Gate"/> 分开：
+    /// 运行期间 Gate 被整轮占用，回答接口若复用它会在等待反问时死锁。
+    /// </summary>
+    public SemaphoreSlim StateGate { get; } = new(1, 1);
+
     /// <summary>运行中插话队列（由 ChatClientAgent 每轮轮询消费）。</summary>
     public ConcurrentQueue<ChatMessage> Injections { get; } = new();
 

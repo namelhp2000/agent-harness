@@ -2,6 +2,7 @@ using System.Collections;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using System.Text.Json.Serialization;
+using AgentHarness.Abstractions.Agent;
 using AgentHarness.Abstractions.Tools;
 using AgentHarness.Core.Mcp;
 using AgentHarness.Core.Skills;
@@ -2015,6 +2016,24 @@ public static class ConfigValidator
             if (rule.MaxLength is <= 0)
             {
                 result.Errors.Add($"elicitation.rules[{rule.Id}].maxLength 必须大于 0。");
+            }
+
+            if (rule.Options.Count > ElicitationValidation.MaxOptionCount)
+            {
+                result.Errors.Add(
+                    $"elicitation.rules[{rule.Id}].options 最多 {ElicitationValidation.MaxOptionCount} 项。");
+            }
+
+            if (rule.Options.Any(option => (option ?? string.Empty).Length > ElicitationValidation.MaxOptionLength))
+            {
+                result.Errors.Add(
+                    $"elicitation.rules[{rule.Id}].options 单项长度不能超过 {ElicitationValidation.MaxOptionLength} 字符。");
+            }
+
+            if (!rule.AllowFreeText && rule.Options.All(string.IsNullOrWhiteSpace))
+            {
+                result.Errors.Add(
+                    $"elicitation.rules[{rule.Id}] 既不允许自由输入又没有候选选项，用户将无法回答。");
             }
         }
 

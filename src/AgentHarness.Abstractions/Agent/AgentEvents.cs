@@ -38,17 +38,43 @@ public sealed record ApprovalRequestedEvent(string CallId, string ToolName, stri
 
 public sealed record ApprovalDecidedEvent(string ToolName, bool Approved) : AgentEvent;
 
-/// <summary>运行需要用户补充信息（反问 / 澄清）。宿主据此渲染问题卡片。</summary>
+/// <summary>
+/// 运行需要用户补充信息（反问 / 澄清）。宿主据此渲染问题卡片。
+/// 题面之外的约束（多选/必填/长度/默认值）全部在事件里，前端只靠契约即可渲染与校验。
+/// </summary>
 public sealed record ElicitationRequestedEvent(
     string Id,
     string Question,
     IReadOnlyList<ElicitationOption> Options,
     bool AllowFreeText,
     int TimeoutSeconds,
-    string Source) : AgentEvent;
+    string Source) : AgentEvent
+{
+    public string? Reason { get; init; }
+
+    public bool Multiple { get; init; }
+
+    public bool Required { get; init; } = true;
+
+    public int MinSelections { get; init; }
+
+    public int? MaxSelections { get; init; }
+
+    public int? MinLength { get; init; }
+
+    public int? MaxLength { get; init; }
+
+    public string? DefaultValue { get; init; }
+
+    public string? Placeholder { get; init; }
+}
 
 /// <summary>用户已回答；来源为 preflight/tool，前端据此决定是否补一条用户气泡。</summary>
-public sealed record ElicitationAnsweredEvent(string Id, string Answer, string Source) : AgentEvent;
+public sealed record ElicitationAnsweredEvent(string Id, string Answer, string Source) : AgentEvent
+{
+    /// <summary>已选选项值；单选/多选回答回显用。</summary>
+    public IReadOnlyList<string>? Selected { get; init; }
+}
 
 /// <summary>反问被取消（超时 / 跳过 / 会话中断）。</summary>
 public sealed record ElicitationCancelledEvent(string Id, string Reason) : AgentEvent;

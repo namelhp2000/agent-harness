@@ -491,6 +491,12 @@ app.MapPost("/api/chat", async (HttpContext context, ChatRequest request, Cancel
             return Results.BadRequest(new { error = "续跑澄清回答必须指定有效会话。" });
         }
 
+        // 续跑只消费已回答的历史，携带新消息会静默丢失，直接拒绝。
+        if (messageText.Length > 0 || hasImages)
+        {
+            return Results.BadRequest(new { error = "续跑澄清回答时不能同时发送新消息或图片。" });
+        }
+
         resumeEntry = await state.Sessions.FindAsync(request.SessionId, cancellationToken);
         if (resumeEntry is null)
         {
@@ -507,6 +513,13 @@ app.MapPost("/api/chat", async (HttpContext context, ChatRequest request, Cancel
         if (resume is null || !string.Equals(resume.Id, request.ResumeElicitationId, StringComparison.Ordinal))
         {
             return Results.BadRequest(new { error = "澄清回答不存在或已失效，请重新提问。" });
+        }
+
+        if (DateTimeOffset.UtcNow - resume.At > TimeSpan.FromHours(1))
+        {
+            resumeEntry.Session.StateBag.Remove(ElicitationBroker.ResumeStateKey);
+            await state.Sessions.SaveAsync(resumeEntry, cancellationToken).ConfigureAwait(false);
+            return Results.BadRequest(new { error = "澄清回答已过期（超过 1 小时），请重新提问。" });
         }
 
         resumeEntry.Session.StateBag.Remove(ElicitationBroker.ResumeStateKey);
@@ -729,15 +742,18 @@ app.MapPost("/api/sessions/{sessionId}/elicitations/{elicitationId}", async (
     }
 
     string answerText = (request.Answer ?? string.Empty).Trim();
-    if (answerText.Length == 0 && request.Selected is { Count: > 0 })
+    IReadOnlyList<string> selected = ElicitationValidation.NormalizeSelected(request.Selected);
+    if (answerText.Length == 0 && selected.Count > 0)
     {
-        answerText = string.Join(", ", request.Selected);
+        answerText = string.Join(", ", selected);
     }
 
     if (!request.Dismissed && answerText.Length == 0)
     {
         return Results.BadRequest(new { error = "回答不能为空。" });
     }
+
+    var answer = new ElicitationAnswer(elicitationId, answerText, selected);
 
     if (state.Elicitations.TryGetPending(elicitationId, out PendingElicitation? pending) && pending is not null)
     {
@@ -751,11 +767,19 @@ app.MapPost("/api/sessions/{sessionId}/elicitations/{elicitationId}", async (
             return Results.Json(new { error = "无权回答其他用户会话的问题。" }, statusCode: 403);
         }
 
+        // 唤醒运行前先按问题自带的约束校验，避免前端校验被绕过。
+        if (!request.Dismissed)
+        {
+            string? invalid = ElicitationValidation.Validate(pending.Ticket.Request, answer);
+            if (invalid is not null)
+            {
+                return Results.BadRequest(new { error = invalid });
+            }
+        }
+
         bool resolved = request.Dismissed
             ? state.Elicitations.TryDismiss(elicitationId)
-            : state.Elicitations.TryAnswer(
-                elicitationId,
-                new ElicitationAnswer(elicitationId, answerText, request.Selected));
+            : state.Elicitations.TryAnswer(elicitationId, answer);
         if (resolved)
         {
             return Results.Ok(new { accepted = true, live = true, dismissed = request.Dismissed, resume = false });
@@ -774,32 +798,49 @@ app.MapPost("/api/sessions/{sessionId}/elicitations/{elicitationId}", async (
         return Results.Json(new { error = "无权访问其他用户的会话。" }, statusCode: 403);
     }
 
-    PendingElicitationState? stored = entry.Session.StateBag.GetValue<PendingElicitationState>(
-        ElicitationBroker.PendingStateKey);
-    if (stored is null || !string.Equals(stored.Id, elicitationId, StringComparison.Ordinal))
+    // 同一会话的重复提交在这里串行化：只有第一份能消费 pending 并续跑，后续请求拿到 409。
+    await entry.StateGate.WaitAsync(cancellationToken);
+    try
     {
-        return Results.Conflict(new { error = "该问题已回答、已跳过或已超时。" });
-    }
+        PendingElicitationState? stored = ReadPendingElicitation(entry);
+        if (stored is null || !string.Equals(stored.Id, elicitationId, StringComparison.Ordinal))
+        {
+            return Results.Conflict(new { error = "该问题已回答、已跳过或已超时。" });
+        }
 
-    entry.Session.StateBag.Remove(ElicitationBroker.PendingStateKey);
-    if (!request.Dismissed)
-    {
-        // 问题已在历史中（前置路径）或工具调用参数中（ask_user 路径），这里只追加回答。
-        entry.Session.ChatHistory.Add(ChatMessage.User(answerText));
-        entry.Session.StateBag.SetValue(
-            ElicitationBroker.ResumeStateKey,
-            new ElicitationResumeState(elicitationId, answerText, DateTimeOffset.UtcNow));
-    }
+        if (!request.Dismissed)
+        {
+            string? invalid = ElicitationValidation.Validate(stored.ToRequest(), answer);
+            if (invalid is not null)
+            {
+                return Results.BadRequest(new { error = invalid });
+            }
+        }
 
-    await state.Sessions.SaveAsync(entry, cancellationToken);
-    return Results.Ok(new
+        entry.Session.StateBag.Remove(ElicitationBroker.PendingStateKey);
+        if (!request.Dismissed)
+        {
+            // 问题已在历史中（前置路径）或工具调用参数中（ask_user 路径），这里只追加回答。
+            entry.Session.ChatHistory.Add(ChatMessage.User(answerText));
+            entry.Session.StateBag.SetValue(
+                ElicitationBroker.ResumeStateKey,
+                new ElicitationResumeState(elicitationId, answerText, DateTimeOffset.UtcNow));
+        }
+
+        await state.Sessions.SaveAsync(entry, cancellationToken);
+        return Results.Ok(new
+        {
+            accepted = true,
+            live = false,
+            dismissed = request.Dismissed,
+            resume = !request.Dismissed,
+            sessionId,
+        });
+    }
+    finally
     {
-        accepted = true,
-        live = false,
-        dismissed = request.Dismissed,
-        resume = !request.Dismissed,
-        sessionId,
-    });
+        entry.StateGate.Release();
+    }
 });
 
 // 跳过问题：清除待回答记录，结束本轮提问；不写入历史、不续跑。
@@ -843,15 +884,24 @@ app.MapPost("/api/sessions/{sessionId}/elicitations/{elicitationId}/dismiss", as
         }
     }
 
-    PendingElicitationState? stored = entry.Session.StateBag.GetValue<PendingElicitationState>(
-        ElicitationBroker.PendingStateKey);
-    if (stored is null || !string.Equals(stored.Id, elicitationId, StringComparison.Ordinal))
+    PendingElicitationState? stored;
+    await entry.StateGate.WaitAsync(cancellationToken);
+    try
     {
-        return Results.Conflict(new { error = "该问题已回答、已跳过或已超时。" });
+        stored = ReadPendingElicitation(entry);
+        if (stored is null || !string.Equals(stored.Id, elicitationId, StringComparison.Ordinal))
+        {
+            return Results.Conflict(new { error = "该问题已回答、已跳过或已超时。" });
+        }
+
+        entry.Session.StateBag.Remove(ElicitationBroker.PendingStateKey);
+        await state.Sessions.SaveAsync(entry, cancellationToken);
+    }
+    finally
+    {
+        entry.StateGate.Release();
     }
 
-    entry.Session.StateBag.Remove(ElicitationBroker.PendingStateKey);
-    await state.Sessions.SaveAsync(entry, cancellationToken);
     return Results.Ok(new { dismissed = true, live = false });
 });
 
@@ -1204,7 +1254,30 @@ static SessionDetailDto BuildSessionDetail(SessionEntry entry, FileRollbackDto? 
             ChatRunStore.GetRuns(entry.Session),
             ChatRunStore.GetToolMeta(entry.Session)),
         rollback,
-        entry.Session.StateBag.GetValue<PendingElicitationState>(ElicitationBroker.PendingStateKey));
+        ReadPendingElicitation(entry));
+}
+
+/// <summary>
+/// 读取会话中的待回答记录；超过问题自身超时时间的陈旧记录就地清除。
+/// 断流遗留的卡片不应该在刷新后“复活”，否则用户会回答一个后端早已放弃的问题。
+/// </summary>
+static PendingElicitationState? ReadPendingElicitation(SessionEntry entry)
+{
+    PendingElicitationState? pending = entry.Session.StateBag.GetValue<PendingElicitationState>(
+        ElicitationBroker.PendingStateKey);
+    if (pending is null)
+    {
+        return null;
+    }
+
+    TimeSpan timeout = TimeSpan.FromSeconds(Math.Clamp(pending.TimeoutSeconds, 5, 3600));
+    if (DateTimeOffset.UtcNow - pending.CreatedAt <= timeout)
+    {
+        return pending;
+    }
+
+    entry.Session.StateBag.Remove(ElicitationBroker.PendingStateKey);
+    return null;
 }
 
 // ---------------- 会话数据范围（all / self） ----------------

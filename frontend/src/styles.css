@@ -248,14 +248,37 @@ button, input, textarea { font-family: inherit; }
   border: 1px solid rgba(109, 124, 255, 0.45);
   background: linear-gradient(180deg, rgba(109, 124, 255, 0.12), rgba(109, 124, 255, 0.04));
 }
-.elicit-head { display: flex; align-items: center; gap: 8px; margin-bottom: 8px; }
+.elicit-head { display: flex; align-items: center; gap: 8px; margin-bottom: 8px; flex-wrap: wrap; }
 .elicit-timer { margin-left: auto; color: var(--warn); font-size: 12px; }
-.elicit-question { margin: 0 0 10px; font-size: 14px; line-height: 1.6; }
+.elicit-question {
+  margin: 0 0 10px; font-size: 14px; line-height: 1.6;
+  white-space: pre-wrap; overflow-wrap: anywhere;
+}
+.elicit-required { color: #f56c6c; margin-left: 2px; }
 .elicit-options { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 10px; }
-.elicit-options .el-button { margin-left: 0; }
+.elicit-options .el-button {
+  margin-left: 0;
+  max-width: 100%;
+  height: auto;
+  min-height: 32px;
+  padding: 6px 12px;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  text-align: left;
+}
 .elicit-option-desc { margin-left: 6px; color: var(--muted); font-size: 12px; }
-.elicit-actions { display: flex; align-items: center; gap: 8px; margin-top: 10px; }
+.elicit-hint { margin: 0 0 8px; color: var(--muted); font-size: 12px; }
+.elicit-error { margin: 8px 0 0; color: #f56c6c; font-size: 12px; }
+.elicit-actions { display: flex; align-items: center; gap: 8px; margin-top: 10px; flex-wrap: wrap; }
 .elicit-actions .elicit-timer { margin-left: auto; }
+
+@media (max-width: 720px) {
+  .elicit-card { padding: 12px; }
+  .elicit-head { align-items: flex-start; }
+  .elicit-timer { margin-left: 0; width: 100%; }
+  .elicit-options .el-button { flex: 1 1 100%; justify-content: flex-start; }
+  .elicit-actions .el-button { flex: 1 1 auto; margin-left: 0; }
+}
 
 /* ---------------- 配置中心 ---------------- */
 

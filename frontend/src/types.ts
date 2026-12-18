@@ -228,6 +228,14 @@ export interface SessionDetail {
     source: string
     reason?: string | null
     createdAt: string
+    multiple?: boolean
+    required?: boolean
+    minSelections?: number
+    maxSelections?: number | null
+    minLength?: number | null
+    maxLength?: number | null
+    defaultValue?: string | null
+    placeholder?: string | null
   } | null
 }
 
@@ -254,6 +262,16 @@ export interface ElicitationPrompt {
   allowFreeText: boolean
   timeoutSeconds: number
   source: string
+  multiple: boolean
+  required: boolean
+  minSelections: number
+  maxSelections?: number | null
+  minLength?: number | null
+  maxLength?: number | null
+  defaultValue?: string | null
+  placeholder?: string | null
+  reason?: string | null
+  /** 服务端创建时间（毫秒）；刷新后据此还原真实剩余时间。 */
   receivedAt: number
 }
 

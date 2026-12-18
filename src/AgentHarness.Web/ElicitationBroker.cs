@@ -1,4 +1,6 @@
+using System.Diagnostics;
 using AgentHarness.Abstractions.Agent;
+using AgentHarness.Core.Diagnostics;
 using AgentHarness.Hosting;
 
 namespace AgentHarness.Web;
@@ -40,9 +42,14 @@ public sealed class ElicitationBroker : IElicitationBroker
 
     private readonly object _gate = new();
     private readonly Dictionary<string, PendingElicitation> _pending = new(StringComparer.Ordinal);
+    private readonly IHarnessLogger? _logger;
     private bool _enabled;
 
-    public ElicitationBroker(bool enabled) => this._enabled = enabled;
+    public ElicitationBroker(bool enabled, IHarnessLogger? logger = null)
+    {
+        this._enabled = enabled;
+        this._logger = logger;
+    }
 
     public bool Enabled => this._enabled;
 
@@ -68,15 +75,15 @@ public sealed class ElicitationBroker : IElicitationBroker
     public ElicitationTicket Begin(ElicitationRequest request, AgentSession session, IAgentEventSink sink)
     {
         var ticket = new ElicitationTicket(request, session, sink);
-        var state = new PendingElicitationState(
-            request.Id,
-            request.Question,
-            request.Options,
-            request.AllowFreeText,
-            request.TimeoutSeconds,
-            request.Source,
-            request.Reason,
-            DateTimeOffset.UtcNow);
+        PendingElicitationState state = request.ToState(DateTimeOffset.UtcNow);
+
+        // 同一会话串行运行，同一时刻只应有一个待回答记录；出现覆盖说明有并行提问，记日志便于定位。
+        if (session.StateBag.GetValue<PendingElicitationState>(PendingStateKey) is { } previous)
+        {
+            this._logger?.Warn(
+                "elicitation",
+                $"同一会话出现并发提问，覆盖旧记录：session={session.SessionId} old={previous.Id} new={request.Id}");
+        }
 
         // 先写状态、再注册等待槽、最后发事件：前端拿到卡片时状态一定可持久化。
         session.StateBag.SetValue(PendingStateKey, state);
@@ -91,7 +98,24 @@ public sealed class ElicitationBroker : IElicitationBroker
             request.Options,
             request.AllowFreeText,
             Math.Clamp(request.TimeoutSeconds, 5, 3600),
-            request.Source));
+            request.Source)
+        {
+            Reason = request.Reason,
+            Multiple = request.Multiple,
+            Required = request.Required,
+            MinSelections = request.MinSelections,
+            MaxSelections = request.MaxSelections,
+            MinLength = request.MinLength,
+            MaxLength = request.MaxLength,
+            DefaultValue = request.DefaultValue,
+            Placeholder = request.Placeholder,
+        });
+
+        this._logger?.Info(
+            "elicitation",
+            $"begin id={request.Id} session={session.SessionId} source={request.Source} reason={request.Reason ?? "-"} " +
+            $"options={request.Options.Count} multiple={request.Multiple} required={request.Required} " +
+            $"timeout={Math.Clamp(request.TimeoutSeconds, 5, 3600)}s");
 
         return ticket;
     }
@@ -102,6 +126,7 @@ public sealed class ElicitationBroker : IElicitationBroker
     {
         string id = ticket.Request.Id;
         int timeoutSeconds = Math.Clamp(ticket.Request.TimeoutSeconds, 5, 3600);
+        long started = Stopwatch.GetTimestamp();
 
         try
         {
@@ -114,10 +139,20 @@ public sealed class ElicitationBroker : IElicitationBroker
             if (answer is null)
             {
                 ticket.Sink.Emit(new ElicitationCancelledEvent(id, "dismissed"));
+                this._logger?.Info(
+                    "elicitation",
+                    $"dismissed id={id} session={ticket.Session.SessionId} elapsed={Elapsed(started)}");
                 return null;
             }
 
-            ticket.Sink.Emit(new ElicitationAnsweredEvent(id, answer.Answer, ticket.Request.Source));
+            ticket.Sink.Emit(new ElicitationAnsweredEvent(id, answer.Answer, ticket.Request.Source)
+            {
+                Selected = answer.Selected,
+            });
+            this._logger?.Info(
+                "elicitation",
+                $"answered id={id} session={ticket.Session.SessionId} source={ticket.Request.Source} " +
+                $"selected={answer.Selected?.Count ?? 0} chars={answer.Answer.Length} elapsed={Elapsed(started)}");
             return answer;
         }
         catch (TimeoutException)
@@ -125,6 +160,10 @@ public sealed class ElicitationBroker : IElicitationBroker
             this.Remove(id);
             ticket.Session.StateBag.Remove(PendingStateKey);
             ticket.Sink.Emit(new ElicitationCancelledEvent(id, "timeout"));
+            this._logger?.Warn(
+                "elicitation",
+                $"timeout id={id} session={ticket.Session.SessionId} source={ticket.Request.Source} " +
+                $"after={timeoutSeconds}s");
             return null;
         }
         catch (OperationCanceledException)
@@ -132,6 +171,9 @@ public sealed class ElicitationBroker : IElicitationBroker
             // 客户端断开：只移除内存等待槽，保留 StateBag 中的 pending，
             // 刷新后回答接口会把回答追加进历史并让 /api/chat 续跑。
             this.Remove(id);
+            this._logger?.Info(
+                "elicitation",
+                $"detached id={id} session={ticket.Session.SessionId} elapsed={Elapsed(started)}（保留 pending 供恢复）");
             throw;
         }
     }
@@ -140,15 +182,32 @@ public sealed class ElicitationBroker : IElicitationBroker
     public bool TryAnswer(string id, ElicitationAnswer answer)
     {
         PendingElicitation? pending = this.Remove(id);
-        return pending?.Ticket.Completion.TrySetResult(answer) == true;
+        if (pending is null)
+        {
+            return false;
+        }
+
+        // 同步清除持久化状态：并发/重复提交时第二次请求会走「无活等待者」分支并拿到 409，
+        // 而不是再写一条回答并制造第二次续跑。
+        pending.Ticket.Session.StateBag.Remove(PendingStateKey);
+        return pending.Ticket.Completion.TrySetResult(answer);
     }
 
     /// <summary>跳过问题（按未回答处理）。</summary>
     public bool TryDismiss(string id)
     {
         PendingElicitation? pending = this.Remove(id);
-        return pending?.Ticket.Completion.TrySetResult(null) == true;
+        if (pending is null)
+        {
+            return false;
+        }
+
+        pending.Ticket.Session.StateBag.Remove(PendingStateKey);
+        return pending.Ticket.Completion.TrySetResult(null);
     }
+
+    private static string Elapsed(long started)
+        => $"{Math.Round(Stopwatch.GetElapsedTime(started).TotalMilliseconds)}ms";
 
     private PendingElicitation? Remove(string id)
     {

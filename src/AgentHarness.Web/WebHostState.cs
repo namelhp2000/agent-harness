@@ -278,7 +278,7 @@ public sealed class WebHostState : IAsyncDisposable
         }
 
         var approvals = new ApprovalBroker(config.Approval.ToMode(), config.Web.ApprovalTimeoutSeconds, rules);
-        var elicitations = new ElicitationBroker(config.Elicitation.Enabled);
+        var elicitations = new ElicitationBroker(config.Elicitation.Enabled, logger);
         BackgroundAgentManager? backgroundAgents = null;
         var entries = new Dictionary<string, AgentRuntimeEntry>(StringComparer.OrdinalIgnoreCase);
 
