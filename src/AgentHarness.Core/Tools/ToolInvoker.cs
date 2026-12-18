@@ -60,16 +60,19 @@ public sealed class ToolInvoker
         {
             activity?.SetStatus(ActivityStatusCode.Error, "unknown tool");
             string available = string.Join(", ", tools.Select(t => t.Name).Take(40));
-            return new FunctionResultContent(
-                call.CallId,
-                call.Name,
-                $"错误：不存在名为 '{call.Name}' 的工具。可用工具：{available}",
-                isError: true);
+            string message = $"错误：不存在名为 '{call.Name}' 的工具。可用工具：{available}";
+            // 模型可能凭空生成工具名：仍要出工具卡片，避免用户只看到模型自说自话。
+            sink.Emit(new ToolCallStartedEvent(call.CallId, call.Name, call.RawArguments));
+            sink.Emit(new ToolCallCompletedEvent(call.CallId, call.Name, true, message, TimeSpan.Zero) { ResultText = message });
+            return new FunctionResultContent(call.CallId, call.Name, message, isError: true);
         }
 
         if (tool is not AIFunction function)
         {
-            return new FunctionResultContent(call.CallId, call.Name, $"错误：工具 '{call.Name}' 不支持直接调用。", isError: true);
+            string message = $"错误：工具 '{call.Name}' 不支持直接调用。";
+            sink.Emit(new ToolCallStartedEvent(call.CallId, call.Name, call.RawArguments));
+            sink.Emit(new ToolCallCompletedEvent(call.CallId, call.Name, true, message, TimeSpan.Zero) { ResultText = message });
+            return new FunctionResultContent(call.CallId, call.Name, message, isError: true);
         }
 
         var arguments = new AIFunctionArguments();
@@ -195,11 +198,27 @@ public sealed class ToolInvoker
                 }
 
                 TimeSpan elapsed = Stopwatch.GetElapsedTime(start);
+                // 工具层约定：可读错误用「错误：」文本返回而不是抛异常（文件/网络/技能等）。
+                // 这里统一升级为错误结果，保证 SSE 卡片、模型上下文与日志的错误语义一致。
+                bool isErrorResult = IsErrorText(text);
                 activity?.SetTag("harness.tool.result_chars", text.Length);
                 activity?.SetTag("harness.tool.attempts", attempt);
-                sink.Emit(new ToolCallCompletedEvent(call.CallId, tool.Name, false, Preview(text), elapsed) { ResultText = text });
-                this._logger.Debug("tool", $"工具 {tool.Name} 成功，耗时 {elapsed.TotalMilliseconds:0}ms，输出 {text.Length} 字符{(truncated ? "（已截断）" : string.Empty)}");
-                var success = new FunctionResultContent(call.CallId, call.Name, text);
+                if (isErrorResult)
+                {
+                    activity?.SetStatus(ActivityStatusCode.Error, "tool error text");
+                }
+
+                sink.Emit(new ToolCallCompletedEvent(call.CallId, tool.Name, isErrorResult, Preview(text), elapsed) { ResultText = text });
+                if (isErrorResult)
+                {
+                    this._logger.Warn("tool", $"工具 {tool.Name} 返回错误（{elapsed.TotalMilliseconds:0}ms）：{Preview(text)}");
+                }
+                else
+                {
+                    this._logger.Debug("tool", $"工具 {tool.Name} 成功，耗时 {elapsed.TotalMilliseconds:0}ms，输出 {text.Length} 字符{(truncated ? "（已截断）" : string.Empty)}");
+                }
+
+                var success = new FunctionResultContent(call.CallId, call.Name, text, isError: isErrorResult);
                 await this.CompleteAsync(success, tool, pathArgument, tracker, trackFile, hooks, hookPayload, cancellationToken)
                     .ConfigureAwait(false);
                 return success;
@@ -359,5 +378,13 @@ public sealed class ToolInvoker
     {
         string singleLine = text.Replace('\r', ' ').Replace('\n', ' ');
         return singleLine.Length <= 160 ? singleLine : singleLine[..160] + "…";
+    }
+
+    /// <summary>识别工具用文本表达的可读错误（以「错误：」开头），避免误判为成功结果。</summary>
+    private static bool IsErrorText(string text)
+    {
+        string trimmed = text.TrimStart();
+        return trimmed.StartsWith("错误：", StringComparison.Ordinal) ||
+               trimmed.StartsWith("错误:", StringComparison.Ordinal);
     }
 }
