@@ -4396,7 +4396,7 @@ Gitee Agent Harness、北京 天气预报。
 
 ### 64.6 提交
 
-本轮提交 SHA：`待回填`。
+本轮提交 SHA：`658320e`（`perf(skills): web-search v2.3.0 单次调用快路径与质量门控`）。
 
 ### 64.7 限制
 
