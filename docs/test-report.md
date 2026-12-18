@@ -3944,3 +3944,91 @@ Chrome CDP 实际登录，桌面 1920/1440/1280：
 
 修复提交 SHA：`d751b61`（随后的 docs 提交仅回填本行 SHA，不改代码与截图）。
 
+## 59. 字典管理 / 系统参数拆分为独立页面（2026-12-18，起点 HEAD `42b0c1f`）
+
+### 59.1 改动
+
+- `ConfigCenter.vue` 移除 `dicts` / `params` 两个页签及其导入、计数、空态文案、编辑副标题与 `.config-subpage` 样式；配置中心只保留智能体/模型/工具/MCP/技能五个页签。
+- `App.vue` 按菜单页码分流：`config.dicts` 渲染 `DictAdmin`，`config.params` 渲染 `ParamAdmin`，其余 `component=config` 页面仍渲染 `ConfigCenter`。菜单、路由路径（`/config/dicts`、`/config/params`）与权限码（`dicts.view` / `params.view`）均未改动，无后端、数据库或种子变更。
+- `DictAdmin.vue` 双列断点从 900px 调整为 1100px：独立页在 1024 宽度下改为单列，避免左右两栏同时被压缩。
+- 前端构建产物输出到 `src/AgentHarness.Web/wwwroot`，需随后执行 `dotnet build` 才会同步到 `bin/.../wwwroot` 并由静态托管生效（部署注意项，已写入本节）。
+
+### 59.2 三轮结果（独立页 UI，每轮 39 项）
+
+| 分组 | 断言数 | R1 | R2 | R3 |
+| --- | --- | --- | --- | --- |
+| 准备（三种角色令牌） | 1 | ✅ | ✅ | ✅ |
+| 入口（admin 表单登录） | 1 | ✅ | ✅ | ✅ |
+| 独立入口（页面/标题/无页签栏/掩码/缓存） | 8 | ✅ | ✅ | ✅ |
+| 菜单高亮（字典/参数） | 2 | ✅ | ✅ | ✅ |
+| 深链与刷新 | 2 | ✅ | ✅ | ✅ |
+| 浏览器前进/后退 | 2 | ✅ | ✅ | ✅ |
+| 字典能力（搜索/新增弹窗/启停与缓存失效/恢复） | 4 | ✅ | ✅ | ✅ |
+| 参数能力（新增弹窗/热更新可见/删除消失） | 3 | ✅ | ✅ | ✅ |
+| 主题亮/暗 | 2 | ✅ | ✅ | ✅ |
+| 菜单折叠 | 1 | ✅ | ✅ | ✅ |
+| 配置中心回归（5 页签、切换） | 2 | ✅ | ✅ | ✅ |
+| 1024 窄屏 | 1 | ✅ | ✅ | ✅ |
+| 390 窄屏 | 2 | ✅ | ✅ | ✅ |
+| 权限（viewer/operator、无权限深链） | 7 | ✅ | ✅ | ✅ |
+| 控制台无 JS 异常/错误日志 | 1 | ✅ | ✅ | ✅ |
+| **合计** | **39** | **39/39** | **39/39** | **39/39** |
+
+回归：
+
+| 层 | R1 | R2 | R3 |
+| --- | --- | --- | --- |
+| HTTP API（会话/审批/字典/参数/日志/通知/RBAC 等） | 157 通过 / 0 失败 / 1 跳过 | 157 / 0 / 1 | 158 / 0 / 1 |
+| 离线自测 | 95/95 | 95/95 | 95/95 |
+
+跳过的 1 项仍为“Web 端达到 48000 token 触发压缩事件”，与本次拆分无关。
+
+### 59.3 关键断言
+
+- 独立页：`#/config/dicts` 出现 `.dict-admin` 且不存在 `.config-tabs`；`#/config/params` 同理；页头标题分别为“字典管理”“系统参数”。
+- 深链/刷新：直接打开 `http://localhost:5170/#/config/dicts` 与 `Page.reload` 后仍停留在字典页；前进/后退在字典与参数页之间正确切换并更新 Hash。
+- 菜单：`.rail-child.active` 文本与当前页一致；折叠后独立页内容仍渲染，展开恢复。
+- 字典：搜索 `log.` 精确过滤出 4 个类型；`新增类型` 弹窗标题为“新增字典类型”；UI 停用 `notification.level` 后 `/api/dicts` 立即不再返回，重新启用后恢复。
+- 参数：secret 值显示 `******`；API 新增参数后点击“刷新”即可看到新键与缓存版本变化，删除后刷新消失。
+- 权限：viewer 可读两页但“新增”按钮禁用、侧栏无系统管理，无权限深链被守卫拦回；operator 两页新增按钮可用。
+- 配置中心：页签数量为 5，且不含“字典管理/系统参数”，其余页签可正常切换。
+- 控制台：全程无 `Runtime.exceptionThrown`、无 error 级 `Log.entryAdded`/`console.error`。
+
+### 59.4 发现与修复
+
+1. **前端构建未同步到静态托管目录**：只执行 `npm run build` 时，5170 仍返回旧 bundle（配置中心仍显示 7 个页签）。处置：`npm run build` 后补 `dotnet build`，把 `wwwroot` 复制到 `bin/Debug/net11.0/wwwroot` 并核验新哈希文件。文档已标注该步骤。
+2. **1024 宽度双列过挤**：独立页失去配置中心弹窗宽度后，900px 断点在 1024 视口仍为双列，左右表格同时被压缩。处置：断点提升到 1100px，1024 下切为单列，截图复核。
+3. 无后端缺陷；未修改接口、表结构与种子数据。
+
+### 59.5 截图
+
+每轮 10 张，共 30 张，`screenshots/split-r{1,2,3}-*.jpg`。代表：
+
+- [split-r1-dicts.jpg](../screenshots/split-r1-dicts.jpg)：字典独立页（无配置中心页签）
+- [split-r1-params.jpg](../screenshots/split-r1-params.jpg)：系统参数独立页与 `******` 掩码
+- [split-r2-dicts-refresh.jpg](../screenshots/split-r2-dicts-refresh.jpg)：刷新后仍停留字典页
+- [split-r3-config-center.jpg](../screenshots/split-r3-config-center.jpg)：配置中心仅剩 5 页签
+- [split-r2-1024-dicts.jpg](../screenshots/split-r2-1024-dicts.jpg)：1024 单列布局
+- [split-r3-390-params.jpg](../screenshots/split-r3-390-params.jpg)：390 窄屏参数页
+- [split-r1-viewer-dicts.jpg](../screenshots/split-r1-viewer-dicts.jpg)：viewer 只读
+- [split-r2-params-light.jpg](../screenshots/split-r2-params-light.jpg)：亮色主题
+
+### 59.6 限制
+
+- 系统参数没有独立“启用/禁用”字段，保持现有 `isEditable` / `isPublic` 开关；本轮未新增数据库字段，“启停”仅指字典类型/项开关。
+- 1024/390 为无头 Chrome `Emulation.setDeviceMetricsOverride`，非真机。
+- 浏览器测试通过 localStorage 注入 viewer/operator 令牌模拟角色；令牌不含真实第三方身份。
+- 对话链路与模型仍为离线 Mock，本轮不涉及真实模型。
+- 前端只验证生产构建产物，未单独跑 Vite 开发态；`vue-tsc` 与 `vite build` 均为 0 警告 0 错误。
+
+### 59.7 构建与提交
+
+| 项目 | 结果 |
+| --- | --- |
+| `npm run build`（vue-tsc + vite） | **0 警告 / 0 错误** |
+| `dotnet build AgentHarness.sln` | **0 警告 / 0 错误** |
+| 提交 | 见下一条提交（独立页拆分、断点调整、文档与 30 张截图） |
+
+拆分提交 SHA：`待回填`
+
+

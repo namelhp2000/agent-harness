@@ -19,6 +19,8 @@ import ChatComposer from './components/ChatComposer.vue'
 import ToolTimeline from './components/ToolTimeline.vue'
 import ChatRightPanel from './components/ChatRightPanel.vue'
 import ConfigCenter from './components/ConfigCenter.vue'
+import DictAdmin from './components/DictAdmin.vue'
+import ParamAdmin from './components/ParamAdmin.vue'
 import UserAdmin from './components/UserAdmin.vue'
 import RoleAdmin from './components/RoleAdmin.vue'
 import MenuAdmin from './components/MenuAdmin.vue'
@@ -2091,6 +2093,8 @@ function fail(error: unknown) {
           @continue-session="continueSessionFromHome"
           @open-notifications="openNotifications"
         />
+        <DictAdmin v-if="currentPage?.code === 'config.dicts'" inline :model-value="true" />
+        <ParamAdmin v-else-if="currentPage?.code === 'config.params'" inline :model-value="true" />
         <ConfigCenter
           v-else-if="currentPage?.component === 'config'" inline :model-value="true" :tab="configTab"
           :models="models" @changed="handleConfigChanged"

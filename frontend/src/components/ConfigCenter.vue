@@ -14,8 +14,6 @@ import type {
 } from '../types'
 import PermissionButton from './PermissionButton.vue'
 import ListPager from './ListPager.vue'
-import DictAdmin from './DictAdmin.vue'
-import ParamAdmin from './ParamAdmin.vue'
 
 const props = defineProps<{ modelValue: boolean; models: string[]; inline?: boolean; tab?: string }>()
 const emit = defineEmits<{
@@ -38,15 +36,13 @@ const dialogProps = computed(() => (props.inline ? {} : {
   class: 'config-center-dialog',
 }))
 
-type TabName = 'agents' | 'models' | 'tools' | 'mcp' | 'skills' | 'dicts' | 'params'
+type TabName = 'agents' | 'models' | 'tools' | 'mcp' | 'skills'
 const tabs: { name: TabName; label: string; hint: string }[] = [
   { name: 'agents', label: '智能体', hint: '为每个智能体绑定模型、指令与能力范围' },
   { name: 'models', label: '模型', hint: '模型厂商、endpoint 与密钥环境变量' },
   { name: 'tools', label: '工具', hint: '内置模块参数与工具级开关' },
   { name: 'mcp', label: 'MCP', hint: 'stdio / HTTP 服务器连接' },
   { name: 'skills', label: '技能', hint: '技能库、来源扫描与智能体绑定' },
-  { name: 'dicts', label: '字典管理', hint: '字典类型与字典项：树形层级、标签色、启停与内置标记' },
-  { name: 'params', label: '系统参数', hint: '分组参数、值类型、敏感加密与运行时热更新' },
 ]
 
 /** 每个页签对应一个页面权限码（后端菜单），无该码时页签不渲染、接口也会 403。 */
@@ -62,7 +58,7 @@ const canBrowse = computed(() => can('skills.browse'))
 const canImport = computed(() => can('skills.import'))
 const canManage = computed(() => canCreate.value || canEdit.value || canDelete.value || canToggle.value)
 /** 智能体/模型/工具/MCP 使用通用工具栏；技能、字典、参数页签有各自的工具栏。 */
-const isCrudTab = computed(() => !['skills', 'dicts', 'params'].includes(tab.value))
+const isCrudTab = computed(() => !['skills'].includes(tab.value))
 function tabCount(name: TabName): number | null {
   const counts: Record<string, number | null> = {
     agents: agents.value.length,
@@ -70,8 +66,6 @@ function tabCount(name: TabName): number | null {
     tools: tools.value.length,
     mcp: mcps.value.length,
     skills: skills.value.length,
-    dicts: null,
-    params: null,
   }
   return counts[name] ?? null
 }
@@ -119,7 +113,7 @@ const skillSettingsRef = ref<HTMLElement | null>(null)
 /** 新增目录来源时，名称是否仍跟随路径自动推导。 */
 const skillNameAuto = ref(true)
 const builtinVisibleToAgents = ref(true)
-const enabled = ref<Record<TabName, boolean>>({ agents: true, models: true, tools: true, mcp: true, skills: true, dicts: true, params: true })
+const enabled = ref<Record<TabName, boolean>>({ agents: true, models: true, tools: true, mcp: true, skills: true })
 const switching = reactive(new Set<string>())
 
 const editorType = ref<TabName>('agents')
@@ -890,8 +884,6 @@ const currentListCount = computed(() => ({
   tools: tools.value.length,
   mcp: mcps.value.length,
   skills: skills.value.length,
-  dicts: 0,
-  params: 0,
 })[tab.value])
 const isEditing = computed(() => Boolean(editingId.value))
 /** 保存按钮的权限码随“新增/编辑”切换，与后端 POST/PUT 的校验保持一致。 */
@@ -1468,8 +1460,6 @@ function editorSubtitle() {
     tools: '内置模块控制全局工具行为；工具覆盖按名称启用或禁用。',
     mcp: 'stdio 启动本地进程，HTTP 连接 Streamable MCP 服务。',
     skills: '来源决定从哪里发现技能；智能体绑定只决定谁能用。',
-    dicts: '维护字典类型与字典项；保存后缓存失效，登录用户立即读到新值。',
-    params: '分组管理系统参数；敏感值加密存储，修改后无需重启即可生效。',
   }[editorType.value]
 }
 
@@ -2021,8 +2011,6 @@ function emptyTitle(kind: TabName) {
     tools: '还没有工具配置',
     mcp: '还没有 MCP 服务器',
     skills: '还没有技能配置',
-    dicts: '还没有字典类型',
-    params: '还没有系统参数',
   }[kind]
 }
 
@@ -2034,8 +2022,6 @@ function emptyDescription(kind: TabName) {
     tools: '内置模块会随 appsettings 自动初始化，也可以新增工具级开关。',
     mcp: '添加 stdio 或 HTTP MCP 服务器，把外部工具接入智能体。',
     skills: '添加技能目录或内联技能，让智能体按需加载领域知识。',
-    dicts: '新增字典类型后即可维护字典项与树形层级。',
-    params: '新增参数后，读取方按参数键获取值，修改即时生效。',
   }[kind]
 }
 </script>
@@ -2102,13 +2088,7 @@ function emptyDescription(kind: TabName) {
         class="config-alert"
       />
 
-      <div v-if="tab === 'dicts'" class="config-subpage">
-        <DictAdmin inline :model-value="true" />
-      </div>
-      <div v-else-if="tab === 'params'" class="config-subpage">
-        <ParamAdmin inline :model-value="true" />
-      </div>
-      <div v-else-if="tab === 'agents'">
+      <div v-if="tab === 'agents'">
         <el-table
           v-loading="loading" element-loading-text="正在加载智能体…" :data="pagedAgents"
           row-key="id" size="small" class="config-table" max-height="460"
@@ -3931,6 +3911,4 @@ function emptyDescription(kind: TabName) {
 
 <style scoped>
 /* 字典/参数以页签形式嵌入配置中心：去掉子页面的外框与重复标题。 */
-.config-subpage :deep(.page-panel) { border: 0; background: transparent; padding: 0; min-height: 0; }
-.config-subpage :deep(.inline-page-head) { display: none; }
 </style>

@@ -580,7 +580,7 @@ function fail(error: unknown) {
 .dict-preview-node code { font-family: var(--mono); font-size: 11px; color: var(--muted); }
 .cell-main { display: flex; align-items: center; gap: 6px; font-weight: 500; }
 .cell-sub { font-size: 12px; color: var(--muted); }
-@media (max-width: 900px) {
+@media (max-width: 1100px) {
   .dict-layout { grid-template-columns: minmax(0, 1fr); }
 }
 </style>

@@ -961,11 +961,12 @@ pnpm run build
 
 ### 15.1 前端结构
 
-- 配置中心新增两个页签：`字典管理`（`/config/dicts`）与 `系统参数`（`/config/params`），复用后端菜单下发的页面码与按钮码；无权限时页签不渲染，接口同时 403。
+- `字典管理`（`/config/dicts`）与 `系统参数`（`/config/params`）是**独立页面**，由菜单树中的 `config.dicts` / `config.params` 直接路由，不再作为配置中心内部页签；配置中心仅保留智能体/模型/工具/MCP/技能五个页签。页面复用后端菜单下发的页面码与按钮码，无权限时守卫回退，接口同时 403。
+- 独立页直接复用 `DictAdmin.vue` / `ParamAdmin.vue` 的内联模式（`inline`），页头、搜索、分页、弹窗与主题样式与其它独立页保持一致；深链、刷新、前进后退均由现有 Hash 路由守卫处理。
 - `frontend/src/dicts.ts`：登录后拉取 `/api/dicts` 并缓存类型/项；`reloadDicts()` 在管理端保存后刷新；`dictLabel/dictColor/dictItems` 统一提供“字典优先 + 调用方回退”的读取方式。
 - `DictTag.vue`：状态标签组件，props 为 `code/value/fallback/type/size/effect`；标签色来自字典项 `tagColor`，字典不可用时自动退回静态文案。
 - 通知抽屉、公告管理、日志中心已迁移到字典标签；`features.dicts.enabled=false` 时整体回退到原静态映射，行为与旧版本一致。
-- 窄屏：类型/字典项在 ≤900px 折为单列，≤720px 使用移动端抽屉导航；表格横向滚动由 Element Plus 容器承担，页面本身不产生横向溢出。
+- 窄屏：类型/字典项在 ≤1100px 折为单列，≤720px 使用移动端抽屉导航；表格横向滚动由 Element Plus 容器承担，页面本身不产生横向溢出。
 
 ### 15.2 管理页交互
 
