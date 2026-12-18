@@ -4259,7 +4259,7 @@ R2 关键事件：`tool_start {name:"", category:"unknown"}` → `tool_end {isEr
 
 ### 62.5 提交
 
-本轮提交 SHA：`待回填`。
+本轮提交 SHA：`7f78bcb`（`fix(tools): 修复本地模型空工具名，增强流式解析与未知工具提示`）。
 
 ### 62.6 限制
 
