@@ -266,7 +266,7 @@ public sealed class SystemParameterService
             throw new InvalidOperationException("参数键只能包含字母、数字、点、短横线与下划线，长度 1-128。");
         }
 
-        string valueType = NormalizeType(input.ValueType);
+        string valueType = ResolveValueType(input.ValueType);
         string? validation = ValidateValue(valueType, input.ParamValue);
         if (validation is not null)
         {
@@ -326,7 +326,7 @@ public sealed class SystemParameterService
             throw new InvalidOperationException($"参数 '{key}' 为系统内置只读项，不允许修改。");
         }
 
-        string valueType = NormalizeType(input.ValueType ?? entity.ValueType);
+        string valueType = ResolveValueType(input.ValueType ?? entity.ValueType);
         if (!string.Equals(valueType, NormalizeType(entity.ValueType), StringComparison.OrdinalIgnoreCase) &&
             string.IsNullOrEmpty(input.ParamValue))
         {
@@ -491,6 +491,22 @@ public sealed class SystemParameterService
     {
         string type = (valueType ?? string.Empty).Trim().ToLowerInvariant();
         return ValueTypes.Contains(type, StringComparer.OrdinalIgnoreCase) ? type : "string";
+    }
+
+    /// <summary>
+    /// 写入前显式校验请求中的值类型：未知类型必须报错，不能静默归一化成 string，
+    /// 否则管理端拼错类型时参数会被悄悄存成字符串，排查成本很高。
+    /// </summary>
+    private static string ResolveValueType(string? valueType)
+    {
+        string type = (valueType ?? string.Empty).Trim().ToLowerInvariant();
+        if (!ValueTypes.Contains(type, StringComparer.OrdinalIgnoreCase))
+        {
+            throw new InvalidOperationException(
+                $"值类型非法：'{valueType}'（可选 string / number / bool / json / secret）。");
+        }
+
+        return type;
     }
 
     private static string NormalizeGroup(string? group)

@@ -276,6 +276,22 @@ internal static partial class SelfTestRunner
         Assert(SystemParameterService.ValidateValue("json", "{oops}") is not null, "非法 JSON 应被拒绝");
         Assert(SystemParameterService.ValidateValue("json", "{\"a\":1}") is null, "合法 JSON 应通过");
 
+        // 值类型拼错时必须报错：早期实现会先 NormalizeType 再校验，导致 bogus 被存成 string。
+        bool badTypeRejected = false;
+        try
+        {
+            await service.CreateAsync(
+                new ParameterInput("self.test.badtype", "tests", "非法类型", "bogus", "x", null, false, true),
+                "self-test");
+        }
+        catch (InvalidOperationException)
+        {
+            badTypeRejected = true;
+        }
+
+        Assert(badTypeRejected, "未知值类型应在写入前被拒绝，而不是静默归一化为 string");
+        Assert(await service.FindAsync("self.test.badtype") is null, "被拒绝的非法类型参数不应落库");
+
         ParameterView created = await service.CreateAsync(
             new ParameterInput("self.test.flag", "tests", "自测开关", "bool", "true", "自测参数", true, true),
             "self-test");
