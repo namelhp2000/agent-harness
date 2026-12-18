@@ -353,6 +353,11 @@ public sealed class FileSystemTools
 
     public string SearchFiles(string pattern = "*")
     {
+        if (string.IsNullOrWhiteSpace(pattern))
+        {
+            return "错误：pattern 不能为空。";
+        }
+
         if (pattern.Contains("..", StringComparison.Ordinal))
         {
             return "错误：pattern 非法。";
