@@ -4194,7 +4194,9 @@ API 回归脚本（每轮独立创建/清理，26 项断言）：
 | `npm run build`（vue-tsc + vite） | **0 警告 / 0 错误** |
 | `dotnet build AgentHarness.sln` | **0 警告 / 0 错误** |
 | 离线自测 | 97/97 × 3 |
-| 提交 | schema/代码/前端/文档/18 张截图 |
+| 提交 | schema/代码/前端/文档/21 张截图 |
+
+本轮提交 SHA：`9de5f73`（`feat(elicitation): 内置 ask_user 多题表单与 user_input 事件，修复超时/断流/校验问题`）。
 
 ### 61.7 限制
 
