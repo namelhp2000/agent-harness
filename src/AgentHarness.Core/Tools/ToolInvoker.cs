@@ -60,7 +60,15 @@ public sealed class ToolInvoker
         {
             activity?.SetStatus(ActivityStatusCode.Error, "unknown tool");
             string available = string.Join(", ", tools.Select(t => t.Name).Take(40));
-            string message = $"错误：不存在名为 '{call.Name}' 的工具。可用工具：{available}";
+            // 空工具名通常来自模型/网关的流式分片丢失 function.name：必须拒绝执行并给出可操作诊断，
+            // 而不是当成普通未知工具静默失败（否则模型只会看到 ''，不知道如何纠正）。
+            string message = string.IsNullOrWhiteSpace(call.Name)
+                ? $"错误：模型返回的工具调用缺少工具名（call_id={call.CallId}），本次调用已拒绝执行。" +
+                  $"请检查模型/网关的流式 tool_calls 分片是否丢失 function.name，并改用有效工具名重试。" +
+                  $"可用工具：{available}"
+                : $"错误：不存在名为 '{call.Name}' 的工具，本次调用已拒绝执行。可用工具：{available}。" +
+                  "请改用上述有效工具名重试，不要重复调用未知工具。";
+            this._logger.Warn("tool", $"拒绝工具调用（call_id={call.CallId}，name='{call.Name}'）：工具名缺失或未知。");
             // 模型可能凭空生成工具名：仍要出工具卡片，避免用户只看到模型自说自话。
             sink.Emit(new ToolCallStartedEvent(call.CallId, call.Name, call.RawArguments));
             sink.Emit(new ToolCallCompletedEvent(call.CallId, call.Name, true, message, TimeSpan.Zero) { ResultText = message });

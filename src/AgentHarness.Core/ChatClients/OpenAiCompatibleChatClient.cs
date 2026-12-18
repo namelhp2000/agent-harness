@@ -132,15 +132,30 @@ public sealed class OpenAiCompatibleChatClient : IChatClient
         {
             foreach (JsonElement toolCall in toolCalls.EnumerateArray())
             {
-                JsonElement function = toolCall.GetProperty("function");
-                string callId = toolCall.TryGetProperty("id", out JsonElement id) ? id.GetString() ?? string.Empty : string.Empty;
-                string name = function.TryGetProperty("name", out JsonElement nameElement) ? nameElement.GetString() ?? string.Empty : string.Empty;
-                string rawArgs = function.TryGetProperty("arguments", out JsonElement argsElement)
-                    ? argsElement.ValueKind == JsonValueKind.String ? argsElement.GetString() ?? "{}" : argsElement.GetRawText()
-                    : "{}";
+                if (toolCall.ValueKind != JsonValueKind.Object ||
+                    !toolCall.TryGetProperty("function", out JsonElement function) ||
+                    function.ValueKind != JsonValueKind.Object)
+                {
+                    continue;
+                }
+
+                string callId = ReadString(toolCall, "id");
+                // name 可能缺失或为空：原样交给工具运行时拒绝，并给出结构化诊断，便于定位模型/网关问题。
+                string name = MergeToolName(string.Empty, ReadToolName(toolCall, function));
+                string rawArgs = ReadToolArguments(function);
 
                 result.Contents.Add(new FunctionCallContent(callId, name, ParseArguments(rawArgs), rawArgs));
             }
+        }
+
+        // 旧版 function_call（部分本地模型 / 代理仍在使用）：与 tool_calls 二选一，避免重复执行。
+        if (!result.HasFunctionCalls &&
+            message.TryGetProperty("function_call", out JsonElement legacyFunction) &&
+            legacyFunction.ValueKind == JsonValueKind.Object)
+        {
+            string name = ReadToolName(default, legacyFunction);
+            string rawArgs = ReadToolArguments(legacyFunction);
+            result.Contents.Add(new FunctionCallContent(string.Empty, name, ParseArguments(rawArgs), rawArgs));
         }
 
         string? finishText = choice.TryGetProperty("finish_reason", out JsonElement finish) && finish.ValueKind == JsonValueKind.String
@@ -183,6 +198,11 @@ public sealed class OpenAiCompatibleChatClient : IChatClient
         using var reader = new StreamReader(stream, Encoding.UTF8);
 
         var toolCallAccumulator = new Dictionary<int, (string Id, string Name, StringBuilder Arguments)>();
+        // 旧版 function_call 通常没有 index：单独累加后再并入批次，兼容 Ollama/老代理的流式输出。
+        string legacyFunctionId = string.Empty;
+        string legacyFunctionName = string.Empty;
+        var legacyFunctionArguments = new StringBuilder();
+        bool sawLegacyFunctionCall = false;
         ChatFinishReason? finishReason = null;
         UsageDetails? usage = null;
         string? responseId = null;
@@ -321,48 +341,87 @@ public sealed class OpenAiCompatibleChatClient : IChatClient
             {
                 foreach (JsonElement toolCall in toolCalls.EnumerateArray())
                 {
-                    int index = toolCall.TryGetProperty("index", out JsonElement indexElement) ? indexElement.GetInt32() : 0;
+                    if (toolCall.ValueKind != JsonValueKind.Object)
+                    {
+                        continue;
+                    }
+
+                    int index = ReadToolCallIndex(toolCall);
                     if (!toolCallAccumulator.TryGetValue(index, out (string Id, string Name, StringBuilder Arguments) entry))
                     {
                         entry = (string.Empty, string.Empty, new StringBuilder());
                     }
 
-                    if (toolCall.TryGetProperty("id", out JsonElement toolCallId) && toolCallId.ValueKind == JsonValueKind.String)
+                    string callId = ReadString(toolCall, "id");
+                    if (callId.Length > 0)
                     {
-                        entry.Id = toolCallId.GetString() ?? entry.Id;
+                        entry.Id = callId;
                     }
 
-                    if (toolCall.TryGetProperty("function", out JsonElement function))
+                    // 兼容两种分片形态：标准 function.name，以及少数网关把 name 提到 tool_call 顶层。
+                    if (toolCall.TryGetProperty("function", out JsonElement function) && function.ValueKind == JsonValueKind.Object)
                     {
-                        if (function.TryGetProperty("name", out JsonElement nameElement) && nameElement.ValueKind == JsonValueKind.String)
-                        {
-                            entry.Name = nameElement.GetString() ?? entry.Name;
-                        }
-
-                        if (function.TryGetProperty("arguments", out JsonElement argsElement) && argsElement.ValueKind == JsonValueKind.String)
-                        {
-                            entry.Arguments.Append(argsElement.GetString());
-                        }
+                        entry.Name = MergeToolName(entry.Name, ReadToolName(toolCall, function));
+                        AppendToolArguments(entry.Arguments, function);
+                    }
+                    else
+                    {
+                        entry.Name = MergeToolName(entry.Name, ReadString(toolCall, "name"));
+                        AppendToolArguments(entry.Arguments, toolCall);
                     }
 
                     toolCallAccumulator[index] = entry;
                 }
             }
+
+            // 旧版 function_call 增量：只有 name/arguments，没有 index/id。
+            if (delta.TryGetProperty("function_call", out JsonElement legacyDelta) && legacyDelta.ValueKind == JsonValueKind.Object)
+            {
+                sawLegacyFunctionCall = true;
+                string legacyId = ReadString(delta, "id");
+                if (legacyId.Length > 0)
+                {
+                    legacyFunctionId = legacyId;
+                }
+
+                legacyFunctionName = MergeToolName(legacyFunctionName, ReadToolName(default, legacyDelta));
+                AppendToolArguments(legacyFunctionArguments, legacyDelta);
+            }
         }
 
-        if (toolCallAccumulator.Count > 0)
+        var calls = new List<FunctionCallContent>();
+        foreach (KeyValuePair<int, (string Id, string Name, StringBuilder Arguments)> entry in toolCallAccumulator.OrderBy(kvp => kvp.Key))
         {
-            var finalUpdate = new ChatResponseUpdate { FinishReason = ChatFinishReason.ToolCalls, ResponseId = responseId, Usage = usage };
-            foreach (KeyValuePair<int, (string Id, string Name, StringBuilder Arguments)> entry in toolCallAccumulator.OrderBy(kvp => kvp.Key))
+            string rawArguments = entry.Value.Arguments.ToString();
+            calls.Add(new FunctionCallContent(
+                entry.Value.Id,
+                entry.Value.Name,
+                ParseArguments(rawArguments),
+                rawArguments));
+        }
+
+        if (sawLegacyFunctionCall)
+        {
+            string rawArguments = legacyFunctionArguments.ToString();
+            calls.Add(new FunctionCallContent(
+                legacyFunctionId,
+                legacyFunctionName,
+                ParseArguments(rawArguments),
+                rawArguments));
+        }
+
+        if (calls.Count > 0)
+        {
+            foreach (FunctionCallContent call in calls.Where(call => string.IsNullOrWhiteSpace(call.Name)))
             {
-                string rawArguments = entry.Value.Arguments.ToString();
-                finalUpdate.Contents.Add(new FunctionCallContent(
-                    entry.Value.Id,
-                    entry.Value.Name,
-                    ParseArguments(rawArguments),
-                    rawArguments));
+                this._logger.Warn(
+                    "model",
+                    $"模型返回的工具调用缺少 function.name（call_id={call.CallId}），将交由工具运行时拒绝；" +
+                    "请检查模型/网关的流式 tool_calls 分片是否丢失 name 字段。");
             }
 
+            var finalUpdate = new ChatResponseUpdate { FinishReason = ChatFinishReason.ToolCalls, ResponseId = responseId, Usage = usage };
+            finalUpdate.Contents.AddRange(calls);
             yield return finalUpdate;
             finishReason ??= ChatFinishReason.ToolCalls;
         }
@@ -809,6 +868,106 @@ public sealed class OpenAiCompatibleChatClient : IChatClient
         "refusal" or "content_filter" => ChatFinishReason.ContentFilter,
         _ => ChatFinishReason.Stop,
     };
+
+    private static string ReadString(JsonElement element, string propertyName)
+    {
+        if (element.ValueKind != JsonValueKind.Object ||
+            !element.TryGetProperty(propertyName, out JsonElement value) ||
+            value.ValueKind != JsonValueKind.String)
+        {
+            return string.Empty;
+        }
+
+        return value.GetString() ?? string.Empty;
+    }
+
+    private static int ReadToolCallIndex(JsonElement toolCall)
+    {
+        if (!toolCall.TryGetProperty("index", out JsonElement index))
+        {
+            return 0;
+        }
+
+        return index.ValueKind switch
+        {
+            JsonValueKind.Number when index.TryGetInt32(out int value) => value,
+            JsonValueKind.String when int.TryParse(index.GetString(), out int parsed) => parsed,
+            _ => 0,
+        };
+    }
+
+    /// <summary>读取工具名：优先 function.name，回退到 tool_call 顶层的 name（部分网关如此）。</summary>
+    private static string ReadToolName(JsonElement toolCall, JsonElement function)
+    {
+        string name = ReadString(function, "name");
+        return name.Length > 0 ? name : ReadString(toolCall, "name");
+    }
+
+    /// <summary>读取 arguments：字符串原样返回；少数实现直接给对象，转成 JSON 文本。</summary>
+    private static string ReadToolArguments(JsonElement container)
+    {
+        if (container.ValueKind != JsonValueKind.Object ||
+            !container.TryGetProperty("arguments", out JsonElement arguments))
+        {
+            return "{}";
+        }
+
+        return arguments.ValueKind switch
+        {
+            JsonValueKind.String => arguments.GetString() ?? "{}",
+            JsonValueKind.Object or JsonValueKind.Array => arguments.GetRawText(),
+            JsonValueKind.Null or JsonValueKind.Undefined => "{}",
+            _ => arguments.GetRawText(),
+        };
+    }
+
+    private static void AppendToolArguments(StringBuilder builder, JsonElement container)
+    {
+        if (container.ValueKind != JsonValueKind.Object ||
+            !container.TryGetProperty("arguments", out JsonElement arguments))
+        {
+            return;
+        }
+
+        if (arguments.ValueKind == JsonValueKind.String)
+        {
+            builder.Append(arguments.GetString());
+        }
+        else if (arguments.ValueKind is JsonValueKind.Object or JsonValueKind.Array)
+        {
+            builder.Append(arguments.GetRawText());
+        }
+    }
+
+    /// <summary>
+    /// 合并流式 name 分片：空值绝不覆盖已有名称；重复整名去重，累积前缀取更长者，其余按分片拼接。
+    /// 这样既能修复“name 后到分片”，也能兼容少见的 name 逐字符流式输出。
+    /// </summary>
+    private static string MergeToolName(string current, string? incoming)
+    {
+        if (string.IsNullOrWhiteSpace(incoming))
+        {
+            return current;
+        }
+
+        string next = incoming.Trim();
+        if (current.Length == 0)
+        {
+            return next;
+        }
+
+        if (string.Equals(current, next, StringComparison.Ordinal) || current.EndsWith(next, StringComparison.Ordinal))
+        {
+            return current;
+        }
+
+        if (next.StartsWith(current, StringComparison.Ordinal))
+        {
+            return next;
+        }
+
+        return current + next;
+    }
 
     private static JsonElement ParseArguments(string raw)
     {

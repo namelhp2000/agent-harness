@@ -53,6 +53,30 @@ const argsSummary = computed(() => {
   return truncate(raw)
 })
 
+/** 工具分类的中文标签：避免把 general/generic/unknown 等内部值直接暴露给用户。 */
+const CATEGORY_LABELS: Record<string, string> = {
+  general: '通用',
+  generic: '通用',
+  file: '文件',
+  shell: '命令',
+  http: '网络',
+  todo: '待办',
+  mcp: 'MCP',
+  memory: '记忆',
+  skill: '技能',
+  elicitation: '反问',
+  unknown: '未知',
+}
+
+const missingName = computed(() => !(props.item.name || '').trim())
+const displayName = computed(() => (missingName.value ? '未知工具' : props.item.name!.trim()))
+const categoryText = computed(() => {
+  if (missingName.value) return '缺少工具名'
+  const key = (props.item.category || '').trim()
+  return CATEGORY_LABELS[key] || key
+})
+const unknownToolHint = computed(() => status.value === 'error' && !missingName.value && props.item.category === 'unknown')
+
 const statusText = computed(() => ({
   running: '执行中',
   done: props.item.durationMs != null ? formatDuration(props.item.durationMs) : '完成',
@@ -117,13 +141,19 @@ async function copyResult() {
       <el-icon v-else-if="status === 'denied'" color="var(--warn)"><WarningFilled /></el-icon>
       <el-icon v-else-if="status === 'cancelled'" color="var(--muted)"><WarningFilled /></el-icon>
       <el-icon v-else color="var(--ok)"><CircleCheckFilled /></el-icon>
-      <span class="tool-name">{{ item.name || item.callId }}</span>
-      <span v-if="item.category" class="tool-cat">{{ item.category }}</span>
+      <span class="tool-name" :class="{ 'is-missing': missingName }" :title="item.callId">{{ displayName }}</span>
+      <span v-if="item.category || missingName" class="tool-cat" :class="{ 'is-unknown': missingName || item.category === 'unknown' }">{{ categoryText }}</span>
       <span v-if="argsSummary" class="tool-args-summary" :title="item.arguments">{{ argsSummary }}</span>
       <span class="tool-status">{{ statusText }}</span>
       <el-icon><ArrowDown v-if="!open" /><ArrowRight v-else /></el-icon>
     </button>
     <div v-if="status === 'denied'" class="tool-denied-hint">审批被拒绝，工具未执行。</div>
+    <div v-if="missingName" class="tool-name-hint">
+      模型未返回工具名（流式 tool_calls 可能丢失 function.name），本次调用未执行。请重试，或检查模型服务的工具调用格式。
+    </div>
+    <div v-else-if="unknownToolHint" class="tool-name-hint">
+      模型请求了不在当前工具表中的工具，本次调用未执行。请让模型改用有效工具名重试。
+    </div>
     <template v-if="open">
       <div class="tool-section-label">参数</div>
       <pre>{{ prettyArgs }}</pre>

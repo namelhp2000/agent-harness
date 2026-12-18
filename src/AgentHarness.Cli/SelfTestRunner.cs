@@ -138,6 +138,9 @@ internal static partial class SelfTestRunner
             await RunTestAsync("反问四形态：纯文本 / 单选 / 多选 / 带其他的工具归一化", () => TestElicitationFormsAsync(logger));
             await RunTestAsync("user input 多题：单选/多选/文本/确认 + 逐题答案与检查点", () => TestUserInputMultiQuestionAsync(logger));
             await RunTestAsync("user input 校验：未知题型/重复选项/缺题/可选空答案", TestUserInputValidationAsync);
+            await RunTestAsync("工具名解析：空名/迟到分片/分片拼接/legacy function_call", TestToolNameParsingAsync);
+            await RunTestAsync("工具名兜底：空名与未知名拒绝执行且错误可读", () => TestToolNameRejectionAsync(logger));
+            await RunTestAsync("工具名端到端：空名不崩溃 / ask_user 恢复 / legacy 执行", () => TestToolNameEndToEndAsync(logger));
         }
         finally
         {

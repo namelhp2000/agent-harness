@@ -504,6 +504,13 @@ public sealed class WebHostState : IAsyncDisposable
     /// <summary>工具分类：用于前端给工具卡片打标签。</summary>
     public string ResolveToolCategory(string toolName)
     {
+        // 空工具名：模型流式分片丢失 function.name 时会走到这里，前端据此显示“未知工具”，
+        // 绝不能回退成 general/generic 之类看似正常的分类。
+        if (string.IsNullOrWhiteSpace(toolName))
+        {
+            return "unknown";
+        }
+
         if (this._toolCategories.TryGetValue(toolName, out string? category))
         {
             return category;
@@ -530,7 +537,9 @@ public sealed class WebHostState : IAsyncDisposable
             return "skill";
         }
 
-        return "general";
+        // 不在当前工具表中的名字（模型幻觉 / 旧会话里已移除的工具）统一标记 unknown，
+        // 让前端明确提示“未知工具”，而不是伪装成普通工具分类。
+        return "unknown";
     }
 
     public async Task<MetaDto> GetMetaAsync(string? agentId, CancellationToken cancellationToken)

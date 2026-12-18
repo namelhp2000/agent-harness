@@ -4204,3 +4204,67 @@ API 回归脚本（每轮独立创建/清理，26 项断言）：
 - 工具超时放宽（`timeout+30s`）由代码路径保证，未做 2 分钟以上的墙钟等待测试。
 - 1024/390 为无头 Chrome `Emulation.setDeviceMetricsOverride`，非真机。
 - 问题/答案审计保留 20 条上限；超长会话会淘汰最旧记录。
+
+## 62. 本地模型工具调用空工具名修复（2026-12-18，起点 HEAD `1062f89`）
+
+### 62.1 根因
+
+用户截图中 `ask_user` 参数完整，但工具卡片名称为空，运行时报
+“不存在名为 '' 的工具”。定位到四段链路叠加：
+
+| # | 位置 | 问题 | 结果 |
+| --- | --- | --- | --- |
+| 1 | `OpenAiCompatibleChatClient` 流式合并 | 后续分片若带 `name:""` 会覆盖已解析名称；name 迟到/逐段分片没有保护 | 空名进入调用 |
+| 2 | 同上 | 不识别 legacy `function_call`（流式与非流式），部分本地模型/代理走该字段 | 名称与参数可能整段丢失 |
+| 3 | `ToolInvoker` | 空名与未知名共用同一条 `不存在名为 ''` 文案，没有 call_id、原因与重试指引 | 模型无法自我纠正，只能盲试 |
+| 4 | 前端 `ToolCard` | 空名时用 callId 当名称，分类直接显示内部值（旧版本还会出现 `generic`） | 用户看到空白/误导卡片 |
+
+### 62.2 改动
+
+- 解析：`tool_calls` 按 index 合并 name/arguments；空 name 不覆盖已有名；支持 name 迟到、
+  name 逐段拼接、顶层 name 回退、arguments 为对象、legacy `function_call`（流式/非流式）。
+- 运行时：空名返回“缺少工具名（call_id=…），已拒绝执行”+可用工具+重试提示；
+  未知名返回“不存在名为 'x' 的工具，已拒绝执行”+可用工具+重试提示；均不执行、不崩溃。
+- 分类与展示：Web `ResolveToolCategory` 对空名/不在工具表的名字返回 `unknown`；
+  `ToolCard` 显示“未知工具 / 缺少工具名”，分类中文化，并给出原因提示；
+  `generic` 不再作为可见分类。
+- 自测：新增 3 组用例（解析、拒绝、端到端），覆盖空名、未知名、name 迟到分片、
+  name 分片拼接、legacy 流式/非流式、合法 `ask_user` 回归、legacy 真实工具执行。
+
+### 62.3 三轮验证
+
+| 轮次 | 方式 | 覆盖 | 结果 |
+| --- | --- | --- | --- |
+| R1 本地模型代码路径 | 离线自测 + OpenAI 兼容 SSE 桩（真实 `OpenAiCompatibleChatClient`） | 空名/迟到/分片/legacy/拒绝/ask_user 恢复 | **100/100** |
+| R2 真实 HTTP 栈 | Web 5170 + 本地 OpenAI 兼容桩（`/api/chat` 真流式） | 空名卡片 category=unknown、结构化错误回填、模型继续；未知名拒绝；name 迟到 `ask_user` 提问→回答→续跑 | 3/3 场景通过 |
+| R3 前端渲染 | 无头 Chrome CDP，暗色 + 390 | “未知工具/缺少工具名”、未知工具提示、展开结果错误文案、迟到回答历史回显、控制台 0 错误、scrollWidth=390 | 通过 |
+
+R2 关键事件：`tool_start {name:"", category:"unknown"}` → `tool_end {isError:true, result:"错误：模型返回的工具调用缺少工具名…"}`；
+迟到分片场景 `tool_start {name:"ask_user", category:"elicitation"}` → `user_input_required` →
+`user_input_resolved` → `tool_end` → 最终 `delta`。
+
+### 62.4 构建与截图
+
+| 项目 | 结果 |
+| --- | --- |
+| `npm run build`（vue-tsc + vite） | **0 警告 / 0 错误** |
+| `dotnet build AgentHarness.sln` | **0 警告 / 0 错误** |
+| 离线自测 | **100/100** |
+
+- [空名工具卡片（暗色）](../screenshots/tool-name-r3-empty-dark.png)
+- [空名卡片展开后的结构化错误](../screenshots/tool-name-r3-empty-expanded-dark.png)
+- [未知工具卡片](../screenshots/tool-name-r3-unknown-dark.png)
+- [390 窄屏](../screenshots/tool-name-r3-unknown-390-dark.png)
+- [迟到 name 的 ask_user 回答与续跑回显](../screenshots/tool-name-r3-late-dark.png)
+
+### 62.5 提交
+
+本轮提交 SHA：`待回填`。
+
+### 62.6 限制
+
+- 环境没有真实 Ollama/厂商密钥，R1/R2 使用 OpenAI 兼容 SSE 桩，但走的是生产
+  `OpenAiCompatibleChatClient` 与 Web `/api/chat` 同一代码路径；未验证真实模型的服务端行为差异。
+- 截图来自无头 Chrome 模拟 390 宽度，非真机；只覆盖暗色主题。
+- 未能获取用户原始请求体/分片日志（截图来自用户环境），因此“空名由哪一家厂商的哪种分片形态产生”
+  无法唯一确认；已用四种假设（空 name 覆盖、迟到分片、分片拼接、legacy function_call）逐一覆盖。
