@@ -595,7 +595,8 @@ public sealed class ChatClientAgent : AIAgent
             return true;
         }
 
-        ChatMessage answerMessage = ChatMessage.User(answer.Answer);
+        ChatMessage answerMessage = ChatMessage.User(
+            ElicitationValidation.ComposeAnswerText(request, answer));
         this.Append(state, answerMessage);
         state.ApiMessages.Add(answerMessage.Clone());
         await this.CheckpointAsync(state, cancellationToken).ConfigureAwait(false);

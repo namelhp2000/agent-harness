@@ -161,6 +161,59 @@ public sealed class MockChatClient : IChatClient
             }
         }
 
+        // 四形态演示钩子（仅当运行时装了 ask_user 工具时触发），用于离线验证：
+        // 纯文本 / 单选 / 多选 / 单选（多选）+「其他」。
+        if (FindTool(options, "ask_user") is AITool formAskTool)
+        {
+            if (Contains(text, "纯文本澄清"))
+            {
+                return Task.FromResult(ToolCall(formAskTool.Name, JsonSerializer.Serialize(new
+                {
+                    question = "请用一句话描述这次要优化的范围（不少于 6 个字）",
+                    allowFreeText = true,
+                    maxLength = 120,
+                    placeholder = "例如：登录页的表单校验",
+                })));
+            }
+
+            if (Contains(text, "单选澄清"))
+            {
+                return Task.FromResult(ToolCall(formAskTool.Name, JsonSerializer.Serialize(new
+                {
+                    question = "请选择本次改动的主目标",
+                    options = new[] { "修缺陷", "加功能", "重构" },
+                    allowFreeText = false,
+                    multiple = false,
+                })));
+            }
+
+            if (Contains(text, "多选其他", "多选+其他"))
+            {
+                return Task.FromResult(ToolCall(formAskTool.Name, JsonSerializer.Serialize(new
+                {
+                    question = "请选择受影响的模块（可多选，可自定义）",
+                    options = new[] { "前端", "后端", "数据库" },
+                    multiple = true,
+                    allowFreeText = false,
+                    allowOther = true,
+                    otherLabel = "其他模块",
+                })));
+            }
+
+            if (Contains(text, "其他澄清", "单选其他", "单选+其他"))
+            {
+                return Task.FromResult(ToolCall(formAskTool.Name, JsonSerializer.Serialize(new
+                {
+                    question = "请选择部署环境",
+                    options = new[] { "测试", "预发", "生产" },
+                    multiple = false,
+                    allowFreeText = false,
+                    allowOther = true,
+                    otherLabel = "Other",
+                })));
+            }
+        }
+
         // 多选 + 约束演示：用于离线验证结构化问题契约（多选、默认值、长度上限）。
         if (FindTool(options, "ask_user") is AITool multiAskTool && Contains(text, "多选澄清"))
         {

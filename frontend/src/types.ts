@@ -236,6 +236,10 @@ export interface SessionDetail {
     maxLength?: number | null
     defaultValue?: string | null
     placeholder?: string | null
+    /** 是否提供「其他」选项；选中后必须就地填写内容 */
+    allowOther?: boolean
+    /** 「其他」的展示名，缺省为「其他」 */
+    otherLabel?: string | null
   } | null
 }
 
@@ -270,6 +274,10 @@ export interface ElicitationPrompt {
   maxLength?: number | null
   defaultValue?: string | null
   placeholder?: string | null
+  /** 是否提供「其他」选项（仅在存在候选选项时生效） */
+  allowOther: boolean
+  /** 「其他」的展示名，后端未下发时用「其他」 */
+  otherLabel: string
   reason?: string | null
   /** 服务端创建时间（毫秒）；刷新后据此还原真实剩余时间。 */
   receivedAt: number

@@ -51,6 +51,15 @@ public sealed record ElicitationRequest(
     /// <summary>输入框占位提示。</summary>
     public string? Placeholder { get; init; }
 
+    /// <summary>
+    /// 是否在候选选项之外追加一个「其他」项；选中后必须就地填写内容。
+    /// 没有候选选项时无意义（纯文本问题由 <see cref="AllowFreeText"/> 表达）。
+    /// </summary>
+    public bool AllowOther { get; init; }
+
+    /// <summary>「其他」的展示名；null 时使用「其他」。仅用于展示，不进入选项值域。</summary>
+    public string? OtherLabel { get; init; }
+
     /// <summary>转为可持久化的会话状态（字段一一对应，避免两套模型漂移）。</summary>
     public PendingElicitationState ToState(DateTimeOffset createdAt) => new(
         this.Id,
@@ -70,13 +79,34 @@ public sealed record ElicitationRequest(
         MaxLength = this.MaxLength,
         DefaultValue = this.DefaultValue,
         Placeholder = this.Placeholder,
+        AllowOther = this.AllowOther,
+        OtherLabel = this.OtherLabel,
     };
 }
 
-/// <summary>用户回答。Selected 是选项值，Answer 是自由输入或被选中的文本。</summary>
+/// <summary>
+/// 用户回答。三类载荷刻意分开，避免「选中项」和「自定义文本」在传输中被压成一个字符串：
+/// <list type="bullet">
+/// <item><see cref="Selected"/>：选中的候选项值（不含「其他」）。</item>
+/// <item><see cref="OtherSelected"/> + <see cref="OtherText"/>：是否选了「其他」以及填写的内容。</item>
+/// <item><see cref="Answer"/>：自由输入框的文本（选择型问题可以为空）。</item>
+/// </list>
+/// 三者由服务端组合成一段可读文本写回模型上下文，前端不需要自己拼接。
+/// 旧客户端只发 <see cref="Answer"/> 或 <see cref="Selected"/> 时行为不变。
+/// </summary>
 public sealed record ElicitationAnswer(string Id, string Answer, IReadOnlyList<string>? Selected = null)
 {
-    public bool IsEmpty => string.IsNullOrWhiteSpace(this.Answer) && (this.Selected is null || this.Selected.Count == 0);
+    /// <summary>是否选择了「其他」；未选择时 <see cref="OtherText"/> 视为普通补充文本。</summary>
+    public bool OtherSelected { get; init; }
+
+    /// <summary>「其他」里填写的内容（未选择「其他」时可以为空）。</summary>
+    public string? OtherText { get; init; }
+
+    public bool IsEmpty =>
+        string.IsNullOrWhiteSpace(this.Answer) &&
+        (this.Selected is null || this.Selected.Count == 0) &&
+        !this.OtherSelected &&
+        string.IsNullOrWhiteSpace(this.OtherText);
 }
 
 /// <summary>
@@ -92,6 +122,12 @@ public static class ElicitationValidation
     public const int MaxOptionLength = 160;
 
     public const int MaxAnswerLength = 4000;
+
+    /// <summary>「其他」自定义内容的长度上限（等价于一个更长的选项值）。</summary>
+    public const int MaxOtherLength = 200;
+
+    /// <summary>「其他」的默认展示名。</summary>
+    public const string DefaultOtherLabel = "其他";
 
     /// <summary>规范化候选值：去空白、去重（忽略大小写）、截断超长项、限制数量。</summary>
     public static IReadOnlyList<string> NormalizeOptionValues(IEnumerable<string?>? values)
@@ -159,9 +195,71 @@ public static class ElicitationValidation
         return result;
     }
 
+    /// <summary>问题的「其他」展示名（后端与前端共用同一默认值，避免两处漂移）。</summary>
+    public static string OtherLabelOf(ElicitationRequest request)
+        => string.IsNullOrWhiteSpace(request.OtherLabel)
+            ? DefaultOtherLabel
+            : request.OtherLabel.Trim();
+
+    /// <summary>
+    /// 把结构化回答组合成写回模型上下文的一段文本：选中项、其他内容、自由补充各自成行。
+    /// 模型不需要猜哪段是选项、哪段是用户自己写的；纯文本问题原样返回。
+    /// </summary>
+    public static string ComposeAnswerText(ElicitationRequest request, ElicitationAnswer answer)
+    {
+        ArgumentNullException.ThrowIfNull(request);
+        ArgumentNullException.ThrowIfNull(answer);
+
+        string text = (answer.Answer ?? string.Empty).Trim();
+        IReadOnlyList<string> selected = NormalizeSelected(answer.Selected);
+        string otherText = (answer.OtherText ?? string.Empty).Trim();
+
+        if (selected.Count == 0 && !answer.OtherSelected)
+        {
+            // 纯文本问题，或用户只写了补充：原文回填，保持旧行为。
+            return text.Length > 0 ? text : otherText;
+        }
+
+        var parts = new List<string>();
+        if (selected.Count > 0)
+        {
+            parts.Add("已选：" + string.Join("、", selected));
+        }
+
+        if (answer.OtherSelected)
+        {
+            parts.Add($"{OtherLabelOf(request)}：{otherText}");
+        }
+        else if (otherText.Length > 0 && !string.Equals(otherText, text, StringComparison.Ordinal))
+        {
+            parts.Add("补充：" + otherText);
+        }
+
+        bool textDerived =
+            text.Length == 0 ||
+            string.Equals(text, string.Join("、", selected), StringComparison.Ordinal) ||
+            string.Equals(text, string.Join(", ", selected), StringComparison.Ordinal) ||
+            (selected.Count == 1 && string.Equals(text, selected[0], StringComparison.Ordinal)) ||
+            (otherText.Length > 0 && string.Equals(text, otherText, StringComparison.Ordinal));
+        if (!textDerived)
+        {
+            parts.Add("补充：" + text);
+        }
+
+        return parts.Count > 0 ? string.Join("\n", parts) : text;
+    }
+
     /// <summary>
     /// 校验回答是否满足问题约束；返回 null 表示通过，否则返回可直接展示给用户的错误文案。
     /// 服务端在唤醒挂起运行之前调用，防止前端校验被绕过。
+    ///
+    /// 与「其他」相关的规则：
+    /// <list type="bullet">
+    /// <item>问题未开放「其他」时不能提交其他项；</item>
+    /// <item>选了「其他」必须填写内容（这是唯一允许的“半空”状态，否则拒绝）；</item>
+    /// <item>「其他」计入选中数量，因此同样占用最小/最大选择数；</item>
+    /// <item>未选择「其他」但带了自定义文本时，按普通补充文本处理，不报错也不丢失。</item>
+    /// </list>
     /// </summary>
     public static string? Validate(ElicitationRequest request, ElicitationAnswer answer)
     {
@@ -170,7 +268,26 @@ public static class ElicitationValidation
 
         string text = (answer.Answer ?? string.Empty).Trim();
         IReadOnlyList<string> selected = NormalizeSelected(answer.Selected);
-        if (text.Length == 0 && selected.Count == 0)
+        string otherText = (answer.OtherText ?? string.Empty).Trim();
+        bool otherSelected = answer.OtherSelected;
+        int selectionCount = selected.Count + (otherSelected ? 1 : 0);
+
+        if (otherSelected && !request.AllowOther)
+        {
+            return "该问题不支持「其他」选项。";
+        }
+
+        if (otherSelected && otherText.Length == 0)
+        {
+            return $"选择了「{OtherLabelOf(request)}」后需要填写具体内容。";
+        }
+
+        if (otherText.Length > MaxOtherLength)
+        {
+            return $"「{OtherLabelOf(request)}」内容最多 {MaxOtherLength} 个字符（当前 {otherText.Length}）。";
+        }
+
+        if (text.Length == 0 && selectionCount == 0 && otherText.Length == 0)
         {
             return request.Required ? "请先选择或输入回答。" : null;
         }
@@ -186,31 +303,35 @@ public static class ElicitationValidation
             }
         }
 
-        if (!request.Multiple && selected.Count > 1)
+        if (!request.Multiple && selectionCount > 1)
         {
             return "该问题只允许选择一个选项。";
         }
 
-        if (request.MaxSelections is int maxSelections && selected.Count > maxSelections)
+        if (request.MaxSelections is int maxSelections && selectionCount > maxSelections)
         {
-            return $"最多选择 {maxSelections} 项。";
+            return $"最多选择 {maxSelections} 项（当前 {selectionCount} 项）。";
         }
 
-        if (selected.Count > 0 && selected.Count < Math.Max(0, request.MinSelections))
+        if (selectionCount > 0 && selectionCount < Math.Max(0, request.MinSelections))
         {
-            return $"至少选择 {request.MinSelections} 项。";
+            return $"至少选择 {request.MinSelections} 项（当前 {selectionCount} 项）。";
         }
 
         string joined = string.Join(", ", selected);
+        string composed = ComposeAnswerText(request, answer);
         bool derivedFromSelection =
-            selected.Count > 0 &&
+            selectionCount > 0 &&
             (text.Length == 0 ||
              string.Equals(text, joined, StringComparison.Ordinal) ||
-             (selected.Count == 1 && string.Equals(text, selected[0], StringComparison.Ordinal)));
+             string.Equals(text, composed, StringComparison.Ordinal) ||
+             (selected.Count == 1 && !otherSelected && string.Equals(text, selected[0], StringComparison.Ordinal)) ||
+             (otherText.Length > 0 && string.Equals(text, otherText, StringComparison.Ordinal)));
 
         if (!request.AllowFreeText && text.Length > 0 && !derivedFromSelection)
         {
-            // 只接受选项时，允许把选项的展示名作为回答回传（前端某些客户端只发 label）。
+            // 只接受选项时，允许把选项的展示名作为回答回传（前端某些客户端只发 label），
+            // 也允许回传「其他」里填的内容（它本身就是用户给出的答案）。
             bool matchesLabel = request.Options.Any(option =>
                 string.Equals(option.Label, text, StringComparison.Ordinal) ||
                 string.Equals(option.Value, text, StringComparison.Ordinal));
@@ -315,6 +436,10 @@ public sealed record PendingElicitationState(
 
     public string? Placeholder { get; init; }
 
+    public bool AllowOther { get; init; }
+
+    public string? OtherLabel { get; init; }
+
     /// <summary>还原为校验用的请求（断流/重启后回答走同一套校验）。</summary>
     public ElicitationRequest ToRequest() => new(
         this.Id,
@@ -333,6 +458,8 @@ public sealed record PendingElicitationState(
         MaxLength = this.MaxLength,
         DefaultValue = this.DefaultValue,
         Placeholder = this.Placeholder,
+        AllowOther = this.AllowOther,
+        OtherLabel = this.OtherLabel,
     };
 }
 

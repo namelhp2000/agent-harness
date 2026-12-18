@@ -109,13 +109,15 @@ public sealed class ElicitationBroker : IElicitationBroker
             MaxLength = request.MaxLength,
             DefaultValue = request.DefaultValue,
             Placeholder = request.Placeholder,
+            AllowOther = request.AllowOther,
+            OtherLabel = request.OtherLabel,
         });
 
         this._logger?.Info(
             "elicitation",
             $"begin id={request.Id} session={session.SessionId} source={request.Source} reason={request.Reason ?? "-"} " +
             $"options={request.Options.Count} multiple={request.Multiple} required={request.Required} " +
-            $"timeout={Math.Clamp(request.TimeoutSeconds, 5, 3600)}s");
+            $"other={request.AllowOther} timeout={Math.Clamp(request.TimeoutSeconds, 5, 3600)}s");
 
         return ticket;
     }
@@ -145,14 +147,19 @@ public sealed class ElicitationBroker : IElicitationBroker
                 return null;
             }
 
-            ticket.Sink.Emit(new ElicitationAnsweredEvent(id, answer.Answer, ticket.Request.Source)
+            // 事件里的 answer 与写回模型上下文的文本保持一致，避免前端/日志/模型看到三种说法。
+            string composed = ElicitationValidation.ComposeAnswerText(ticket.Request, answer);
+            ticket.Sink.Emit(new ElicitationAnsweredEvent(id, composed, ticket.Request.Source)
             {
                 Selected = answer.Selected,
+                OtherSelected = answer.OtherSelected,
+                OtherText = answer.OtherText,
             });
             this._logger?.Info(
                 "elicitation",
                 $"answered id={id} session={ticket.Session.SessionId} source={ticket.Request.Source} " +
-                $"selected={answer.Selected?.Count ?? 0} chars={answer.Answer.Length} elapsed={Elapsed(started)}");
+                $"selected={answer.Selected?.Count ?? 0} other={answer.OtherSelected} " +
+                $"chars={composed.Length} elapsed={Elapsed(started)}");
             return answer;
         }
         catch (TimeoutException)

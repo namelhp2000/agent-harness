@@ -256,18 +256,46 @@ button, input, textarea { font-family: inherit; }
 }
 .elicit-required { color: #f56c6c; margin-left: 2px; }
 .elicit-options { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 10px; }
-.elicit-options .el-button {
-  margin-left: 0;
+/* 选项用原生 button + role=radio/checkbox：选中态、焦点环与键盘操作都由组件自己控制。 */
+.elicit-option {
+  display: inline-flex; align-items: flex-start; gap: 6px;
   max-width: 100%;
-  height: auto;
   min-height: 32px;
   padding: 6px 12px;
+  border-radius: 8px;
+  border: 1px solid var(--line-strong);
+  background: rgba(15, 23, 42, 0.55);
+  color: inherit;
+  font: inherit;
+  font-size: 13px;
+  line-height: 1.5;
+  text-align: left;
   white-space: normal;
   overflow-wrap: anywhere;
-  text-align: left;
+  cursor: pointer;
+  transition: border-color 0.15s, background 0.15s, color 0.15s;
 }
-.elicit-option-desc { margin-left: 6px; color: var(--muted); font-size: 12px; }
+.elicit-option:hover:not(:disabled) { border-color: rgba(109, 124, 255, 0.75); }
+.elicit-option:focus-visible {
+  outline: 2px solid #6d7cff;
+  outline-offset: 2px;
+}
+.elicit-option.is-selected {
+  border-color: #6d7cff;
+  background: rgba(109, 124, 255, 0.2);
+  color: #e6e9ff;
+}
+.elicit-option:disabled { opacity: 0.6; cursor: not-allowed; }
+.elicit-option-mark {
+  width: 12px; flex: 0 0 12px; color: #8fa0ff; font-size: 12px; line-height: 1.5;
+}
+.elicit-option-body { display: inline-flex; flex-direction: column; min-width: 0; }
+.elicit-option-label { overflow-wrap: anywhere; }
+.elicit-option-other { border-style: dashed; }
+.elicit-other-input { margin-bottom: 8px; }
+.elicit-option-desc { margin-left: 6px; color: var(--muted); font-size: 12px; overflow-wrap: anywhere; }
 .elicit-hint { margin: 0 0 8px; color: var(--muted); font-size: 12px; }
+.elicit-count { margin-top: 4px; }
 .elicit-error { margin: 8px 0 0; color: #f56c6c; font-size: 12px; }
 .elicit-actions { display: flex; align-items: center; gap: 8px; margin-top: 10px; flex-wrap: wrap; }
 .elicit-actions .elicit-timer { margin-left: auto; }
@@ -276,7 +304,7 @@ button, input, textarea { font-family: inherit; }
   .elicit-card { padding: 12px; }
   .elicit-head { align-items: flex-start; }
   .elicit-timer { margin-left: 0; width: 100%; }
-  .elicit-options .el-button { flex: 1 1 100%; justify-content: flex-start; }
+  .elicit-option { flex: 1 1 100%; }
   .elicit-actions .el-button { flex: 1 1 auto; margin-left: 0; }
 }
 

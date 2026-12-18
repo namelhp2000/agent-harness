@@ -67,6 +67,12 @@ public sealed record ElicitationRequestedEvent(
     public string? DefaultValue { get; init; }
 
     public string? Placeholder { get; init; }
+
+    /// <summary>是否提供「其他」选项（选中后必须填写内容）。</summary>
+    public bool AllowOther { get; init; }
+
+    /// <summary>「其他」的展示名，缺省为「其他」。</summary>
+    public string? OtherLabel { get; init; }
 }
 
 /// <summary>用户已回答；来源为 preflight/tool，前端据此决定是否补一条用户气泡。</summary>
@@ -74,6 +80,12 @@ public sealed record ElicitationAnsweredEvent(string Id, string Answer, string S
 {
     /// <summary>已选选项值；单选/多选回答回显用。</summary>
     public IReadOnlyList<string>? Selected { get; init; }
+
+    /// <summary>是否选择了「其他」。</summary>
+    public bool OtherSelected { get; init; }
+
+    /// <summary>「其他」里填写的内容。</summary>
+    public string? OtherText { get; init; }
 }
 
 /// <summary>反问被取消（超时 / 跳过 / 会话中断）。</summary>
