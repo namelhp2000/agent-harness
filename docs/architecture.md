@@ -1256,3 +1256,62 @@ python3 /tmp/e2e/matrix.py mcp       # stdio + HTTP MCP 连通与调用
   由 `tools.shell.sandbox` 配置选择实现；未配置时保持现有进程执行。
 - 阻塞原因：本环境无 Docker/容器运行时与内核隔离能力，无法做真实逃逸验证；
   不以路径校验冒充沙箱，文档与 UI 不宣称已隔离。
+
+## 27. 工作台首页与站内通知（2026-12-18）
+
+### 27.1 首页定位
+
+登录后的默认落地页由菜单 `home`（组件 `home`，路由 `#/home`，sort=5）提供，`#/chat` 仍可直接进入对话。
+首页只做聚合展示，不新增重复统计接口：
+
+- `/api/health`：服务状态、启动耗时、模型 provider、数据库 provider/schemaVersion；
+- `/api/meta`：智能体、工具、MCP、技能计数与当前模型（需要对应查看权限）；
+- `/api/admin/database`：表数量与数据库诊断（仅 `system.database` 权限，403 时隐藏卡片）；
+- `/api/sessions`：当前用户可见的最近会话（`chat.use`）；
+- `/api/notifications?type=alert`：最近系统告警。
+
+任何一个接口 403/失败只影响对应卡片或区块，首页不会整体空白；每个区块都有加载骨架、空状态与重试入口。
+快捷入口按 `can()` 过滤：新建对话、智能体配置、技能、日志、系统维护。
+
+### 27.2 通知模型
+
+| 表 | 作用 |
+| --- | --- |
+| `ah_notifications` | 公告与告警共用：类型、级别、标题、纯文本正文、来源、关联链接、目标范围、状态、发布时间、过期时间、启用、去重键、次数 |
+| `ah_notification_reads` | 用户已读：`(NotificationId, UserId)` 唯一，只按当前用户查询 |
+
+- 类型：`announcement` / `alert`；级别：`info` / `warning` / `error`。
+- 目标范围：`all`、`role`、`user`，后两者在 `TargetValue` 存逗号分隔的角色/用户 ID，由仓储按当前用户角色交集判定。
+- 可见条件：`status=published`、`enabled=1`、`PublishAt<=now`、`ExpiresAt is null or >now`，再叠加目标范围。
+- 已读状态只返回当前用户；列表不会暴露其他用户的已读记录，也没有跨用户已读计数接口。
+- 正文按纯文本渲染（前端文本插值，不使用 `v-html`）；链接白名单只允许单个 `/` 开头的站内路径或 `http(s)` 绝对地址。
+
+### 27.3 告警来源与去重
+
+告警只由真实事件产生，`DedupKey` 固定，重复发生只更新内容、`Occurrences` 与 `LastOccurredAt`，不会重复插入：
+
+| 来源 | 触发点 | 去重键 |
+| --- | --- | --- |
+| `model` | 启动时配置了非 mock 模型但运行时回退 Mock | `model-fallback:{provider}/{model}` |
+| `mcp` | `HarnessAgentFactory` 连接 MCP 服务器失败（捕获后继续启动） | `mcp-failure:{server}` |
+| `database` | `/api/health/ready` 数据库探测失败（返回 503） | `database-ready-failed` |
+| `seed` / `config` / `database` / `runtime` | 启动阶段异常退出，写 `.harness/startup-failure.json`，下次成功启动转成告警 | `startup-failure:{stage}` |
+
+`NotificationService` 在数据库不可写时把告警暂存到 `.harness/pending-notifications.json`，下次启动补写；
+启动失败标记同理。二者都是运行时诊断文件，不进入仓库。
+
+### 27.4 RBAC 与菜单
+
+- 新增页面：`system.notices`（公告管理，组件 `notices`，路由 `#/system/notices`）。
+- 新增权限码：`notices.view`、`notices.create`、`notices.edit`、`notices.delete`；仅内置 `admin` 自动获得。
+- 通知读取接口 `/api/notifications*` 对登录用户开放，但仓储强制按当前用户收敛；管理接口走 `notices.*`。
+- `home` 页面授予所有内置角色；升级时由 schema v14 回填补授 `home`，不改变操作员/观察员的其他授权，也不扩大写权限。
+- 右侧通知抽屉按 30 秒轮询与窗口 focus 刷新未读数，不使用 WebSocket。
+
+### 27.5 公告生命周期
+
+- 草稿：`status=draft`，用户不可见；可编辑后发布。
+- 定时：`status=published` 且 `PublishAt` 在未来，到点后自然可见。
+- 下架：改为 `draft` 或 `Enabled=false`；删除会同时清理已读记录。
+- 过期：`ExpiresAt<=now` 自动不可见，管理列表仍可查看。
+- 告警不可通过公告 CRUD 删除；接口仅允许删除 `announcement`。

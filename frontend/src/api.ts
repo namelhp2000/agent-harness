@@ -2,7 +2,8 @@ import type {
   AdminAgent, AdminDatabase, AdminMcp, AdminModel, AdminModelProvider, AdminPlugins, AdminRole, AdminSkill, AdminTool,
   AdminUser, AgentProfile, AgentSkillBinding, AuthAuditEntry, AuthLoginSession, AuthMe, AuthSession, BackgroundTask,
   MenuCatalogResponse,
-  MenuNode, Meta, MutationResult, PermissionDef, RolePreview, SessionDetail, SessionSummary, SkillBindingMigration,
+  MenuNode, Meta, MutationResult, NotificationItem, NotificationPage, AnnouncementInput, PermissionDef, RolePreview,
+  SessionDetail, SessionSummary, SkillBindingMigration,
   SkillCatalogItem, SlashCommand,
   SkillConflict, SkillDetail, SkillFileContent, SkillIntegrationSource, SkillTreeNode,
   LogPage, ErrorLogEntry, OperationLogEntry, LogCenterStats,
@@ -192,6 +193,41 @@ export const api = {
       `/api/admin/users/${encodeURIComponent(id)}/grants`, put({ allow, deny })),
 
   health: () => request<Record<string, unknown>>('/api/health'),
+
+  notifications: (params?: { type?: string; unread?: boolean; page?: number; pageSize?: number }) => {
+    const query = new URLSearchParams()
+    if (params?.type) query.set('type', params.type)
+    if (params?.unread) query.set('unread', 'true')
+    if (params?.page) query.set('page', String(params.page))
+    if (params?.pageSize) query.set('pageSize', String(params.pageSize))
+    const suffix = query.toString() ? `?${query.toString()}` : ''
+    return request<NotificationPage>(`/api/notifications${suffix}`)
+  },
+  notificationUnread: () => request<{ unread: number }>('/api/notifications/unread-count'),
+  markNotificationRead: (id: number) =>
+    request<{ read: boolean }>(`/api/notifications/${id}/read`, { method: 'POST' }),
+  markAllNotificationsRead: () =>
+    request<{ marked: number }>('/api/notifications/read-all', { method: 'POST' }),
+  adminNotifications: (params?: { status?: string; keyword?: string; page?: number; pageSize?: number }) => {
+    const query = new URLSearchParams()
+    if (params?.status) query.set('status', params.status)
+    if (params?.keyword) query.set('keyword', params.keyword)
+    if (params?.page) query.set('page', String(params.page))
+    if (params?.pageSize) query.set('pageSize', String(params.pageSize))
+    const suffix = query.toString() ? `?${query.toString()}` : ''
+    return request<NotificationPage>(`/api/admin/notifications${suffix}`)
+  },
+  createAnnouncement: (body: AnnouncementInput) =>
+    request<{ notification: NotificationItem }>('/api/admin/notifications', json(body)),
+  updateAnnouncement: (id: number, body: AnnouncementInput) =>
+    request<{ notification: NotificationItem }>(`/api/admin/notifications/${id}`, put(body)),
+  publishAnnouncement: (id: number) =>
+    request<{ notification: NotificationItem }>(`/api/admin/notifications/${id}/publish`, { method: 'POST' }),
+  unpublishAnnouncement: (id: number) =>
+    request<{ notification: NotificationItem }>(`/api/admin/notifications/${id}/unpublish`, { method: 'POST' }),
+  deleteAnnouncement: (id: number) =>
+    request<{ deleted: boolean }>(`/api/admin/notifications/${id}`, { method: 'DELETE' }),
+
   agents: () => request<{ defaultAgent: string; agents: AgentProfile[] }>('/api/agents'),
   meta: (agent?: string) => request<Meta>(`/api/meta${agent ? `?agent=${encodeURIComponent(agent)}` : ''}`),
   config: (agent?: string) => request<Record<string, unknown>>(`/api/config${agent ? `?agent=${encodeURIComponent(agent)}` : ''}`),

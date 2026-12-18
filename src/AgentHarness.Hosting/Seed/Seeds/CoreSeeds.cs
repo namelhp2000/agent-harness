@@ -17,6 +17,8 @@ public sealed class CoreMenuSeed : ISqlSugarEntitySeedData<MenuEntity>
     /// <summary>每次返回一份新的基线，避免执行期修改污染静态数据。</summary>
     public static IReadOnlyList<MenuEntity> Create() =>
     [
+        Menu("home", "工作台", MenuTypes.Page, route: "/home", component: "home", icon: "Grid", sort: 5,
+            description: "登录后的总览：快捷入口、服务状态与最近活动"),
         Menu("chat", "对话工作台", MenuTypes.Page, route: "/chat", component: "chat", icon: "ChatDotRound", sort: 10,
             description: "进入对话、会话与审批界面"),
         Menu("chat.use", "使用对话", MenuTypes.Button, "chat", sort: 0,
@@ -145,6 +147,18 @@ public sealed class CoreMenuSeed : ISqlSugarEntitySeedData<MenuEntity>
             description: "按当前筛选条件导出 CSV（有行数上限）"),
         Menu("logs.clean", "清理日志", MenuTypes.Button, "system.logs", sort: 2,
             description: "按截止时间清理历史日志，需要二次确认"),
+
+        Menu("system.notices", "公告管理", MenuTypes.Page, "system",
+            route: "/system/notices", component: "notices", icon: "Bell", sort: 36,
+            description: "站内公告的草稿、发布、定时、过期与目标范围"),
+        Menu("notices.view", "查看公告", MenuTypes.Button, "system.notices", sort: 0,
+            description: "读取公告列表与详情（进入页面）"),
+        Menu("notices.create", "发布公告", MenuTypes.Button, "system.notices", sort: 1,
+            description: "创建公告草稿或直接发布"),
+        Menu("notices.edit", "编辑公告", MenuTypes.Button, "system.notices", sort: 2,
+            description: "修改公告内容、时间与目标范围"),
+        Menu("notices.delete", "下架公告", MenuTypes.Button, "system.notices", sort: 3,
+            description: "下架或删除公告（普通用户不可删除告警）"),
 
         Menu("profile", "个人中心", MenuTypes.Page, route: "/profile", component: "profile", icon: "User", sort: 90,
             description: "查看资料、角色与修改密码"),
@@ -293,7 +307,7 @@ public sealed class CoreRoleSeed : ISqlSugarEntitySeedData<RoleEntity>, ISeedRol
         var adminMenus = AllMenuCodes.ToList();
         var operatorMenus = new List<string>
         {
-            "chat", "chat.use", "chat.approve", "approval.mode", "approval.rules", "profile",
+            "home", "chat", "chat.use", "chat.approve", "approval.mode", "approval.rules", "profile",
             "config", "config.agents", "config.models", "config.tools", "config.mcp", "config.skills",
             "agents.view", "agents.create", "agents.edit", "agents.delete", "agents.toggle", "agents.default",
             "models.view", "models.create", "models.edit", "models.delete", "models.toggle", "models.default",
@@ -305,7 +319,7 @@ public sealed class CoreRoleSeed : ISqlSugarEntitySeedData<RoleEntity>, ISeedRol
 
         var viewerMenus = new List<string>
         {
-            "chat", "chat.use", "profile",
+            "home", "chat", "chat.use", "profile",
             "config", "config.agents", "config.models", "config.tools", "config.mcp", "config.skills",
             "agents.view", "models.view", "tools.view", "mcp.view", "skills.view", "skills.browse",
         };

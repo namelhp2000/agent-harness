@@ -1,4 +1,5 @@
 using AgentHarness.Data;
+using AgentHarness.Hosting.Notifications;
 
 namespace AgentHarness.Web;
 
@@ -25,7 +26,8 @@ public static class HealthEndpoints
         HarnessDatabase? database,
         DateTimeOffset startedAt,
         Func<bool> isStopping,
-        Func<long> startupMs)
+        Func<long> startupMs,
+        NotificationService? notifications = null)
     {
         app.MapGet("/api/health", () => Results.Ok(new
         {
@@ -61,6 +63,18 @@ public static class HealthEndpoints
         {
             ReadinessResult result = await EvaluateReadinessAsync(isStopping(), database, cancellationToken)
                 .ConfigureAwait(false);
+            // 真实 readiness 失败时写入系统告警；数据库不可写时由 NotificationService 暂存，下次启动补写。
+            if (result.Database == false && notifications is not null)
+            {
+                await notifications.RaiseAlertAsync(new AlertDraft(
+                    "database",
+                    "error",
+                    "数据库 readiness 检查失败",
+                    "/api/health/ready 探测数据库失败，服务已返回 503。请检查数据库连接与进程状态。",
+                    "/system/maintenance",
+                    "database-ready-failed"), cancellationToken).ConfigureAwait(false);
+            }
+
             return Results.Json(new
             {
                 status = result.Status,

@@ -81,6 +81,7 @@ internal static class WebRuntimeComposer
                     Profile = profile,
                     ChatClient = chatClient,
                     Runtime = runtime,
+                    RuntimeIssues = options.RuntimeIssues.ToList(),
                 };
             }
         }

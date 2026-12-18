@@ -46,12 +46,13 @@ Schema 版本 **6**（v4→v5 新增菜单 `Visible/Enabled/IsSystem`、角色 `
 `ah_role_parents`、`ah_auth_sessions`、`ah_auth_audit`、`ah_password_history`，用户增加失败计数/锁定/改密时间，
 角色增加 `DataScope`；旧行回填为无锁定、`DataScope=all`，历史会话 owner 为空）。启动时：
 1. `MenuRepository.SeedAsync` 只补种 `MenuCatalog` 中缺失的节点，已有菜单保持数据库中的值（菜单管理页面的修改不会被启动覆盖）。
-2. 内置角色 `admin` / `operator` / `viewer` 的菜单集合按代码强制对齐（系统内置角色权限由系统维护）。
+2. 内置角色 `admin` 自动补齐新增菜单与按钮；`operator` / `viewer` 在升级时只补授 `home` 首页，其余授权保持数据库现状。
 3. 既有自定义角色若没有 `ah_role_menus` 记录，按旧版权限码（`menu.chat`、`agents.manage`…）自动迁移。
 
 ### 2.2 菜单树
 
 ```
+home                 页面  /home                  Grid（登录默认落地页）
 chat                 页面  /chat                  ChatDotRound
 ├─ chat.use          按钮  使用对话
 ├─ chat.approve      按钮  处理审批
@@ -74,10 +75,11 @@ system               目录
    ├─ system.reseed / system.reload
    └─ system.audit    按钮  查看安全审计
 system.logs          页面  /system/logs           Document（logs.view/export/clean）
+system.notices       页面  /system/notices        Bell（notices.view/create/edit/delete）
 profile              页面  /profile               User
 ```
 
-共 2 个目录、12 个页面、58 个按钮码（合计 72 个节点）。
+共 2 个目录、14 个页面、62 个按钮码（合计 78 个节点）。
 
 ### 2.3 授权规则（v6）
 
@@ -91,17 +93,17 @@ profile              页面  /profile               User
 - **页面码**负责导航与读取接口，**按钮码**与操作一一对应（`system.maintenance` 读取用 `system.database`，对话页用 `chat.use`，审计查询用 `system.audit`）。
 - **祖先自动补齐**：授予任意子节点时自动补齐父页面与目录；**能操作必能查看**：授予按钮时补同页面的读取码。
 - **自定义节点可参与授权**：菜单管理页面新建的目录/页面/按钮同样走“数据库 → 角色/用户授权 → 有效权限”，不要求预先登记在代码目录中。
-- **内置角色**：`admin` 全部 72 个节点；`operator` 42 个（对话 + 配置五个页面及全部按钮 + 个人中心，无系统管理，日志中心仅 admin）；
-  `viewer` 15 个（对话、五个配置页面与读码、技能文件浏览、个人中心）。
+- **内置角色**：`admin` 全部 78 个节点；`operator` 43 个（对话 + 配置五个页面及全部按钮 + 工作台 + 个人中心，无系统管理，日志中心仅 admin）；
+  `viewer` 16 个（对话、工作台、五个配置页面与读码、技能文件浏览、个人中心）。
 - 权限码未登记在菜单表中时，角色或用户授权保存返回 400（避免拼写漂移）。
-- **默认拒绝**：`RbacMiddleware` 对未登记权限码的 `/api/*` 路径直接返回 403 `unmapped_endpoint`，只放行公开的 `/api/auth/login`、`/api/auth/refresh` 与 `/api/health`；`/api/auth/*` 其余接口要求已登录但不要求额外权限码。
+- **默认拒绝**：`RbacMiddleware` 对未登记权限码的 `/api/*` 路径直接返回 403 `unmapped_endpoint`，只放行公开的 `/api/auth/login`、`/api/auth/refresh` 与 `/api/health`；`/api/auth/*` 其余接口要求已登录但不要求额外权限码；`/api/notifications*` 同样只需登录，但仓储只返回当前用户的可见通知与已读状态。
 
 ### 2.4 菜单管理约束与删除保护
 
 - 权限码 `Code` 是稳定主键：1-64 位小写字母开头，仅含小写字母、数字、`.`、`_`、`-`，创建后不可修改。
 - 结构约束：目录只能位于根级；页面只能挂在目录下（也允许根级页面，如 `/chat`、`/profile`）；
   按钮必须挂在页面下；菜单类型创建后不可修改，避免破坏层级与授权语义。
-- 页面必须配置 `/` 开头的路由与受支持的组件（`chat`/`config`/`users`/`menus`/`roles`/`maintenance`/`logs`/`profile`），路由不可重复。
+- 页面必须配置 `/` 开头的路由与受支持的组件（`home`/`chat`/`config`/`users`/`menus`/`roles`/`maintenance`/`logs`/`notices`/`profile`），路由不可重复。
 - 删除保护：系统内置节点（`IsSystem=1`）、仍有子节点、仍被 `ah_role_menus` 或 `ah_user_menus` 引用时均返回 **409**，
   并提示先禁用/隐藏或解除引用；只有“自定义 + 无子节点 + 无引用”的节点可以删除。
 - 排序取 `Sort` 升序，同级可用上移/下移交换；菜单变更后前端 `refreshMe()` 重建路由与侧边栏，
@@ -135,6 +137,8 @@ profile              页面  /profile               User
 | `/api/admin/seed*` | `system.reseed` | 种子状态查询与重新种子（force 需 `confirmText=RESEED`） |
 | `/api/admin/audit` | `system.audit` | — |
 | `/api/admin/logs/*` | `logs.view` | `/export`→`logs.export`、`/cleanup` 与 `/probe`→`logs.clean` |
+| `/api/notifications*` | 仅需登录（只返回当前用户通知与已读状态） | 仅需登录（单条/全部已读） |
+| `/api/admin/notifications` | `notices.view` | `POST`→`notices.create`、`PUT`/`publish`/`unpublish`→`notices.edit`、`DELETE`→`notices.delete` |
 | `/api/admin/reload` | — | `system.reload` |
 | 其它未登记的 `/api/*` | **默认拒绝**：403 `unmapped_endpoint` | 同左 |
 

@@ -3327,3 +3327,95 @@ hooks 真实触发（临时配置 `hooks.enabled=true`，不提交）：
 - 前端开发态：`http://localhost:5173`（`/api` 代理 5170）
 - 账号：`admin` / `Admin12345!`（本地验收环境，已重置为可直接登录）
 - 截图：`screenshots/chat-redesign-2026-12-18/`
+
+## 54. 工作台首页与站内通知验收（2026-12-18）
+
+### 54.1 构建与离线自测
+
+| 项 | 结果 |
+| --- | --- |
+| 后端 `dotnet build AgentHarness.sln -c Debug` | **0 警告 0 错误** |
+| 前端 `npm run build`（vue-tsc + vite） | **成功，无告警** |
+| 离线自测 `--self-test` | **93/93 通过**，新增“站内通知：公告/告警读写、去重、过期与目标范围” |
+
+新增离线用例覆盖：全员/角色/用户目标范围、草稿/定时/过期过滤、分页、单条已读、全部已读、已读隔离、
+同 DedupKey 告警合并与次数累加、公告管理列表状态筛选、删除与已读清理、链接白名单、admin 独有公告管理权限、
+内置角色 `home` 授权。
+
+### 54.2 第一轮：API / 数据库
+
+执行脚本：临时 HTTP 客户端（admin / notice_viewer / notice_operator）。
+
+- 公告 CRUD 全部通过：新建全员/角色/用户公告、草稿、未来定时、已过期、编辑、发布、下架、删除。
+- 列表过滤正确：viewer 只看到全员 + viewer 角色公告；operator 只看到全员 + operator 角色公告；
+  草稿、未到时间、已过期均不可见。
+- 未读：viewer 初始 4 条（2 条公告 + 模型回退 + 启动失败告警）；单条已读后 3；全部已读后 0；`unread=true` 返回 0。
+- 已读隔离：viewer 标记已读后，operator 查询同一条仍是未读；接口不返回其他用户已读状态。
+- RBAC：viewer / operator 访问 `/api/admin/notifications` 均返回 **403**；admin 正常。
+- 链接校验：`javascript:alert(1)` 返回 **400**；`/chat` 与 `https://` 允许。
+- 告警去重：多次重启后 `model-fallback:openai/gpt-4o-mini` 仍只有一行，`Occurrences` 递增；
+  启动失败标记转换成 `startup-failure:*` 告警，未重复插入。
+
+### 54.3 第二轮：浏览器桌面
+
+Chrome CDP 实际登录，桌面 1920/1440/1280：
+
+- 登录后默认落地 **`#/home`**，顶部问候“下午好，系统管理员”，状态 7 卡、快捷 5 项、最近会话与告警正常。
+- 状态卡：服务运行中、SQLite v14（21 张表；v13→v14 仅补首页授权）、模型 openai/gpt-4o-mini（Mock 警告）、智能体 28、工具 35、MCP 1、技能 5。
+- 铃铛未读角标；抽屉四个筛选（全部/未读/公告/告警）；单条已读；点击带 `/chat` 链接的公告跳转到对话页。
+- “全部已读”后角标消失，刷新后保持。
+- 公告管理页：表格、状态标签、目标范围；空标题保存触发“请填写标题。”；填写标题/正文并保存后新公告出现在列表。
+- 角色差异：viewer 首页快捷入口仅 3 项（新建对话/智能体配置/技能），无“公告管理”、无日志/系统维护；铃铛仍显示自己的未读。
+- 无 console 错误、无横向溢出。
+
+### 54.4 第三轮：生产托管、窄屏与旧功能回归
+
+生产托管 `http://localhost:5170` + 1024/390 视口：
+
+- 登录后 `#/home`；1024 状态网格 4 列、390 为 2 列，横向 `scrollWidth == clientWidth`，无溢出。
+- 390 通知抽屉宽度 390，四个筛选可见，页面无横向溢出；390 公告管理表格内部滚动，页面无溢出。
+- 已读持久化：新建公告后角标 5 → 点击单条 → 刷新后 4，列表项 `unread` 样式消失。
+- 对话 SSE：`POST /api/chat` 返回 **200 `text/event-stream`**，会话标题更新、消息落库；旧对话页 55 条会话正常。
+- 旧功能回归：`#/config/agents`、`#/config/skills`、`#/system/logs`、`#/system/maintenance` 均正常渲染，无白屏。
+- viewer 直接访问 `#/system/notices` 自动回退到 `#/home`，不白屏、不溢出。
+- 修复后 console error 为 **0**。
+
+### 54.5 本轮发现并修复的问题
+
+1. **默认拒绝误伤通知接口**：`RbacMiddleware` 的 `null` 只对 `/api/auth` 放行，新增 `/api/notifications` 返回 403 “unmapped_endpoint”。
+   修复：把 `/api/notifications` 加入登录即可访问的例外（数据范围仍由仓储按当前用户收敛）；公告管理仍走 `notices.*`。
+2. **种子组件白名单缺少新页面**：`home`、`notices` 被种子校验拒绝，启动失败。
+   修复：`CodeSeed` 与前端 `MenuAdmin` 组件列表同步加入 `home`、`notices`、`logs`。
+3. **既有内置角色升级后缺少首页**：v13 建表回填执行早于种子建菜单，operator/viewer 未获得 `home`。
+   修复：新增 schema v14 回填，为既有内置角色只补 `home`；不放宽种子 missing-only 的“不覆盖授权”语义（自测已断言）。
+4. **配置中心控制台错误**：历史测试智能体的 `tools.include/exclude` 为 null，表格直接读取 `.length`。
+   修复：`ConfigCenter.vue` 使用可选链与空值回退，旧数据也能正常展示。
+5. **离线用例时间窗口**：告警写入时间晚于查询基准导致误判 0 条。
+   修复：告警查询使用稍后的查询时刻，不改生产逻辑。
+
+### 54.6 截图
+
+- `screenshots/home-1920.png`、`home-1440.png`、`home-1280.png`
+- `screenshots/home-1024.png`、`home-390.png`
+- `screenshots/notice-drawer.png`、`notice-drawer-390.png`
+- `screenshots/notice-admin.png`、`notice-admin-390.png`
+- `screenshots/notice-form-error.png`
+- `screenshots/home-prod-1920.png`、`home-viewer-1280.png`、`home-final-390.png`
+- `screenshots/regression-chat.png`
+
+### 54.7 限制与未验证
+
+- **真实模型未验证**：当前无 OpenAI/Azure 密钥，运行在离线 Mock；“模型回退 Mock”告警即真实反映了这一状态。
+- 通知采用 30 秒轮询 + focus 刷新，不提供实时推送；未引入 WebSocket（按需求）。
+- 告警只读，管理端不提供告警删除入口；仅公告可删除（按需求）。
+- 数据库健康检查失败时若数据库同时不可写，告警落 `.harness/pending-notifications.json`，需下次启动补写；未在断库场景做实机长时间验证。
+- SQL Server 运行态未验证，本轮为 SQLite；实体/索引/注释与 SQL Server DDL 保持同一套注解。
+- 390/1024 通过 CDP 设备模拟，未覆盖真实手机软键盘与触摸手势。
+- 测试期间创建的公告/临时账号会在验收后清理；清理脚本不进入仓库。
+
+### 54.8 服务地址与账号
+
+- 后端（生产托管）：`http://localhost:5170`
+- 前端开发态：`http://localhost:5173`（`/api` 代理 5170）
+- 管理员：`admin` / `Admin12345!`（本地验收环境）
+- 测试账号 `notice_viewer` / `notice_operator` 与测试公告、测试会话已在验收后清理，不保留在数据库中。

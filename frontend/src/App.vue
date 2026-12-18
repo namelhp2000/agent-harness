@@ -2,7 +2,7 @@
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import {
-  ArrowDown, ChatDotRound, Clock, Coin, Connection, Cpu, Delete, Edit, Grid, MagicStick, Menu,
+  ArrowDown, Bell, ChatDotRound, Clock, Coin, Connection, Cpu, Delete, Edit, Grid, MagicStick, Menu,
   Monitor, Plus, QuestionFilled, Refresh, Search, Setting, Tools, User, UserFilled, Warning,
 } from '@element-plus/icons-vue'
 import { api, ApiError, refreshAccessToken } from './api'
@@ -24,6 +24,9 @@ import MenuAdmin from './components/MenuAdmin.vue'
 import ProfileView from './components/ProfileView.vue'
 import SystemView from './components/SystemView.vue'
 import LogCenterView from './components/LogCenterView.vue'
+import HomeView from './components/HomeView.vue'
+import NotificationDrawer from './components/NotificationDrawer.vue'
+import NotificationAdmin from './components/NotificationAdmin.vue'
 
 const agents = ref<AgentProfile[]>([])
 const currentAgent = ref('default')
@@ -67,8 +70,11 @@ const sessionLoading = ref(false)
 const online = ref(typeof navigator === 'undefined' ? true : navigator.onLine)
 const showJump = ref(false)
 const pendingNewCount = ref(0)
+const notificationOpen = ref(false)
+const unreadCount = ref(0)
 let backgroundTimer: number | null = null
 let elicitTimer: number | null = null
+let unreadTimer: number | null = null
 
 let assistantDraft: string | null = null
 let abortController: AbortController | null = null
@@ -220,9 +226,12 @@ onMounted(async () => {
   window.addEventListener('online', onOnline)
   window.addEventListener('offline', onOffline)
   window.addEventListener('keydown', onGlobalKeydown)
+  window.addEventListener('focus', onWindowFocus)
   // 1024/1280 等较窄桌面默认收起会话栏，让正文保持接近 760-880px 的阅读宽度。
   sidebarCollapsed.value = window.innerWidth < 1100
   applyRoute()
+  void refreshUnread()
+  unreadTimer = window.setInterval(refreshUnread, 30000)
   if (can('chat.use')) {
     await Promise.all([loadAgents(), refreshSessions()])
     await loadMeta()
@@ -246,13 +255,45 @@ onUnmounted(() => {
   window.removeEventListener('online', onOnline)
   window.removeEventListener('offline', onOffline)
   window.removeEventListener('keydown', onGlobalKeydown)
+  window.removeEventListener('focus', onWindowFocus)
   if (backgroundTimer !== null) window.clearInterval(backgroundTimer)
   if (elicitTimer !== null) window.clearInterval(elicitTimer)
+  if (unreadTimer !== null) window.clearInterval(unreadTimer)
 })
 
 function onOnline() {
   online.value = true
   ElMessage.success('网络已恢复')
+}
+
+function onWindowFocus() {
+  void refreshUnread()
+}
+
+/** 未读计数：页面 focus 与 30 秒轮询刷新，不引入 WebSocket。 */
+async function refreshUnread() {
+  if (!auth.token) return
+  try {
+    const result = await api.notificationUnread()
+    unreadCount.value = result.unread || 0
+  } catch {
+    // 计数失败不打扰用户，页面内通知抽屉会给出具体错误。
+  }
+}
+
+function openNotifications() {
+  notificationOpen.value = true
+}
+
+/** 首页最近会话：先切到对话页，再恢复该会话。 */
+function continueSessionFromHome(id: string) {
+  if (location.hash === '#/chat') {
+    void openSession(id)
+    return
+  }
+
+  location.hash = '#/chat'
+  window.setTimeout(() => { void openSession(id) }, 0)
 }
 
 function onOffline() {
@@ -1485,6 +1526,12 @@ function fail(error: unknown) {
           v-if="isChatPage" size="small" class="top-new-session" :icon="Plus"
           :disabled="!can('chat.use')" title="新建会话" @click="newSession"
         />
+        <el-badge :value="unreadCount" :hidden="!unreadCount" :max="99" class="notice-bell">
+          <el-button
+            size="small" :icon="Bell" title="通知" aria-label="打开通知"
+            :aria-expanded="notificationOpen" @click="openNotifications"
+          />
+        </el-badge>
         <el-dropdown trigger="click" @command="onUserCommand">
           <el-button size="small" :icon="User">{{ auth.user?.displayName || auth.user?.username || '账号' }}</el-button>
           <template #dropdown>
@@ -1820,8 +1867,14 @@ function fail(error: unknown) {
       />
 
       <section v-if="!isChatPage" class="page-area">
+        <HomeView
+          v-if="currentPage?.component === 'home'"
+          @navigate="navigate"
+          @continue-session="continueSessionFromHome"
+          @open-notifications="openNotifications"
+        />
         <ConfigCenter
-          v-if="currentPage?.component === 'config'" inline :model-value="true" :tab="configTab"
+          v-else-if="currentPage?.component === 'config'" inline :model-value="true" :tab="configTab"
           :models="models" @changed="handleConfigChanged"
         />
         <UserAdmin v-else-if="currentPage?.component === 'users'" inline :model-value="true" @changed="refreshSessions" />
@@ -1830,12 +1883,19 @@ function fail(error: unknown) {
         <ProfileView v-else-if="currentPage?.component === 'profile'" inline :model-value="true" />
         <SystemView v-else-if="currentPage?.component === 'maintenance'" inline :model-value="true" />
         <LogCenterView v-else-if="currentPage?.component === 'logs'" inline :model-value="true" />
+        <NotificationAdmin v-else-if="currentPage?.component === 'notices'" inline :model-value="true" />
         <div v-else class="empty-page">
           <p>当前账号没有可访问的页面，请联系管理员分配角色。</p>
           <el-button @click="onUserCommand('logout')">退出登录</el-button>
         </div>
       </section>
     </div>
+
+    <NotificationDrawer
+      v-model="notificationOpen"
+      @changed="(value: number) => unreadCount = value"
+      @navigate="navigate"
+    />
 
     <el-dialog
       :model-value="Boolean(activeApproval)" width="min(620px, 92vw)"
@@ -1948,5 +2008,7 @@ function fail(error: unknown) {
   color: var(--muted);
   margin: 10px 0 4px;
 }
+.notice-bell { display: inline-flex; }
+.notice-bell :deep(.el-badge__content) { font-size: 10px; }
 /* 斜杠命令与输入区样式在 styles.css 全局维护（组件内 DOM 需要全局作用域）。 */
 </style>

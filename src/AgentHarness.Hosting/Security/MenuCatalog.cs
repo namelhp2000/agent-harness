@@ -386,6 +386,7 @@ public static class MenuCatalog
             ["system.roles"] = "roles.view",
             ["system.maintenance"] = "system.database",
             ["system.logs"] = "logs.view",
+            ["system.notices"] = "notices.view",
         };
 
     /// <summary>某个按钮对应的读取码；非按钮或页面无读取码时返回 null。</summary>

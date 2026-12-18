@@ -710,3 +710,93 @@ pnpm run build
 - 构建：`cd frontend && npm run build`（`vue-tsc -b` + Vite，0 告警）；`dotnet build -c Debug`（0 警告 0 错误）。
 - 浏览器：1920/1440/1280/1024/390 五档宽度，覆盖侧栏收起、面板抽屉、工具/思考折叠、审批拒绝、图片、diff、斜杠命令、停止、插话、断线提示、日志与配置入口。
 - 截图：`screenshots/chat-redesign-2026-12-18/`。
+
+## 11. 增量契约：工作台首页与站内通知（2026-12-18）
+
+### 11.1 页面与路由
+
+| 菜单码 | 路由 | 组件 | 说明 |
+| --- | --- | --- | --- |
+| `home` | `#/home` | `HomeView.vue` | 登录后默认落地页；`#/chat` 仍可直接进入对话 |
+| `system.notices` | `#/system/notices` | `NotificationAdmin.vue` | 公告管理；需要 `notices.view` |
+
+- 路由仍完全由后端菜单树生成；`home` 已加入所有内置角色。
+- 顶部通知铃铛常驻，未读角标来自 `/api/notifications/unread-count`，30 秒轮询 + 窗口 focus 刷新。
+- 通知抽屉按“全部/未读/公告/告警”筛选；点击单条先标记已读，再跳转站内 `Link` 或新窗口打开 `http(s)` 链接。
+- 首页快捷入口使用现有 `can()` 判断，不新增前端权限常量。
+
+### 11.2 用户通知接口
+
+| 方法 | 路径 | 说明 |
+| --- | --- | --- |
+| GET | `/api/notifications?type=&unread=&page=&pageSize=` | 当前用户可见通知，分页；`type` 为 `announcement`/`alert`，非法值按全部处理 |
+| GET | `/api/notifications/unread-count` | 当前用户未读数 |
+| POST | `/api/notifications/{id}/read` | 单条已读；不可见返回 404，不泄露存在性 |
+| POST | `/api/notifications/read-all` | 全部已读，返回 `{ marked }` |
+
+响应中的 `read` 只表示当前用户；不返回其他用户已读记录。通知字段：
+
+```json
+{
+  "id": 12,
+  "type": "announcement",
+  "level": "info",
+  "title": "系统维护窗口",
+  "body": "纯文本正文",
+  "source": "manual",
+  "link": "/chat",
+  "targetScope": "all",
+  "targetValue": null,
+  "status": "published",
+  "publishAt": "2026-12-18T04:00:00Z",
+  "expiresAt": null,
+  "enabled": true,
+  "dedupKey": null,
+  "createdBy": "…",
+  "createdByName": "系统管理员",
+  "createdAt": "2026-12-18T03:50:00Z",
+  "updatedAt": "2026-12-18T03:50:00Z",
+  "occurrences": 1,
+  "lastOccurredAt": null,
+  "read": false
+}
+```
+
+### 11.3 公告管理接口
+
+| 方法 | 路径 | 权限 | 说明 |
+| --- | --- | --- | --- |
+| GET | `/api/admin/notifications?status=&keyword=&page=&pageSize=` | `notices.view` | 包含草稿与过期公告 |
+| POST | `/api/admin/notifications` | `notices.create` | 新建草稿或直接发布 |
+| PUT | `/api/admin/notifications/{id}` | `notices.edit` | 编辑内容、目标、时间、启用状态 |
+| POST | `/api/admin/notifications/{id}/publish` | `notices.edit` | 立即发布（发布时间置为当前） |
+| POST | `/api/admin/notifications/{id}/unpublish` | `notices.edit` | 下架为草稿 |
+| DELETE | `/api/admin/notifications/{id}` | `notices.delete` | 删除公告及已读记录；告警返回 400 |
+
+请求体：
+
+```json
+{
+  "title": "标题（必填，≤200）",
+  "body": "纯文本正文（必填，≤8000）",
+  "level": "info | warning | error",
+  "link": "/chat 或 https://example.com（可空）",
+  "targetScope": "all | role | user",
+  "targetValue": "角色/用户 ID，逗号分隔；all 时为空",
+  "status": "draft | published",
+  "publishAt": "ISO 8601，可空（默认当前）",
+  "expiresAt": "ISO 8601，可空；必须晚于 publishAt",
+  "enabled": true
+}
+```
+
+校验失败返回 `400 { error }`；未登录 401；权限不足 403；公告不存在 404。
+链接只允许单个 `/` 开头的站内路径或 `http(s)`，`javascript:`、`//host` 等返回 400。
+正文由前端 `{{ }}` 文本插值渲染，后端不返回 HTML。
+
+### 11.4 错误与空状态
+
+- 首页每个区块独立请求：`/api/meta` 403 时展示“无配置权限”而不是空白；数据库诊断 403 时隐藏表数量。
+- 通知抽屉：加载骨架、空列表、加载失败 + 重试；已读失败使用 `ElMessage` 提示，不改变本地状态。
+- 公告管理：表格空状态、加载失败重试、表单前端校验与后端错误原文展示。
+- 告警不可由普通用户删除；公告管理页只展示 `announcement`。

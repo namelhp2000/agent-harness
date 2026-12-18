@@ -171,7 +171,7 @@ public static class SeedClassCatalog
 
     private static readonly HashSet<string> Components = new(StringComparer.OrdinalIgnoreCase)
     {
-        "chat", "config", "users", "menus", "roles", "maintenance", "logs", "profile",
+        "home", "chat", "config", "users", "menus", "roles", "maintenance", "logs", "notices", "profile",
     };
 
     private static readonly Dictionary<Type, (Func<object, string> Key, string Category)> Keys = new()

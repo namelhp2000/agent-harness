@@ -24,6 +24,9 @@ public sealed class AgentRuntimeEntry
 
     public required HarnessRuntime Runtime { get; init; }
 
+    /// <summary>装配阶段捕获的真实问题（如 MCP 连接失败），启动后转成系统告警。</summary>
+    public IReadOnlyList<RuntimeIssue> RuntimeIssues { get; init; } = [];
+
     /// <summary>
     /// 是否接受图片输入：配置声明了视觉能力，或实际客户端是离线 Mock
     /// （缺少密钥时会回退 Mock，此时仍允许演示多模态链路）。

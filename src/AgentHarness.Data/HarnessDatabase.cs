@@ -24,7 +24,7 @@ public sealed record TransactionProbeResult(bool RolledBack, bool Committed, int
 /// </summary>
 public sealed class HarnessDatabase : IDisposable
 {
-    public const int SchemaVersion = 12;
+    public const int SchemaVersion = 14;
 
     private static readonly Regex PasswordPattern = new(
         @"(?i)\b(password|pwd)\s*=\s*[^;]*",
@@ -168,7 +168,9 @@ public sealed class HarnessDatabase : IDisposable
             typeof(AuthAuditEntity),
             typeof(PasswordHistoryEntity),
             typeof(ErrorLogEntity),
-            typeof(OperationLogEntity));
+            typeof(OperationLogEntity),
+            typeof(NotificationEntity),
+            typeof(NotificationReadEntity));
 
         // SQL Server：TEXT 为旧类型且不支持中文/默认值/索引，启动时统一升级为 nvarchar(max)。
         this.ApplySqlServerTextCompatibility();
@@ -220,6 +222,18 @@ public sealed class HarnessDatabase : IDisposable
         if (previousVersion < 12)
         {
             this.BackfillVersion12();
+        }
+
+        // v13：站内公告/告警表上线。
+        if (previousVersion < 13)
+        {
+            this.BackfillVersion13();
+        }
+
+        // v14：为既有内置角色补授工作台首页（建表回填早于种子建菜单，故单独升一版）。
+        if (previousVersion < 14)
+        {
+            this.BackfillVersion14();
         }
 
         this.SetMeta("schema.version", SchemaVersion.ToString());
@@ -564,6 +578,76 @@ public sealed class HarnessDatabase : IDisposable
         }
     }
 
+    /// <summary>v13：公告/告警表由 CodeFirst 创建，这里只记录升级结果。</summary>
+    private void BackfillVersion13()
+    {
+        try
+        {
+            this.Log?.Invoke("数据库已升级到 schema v13：公告/告警表已就绪。");
+        }
+        catch (Exception ex)
+        {
+            this.Warning = "schema v13 通知表初始化失败：" + ex.Message;
+            this.Log?.Invoke(this.Warning);
+        }
+    }
+
+    /// <summary>
+    /// v14：把“工作台”页面补授给既有内置角色。v13 的建表回填早于种子建菜单，
+    /// 因此单独用一次版本回填，确保升级后 operator/viewer 也能以工作台作为落地页。
+    /// 只追加 home 一个只读页面，不改动角色已有的其他授权；幂等，可重复执行。
+    /// </summary>
+    private void BackfillVersion14()
+    {
+        try
+        {
+            if (!this._db.DbMaintenance.IsAnyTable("ah_roles", false) ||
+                !this._db.DbMaintenance.IsAnyTable("ah_menus", false) ||
+                !this._db.DbMaintenance.IsAnyTable("ah_role_menus", false))
+            {
+                return;
+            }
+
+            bool hasHome = this._db.Queryable<MenuEntity>().Any(item => item.Code == "home");
+            if (!hasHome)
+            {
+                return;
+            }
+
+            List<RoleEntity> roles = this._db.Queryable<RoleEntity>()
+                .Where(item => item.IsBuiltin && item.Enabled)
+                .ToList();
+            List<RoleMenuEntity> grants = this._db.Queryable<RoleMenuEntity>().ToList();
+            var additions = new List<RoleMenuEntity>();
+            foreach (RoleEntity role in roles)
+            {
+                List<string> codes = grants
+                    .Where(item => item.RoleId == role.Id)
+                    .Select(item => item.MenuCode)
+                    .ToList();
+                if (!codes.Contains("chat", StringComparer.OrdinalIgnoreCase) ||
+                    codes.Contains("home", StringComparer.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+
+                additions.Add(new RoleMenuEntity { RoleId = role.Id, MenuCode = "home" });
+            }
+
+            if (additions.Count > 0)
+            {
+                this._db.Insertable(additions).ExecuteCommand();
+            }
+
+            this.Log?.Invoke($"数据库已升级到 schema v14：为 {additions.Count} 个内置角色补授工作台首页。");
+        }
+        catch (Exception ex)
+        {
+            this.Warning = "schema v14 首页授权初始化失败：" + ex.Message;
+            this.Log?.Invoke(this.Warning);
+        }
+    }
+
     /// <summary>轻量探活：只执行 SELECT 1，失败/超时返回 false，供 readiness 与运维脚本使用。</summary>
     public async Task<bool> PingAsync(CancellationToken cancellationToken = default)
     {
@@ -603,6 +687,8 @@ public sealed class HarnessDatabase : IDisposable
             new("ah_password_history", "密码历史", await this._db.Queryable<PasswordHistoryEntity>().CountAsync()),
             new("ah_error_logs", "异常日志", await this._db.Queryable<ErrorLogEntity>().CountAsync()),
             new("ah_operation_logs", "操作日志", await this._db.Queryable<OperationLogEntity>().CountAsync()),
+            new("ah_notifications", "公告与告警", await this._db.Queryable<NotificationEntity>().CountAsync()),
+            new("ah_notification_reads", "通知已读", await this._db.Queryable<NotificationReadEntity>().CountAsync()),
             new("ah_meta", "元数据", await this._db.Queryable<MetaEntity>().CountAsync()),
         };
 

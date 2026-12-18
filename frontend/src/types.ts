@@ -723,6 +723,53 @@ export interface MenuCatalogResponse {
   counts: { directory: number; page: number; button: number }
 }
 
+/** 站内通知（公告 / 告警）；正文按纯文本渲染。 */
+export interface NotificationItem {
+  id: number
+  type: 'announcement' | 'alert'
+  level: 'info' | 'warning' | 'error'
+  title: string
+  body: string
+  source: string
+  link?: string | null
+  targetScope: 'all' | 'role' | 'user'
+  targetValue?: string | null
+  status: 'draft' | 'published'
+  publishAt: string
+  expiresAt?: string | null
+  enabled: boolean
+  dedupKey?: string | null
+  createdBy?: string | null
+  createdByName?: string | null
+  createdAt: string
+  updatedAt: string
+  occurrences: number
+  lastOccurredAt?: string | null
+  read: boolean
+}
+
+export interface NotificationPage {
+  items: NotificationItem[]
+  page: number
+  pageSize: number
+  total: number
+  unread?: number
+}
+
+/** 公告管理写入体；时间使用 ISO 8601，空值表示立即发布/永不过期。 */
+export interface AnnouncementInput {
+  title: string
+  body: string
+  level: 'info' | 'warning' | 'error'
+  link?: string | null
+  targetScope: 'all' | 'role' | 'user'
+  targetValue?: string | null
+  status: 'draft' | 'published'
+  publishAt?: string | null
+  expiresAt?: string | null
+  enabled?: boolean
+}
+
 export interface RolePreview {
   id: string
   name: string

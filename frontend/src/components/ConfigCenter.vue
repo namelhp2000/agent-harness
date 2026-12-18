@@ -2074,9 +2074,9 @@ function emptyDescription(kind: TabName) {
           <el-table-column label="能力范围" min-width="190">
             <template #default="{ row }">
               <span class="cell-sub">
-                工具 include {{ row.tools.include.length }} / exclude {{ row.tools.exclude.length }}
+                工具 include {{ row.tools?.include?.length ?? 0 }} / exclude {{ row.tools?.exclude?.length ?? 0 }}
                 <br />
-                MCP {{ row.mcpServers.length || '全部' }} · 技能 {{ row.skills.include.length || '不限' }}
+                MCP {{ row.mcpServers?.length || '全部' }} · 技能 {{ row.skills?.include?.length || '不限' }}
               </span>
             </template>
           </el-table-column>

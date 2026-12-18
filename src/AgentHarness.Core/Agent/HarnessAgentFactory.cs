@@ -11,6 +11,9 @@ using AgentHarness.Core.Tools;
 
 namespace AgentHarness.Core.Agent;
 
+/// <summary>装配阶段捕获的运行时问题：Source 用于告警分类，DedupKey 用于同类事件合并。</summary>
+public sealed record RuntimeIssue(string Source, string Message, string DedupKey);
+
 /// <summary>评测循环（LoopAgent）参数。</summary>
 public sealed class LoopAgentOptions
 {
@@ -28,6 +31,9 @@ public sealed class LoopAgentOptions
 public sealed class HarnessOptions
 {
     public string AgentName { get; set; } = "HarnessAgent";
+
+    /// <summary>装配阶段捕获的真实运行时问题（当前用于 MCP 连接失败告警），不会中断启动。</summary>
+    public List<RuntimeIssue> RuntimeIssues { get; } = [];
 
     public string? Instructions { get; set; }
 
@@ -401,6 +407,10 @@ public static class HarnessAgentFactory
                 }
 
                 logger.Warn("mcp", $"MCP 服务器 '{serverConfig.Name}' 连接失败，已跳过：{ex.Message}");
+                options.RuntimeIssues.Add(new RuntimeIssue(
+                    "mcp",
+                    $"MCP 服务器 '{serverConfig.Name}' 连接失败：{ex.Message}",
+                    $"mcp-failure:{serverConfig.Name}"));
             }
         }
 

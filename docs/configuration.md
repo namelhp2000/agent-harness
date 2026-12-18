@@ -1254,3 +1254,45 @@ export HARNESS_CFG__WEB__CHAT__COLLAPSETOOLDETAILS=false
 
 - 快照与检查点同生命周期：`maxCheckpoints` 淘汰时一并删除 `.files.json`。
 - 回退接口逐条返回 `{path, restored, reason}`；默认策略下外部修改的文件会跳过并给出原因。
+
+## 28. 工作台与站内通知（2026-12-18）
+
+本节没有新增配置键；通知/告警随数据库启用自动生效。行为与运维边界如下。
+
+### 28.1 首页数据源
+
+| 区块 | 接口 | 权限 |
+| --- | --- | --- |
+| 服务/数据库/模型 | `/api/health` | 无需登录 |
+| 智能体/工具/MCP/技能计数 | `/api/meta` | 对应 `*.view`；403 时显示“无配置权限” |
+| 数据库表数量 | `/api/admin/database` | `system.database`；403 时隐藏 |
+| 最近会话 | `/api/sessions` | `chat.use` |
+| 最近告警 | `/api/notifications?type=alert` | 登录即可（按当前用户过滤） |
+
+### 28.2 告警去重与暂存
+
+- 告警写入 `ah_notifications`，同类事件使用固定 `DedupKey` 合并，`Occurrences` 累加，不会因每次启动/每次健康检查重复插入。
+- 数据库不可用时，`NotificationService` 写入 `.harness/pending-notifications.json`；下次成功启动自动补写并清空。
+- 启动阶段异常会写 `.harness/startup-failure.json`（真实异常摘要），下次成功启动转成一条 `startup-failure:{stage}` 告警后删除。
+- 这两个文件是本地运行时数据，测试/部署清理时可直接删除；不要提交到仓库。
+- 模型回退告警取决于实际配置：只有 `provider != mock` 且运行时回退 Mock 时才产生；故意使用 mock 不会产生。
+
+### 28.3 公告目标范围与时间
+
+- `all`：所有登录用户。
+- `role`：目标值为角色 ID（逗号分隔），按用户当前角色 ID 交集匹配。
+- `user`：目标值为用户 ID（逗号分隔）。
+- 时间统一存 UTC；前端使用本地时间输入并转换为 ISO 8601。
+- 过期时间必须晚于发布时间；未到发布时间或已过期的公告不会出现在用户通知列表。
+- 关联链接只允许站内路径（单个 `/` 开头）或 `http(s)`；其他协议会被后端 400 拒绝。
+
+### 28.4 权限码
+
+| 权限码 | 作用 |
+| --- | --- |
+| `notices.view` | 进入公告管理页、读取公告列表 |
+| `notices.create` | 新建公告草稿/发布 |
+| `notices.edit` | 编辑、发布、下架 |
+| `notices.delete` | 删除公告 |
+
+仅内置 `admin` 角色默认拥有；`operator`、`viewer` 均无公告管理权限。所有登录用户都可以读取自己的通知。

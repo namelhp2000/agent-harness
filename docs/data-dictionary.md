@@ -595,9 +595,67 @@
 | `UserAgent` | varchar(512) | 是 | — | — | 客户端 User-Agent | — |
 | `ErrorMessage` | varchar(1000) | 是 | — | — | 失败错误摘要 | — |
 
+## `ah_notifications`
+
+**表注释：** 站内公告与系统告警
+
+**索引**
+
+| 索引名 | 类型 | 字段 | 用途 |
+| --- | --- | --- | --- |
+| `ix_ah_notifications_type_publish` | 普通 | `Type` Asc, `PublishAt` Desc | 按类型/发布时间检索 |
+| `ix_ah_notifications_dedup` | 普通 | `DedupKey` Asc | 告警去重合并 |
+| `ix_ah_notifications_scope` | 普通 | `TargetScope` Asc | 目标范围过滤 |
+
+**字段**
+
+| 字段 | 类型 | 可空 | 默认值 | 键 | 注释 | 索引 |
+| --- | --- | --- | --- | --- | --- | --- |
+| `Id` | integer | 否 | — | PK / 自增 | 自增主键 | — |
+| `Type` | varchar(16) | 否 | 'announcement' | — | 类型：announcement/alert | ix_ah_notifications_type_publish（普通） |
+| `Level` | varchar(16) | 否 | 'info' | — | 级别：info/warning/error | — |
+| `Title` | varchar(200) | 否 | '' | — | 标题 | — |
+| `Body` | varchar(8000) | 否 | '' | — | 正文（纯文本） | — |
+| `Source` | varchar(32) | 否 | 'manual' | — | 来源：manual/model/mcp/database/seed/config/runtime | — |
+| `Link` | varchar(512) | 是 | — | — | 关联链接（站内路径或 http(s)） | — |
+| `TargetScope` | varchar(16) | 否 | 'all' | — | 目标范围：all/role/user | ix_ah_notifications_scope（普通） |
+| `TargetValue` | varchar(512) | 是 | — | — | 目标角色/用户 ID（逗号分隔） | — |
+| `Status` | varchar(16) | 否 | 'published' | — | 状态：draft/published | — |
+| `PublishAt` | datetime | 否 | —（应用写入） | — | 发布时间（UTC，定时发布依据） | ix_ah_notifications_type_publish（普通） |
+| `ExpiresAt` | datetime | 是 | — | — | 过期时间（UTC，空表示永不过期） | — |
+| `Enabled` | bit | 否 | 1 | — | 是否启用 | — |
+| `DedupKey` | varchar(160) | 是 | — | — | 去重键（告警合并） | ix_ah_notifications_dedup（普通） |
+| `CreatedBy` | varchar(64) | 是 | — | — | 创建人用户 ID | — |
+| `CreatedByName` | varchar(128) | 是 | — | — | 创建人显示名 | — |
+| `CreatedAt` | datetime | 否 | —（应用写入） | — | 创建时间（UTC） | — |
+| `UpdatedAt` | datetime | 否 | —（应用写入） | — | 更新时间（UTC） | — |
+| `Occurrences` | integer | 否 | 1 | — | 累计发生次数 | — |
+| `LastOccurredAt` | datetime | 是 | — | — | 最近一次发生时间（UTC） | — |
+
+## `ah_notification_reads`
+
+**表注释：** 通知已读状态
+
+**索引**
+
+| 索引名 | 类型 | 字段 | 用途 |
+| --- | --- | --- | --- |
+| `ux_ah_notification_reads_notification_user` | 唯一 | `NotificationId` Asc, `UserId` Asc | 同一用户同一通知只保留一条已读 |
+| `ix_ah_notification_reads_user` | 普通 | `UserId` Asc | 按用户批量查询已读 |
+
+**字段**
+
+| 字段 | 类型 | 可空 | 默认值 | 键 | 注释 | 索引 |
+| --- | --- | --- | --- | --- | --- | --- |
+| `Id` | integer | 否 | — | PK / 自增 | 自增主键 | — |
+| `NotificationId` | integer | 否 | — | — | 通知 ID | ux_ah_notification_reads_notification_user（唯一） |
+| `UserId` | varchar(64) | 否 | — | — | 用户 ID | ux_ah_notification_reads_notification_user（唯一）<br>ix_ah_notification_reads_user（普通） |
+| `ReadAt` | datetime | 否 | —（应用写入） | — | 已读时间（UTC） | — |
+
 ## 升级兼容说明
 
 1. 新库按实体创建 `NOT NULL + DEFAULT`；已有库通过 `CodeFirst.InitTables` 只增列/建索引，不会重建表，历史行数据保留。
 2. 历史上由 `ALTER TABLE ADD COLUMN` 增加的列（v5 菜单/角色启用标记、v6 用户锁定与数据范围、v7 `IsSystem`、v8 审计 `Reason/UserAgent/TraceId`）在已有库中物理上仍为可空且无 DDL 默认值；应用写入时始终赋非空值，回填逻辑已保证存量行为非空。新库则与实体一致为非空 + 默认值。
 3. 唯一索引只加在业务上确定唯一的组合上（用户名、角色名、用户-角色、角色-权限、角色-菜单、用户-菜单、角色继承、刷新令牌摘要）；菜单路由允许自定义重复，因此不建唯一索引。
 4. 索引使用 `IF NOT EXISTS` 语义创建，重复启动幂等；不会删除已有自定义索引。
+5. schema v13 新增 `ah_notifications` / `ah_notification_reads`；schema v14 在升级时为既有内置角色补授 `home` 菜单；均不改动已有表结构与历史行。

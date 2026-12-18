@@ -34,7 +34,7 @@ const form = reactive({
   enabled: true,
 })
 
-const components = ['chat', 'config', 'users', 'menus', 'roles', 'maintenance', 'profile']
+const components = ['home', 'chat', 'config', 'users', 'menus', 'roles', 'maintenance', 'logs', 'notices', 'profile']
 const iconOptions = [
   'ChatDotRound', 'Setting', 'Cpu', 'Coin', 'Tools', 'Connection', 'MagicStick',
   'User', 'UserFilled', 'Monitor', 'Menu', 'DataAnalysis', 'Document', 'Folder',

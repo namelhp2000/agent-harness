@@ -84,9 +84,12 @@ public static class RbacMiddleware
             }
 
             PermissionRequirement? required = RequiredPermission(context.Request.Method, path);
-            if (required is null && !path.StartsWithSegments("/api/auth", StringComparison.OrdinalIgnoreCase))
+            if (required is null &&
+                !path.StartsWithSegments("/api/auth", StringComparison.OrdinalIgnoreCase) &&
+                !path.StartsWithSegments("/api/notifications", StringComparison.OrdinalIgnoreCase))
             {
                 // 默认拒绝：新接口必须先登记权限码，避免“忘记加鉴权”导致裸奔。
+                // /api/auth 与 /api/notifications 例外：登录后即可访问，数据范围在接口内部按当前用户收敛。
                 logger.Warn("auth", $"403 {context.Request.Method} {path} 未登记权限码（默认拒绝）");
                 await WriteErrorAsync(
                     context,
@@ -386,6 +389,24 @@ public static class RbacMiddleware
             return Any(ConfigViews);
         }
 
+        // ---------------- 站内公告管理 ----------------
+        if (value.StartsWith("/api/admin/notifications", StringComparison.OrdinalIgnoreCase))
+        {
+            if (read)
+            {
+                return Any("notices.view");
+            }
+
+            if (HttpMethods.IsDelete(method))
+            {
+                return Any("notices.delete");
+            }
+
+            return post && value.Equals("/api/admin/notifications", StringComparison.OrdinalIgnoreCase)
+                ? Any("notices.create")
+                : Any("notices.edit");
+        }
+
         if (value.StartsWith("/api/admin", StringComparison.OrdinalIgnoreCase))
         {
             return null;
@@ -393,6 +414,12 @@ public static class RbacMiddleware
 
         // ---------------- 认证会话：登录即可访问，权限码不参与 ----------------
         if (value.StartsWith("/api/auth", StringComparison.OrdinalIgnoreCase))
+        {
+            return null;
+        }
+
+        // ---------------- 站内通知：任何登录用户只能读写自己的通知 ----------------
+        if (value.StartsWith("/api/notifications", StringComparison.OrdinalIgnoreCase))
         {
             return null;
         }

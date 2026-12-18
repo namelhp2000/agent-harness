@@ -700,3 +700,66 @@ CREATE TABLE [ah_operation_logs](
   CREATE NONCLUSTERED INDEX [ix_ah_operation_logs_user] ON [ah_operation_logs] ([UserId] ASC);
   CREATE NONCLUSTERED INDEX [ix_ah_operation_logs_result_at] ON [ah_operation_logs] ([Success] ASC, [At] DESC);
 GO
+
+-- NotificationEntity
+CREATE TABLE [ah_notifications](
+[Id] int IDENTITY(1,1) NOT NULL  ,
+[Type] nvarchar(16) NOT NULL  DEFAULT 'announcement' ,
+[Level] nvarchar(16) NOT NULL  DEFAULT 'info' ,
+[Title] nvarchar(200) NOT NULL  DEFAULT '' ,
+[Body] nvarchar(8000) NOT NULL  DEFAULT '' ,
+[Source] nvarchar(32) NOT NULL  DEFAULT 'manual' ,
+[Link] nvarchar(512) NULL ,
+[TargetScope] nvarchar(16) NOT NULL  DEFAULT 'all' ,
+[TargetValue] nvarchar(512) NULL ,
+[Status] nvarchar(16) NOT NULL  DEFAULT 'published' ,
+[PublishAt] datetime NOT NULL  ,
+[ExpiresAt] datetime NULL ,
+[Enabled] bit NOT NULL  DEFAULT 1 ,
+[DedupKey] nvarchar(160) NULL ,
+[CreatedBy] nvarchar(64) NULL ,
+[CreatedByName] nvarchar(128) NULL ,
+[CreatedAt] datetime NOT NULL  ,
+[UpdatedAt] datetime NOT NULL  ,
+[Occurrences] int NOT NULL  DEFAULT 1 ,
+[LastOccurredAt] datetime NULL ,
+  ALTER TABLE [ah_notifications] ADD CONSTRAINT [PK_ah_notifications_Id] PRIMARY KEY([Id]);
+  EXECUTE sp_addextendedproperty N'MS_Description', N'站内公告与系统告警', N'user', N'dbo', N'table', N'ah_notifications', NULL, NULL;
+  EXECUTE sp_addextendedproperty N'MS_Description', N'类型：announcement/alert', N'user', N'dbo', N'table', N'ah_notifications', N'column', N'Type';
+  EXECUTE sp_addextendedproperty N'MS_Description', N'级别：info/warning/error', N'user', N'dbo', N'table', N'ah_notifications', N'column', N'Level';
+  EXECUTE sp_addextendedproperty N'MS_Description', N'标题', N'user', N'dbo', N'table', N'ah_notifications', N'column', N'Title';
+  EXECUTE sp_addextendedproperty N'MS_Description', N'正文（纯文本）', N'user', N'dbo', N'table', N'ah_notifications', N'column', N'Body';
+  EXECUTE sp_addextendedproperty N'MS_Description', N'来源', N'user', N'dbo', N'table', N'ah_notifications', N'column', N'Source';
+  EXECUTE sp_addextendedproperty N'MS_Description', N'关联链接（站内路径或 http(s)）', N'user', N'dbo', N'table', N'ah_notifications', N'column', N'Link';
+  EXECUTE sp_addextendedproperty N'MS_Description', N'目标范围：all/role/user', N'user', N'dbo', N'table', N'ah_notifications', N'column', N'TargetScope';
+  EXECUTE sp_addextendedproperty N'MS_Description', N'目标值：角色 ID / 用户 ID（逗号分隔）', N'user', N'dbo', N'table', N'ah_notifications', N'column', N'TargetValue';
+  EXECUTE sp_addextendedproperty N'MS_Description', N'状态：draft/published', N'user', N'dbo', N'table', N'ah_notifications', N'column', N'Status';
+  EXECUTE sp_addextendedproperty N'MS_Description', N'发布时间（UTC，定时发布依据）', N'user', N'dbo', N'table', N'ah_notifications', N'column', N'PublishAt';
+  EXECUTE sp_addextendedproperty N'MS_Description', N'过期时间（UTC，空表示永不过期）', N'user', N'dbo', N'table', N'ah_notifications', N'column', N'ExpiresAt';
+  EXECUTE sp_addextendedproperty N'MS_Description', N'是否启用', N'user', N'dbo', N'table', N'ah_notifications', N'column', N'Enabled';
+  EXECUTE sp_addextendedproperty N'MS_Description', N'去重键（告警合并）', N'user', N'dbo', N'table', N'ah_notifications', N'column', N'DedupKey';
+  EXECUTE sp_addextendedproperty N'MS_Description', N'创建人用户 ID', N'user', N'dbo', N'table', N'ah_notifications', N'column', N'CreatedBy';
+  EXECUTE sp_addextendedproperty N'MS_Description', N'创建人显示名', N'user', N'dbo', N'table', N'ah_notifications', N'column', N'CreatedByName';
+  EXECUTE sp_addextendedproperty N'MS_Description', N'创建时间（UTC）', N'user', N'dbo', N'table', N'ah_notifications', N'column', N'CreatedAt';
+  EXECUTE sp_addextendedproperty N'MS_Description', N'更新时间（UTC）', N'user', N'dbo', N'table', N'ah_notifications', N'column', N'UpdatedAt';
+  EXECUTE sp_addextendedproperty N'MS_Description', N'累计发生次数', N'user', N'dbo', N'table', N'ah_notifications', N'column', N'Occurrences';
+  EXECUTE sp_addextendedproperty N'MS_Description', N'最近一次发生时间（UTC）', N'user', N'dbo', N'table', N'ah_notifications', N'column', N'LastOccurredAt';
+  CREATE NONCLUSTERED INDEX [ix_ah_notifications_type_publish] ON [ah_notifications] ([Type] ASC, [PublishAt] DESC);
+  CREATE NONCLUSTERED INDEX [ix_ah_notifications_dedup] ON [ah_notifications] ([DedupKey] ASC);
+  CREATE NONCLUSTERED INDEX [ix_ah_notifications_scope] ON [ah_notifications] ([TargetScope] ASC);
+GO
+
+-- NotificationReadEntity
+CREATE TABLE [ah_notification_reads](
+[Id] int IDENTITY(1,1) NOT NULL  ,
+[NotificationId] int NOT NULL  ,
+[UserId] nvarchar(64) NOT NULL  ,
+[ReadAt] datetime NOT NULL  ,
+  ALTER TABLE [ah_notification_reads] ADD CONSTRAINT [PK_ah_notification_reads_Id] PRIMARY KEY([Id]);
+  EXECUTE sp_addextendedproperty N'MS_Description', N'通知已读状态', N'user', N'dbo', N'table', N'ah_notification_reads', NULL, NULL;
+  EXECUTE sp_addextendedproperty N'MS_Description', N'通知 ID', N'user', N'dbo', N'table', N'ah_notification_reads', N'column', N'NotificationId';
+  EXECUTE sp_addextendedproperty N'MS_Description', N'用户 ID', N'user', N'dbo', N'table', N'ah_notification_reads', N'column', N'UserId';
+  EXECUTE sp_addextendedproperty N'MS_Description', N'已读时间（UTC）', N'user', N'dbo', N'table', N'ah_notification_reads', N'column', N'ReadAt';
+  CREATE UNIQUE NONCLUSTERED INDEX [ux_ah_notification_reads_notification_user] ON [ah_notification_reads] ([NotificationId] ASC, [UserId] ASC);
+  CREATE NONCLUSTERED INDEX [ix_ah_notification_reads_user] ON [ah_notification_reads] ([UserId] ASC);
+GO

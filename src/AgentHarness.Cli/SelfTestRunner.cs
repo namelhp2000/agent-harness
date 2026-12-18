@@ -115,6 +115,7 @@ internal static partial class SelfTestRunner
             await RunTestAsync("SQL Server DDL 静态审计：默认值/对象名/约束名", TestSqlServerDdlAsync);
             await RunTestAsync("日志脱敏：JSON / 文本 / 查询串与截断", TestLogMaskingAsync);
             await RunTestAsync("日志中心：异步落库 / 过滤 / 分页 / 清理", () => TestLogStoreAsync(workRoot, logger));
+            await RunTestAsync("站内通知：公告/告警读写、去重、过期与目标范围", () => TestNotificationsAsync(workRoot, logger));
             await RunTestAsync("日志配置：级别 / 队列 / 保留天数校验与覆盖", () => TestLogConfigAsync(repoRoot));
             await RunTestAsync("思考解析：OpenAI/DeepSeek/Anthropic 字段与正文分离", TestReasoningParsingAsync);
             await RunTestAsync("思考流式：reasoning_delta 顺序与聚合 + Anthropic 事件", TestReasoningStreamingAsync);

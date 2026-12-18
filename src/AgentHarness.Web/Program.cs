@@ -10,6 +10,7 @@ using AgentHarness.Core.Tools;
 using AgentHarness.Data;
 using AgentHarness.Hosting;
 using AgentHarness.Hosting.Logging;
+using AgentHarness.Hosting.Notifications;
 using AgentHarness.Hosting.Seed;
 using AgentHarness.Hosting.Security;
 using AgentHarness.Web;
@@ -24,14 +25,17 @@ IHarnessLogger logger = new ConsoleHarnessLogger(
 HarnessConfig config;
 HarnessDatabase? database = null;
 HarnessPluginHost pluginHost;
+string startupStage = "config";
 try
 {
     // 1) appsettings（含环境覆盖）→ 2) 数据库 seed/覆盖 → 3) 插件注册 → 4) 最终校验。
     config = ConfigLoader.Load(configPath: null, repoRoot, validate: false);
     if (config.Database.Enabled)
     {
+        startupStage = "database";
         database = HarnessDatabase.Create(config.Database.ToOptions(), repoRoot, message => logger.Warn("db", message));
         database.Initialize();
+        startupStage = "seed";
         SeedReport seedReport = await DatabaseConfigStore.SeedAsync(database, config, repoRoot);
         if (!seedReport.Executed)
         {
@@ -42,12 +46,20 @@ try
     }
 
     // 插件必须先于校验加载：自定义 provider / 传输 / 技能来源需要参与配置校验。
+    startupStage = "plugin";
     pluginHost = HarnessPluginHost.Load(config, repoRoot, logger);
 
+    startupStage = "config";
     ConfigLoader.ValidateOrThrow(config, repoRoot, config.Database.Enabled ? "appsettings + database" : "appsettings");
 }
 catch (Exception ex)
 {
+    // 启动失败时数据库/服务不可用，把真实异常写成本地标记，下次成功启动后转成站内告警。
+    NotificationService.RecordStartupFailure(
+        repoRoot,
+        startupStage,
+        startupStage == "seed" ? "种子/配置加载失败" : "服务启动失败",
+        ex.Message);
     database?.Dispose();
     Console.Error.WriteLine($"启动失败：{ex.Message}");
     return 1;
@@ -87,6 +99,7 @@ try
 }
 catch (Exception ex)
 {
+    NotificationService.RecordStartupFailure(repoRoot, "runtime", "运行时装配失败", ex.Message);
     database?.Dispose();
     Console.Error.WriteLine($"启动失败：{ex.Message}");
     return 1;
@@ -166,12 +179,19 @@ app.MapAdminApi(state);
 LogEndpoints.Map(app, state, logCenter);
 AuthApi.Map(app, auth);
 
+// 站内通知：任何登录用户读取自己的公告/告警；公告管理走 notices.* 权限。
+var notificationService = new NotificationService(database, repoRoot, logger);
+await notificationService.FlushPendingAsync();
+await RaiseStartupAlertsAsync(state, notificationService);
+app.MapNotificationApi(state);
+
 app.MapHealthEndpoints(
     state,
     database,
     startedAt,
     () => Volatile.Read(ref stopping) == 1,
-    () => Volatile.Read(ref startupMs));
+    () => Volatile.Read(ref startupMs),
+    notificationService);
 
 app.MapGet("/api/agents", () => Results.Ok(new
 {
@@ -1471,4 +1491,46 @@ static async Task<bool> CanAccessBackgroundTaskAsync(
 
     SessionEntry? entry = await state.Sessions.FindAsync(task.OwnerSessionId, cancellationToken).ConfigureAwait(false);
     return entry is not null && CanAccessSession(context, entry);
+}
+
+/// <summary>
+/// 把启动时真实发生的运行时问题转成站内告警：
+/// 1) 配置了需要密钥的模型但运行时回退到 Mock；
+/// 2) MCP 服务器连接失败（由 HarnessAgentFactory 捕获后带出）。
+/// 同类事件使用固定 DedupKey 合并，重复启动只更新时间与次数。
+/// </summary>
+static async Task RaiseStartupAlertsAsync(WebHostState state, NotificationService notifications)
+{
+    foreach (IGrouping<string, AgentRuntimeEntry> group in state.Entries
+                 .Where(entry => entry.IsMockRuntime && !entry.Profile.Model.IsMock)
+                 .GroupBy(entry => $"{entry.Profile.Model.Provider}/{entry.Profile.Model.Model}"))
+    {
+        string provider = group.First().Profile.Model.Provider;
+        string model = group.First().Profile.Model.Model;
+        await notifications.RaiseAlertAsync(new AlertDraft(
+            "model",
+            "warning",
+            "模型已回退到离线 Mock",
+            $"配置的模型 {provider}/{model} 缺少密钥或 Provider 不可用，运行时已回退到离线 Mock。" +
+            "请检查 model.apiKeyEnv 与对应环境变量，或在模型配置中切换到可用模型。",
+            "/config/models",
+            $"model-fallback:{provider}/{model}")).ConfigureAwait(false);
+    }
+
+    foreach (IGrouping<string, RuntimeIssue> group in state.Entries
+                 .SelectMany(entry => entry.RuntimeIssues)
+                 .GroupBy(issue => issue.DedupKey, StringComparer.OrdinalIgnoreCase))
+    {
+        RuntimeIssue issue = group.First();
+        string title = issue.Source.Equals("mcp", StringComparison.OrdinalIgnoreCase)
+            ? "MCP 服务器连接失败"
+            : "运行时告警";
+        await notifications.RaiseAlertAsync(new AlertDraft(
+            issue.Source,
+            "warning",
+            title,
+            issue.Message,
+            "/config/mcp",
+            issue.DedupKey)).ConfigureAwait(false);
+    }
 }
