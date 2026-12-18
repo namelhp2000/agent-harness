@@ -222,7 +222,7 @@ function timeText(value?: string | null) {
   white-space: pre-wrap; word-break: break-word;
 }
 .notice-item-foot { display: flex; gap: 10px; font-size: 11px; color: var(--muted, #64748b); flex-wrap: wrap; }
-.notice-link { color: #8fa0ff; }
+.notice-link { color: var(--accent-text); }
 .notice-pager { padding: 10px 0 2px; display: flex; justify-content: center; }
 .notice-foot {
   display: flex; gap: 6px; align-items: flex-start;

@@ -107,7 +107,7 @@ function formatBytes(bytes?: number | null) {
   <div class="composer">
     <div class="composer-inner">
       <div v-if="running" class="inject-row">
-        <el-icon color="#fbbf24"><Promotion /></el-icon>
+        <el-icon color="var(--warn)"><Promotion /></el-icon>
         <el-input
           :model-value="injection" size="small" placeholder="运行中插话：将在下一次模型调用前注入"
           @update:model-value="(value: string) => emit('update:injection', value)"

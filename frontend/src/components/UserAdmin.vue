@@ -415,7 +415,7 @@ function fail(error: unknown) {
 .grant-title { font-size: 12px; font-weight: 600; color: var(--muted); margin-bottom: 6px; }
 .grant-tree {
   max-height: 360px; overflow: auto; padding: 8px;
-  border: 1px solid var(--line); border-radius: 10px; background: rgba(8, 13, 26, 0.5);
+  border: 1px solid var(--line); border-radius: 10px; background: var(--surface-translucent);
 }
 .grant-node { display: inline-flex; align-items: center; gap: 8px; font-size: 12.5px; }
 .grant-node code { font-family: var(--mono); font-size: 10px; color: var(--muted); }

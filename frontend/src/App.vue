@@ -27,6 +27,7 @@ import LogCenterView from './components/LogCenterView.vue'
 import HomeView from './components/HomeView.vue'
 import NotificationDrawer from './components/NotificationDrawer.vue'
 import NotificationAdmin from './components/NotificationAdmin.vue'
+import ThemeToggle from './components/ThemeToggle.vue'
 
 const agents = ref<AgentProfile[]>([])
 const currentAgent = ref('default')
@@ -1675,6 +1676,7 @@ function fail(error: unknown) {
           v-if="isChatPage" size="small" class="top-new-session" :icon="Plus"
           :disabled="!can('chat.use')" title="新建会话" @click="newSession"
         />
+        <ThemeToggle />
         <el-badge :value="unreadCount" :hidden="!unreadCount" :max="99" class="notice-bell">
           <el-button
             size="small" :icon="Bell" title="通知" aria-label="打开通知"
@@ -1850,7 +1852,7 @@ function fail(error: unknown) {
         <div ref="chatScroll" class="chat-scroll" @scroll="onScroll">
           <div class="chat-column">
             <div v-if="!timeline.length" class="empty-state">
-              <el-icon :size="42" color="#6d7cff"><MagicStick /></el-icon>
+              <el-icon :size="42" color="var(--accent)"><MagicStick /></el-icon>
               <h2>开始一次智能体运行</h2>
               <p>
                 当前档案 <b>{{ agentName }}</b>，
@@ -1911,7 +1913,7 @@ function fail(error: unknown) {
             :aria-labelledby="`elicit-q-${activeElicitation.id}`"
           >
             <div class="elicit-head">
-              <el-icon color="#6d7cff"><QuestionFilled /></el-icon>
+              <el-icon color="var(--accent)"><QuestionFilled /></el-icon>
               <b>需要你补充信息</b>
               <el-tag size="small" :type="activeElicitation.source === 'tool' ? 'warning' : 'info'">
                 {{ activeElicitation.source === 'tool' ? '模型提问' : '规则判定' }}
@@ -2116,7 +2118,7 @@ function fail(error: unknown) {
     >
       <template v-if="activeApproval">
         <div style="display: flex; gap: 8px; align-items: center; margin-bottom: 10px">
-          <el-icon color="#fbbf24"><Warning /></el-icon>
+          <el-icon color="var(--warn)"><Warning /></el-icon>
           <b style="font-family: var(--mono)">{{ activeApproval.name }}</b>
           <el-tag size="small">{{ activeApproval.category }}</el-tag>
           <span class="approval-timer" style="margin-left: auto">

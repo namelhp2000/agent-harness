@@ -46,10 +46,10 @@ function formatDuration(ms: number) {
 <template>
   <div class="run-card" :class="[status, { live: live }]">
     <button type="button" class="run-head" @click="open = !open">
-      <el-icon v-if="status === 'ok'" color="#34d399"><CircleCheckFilled /></el-icon>
-      <el-icon v-else-if="status === 'error'" color="#fb7185"><CircleCloseFilled /></el-icon>
-      <el-icon v-else-if="status === 'cancelled'" color="#94a3b8"><WarningFilled /></el-icon>
-      <el-icon v-else color="#fbbf24"><WarningFilled /></el-icon>
+      <el-icon v-if="status === 'ok'" color="var(--ok)"><CircleCheckFilled /></el-icon>
+      <el-icon v-else-if="status === 'error'" color="var(--danger)"><CircleCloseFilled /></el-icon>
+      <el-icon v-else-if="status === 'cancelled'" color="var(--muted)"><WarningFilled /></el-icon>
+      <el-icon v-else color="var(--warn)"><WarningFilled /></el-icon>
       <span class="run-title">本轮运行</span>
       <span class="run-metrics">
         <span>迭代 {{ run.iterations }}</span>

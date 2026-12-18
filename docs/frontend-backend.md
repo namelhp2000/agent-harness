@@ -897,3 +897,50 @@ pnpm run build
 - 配置中心的前端分页在关键词/页签/每页条数变化时将对应列表页码重置为 1。
 - 分页状态不写入 URL/localStorage，刷新后回到第 1 页（与现有筛选条件一致）。
 
+
+## 14. 增量契约：全站亮色/暗色主题（2026-12-18）
+
+### 14.1 入口与位置
+
+- 入口位于顶栏右侧工具区、通知铃铛左侧，与用户截图红框中的主题图标位置一致；图标随状态显示太阳（亮色）、月亮（暗色）、显示器（跟随系统）。
+- 点击图标打开下拉菜单：`亮色` / `暗色` / `跟随系统`，当前项带勾选与高亮。
+- 按钮 `title`/`aria-label` 为 `主题：亮色`、`主题：暗色`、`主题：跟随系统`；菜单项可用键盘上下选择、Enter 确认。
+- 不新增菜单、路由、后端接口或数据库字段；主题选择属于本机偏好。
+
+### 14.2 三态与持久化
+
+| 模式 | 存储值 | 行为 |
+| --- | --- | --- |
+| 亮色 | `light` | 强制 `html` 不带 `dark` 类 |
+| 暗色 | `dark` | 强制 `html.dark`（默认值，保持改造前观感） |
+| 跟随系统 | `system` | 读取 `prefers-color-scheme`，系统切换时实时跟随，无需刷新 |
+
+- localStorage 键：`ah.theme`；非法值按默认 `dark` 处理。
+- 首屏：`frontend/public/theme-init.js` 以同步经典脚本在 `<head>` 中执行，先于样式表与 Vue 应用写入 `html.dark`、`data-theme`、`color-scheme`，避免亮色用户看到暗色闪屏；脚本为同源静态文件，满足现有 CSP `script-src 'self'`，不使用内联脚本。
+- 运行期状态集中在 `frontend/src/theme.ts`：`themeMode`、`resolvedTheme`、`setThemeMode()`；`matchMedia` 变化时更新 `resolvedTheme`，组件无需重复注册监听。
+- 主题状态不写入 URL、不调用后端；刷新后沿用本机选择。
+
+### 14.3 CSS 变量分层
+
+- `frontend/src/styles.css` 的 `:root` 定义亮色调色板，`html.dark` 覆盖为暗色调色板；Element Plus 暗色变量仍由 `element-plus/theme-chalk/dark/css-vars.css` 在 `html.dark` 下生效，亮色使用 Element Plus 默认亮色变量并按项目主色覆盖。
+- 新增语义变量：
+  - 文本：`--text-soft`、`--text-dim`、`--accent-soft`、`--accent-text`、`--accent-strong-text`、`--icon-muted`、`--danger-text`；
+  - 表面：`--topbar-bg`、`--sidebar-bg`、`--sidebar-bg-solid`、`--composer-bg`、`--surface-solid`、`--surface-solid-2`、`--surface-deep`、`--surface-translucent`、`--surface-translucent-strong`、`--surface-card`、`--dialog-bg`；
+  - 代码/阴影/遮罩：`--code-bg`、`--code-text`、`--code-fade`、`--hljs-comment/number/type/var/meta/keyword/string/title`、`--link`、`--shadow-lg`、`--shadow-drawer`、`--shadow-sm`、`--backdrop`、`--glow-1/2`。
+- Element Plus 主色：亮色 `#4f5ae0`（白字对比度约 5.4:1），暗色 `#5763f0`（约 4.7:1），并同步 `--el-color-primary-light-*`/`dark-2`，避免默认蓝色派生色混入。
+- 原有组件内的深色字面量（侧栏、对话气泡、工具卡片、代码块、diff、配置抽屉、日志详情、登录卡片、通知抽屉等）已替换为上述变量；未替换的中性 `rgba(148,163,184,…)` 作为两种主题下都可用的浅灰填充/描边。
+
+### 14.4 覆盖范围
+
+- 登录页、启动校验页、顶栏、侧栏与折叠浮层、移动端菜单抽屉；
+- 工作台首页、对话页（消息气泡、思考过程、工具卡片、代码块、Markdown 表格、diff、输入区、右侧运行面板）；
+- 配置中心 5 个页签、技能页、表单抽屉、diff 弹窗、导入/浏览弹窗；
+- 日志中心三页签与详情、公告管理、用户/角色/菜单管理、系统维护、个人中心；
+- 通知铃铛抽屉、ElMessage/ElMessageBox/下拉/选择器等 Element Plus 浮层；
+- 分页条、空态、加载态、窄屏（≤720px）布局。
+
+### 14.5 兼容与限制
+
+- 不改后端接口、数据库与鉴权；主题切换不影响登录态、SSE、配置保存、分页请求。
+- 主题仅保存在当前浏览器 localStorage，不跨设备同步；登录页复用上次选择，但登录页本身不放置切换按钮。
+- 代码块与 diff 跟随主题使用浅色/深色代码背景，语法高亮颜色由 `--hljs-*` 控制。

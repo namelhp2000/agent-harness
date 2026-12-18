@@ -518,17 +518,17 @@ onMounted(() => {
 <style scoped>
 .log-center { display: flex; flex-direction: column; gap: 10px; }
 .log-header { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
-.log-subtitle { color: #94a3b8; font-size: 12px; margin-top: 2px; }
+.log-subtitle { color: var(--muted); font-size: 12px; margin-top: 2px; }
 .log-actions { display: flex; gap: 8px; flex-wrap: wrap; }
 .stat-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); gap: 8px; }
-.stat-card { border: 1px solid rgba(148, 163, 184, 0.18); border-radius: 8px; padding: 10px 12px; background: rgba(30, 41, 59, 0.35); }
+.stat-card { border: 1px solid rgba(148, 163, 184, 0.18); border-radius: 8px; padding: 10px 12px; background: var(--surface-translucent); }
 .stat-value { font-size: 20px; font-weight: 600; }
-.stat-label { color: #94a3b8; font-size: 12px; margin-top: 2px; }
+.stat-label { color: var(--muted); font-size: 12px; margin-top: 2px; }
 .log-toolbar { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .log-pager { display: flex; justify-content: flex-end; margin-top: 8px; }
 .detail-block { margin-top: 12px; }
-.detail-title { font-size: 12px; color: #94a3b8; margin-bottom: 4px; }
-.detail-block pre { margin: 0; padding: 10px; border-radius: 6px; background: #0f172a; color: #cbd5e1; font-size: 12px; white-space: pre-wrap; word-break: break-all; max-height: 260px; overflow: auto; }
+.detail-title { font-size: 12px; color: var(--muted); margin-bottom: 4px; }
+.detail-block pre { margin: 0; padding: 10px; border-radius: 6px; background: var(--code-bg); color: var(--text-soft); font-size: 12px; white-space: pre-wrap; word-break: break-all; max-height: 260px; overflow: auto; }
 .detail-block pre.stack { max-height: 360px; }
-.cleanup-hint { margin-left: 8px; color: #94a3b8; font-size: 12px; }
+.cleanup-hint { margin-left: 8px; color: var(--muted); font-size: 12px; }
 </style>

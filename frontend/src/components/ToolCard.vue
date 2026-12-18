@@ -112,11 +112,11 @@ async function copyResult() {
 <template>
   <div class="tool-card" :class="[status]">
     <button type="button" class="tool-head" @click="open = !open">
-      <el-icon v-if="status === 'running'" class="is-loading" color="#fbbf24"><Loading /></el-icon>
-      <el-icon v-else-if="status === 'error'" color="#fb7185"><CircleCloseFilled /></el-icon>
-      <el-icon v-else-if="status === 'denied'" color="#fbbf24"><WarningFilled /></el-icon>
-      <el-icon v-else-if="status === 'cancelled'" color="#94a3b8"><WarningFilled /></el-icon>
-      <el-icon v-else color="#34d399"><CircleCheckFilled /></el-icon>
+      <el-icon v-if="status === 'running'" class="is-loading" color="var(--warn)"><Loading /></el-icon>
+      <el-icon v-else-if="status === 'error'" color="var(--danger)"><CircleCloseFilled /></el-icon>
+      <el-icon v-else-if="status === 'denied'" color="var(--warn)"><WarningFilled /></el-icon>
+      <el-icon v-else-if="status === 'cancelled'" color="var(--muted)"><WarningFilled /></el-icon>
+      <el-icon v-else color="var(--ok)"><CircleCheckFilled /></el-icon>
       <span class="tool-name">{{ item.name || item.callId }}</span>
       <span v-if="item.category" class="tool-cat">{{ item.category }}</span>
       <span v-if="argsSummary" class="tool-args-summary" :title="item.arguments">{{ argsSummary }}</span>
@@ -148,18 +148,18 @@ async function copyResult() {
 }
 
 .tool-diff .add {
-  color: #34d399;
+  color: var(--ok);
 }
 
 .tool-diff .del {
-  color: #fb7185;
+  color: var(--danger);
 }
 
 .tool-diff .hunk {
-  color: #60a5fa;
+  color: var(--accent);
 }
 
 .tool-diff .meta {
-  color: #94a3b8;
+  color: var(--muted);
 }
 </style>

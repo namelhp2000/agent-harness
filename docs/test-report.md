@@ -3560,3 +3560,94 @@ Chrome CDP 实际登录，桌面 1920/1440/1280：
 - `pageSize` 后端上限 100；配置中心前端分页页签上限 50。
 - 390/1024 通过 CDP 设备模拟，未覆盖真实触摸手势与软键盘。
 - 菜单分页按顶层节点计数，单页内子节点数量不做二次截断；若某顶层节点子树极大，仍会整棵渲染。
+
+## 57. 全站亮色/暗色主题验收（2026-12-18，本轮）
+
+### 57.1 截图入口确认
+
+用户提供的两张截图分别为同一后台的暗色与亮色形态，红框均框在顶栏右侧工具区的主题图标上（暗色显示太阳、亮色显示月亮），位置在设置齿轮之后、语言/全屏/通知之前。本轮按该位置在顶栏通知铃铛左侧接入主题下拉，不新增菜单或独立设置页。
+
+### 57.2 实现方案
+
+- 新增 `frontend/src/theme.ts`：`light` / `dark` / `system` 三态，localStorage 键 `ah.theme`，默认 `dark`；监听 `prefers-color-scheme`，系统模式实时跟随。
+- 新增 `frontend/public/theme-init.js`：同步经典脚本，在样式表与 Vue 之前写入 `html.dark`、`data-theme`、`color-scheme`，规避首屏闪白；满足 CSP `script-src 'self'`。
+- 新增 `frontend/src/components/ThemeToggle.vue`：顶栏图标按钮 + 三态下拉（当前项勾选），`aria-label` 随状态变化。
+- `frontend/src/styles.css`：`:root` 亮色 / `html.dark` 暗色双调色板，新增文本、表面、代码、阴影、遮罩等语义变量；原组件内的深色字面量与浅色文字统一迁移到变量；Element Plus 主色与派生色分别适配两套主题。
+- 未修改后端接口、数据库、鉴权与构建流程。
+
+### 57.3 第一轮：三态、首屏、持久化、跟随系统、对比度（1440）
+
+脚本 `/tmp/e2e/theme_round1.py`：
+
+- 默认暗色；下拉包含 `亮色 / 暗色 / 跟随系统`，当前项高亮。
+- 切亮色：`html.dark=false`、`data-theme=light`、localStorage=`light`、`color-scheme=light`；切暗色反之。
+- 跟随系统：模拟 `prefers-color-scheme=dark/light`，页面无需刷新即切换；localStorage 保持 `system`。
+- 刷新持久化：亮色/暗色刷新后状态保持。
+- 无闪白：通过 `Page.addScriptToEvaluateOnNewDocument` 记录第一帧，亮色首帧 `html.class=""`、body 背景 `rgb(242,245,251)`；暗色首帧 `html.dark`、背景 `rgb(8,12,24)`，证明主题在首帧前已应用。
+- 对比度（计算值）：
+  - 亮色：正文 14.74:1、次要文字 4.95:1、主按钮白字 5.42:1；
+  - 暗色：正文 16.55:1、次要文字 7.35:1、主按钮白字 4.72:1。
+- 无横向溢出，控制台/网络错误 0。
+
+### 57.4 第二轮：全站页面覆盖（1440）
+
+脚本 `/tmp/e2e/theme_round2.py`：
+
+| 区域 | 验证点 | 结果 |
+| --- | --- | --- |
+| 登录页 | 亮色卡片白底、标题/说明对比度 16.1:1；暗色与改造前一致 | 通过 |
+| 顶栏 / 侧栏 | 亮色 `rgba(255,255,255,0.86)` / `rgba(248,250,252,0.92)`；暗色保持原值 | 通过 |
+| 工作台、对话、配置（智能体/技能）、日志、公告、用户、菜单、角色、个人中心 | 逐页进入，`html.dark` 与正文颜色正确，无横向溢出 | 通过 |
+| 对话页 | 发送消息触发工具调用，助手气泡白底深字，工具卡片/时间线/输入框可读 | 通过 |
+| 配置编辑抽屉 | 亮色抽屉 `rgb(255,255,255)`、文字深色；暗色抽屉深色 | 通过 |
+| 通知抽屉 | 亮色白底、暗色深底，分页与空态正常 | 通过 |
+| 分页 | 用户第 2 页在亮色下正常，当前页高亮与 `aria-current` 保留 | 通过 |
+| 暗色回归 | 首页/对话/配置/日志/通知逐页截图，顶栏背景仍为 `rgba(8,12,24,0.72)` | 通过 |
+
+控制台/网络错误 0。
+
+### 57.5 第三轮：生产托管、1024/390、刷新与旧功能回归
+
+脚本 `/tmp/e2e/theme_round3.py`（`npm run build` 后由 `dotnet run` 托管 5170）：
+
+- 菜单折叠 248px → 64px 可恢复；通知铃铛打开/关闭正常。
+- 配置保存：修改智能体描述 → 出现「确认保存 · 变更摘要」→ 确认后提示「智能体已更新」；随后还原描述并再次保存，重新打开编辑抽屉确认值已还原。
+- 技能页正常渲染；用户分页第 2 页正常，搜索 admin 回到第 1 页且总数 1。
+- 对话 SSE `/api/chat` 返回 200，消息与回复正常显示。
+- 1024：亮/暗两套主题日志页分页可见、无溢出。
+- 390：亮/暗首页与日志页无横向溢出，分页折叠为「总数 + 上一页/页码/下一页」。
+- 390 暗色刷新后仍为暗色，列表正常；390 亮色用户第 2 页正常。
+- 390 登录页亮/暗截图正常。
+- 控制台/网络错误 0。
+
+### 57.6 本轮发现并修复的问题
+
+1. **大量硬编码深色**：侧栏、对话气泡、工具卡片、代码块、diff、配置抽屉、日志详情、登录卡片、用户/角色管理说明块等直接写死深色背景或浅色文字。统一迁移到 `--surface-*`、`--text-*`、`--code-*`、`--hljs-*` 等变量，亮/暗各一套。
+2. **主按钮对比度不足**：亮色原 `#5b67f5` 白字仅 4.46:1，暗色原 `#6d7cff` 仅 3.51:1；调整为亮色 `#4f5ae0`（5.42:1）、暗色 `#5763f0`（4.72:1），并同步 Element Plus 派生色。
+3. **登录页无法被变量覆盖**：登录卡片写死 `#121831`、标题 `#f1f5f9`、提示 `#7c8aa5`；改为主题变量后亮/暗均正常。
+4. **代码高亮在亮色下过浅**：`#c4b5fd`/`#86efac`/`#93c5fd` 等浅色在浅底上对比不足；新增 `--hljs-keyword/string/title` 等变量，亮色改用深紫/深绿/深蓝。
+5. **Markdown 链接颜色**：原 `#7dd3fc` 在亮色背景几乎不可见；新增 `--link` 变量。
+6. **配置保存回归测试误判**：原测试直接点保存命中「未检测到修改，无需保存」；改为真实的描述变更 → 变更摘要 → 确认保存 → 还原，验证写库与热重载链路。
+
+### 57.7 构建
+
+- 前端：`cd frontend && npm run build` → `vue-tsc` 通过，Vite 6.4.6 构建成功，无告警。
+- 后端：`/workspace/.dotnet11/dotnet build AgentHarness.sln -c Debug` → 0 个警告、0 个错误（本轮未改后端代码）。
+
+### 57.8 截图
+
+- 桌面主题：`screenshots/theme-light-home.png`、`screenshots/theme-dark-home.png`
+- 对话与工具：`screenshots/theme-light-chat.png`、`screenshots/theme-light-chat-tool.png`、`screenshots/theme-dark-chat.png`
+- 登录：`screenshots/theme-light-login.png`、`screenshots/theme-dark-login.png`
+- 日志：`screenshots/theme-light-logs.png`、`screenshots/theme-dark-logs.png`
+- 配置：`screenshots/theme-light-config.png`、`screenshots/theme-dark-config.png`、`screenshots/theme-light-drawer.png`
+- 其他页面：`theme-light-users-page2.png`、`theme-light-menus.png`、`theme-light-roles.png`、`theme-light-skills.png`、`theme-light-notices.png`、`theme-light-profile.png`、`theme-light-notification.png`、`theme-dark-notification.png`
+- 窄屏：`theme-light-390-home.png`、`theme-dark-390-home.png`、`theme-light-390-logs.png`、`theme-dark-390-logs.png`、`theme-light-390-users-page2.png`、`theme-light-390-login.png`、`theme-dark-390-login.png`
+- 1024：`theme-light-1024-logs.png`、`theme-dark-1024-logs.png`
+
+### 57.9 限制
+
+- 主题偏好仅保存在当前浏览器 localStorage，不随账号同步到其他设备。
+- 登录页沿用上次主题，但不提供切换入口（入口按截图固定在登录后的顶栏）。
+- 主题切换不改变图片内容、第三方嵌入内容与浏览器原生控件（滚动条、日期面板等跟随 `color-scheme`）。
+- 1024/390 为 CDP 设备模拟，未覆盖真实触摸与软键盘。

@@ -115,22 +115,22 @@ function fail(error: unknown) {
   background:
     radial-gradient(900px 500px at 15% 10%, rgba(109, 124, 255, 0.18), transparent 60%),
     radial-gradient(800px 500px at 90% 90%, rgba(34, 211, 238, 0.12), transparent 60%),
-    #0b1020;
+    var(--bg);
   padding: 24px;
 }
 .login-card {
   width: min(420px, 100%);
-  background: #121831;
+  background: var(--surface-solid);
   border: 1px solid rgba(148, 163, 184, 0.18);
   border-radius: 18px;
   padding: 28px;
-  box-shadow: 0 30px 80px rgba(2, 6, 23, 0.55);
+  box-shadow: var(--shadow-lg);
 }
 .login-brand { display: flex; gap: 14px; align-items: center; margin-bottom: 22px; }
-.login-brand h1 { margin: 0; font-size: 20px; color: #f1f5f9; }
-.login-brand p { margin: 4px 0 0; font-size: 12px; color: #94a3b8; }
+.login-brand h1 { margin: 0; font-size: 20px; color: var(--text); }
+.login-brand p { margin: 4px 0 0; font-size: 12px; color: var(--muted); }
 .login-form { display: grid; gap: 14px; }
-.login-form label { display: grid; gap: 6px; font-size: 12px; color: #cbd5e1; }
-.login-hint { margin: 2px 0 0; font-size: 11px; line-height: 1.6; color: #7c8aa5; }
-.login-foot { margin-top: 20px; text-align: center; font-size: 11px; color: #64748b; letter-spacing: 0.08em; }
+.login-form label { display: grid; gap: 6px; font-size: 12px; color: var(--text-soft); }
+.login-hint { margin: 2px 0 0; font-size: 11px; line-height: 1.6; color: var(--muted); }
+.login-foot { margin-top: 20px; text-align: center; font-size: 11px; color: var(--muted-2); letter-spacing: 0.08em; }
 </style>

@@ -22,8 +22,8 @@ onMounted(bootstrap)
   display: grid;
   place-items: center;
   gap: 12px;
-  background: #0b1020;
-  color: #94a3b8;
+  background: var(--bg);
+  color: var(--muted);
   font-size: 13px;
 }
 .boot-spinner {
@@ -31,7 +31,7 @@ onMounted(bootstrap)
   height: 26px;
   border-radius: 50%;
   border: 2px solid rgba(148, 163, 184, 0.25);
-  border-top-color: #6d7cff;
+  border-top-color: var(--accent);
   animation: spin 0.8s linear infinite;
 }
 @keyframes spin { to { transform: rotate(360deg); } }

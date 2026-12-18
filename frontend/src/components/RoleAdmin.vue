@@ -509,7 +509,7 @@ function fail(error: unknown) {
 .perm-count { font-size: 12px; color: var(--muted); }
 .perm-tree {
   width: 100%; max-height: 340px; overflow: auto; padding: 8px;
-  border: 1px solid var(--line); border-radius: 10px; background: rgba(8, 13, 26, 0.5);
+  border: 1px solid var(--line); border-radius: 10px; background: var(--surface-translucent);
 }
 .perm-node { display: inline-flex; align-items: center; gap: 8px; font-size: 12.5px; }
 .perm-code { font-family: var(--mono); font-size: 10px; color: var(--muted); }
