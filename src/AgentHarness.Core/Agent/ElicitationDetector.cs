@@ -77,15 +77,31 @@ public static class ElicitationDetector
                 continue;
             }
 
+            string id = "elicit_" + Guid.NewGuid().ToString("N")[..12];
+            IReadOnlyList<ElicitationOption> options = rule.Options
+                .Select(option => new ElicitationOption(option))
+                .ToList();
             return new ElicitationRequest(
-                "elicit_" + Guid.NewGuid().ToString("N")[..12],
+                id,
                 rule.Question,
-                rule.Options.Select(option => new ElicitationOption(option)).ToList(),
+                options,
                 rule.AllowFreeText,
                 timeoutSeconds)
             {
                 Source = "preflight",
                 Reason = rule.Id,
+                Title = "需要补充信息",
+                Questions =
+                [
+                    new ElicitationQuestion(
+                        "q1",
+                        rule.Question,
+                        options.Count > 0 ? ElicitationTypes.Single : ElicitationTypes.Text,
+                        options,
+                        Required: true,
+                        MaxLength: rule.MaxLength,
+                        AllowFreeText: rule.AllowFreeText),
+                ],
             };
         }
 

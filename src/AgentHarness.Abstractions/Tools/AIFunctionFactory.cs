@@ -1,3 +1,5 @@
+using System.ComponentModel;
+using System.ComponentModel.DataAnnotations;
 using System.Reflection;
 using System.Text.Json;
 using System.Text.Json.Nodes;
@@ -181,7 +183,14 @@ public static class AIFunctionFactory
             }
 
             string name = parameter.Name!;
-            properties[name] = BuildPropertySchema(parameter.ParameterType);
+            JsonNode property = BuildPropertySchema(parameter.ParameterType);
+            string? description = parameter.GetCustomAttribute<DescriptionAttribute>()?.Description;
+            if (!string.IsNullOrWhiteSpace(description))
+            {
+                property["description"] = description;
+            }
+
+            properties[name] = property;
             if (!parameter.HasDefaultValue && Nullable.GetUnderlyingType(parameter.ParameterType) is null &&
                 parameter.ParameterType.IsValueType)
             {
@@ -207,7 +216,7 @@ public static class AIFunctionFactory
         return JsonSerializer.SerializeToElement(schema, SerializerOptions);
     }
 
-    private static JsonNode BuildPropertySchema(Type type)
+    private static JsonNode BuildPropertySchema(Type type, int depth = 0)
     {
         Type underlying = Nullable.GetUnderlyingType(type) ?? type;
 
@@ -249,7 +258,7 @@ public static class AIFunctionFactory
             return new JsonObject
             {
                 ["type"] = "array",
-                ["items"] = BuildPropertySchema(underlying.GetElementType()!),
+                ["items"] = BuildPropertySchema(underlying.GetElementType()!, depth + 1),
             };
         }
 
@@ -268,17 +277,64 @@ public static class AIFunctionFactory
             return new JsonObject
             {
                 ["type"] = "array",
-                ["items"] = BuildPropertySchema(enumerable),
+                ["items"] = BuildPropertySchema(enumerable, depth + 1),
             };
         }
 
-        if (underlying == typeof(JsonElement))
+        if (underlying == typeof(JsonElement) || underlying == typeof(object))
         {
             return new JsonObject { ["type"] = "object" };
         }
 
-        return new JsonObject { ["type"] = "object" };
+        // 普通 POCO：递归生成对象 schema，让模型看到字段名与说明，而不是只能猜 {"type":"object"}。
+        // 这是内置 ask_user 的 questions/options 能被稳定生成的关键。
+        if (depth >= 6)
+        {
+            return new JsonObject { ["type"] = "object" };
+        }
+
+        var properties = new JsonObject();
+        var required = new JsonArray();
+        foreach (PropertyInfo property in underlying.GetProperties(BindingFlags.Public | BindingFlags.Instance))
+        {
+            if (!property.CanRead || property.GetMethod is not { IsPublic: true } || property.GetIndexParameters().Length > 0)
+            {
+                continue;
+            }
+
+            string propertyName = property.GetCustomAttribute<JsonPropertyNameAttribute>()?.Name ?? ToCamelCase(property.Name);
+            JsonNode propertySchema = BuildPropertySchema(property.PropertyType, depth + 1);
+            string? description = property.GetCustomAttribute<DescriptionAttribute>()?.Description;
+            if (!string.IsNullOrWhiteSpace(description))
+            {
+                propertySchema["description"] = description;
+            }
+
+            properties[propertyName] = propertySchema;
+            bool requiredProperty = property.GetCustomAttribute<RequiredAttribute>() is not null ||
+                                    (property.PropertyType.IsValueType &&
+                                     Nullable.GetUnderlyingType(property.PropertyType) is null);
+            if (requiredProperty)
+            {
+                required.Add(propertyName);
+            }
+        }
+
+        var schema = new JsonObject
+        {
+            ["type"] = "object",
+            ["properties"] = properties,
+        };
+        if (required.Count > 0)
+        {
+            schema["required"] = required;
+        }
+
+        return schema;
     }
+
+    private static string ToCamelCase(string name)
+        => name.Length == 0 ? name : char.ToLowerInvariant(name[0]) + name[1..];
 
     private static string ToSnakeCase(string name)
     {

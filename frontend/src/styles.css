@@ -366,6 +366,12 @@ button, input, textarea { font-family: inherit; }
   white-space: pre-wrap; overflow-wrap: anywhere;
 }
 .elicit-required { color: var(--danger); margin-left: 2px; }
+/* 多题表单：每题一块，题间用虚线分隔，窄屏下保持单列。 */
+.elicit-q { padding: 10px 0; border-top: 1px dashed var(--line); min-width: 0; }
+.elicit-q:first-of-type { border-top: 0; padding-top: 0; }
+.elicit-q-index { color: var(--accent-text); margin-right: 4px; }
+.elicit-q-error { margin-top: 4px; }
+.elicit-text { margin-bottom: 8px; }
 .elicit-options { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 10px; }
 /* 选项用原生 button + role=radio/checkbox：选中态、焦点环与键盘操作都由组件自己控制。 */
 .elicit-option {

@@ -136,6 +136,8 @@ internal static partial class SelfTestRunner
             await RunTestAsync("反问工具兜底：乱填参数 / 空问题 / 关闭时不提问", () => TestElicitationToolGuardsAsync(logger));
             await RunTestAsync("反问其他项：必填 / 计数 / 单选互斥 / 长度 / 组合文本", TestElicitationOtherAsync);
             await RunTestAsync("反问四形态：纯文本 / 单选 / 多选 / 带其他的工具归一化", () => TestElicitationFormsAsync(logger));
+            await RunTestAsync("user input 多题：单选/多选/文本/确认 + 逐题答案与检查点", () => TestUserInputMultiQuestionAsync(logger));
+            await RunTestAsync("user input 校验：未知题型/重复选项/缺题/可选空答案", TestUserInputValidationAsync);
         }
         finally
         {

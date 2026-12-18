@@ -39,57 +39,72 @@ public sealed record ApprovalRequestedEvent(string CallId, string ToolName, stri
 public sealed record ApprovalDecidedEvent(string ToolName, bool Approved) : AgentEvent;
 
 /// <summary>
-/// 运行需要用户补充信息（反问 / 澄清）。宿主据此渲染问题卡片。
-/// 题面之外的约束（多选/必填/长度/默认值）全部在事件里，前端只靠契约即可渲染与校验。
+/// 运行需要用户补充信息（内置 ask_user / 规则前置）。宿主据此渲染问题卡片。
+/// 题型、选项、必填、长度与默认值全部在 <see cref="Questions"/> 里，前端只靠契约即可渲染与校验。
+/// 顶层单题属性是旧客户端的兼容视图，新代码以 Questions 为准。
 /// </summary>
-public sealed record ElicitationRequestedEvent(
+public sealed record UserInputRequestedEvent(
     string Id,
-    string Question,
-    IReadOnlyList<ElicitationOption> Options,
-    bool AllowFreeText,
+    string? Title,
+    IReadOnlyList<ElicitationQuestion> Questions,
     int TimeoutSeconds,
     string Source) : AgentEvent
 {
     public string? Reason { get; init; }
 
-    public bool Multiple { get; init; }
+    /// <summary>发起提问的工具调用 ID（工具路径）。</summary>
+    public string? CallId { get; init; }
 
-    public bool Required { get; init; } = true;
+    /// <summary>问题创建时间；刷新/重连后前端据此还原真实剩余时间。</summary>
+    public DateTimeOffset CreatedAt { get; init; } = DateTimeOffset.UtcNow;
 
-    public int MinSelections { get; init; }
+    public ElicitationQuestion? First => this.Questions.Count == 1 ? this.Questions[0] : null;
 
-    public int? MaxSelections { get; init; }
+    public string Question => this.First?.Question ?? string.Empty;
 
-    public int? MinLength { get; init; }
+    public IReadOnlyList<ElicitationOption> Options => this.First?.Options ?? [];
 
-    public int? MaxLength { get; init; }
+    public bool AllowFreeText => this.First?.AllowFreeText ?? false;
 
-    public string? DefaultValue { get; init; }
+    public bool Multiple => this.First?.Multiple ?? false;
 
-    public string? Placeholder { get; init; }
+    public bool Required => this.First?.Required ?? true;
 
-    /// <summary>是否提供「其他」选项（选中后必须填写内容）。</summary>
-    public bool AllowOther { get; init; }
+    public int MinSelections => this.First?.MinSelections ?? 0;
 
-    /// <summary>「其他」的展示名，缺省为「其他」。</summary>
-    public string? OtherLabel { get; init; }
+    public int? MaxSelections => this.First?.MaxSelections;
+
+    public int? MinLength => this.First?.MinLength;
+
+    public int? MaxLength => this.First?.MaxLength;
+
+    public string? DefaultValue => this.First?.DefaultValue;
+
+    public string? Placeholder => this.First?.Placeholder;
+
+    public bool AllowOther => this.First?.AllowOther ?? false;
+
+    public string? OtherLabel => this.First?.OtherLabel;
 }
 
-/// <summary>用户已回答；来源为 preflight/tool，前端据此决定是否补一条用户气泡。</summary>
-public sealed record ElicitationAnsweredEvent(string Id, string Answer, string Source) : AgentEvent
+/// <summary>用户已回答/已确认；来源为 preflight/tool，前端据此决定是否补一条用户气泡。</summary>
+public sealed record UserInputResolvedEvent(string Id, string Answer, string Source) : AgentEvent
 {
-    /// <summary>已选选项值；单选/多选回答回显用。</summary>
+    /// <summary>逐题答案（多题时按 QuestionId 对齐）。</summary>
+    public IReadOnlyList<ElicitationAnswerItem> Answers { get; init; } = [];
+
+    /// <summary>单题兼容视图：已选选项值。</summary>
     public IReadOnlyList<string>? Selected { get; init; }
 
-    /// <summary>是否选择了「其他」。</summary>
+    /// <summary>单题兼容视图：是否选择了「其他」。</summary>
     public bool OtherSelected { get; init; }
 
-    /// <summary>「其他」里填写的内容。</summary>
+    /// <summary>单题兼容视图：「其他」里填写的内容。</summary>
     public string? OtherText { get; init; }
 }
 
 /// <summary>反问被取消（超时 / 跳过 / 会话中断）。</summary>
-public sealed record ElicitationCancelledEvent(string Id, string Reason) : AgentEvent;
+public sealed record UserInputCancelledEvent(string Id, string Reason) : AgentEvent;
 
 public sealed record CompactionEvent(int RemovedMessages, int RemainingMessages) : AgentEvent;
 

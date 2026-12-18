@@ -84,7 +84,11 @@ public sealed class ToolInvoker
         arguments.Raw = call.Arguments;
 
         // 工具执行期服务：需要与用户交互的工具（ask_user）据此拿到会话、事件流与运行参数。
-        arguments.Services = ToolInvocationServices.Create(session, sink, runOptions);
+        arguments.Services = ToolInvocationServices.Create(
+            session,
+            sink,
+            runOptions,
+            new ToolCallContext(call.CallId, tool.Name));
 
         // 1. 受限模式（plan / readonly）：运行时拒绝有副作用的工具，避免模型绕过模式约束。
         if (tool.RequiresApproval && AgentModeProvider.IsRestrictedMode(session))
@@ -178,10 +182,19 @@ public sealed class ToolInvoker
             ? Math.Max(1, this._options.MaxRetries + 1)
             : 1;
 
+        // 反问工具本身要等待用户，不能套用普通工具的短超时（默认 120s）：
+        // 否则用户思考超过 2 分钟就会被工具超时打断，运行继续、卡片却还挂着。
+        TimeSpan executionTimeout = this._options.Timeout;
+        if (string.Equals(tool.Category, "elicitation", StringComparison.OrdinalIgnoreCase) &&
+            runOptions?.Elicitation is { IsActive: true } elicitation)
+        {
+            executionTimeout = TimeSpan.FromSeconds(Math.Clamp(elicitation.TimeoutSeconds, 5, 3600) + 30);
+        }
+
         for (int attempt = 1; ; attempt++)
         {
             using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-            timeoutCts.CancelAfter(this._options.Timeout);
+            timeoutCts.CancelAfter(executionTimeout);
 
             try
             {
@@ -233,7 +246,7 @@ public sealed class ToolInvoker
                 }
 
                 TimeSpan elapsed = Stopwatch.GetElapsedTime(start);
-                string message = $"错误：工具 '{tool.Name}' 执行超时（{this._options.Timeout.TotalSeconds:0}s）。";
+                string message = $"错误：工具 '{tool.Name}' 执行超时（{executionTimeout.TotalSeconds:0}s）。";
                 activity?.SetTag("harness.tool.attempts", attempt);
                 activity?.SetStatus(ActivityStatusCode.Error, "timeout");
                 sink.Emit(new ToolCallCompletedEvent(call.CallId, tool.Name, true, message, elapsed) { ResultText = message });

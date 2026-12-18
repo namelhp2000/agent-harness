@@ -4123,3 +4123,82 @@ API 回归脚本（每轮独立创建/清理，26 项断言）：
 | 提交 | 见本轮提交（schema v17 + 密钥全链路 + 文档与 18 张截图） |
 
 本轮提交 SHA：`74a94b5`（随后的 docs 提交仅回填本行 SHA）
+
+## 61. 内置反问（user input）全链路重构（2026-12-18，起点 HEAD `5673c35`）
+
+### 61.1 审计问题清单（先定位后修改）
+
+| # | 问题 | 影响 | 处理 |
+| --- | --- | --- | --- |
+| 1 | `ask_user` 只支持单题 | 无法一次收集目标/范围/确认等多字段信息 | 新增 `questions[]`（1-5 题），保留旧单题参数 |
+| 2 | 无显式题型 | 确认题只能伪装成两个选项，前后端靠推断 | `single/multi/text/confirm` 稳定类型 |
+| 3 | 选项只能传字符串 | 无 label/description，模型与用户都难理解 | 选项支持 `{value,label,description}`，并兼容字符串 |
+| 4 | 工具参数 Schema 退化为 `{"type":"object"}` | 模型只能猜 JSON 结构，格式不稳定 | `AIFunctionFactory` 递归生成嵌套对象 Schema + 字段说明 |
+| 5 | 重复/超长/超量选项被静默去重、截断 | 模型以为已按原意下发，前端题面与意图不一致 | 定义校验返回可读错误，工具不发起提问 |
+| 6 | 未校验未知题型、空题、空选项、越界选择数 | 坏卡片击穿到前端 | 服务端严格校验，HTTP 400 + 工具错误回填 |
+| 7 | SSE 仅有 `elicitation_*`，载荷无题型/多题 | 前端无法按题型渲染 | 新增 `user_input_required/resolved/cancelled`，载荷含 `questions[]`、`createdAt`、`callId` |
+| 8 | 单题超时 300s，工具超时 120s | **用户思考超过 2 分钟，工具先超时，run 继续、卡片仍挂着** | 反问工具超时自动放宽到 `timeout+30s` |
+| 9 | 工具路径挂起前不落盘 | 进程重启丢问题，只能靠客户端断流触发保存 | 前置/工具路径都在挂起后主动检查点 |
+| 10 | 可选问题不能空提交 | `Required=false` 也必须“跳过”结束整轮 | 仅按问题定义校验必答项，可选空答案可继续 |
+| 11 | 超时与回答竞态 | 可能出现 HTTP 成功、run 却按超时结束 | 等待槽已有结果时以结果为准 |
+| 12 | 断流后回答只写 user 消息 | 工具路径会形成 `assistant(tool_calls) → user`，真实模型拒绝 | 回答补成悬空工具调用的结果，并保留续跑 |
+| 13 | 工具路径回答历史不可见 | 刷新后只能展开 tool result 才能看到答案 | `userinput.log` + `anchor` 把回答气泡插回 tool result 之后 |
+| 14 | 规则前置默认开启、关键词过宽 | “改一下/总结一下”等正常请求被拦截 | `preflight` 默认关闭，提问以 `ask_user` 为主 |
+| 15 | 跳过被当成超时提示 | 模型误判用户未响应 | 区分 `dismissed` 与 `timeout` 文案 |
+| 16 | 前端单卡片、无逐题校验 | 多题/确认题无法渲染，错误不定位 | 按题型渲染、逐题错误、提交中/失败重试 |
+
+### 61.2 架构与契约
+
+- 内置工具：`ask_user`（`category=elicitation`、`isSystem=true`、无需审批），与 MCP/插件、模型厂商无关。
+- 数据模型：`ElicitationQuestion` 统一问题/SSE/持久化/前端；`questions[]` 为唯一来源，旧单题字段仅兼容。
+- SSE：`user_input_required`（含 `questions[]`、`createdAt`、`callId`、`timeoutSeconds`）、`user_input_resolved`（含 `answers[]` 与组合文本）、`user_input_cancelled`（`dismissed`/`timeout`）。
+- 持久化：`elicitation.pending`、`userinput.log`（20 条）、`elicitation.resume`；刷新/重连/重启可恢复。
+- 幂等：回答后立即摘除等待槽；重复提交 409；超时/回答竞态以已到达结果为准。
+- 前端：单选/多选/文本/确认、逐题必填、提交中禁用、失败重试、暗色/390、历史回显（含工具路径）。
+- 详见 [elicitation.md](./elicitation.md)。
+
+### 61.3 三轮 API 验收（每轮 17 项，共 51 项）
+
+脚本：实时多题回答、四种题型、组合答案、重复提交、未知选项/未知题号/缺必答、断流恢复、续跑、跨会话隔离、跳过事件、另一会话独立回答、普通对话回归。
+
+| 轮次 | 多题事件/题型 | 组合答案与续跑 | 严格校验 400 | 重复提交 409 | 断流恢复 | 续跑 | 跨会话 409 | 跳过 | 普通对话 | 合计 |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| R1 | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | 17/17 |
+| R2 | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | 17/17 |
+| R3 | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | 17/17 |
+
+### 61.4 三轮浏览器 UI 验收（每轮 7 项，共 21 项）
+
+| 轮次 | 多题暗色渲染 | 空提交逐题错误 | 四题填写 | 提交后气泡+继续输出 | 刷新亮色恢复 | 390 无横向滚动 | 断流恢复后提交+续跑 | 控制台错误 | 合计 |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| R1 | ✅ | ✅ | ✅ | ✅ | ✅ | ✅（scrollWidth=390） | ✅ | 0 | 7/7 |
+| R2 | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | 0 | 7/7 |
+| R3 | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | 0 | 7/7 |
+
+离线自测（含新增 2 个用例）：R1/R2/R3 均为 **97/97**。
+
+### 61.5 截图（每轮 7 张，共 21 张）
+
+- 多题暗色：[r1](../screenshots/elicitation-r1-multi-dark.png) / [r2](../screenshots/elicitation-r2-multi-dark.png) / [r3](../screenshots/elicitation-r3-multi-dark.png)
+- 空提交逐题错误：[r1](../screenshots/elicitation-r1-validation-dark.png) / [r2](../screenshots/elicitation-r2-validation-dark.png) / [r3](../screenshots/elicitation-r3-validation-dark.png)
+- 四题填写：[r1](../screenshots/elicitation-r1-filled-dark.png) / [r2](../screenshots/elicitation-r2-filled-dark.png) / [r3](../screenshots/elicitation-r3-filled-dark.png)
+- 提交后气泡与继续输出：[r1](../screenshots/elicitation-r1-resolved-dark.png) / [r2](../screenshots/elicitation-r2-resolved-dark.png) / [r3](../screenshots/elicitation-r3-resolved-dark.png)
+- 刷新后亮色恢复：[r1](../screenshots/elicitation-r1-restored-light.png) / [r2](../screenshots/elicitation-r2-restored-light.png) / [r3](../screenshots/elicitation-r3-restored-light.png)
+- 390 窄屏：[r1](../screenshots/elicitation-r1-390-light.png) / [r2](../screenshots/elicitation-r2-390-light.png) / [r3](../screenshots/elicitation-r3-390-light.png)
+- 断流恢复后提交并续跑：[r1](../screenshots/elicitation-r1-restored-submitted-390.png) / [r2](../screenshots/elicitation-r2-restored-submitted-390.png) / [r3](../screenshots/elicitation-r3-restored-submitted-390.png)
+
+### 61.6 构建与提交
+
+| 项目 | 结果 |
+| --- | --- |
+| `npm run build`（vue-tsc + vite） | **0 警告 / 0 错误** |
+| `dotnet build AgentHarness.sln` | **0 警告 / 0 错误** |
+| 离线自测 | 97/97 × 3 |
+| 提交 | schema/代码/前端/文档/18 张截图 |
+
+### 61.7 限制
+
+- 真实厂商模型（OpenAI/Azure/DeepSeek）未接入密钥，本轮用离线 Mock 脚本化触发 `ask_user`；模型“何时该提问”的遵循度未做真实回归，Schema 与错误提示已按稳定契约生成。
+- 工具超时放宽（`timeout+30s`）由代码路径保证，未做 2 分钟以上的墙钟等待测试。
+- 1024/390 为无头 Chrome `Emulation.setDeviceMetricsOverride`，非真机。
+- 问题/答案审计保留 20 条上限；超长会话会淘汰最旧记录。

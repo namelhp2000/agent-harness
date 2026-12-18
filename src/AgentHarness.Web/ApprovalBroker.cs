@@ -402,9 +402,38 @@ public sealed class SseEventSink : IAgentEventSink
             name = e.ToolName,
             approved = e.Approved,
         }),
-        ElicitationRequestedEvent e => new SseMessage("elicitation_required", new
+        UserInputRequestedEvent e => new SseMessage("user_input_required", new
         {
             id = e.Id,
+            title = e.Title,
+            source = e.Source,
+            reason = e.Reason,
+            callId = e.CallId,
+            timeoutSeconds = e.TimeoutSeconds,
+            createdAt = e.CreatedAt,
+            questions = e.Questions.Select(question => new
+            {
+                id = question.Id,
+                question = question.Question,
+                type = question.Type,
+                options = question.Options.Select(option => new
+                {
+                    value = option.Value,
+                    label = option.Label,
+                    description = option.Description,
+                }),
+                required = question.Required,
+                defaultValue = question.DefaultValue,
+                placeholder = question.Placeholder,
+                minSelections = question.MinSelections,
+                maxSelections = question.MaxSelections,
+                minLength = question.MinLength,
+                maxLength = question.MaxLength,
+                allowOther = question.AllowOther,
+                otherLabel = question.OtherLabel,
+                allowFreeText = question.AllowFreeText,
+            }),
+            // 单题兼容视图：旧客户端仍按这些字段渲染；新前端以 questions 为准。
             question = e.Question,
             options = e.Options.Select(option => new
             {
@@ -413,9 +442,6 @@ public sealed class SseEventSink : IAgentEventSink
                 description = option.Description,
             }),
             allowFreeText = e.AllowFreeText,
-            timeoutSeconds = e.TimeoutSeconds,
-            source = e.Source,
-            reason = e.Reason,
             multiple = e.Multiple,
             required = e.Required,
             minSelections = e.MinSelections,
@@ -427,16 +453,24 @@ public sealed class SseEventSink : IAgentEventSink
             allowOther = e.AllowOther,
             otherLabel = e.OtherLabel,
         }),
-        ElicitationAnsweredEvent e => new SseMessage("elicitation_answered", new
+        UserInputResolvedEvent e => new SseMessage("user_input_resolved", new
         {
             id = e.Id,
             answer = e.Answer,
             source = e.Source,
+            answers = e.Answers.Select(item => new
+            {
+                questionId = item.QuestionId,
+                text = item.Text,
+                selected = item.Selected ?? Array.Empty<string>(),
+                otherSelected = item.OtherSelected,
+                otherText = item.OtherText,
+            }),
             selected = e.Selected ?? Array.Empty<string>(),
             otherSelected = e.OtherSelected,
             otherText = e.OtherText,
         }),
-        ElicitationCancelledEvent e => new SseMessage("elicitation_cancelled", new
+        UserInputCancelledEvent e => new SseMessage("user_input_cancelled", new
         {
             id = e.Id,
             reason = e.Reason,

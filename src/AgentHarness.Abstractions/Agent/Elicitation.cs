@@ -1,18 +1,84 @@
 namespace AgentHarness.Abstractions.Agent;
 
-/// <summary>
-/// 反问 / 澄清（elicitation）：当用户请求缺少必要信息时，运行时暂停当前轮次，
-/// 把结构化问题推给前端，等用户回答后再继续。
-///
-/// 这是 harness 自身的一等能力：判定、暂停、持久化、事件、恢复都在运行时内完成，
-/// 不依赖任何外部协议或传输。问题模型刻意保持扁平、可序列化，
-/// 对应的前端渲染语义见 <see cref="ElicitationRequest"/> 上的字段说明。
-/// </summary>
+/// <summary>候选项：Value 是回传值，Label/Description 只用于展示。</summary>
 public sealed record ElicitationOption(string Value, string? Label = null, string? Description = null);
 
 /// <summary>
-/// 一次反问请求。Id 由 broker 生成，前端与回答接口用它对应。
-/// 字段分三组：题干、选项（单选/多选）、自由输入约束（必填/长度/默认值/占位）。
+/// 反问题型。题型是稳定契约的一部分，前端按它选择渲染控件，服务端按它校验答案：
+/// <list type="bullet">
+/// <item><see cref="Single"/>：单选，必须提供选项；</item>
+/// <item><see cref="Multi"/>：多选，必须提供选项；</item>
+/// <item><see cref="Text"/>：自由文本，不提供选项；</item>
+/// <item><see cref="Confirm"/>：确认，固定回答 yes/no。</item>
+/// </list>
+/// </summary>
+public static class ElicitationTypes
+{
+    public const string Single = "single";
+
+    public const string Multi = "multi";
+
+    public const string Text = "text";
+
+    public const string Confirm = "confirm";
+
+    public const string ConfirmYes = "yes";
+
+    public const string ConfirmNo = "no";
+
+    public static IReadOnlyList<string> All { get; } = [Single, Multi, Text, Confirm];
+
+    public static string Normalize(string? value)
+        => (value ?? string.Empty).Trim().ToLowerInvariant();
+
+    public static bool IsKnown(string? value)
+        => Normalize(value) is Single or Multi or Text or Confirm;
+
+    public static bool IsConfirmValue(string? value)
+        => Normalize(value) is ConfirmYes or ConfirmNo;
+
+    /// <summary>把常见的“是/否”写法归一到 yes/no，便于模型与前端用同一种值域。</summary>
+    public static string NormalizeConfirmValue(string? value)
+        => Normalize(value) switch
+        {
+            "yes" or "true" or "是" or "确认" or "同意" => ConfirmYes,
+            "no" or "false" or "否" or "取消" or "拒绝" => ConfirmNo,
+            string other => other,
+        };
+}
+
+/// <summary>
+/// 一道结构化问题。Id 在同一个表单内唯一，答案按 Id 回传；
+/// 题干、题型、选项、必填与约束全部随问题一起持久化，刷新后不依赖模型上下文即可还原。
+/// </summary>
+public sealed record ElicitationQuestion(
+    string Id,
+    string Question,
+    string Type,
+    IReadOnlyList<ElicitationOption> Options,
+    bool Required = true,
+    string? DefaultValue = null,
+    string? Placeholder = null,
+    int MinSelections = 0,
+    int? MaxSelections = null,
+    int? MinLength = null,
+    int? MaxLength = null,
+    bool AllowOther = false,
+    string? OtherLabel = null,
+    bool AllowFreeText = true)
+{
+    public bool Multiple => ElicitationTypes.Normalize(this.Type) == ElicitationTypes.Multi;
+
+    public bool IsText => ElicitationTypes.Normalize(this.Type) == ElicitationTypes.Text;
+
+    public bool IsConfirm => ElicitationTypes.Normalize(this.Type) == ElicitationTypes.Confirm;
+
+    public bool IsChoice => this.Multiple || ElicitationTypes.Normalize(this.Type) == ElicitationTypes.Single;
+}
+
+/// <summary>
+/// 一次反问请求。既支持旧版的单题字段（Question/Options/...），也支持 <see cref="Questions"/> 多题组合：
+/// 生产路径始终把问题规范成 <see cref="Questions"/>，旧字段只为兼容既有调用方与历史数据。
 /// </summary>
 public sealed record ElicitationRequest(
     string Id,
@@ -26,6 +92,15 @@ public sealed record ElicitationRequest(
 
     /// <summary>命中的规则 ID 或工具名，用于日志与诊断。</summary>
     public string? Reason { get; init; }
+
+    /// <summary>表单标题；多题时展示在卡片顶部。</summary>
+    public string? Title { get; init; }
+
+    /// <summary>结构化问题列表；为空时由旧字段合成一道题。</summary>
+    public IReadOnlyList<ElicitationQuestion> Questions { get; init; } = [];
+
+    /// <summary>发起提问的工具调用 ID（工具路径），用于把卡片归属到具体工具调用。</summary>
+    public string? CallId { get; init; }
 
     /// <summary>是否多选；false 时前端点选即提交。</summary>
     public bool Multiple { get; init; }
@@ -60,6 +135,40 @@ public sealed record ElicitationRequest(
     /// <summary>「其他」的展示名；null 时使用「其他」。仅用于展示，不进入选项值域。</summary>
     public string? OtherLabel { get; init; }
 
+    /// <summary>
+    /// 实际生效的问题列表：优先使用 <see cref="Questions"/>；旧调用只填了单题字段时合成一道题，
+    /// 保证事件、持久化、校验、前端渲染只有一套数据来源。
+    /// </summary>
+    public IReadOnlyList<ElicitationQuestion> EffectiveQuestions()
+    {
+        if (this.Questions.Count > 0)
+        {
+            return this.Questions;
+        }
+
+        string type = this.Options.Count > 0
+            ? (this.Multiple ? ElicitationTypes.Multi : ElicitationTypes.Single)
+            : ElicitationTypes.Text;
+        return
+        [
+            new ElicitationQuestion(
+                string.IsNullOrWhiteSpace(this.Id) ? "q1" : this.Id,
+                this.Question,
+                type,
+                this.Options,
+                this.Required,
+                this.DefaultValue,
+                this.Placeholder,
+                this.MinSelections,
+                this.MaxSelections,
+                this.MinLength,
+                this.MaxLength,
+                this.AllowOther,
+                this.OtherLabel,
+                this.AllowFreeText),
+        ];
+    }
+
     /// <summary>转为可持久化的会话状态（字段一一对应，避免两套模型漂移）。</summary>
     public PendingElicitationState ToState(DateTimeOffset createdAt) => new(
         this.Id,
@@ -71,6 +180,9 @@ public sealed record ElicitationRequest(
         this.Reason,
         createdAt)
     {
+        Title = this.Title,
+        Questions = this.EffectiveQuestions(),
+        CallId = this.CallId,
         Multiple = this.Multiple,
         Required = this.Required,
         MinSelections = this.MinSelections,
@@ -84,15 +196,24 @@ public sealed record ElicitationRequest(
     };
 }
 
+/// <summary>单题答案：题型不同，使用的字段不同（选项值 / 文本 / 其他内容）。</summary>
+public sealed record ElicitationAnswerItem(
+    string QuestionId,
+    string? Text = null,
+    IReadOnlyList<string>? Selected = null,
+    bool OtherSelected = false,
+    string? OtherText = null)
+{
+    public bool IsEmpty =>
+        string.IsNullOrWhiteSpace(this.Text) &&
+        (this.Selected is null || this.Selected.Count == 0) &&
+        !this.OtherSelected &&
+        string.IsNullOrWhiteSpace(this.OtherText);
+}
+
 /// <summary>
-/// 用户回答。三类载荷刻意分开，避免「选中项」和「自定义文本」在传输中被压成一个字符串：
-/// <list type="bullet">
-/// <item><see cref="Selected"/>：选中的候选项值（不含「其他」）。</item>
-/// <item><see cref="OtherSelected"/> + <see cref="OtherText"/>：是否选了「其他」以及填写的内容。</item>
-/// <item><see cref="Answer"/>：自由输入框的文本（选择型问题可以为空）。</item>
-/// </list>
-/// 三者由服务端组合成一段可读文本写回模型上下文，前端不需要自己拼接。
-/// 旧客户端只发 <see cref="Answer"/> 或 <see cref="Selected"/> 时行为不变。
+/// 用户回答。单题时保留旧字段（Answer/Selected/OtherSelected/OtherText），
+/// 多题时使用 <see cref="Answers"/> 逐题回传；服务端始终以问题列表为准做校验与组合。
 /// </summary>
 public sealed record ElicitationAnswer(string Id, string Answer, IReadOnlyList<string>? Selected = null)
 {
@@ -102,24 +223,34 @@ public sealed record ElicitationAnswer(string Id, string Answer, IReadOnlyList<s
     /// <summary>「其他」里填写的内容（未选择「其他」时可以为空）。</summary>
     public string? OtherText { get; init; }
 
+    /// <summary>多题答案；为空时用旧字段合成单题答案。</summary>
+    public IReadOnlyList<ElicitationAnswerItem>? Answers { get; init; }
+
     public bool IsEmpty =>
         string.IsNullOrWhiteSpace(this.Answer) &&
         (this.Selected is null || this.Selected.Count == 0) &&
         !this.OtherSelected &&
-        string.IsNullOrWhiteSpace(this.OtherText);
+        string.IsNullOrWhiteSpace(this.OtherText) &&
+        (this.Answers is null || this.Answers.Count == 0 || this.Answers.All(item => item.IsEmpty));
 }
 
 /// <summary>
-/// 结构化问题的取值约束：工具、配置与 HTTP 接口共用同一套上限，
-/// 避免模型乱填或客户端绕过前端校验时写入超长/非法数据。
+/// 结构化问题的取值约束：工具、配置与 HTTP 接口共用同一套上限与规则。
+/// 与旧版“静默去重/截断”不同，定义非法时返回可读错误，避免模型以为问题已按原意下发。
 /// </summary>
 public static class ElicitationValidation
 {
+    public const int MaxQuestions = 5;
+
     public const int MaxQuestionLength = 500;
 
     public const int MaxOptionCount = 20;
 
     public const int MaxOptionLength = 160;
+
+    public const int MaxOptionLabelLength = 80;
+
+    public const int MaxOptionDescriptionLength = 200;
 
     public const int MaxAnswerLength = 4000;
 
@@ -129,7 +260,231 @@ public static class ElicitationValidation
     /// <summary>「其他」的默认展示名。</summary>
     public const string DefaultOtherLabel = "其他";
 
-    /// <summary>规范化候选值：去空白、去重（忽略大小写）、截断超长项、限制数量。</summary>
+    /// <summary>
+    /// 校验并规范化问题定义。返回 null 表示通过，<paramref name="normalized"/> 为可直接下发的问题；
+    /// 否则返回可直接展示/回填给模型的错误文案。
+    /// </summary>
+    public static string? ValidateDefinition(
+        IReadOnlyList<ElicitationQuestion>? questions,
+        out IReadOnlyList<ElicitationQuestion> normalized)
+    {
+        normalized = [];
+        if (questions is null || questions.Count == 0)
+        {
+            return "至少需要一个问题（questions 不能为空）。";
+        }
+
+        if (questions.Count > MaxQuestions)
+        {
+            return $"一次最多提 {MaxQuestions} 个问题（当前 {questions.Count} 个）。";
+        }
+
+        var result = new List<ElicitationQuestion>(questions.Count);
+        var ids = new HashSet<string>(StringComparer.Ordinal);
+        for (int index = 0; index < questions.Count; index++)
+        {
+            ElicitationQuestion question = questions[index];
+            int number = index + 1;
+            string type = ElicitationTypes.Normalize(question.Type);
+            if (!ElicitationTypes.IsKnown(type))
+            {
+                return $"第 {number} 题的题型 '{question.Type}' 不支持；可用：single / multi / text / confirm。";
+            }
+
+            string prompt = (question.Question ?? string.Empty).Trim();
+            if (prompt.Length == 0)
+            {
+                return $"第 {number} 题的题面不能为空。";
+            }
+
+            if (prompt.Length > MaxQuestionLength)
+            {
+                return $"第 {number} 题的题面超过 {MaxQuestionLength} 个字符（当前 {prompt.Length}）。";
+            }
+
+            string id = string.IsNullOrWhiteSpace(question.Id) ? $"q{number}" : question.Id.Trim();
+            if (id.Length > 64)
+            {
+                return $"第 {number} 题的 id 过长（最多 64 个字符）。";
+            }
+
+            if (!ids.Add(id))
+            {
+                return $"问题 id 重复：'{id}'。";
+            }
+
+            var options = new List<ElicitationOption>();
+            var values = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (ElicitationOption raw in question.Options ?? [])
+            {
+                string value = (raw.Value ?? string.Empty).Trim();
+                if (value.Length == 0)
+                {
+                    return $"第 {number} 题存在空选项。";
+                }
+
+                if (value.Length > MaxOptionLength)
+                {
+                    return $"第 {number} 题选项 '{Shorten(value)}' 超过 {MaxOptionLength} 个字符。";
+                }
+
+                if (!values.Add(value))
+                {
+                    return $"第 {number} 题选项 '{Shorten(value)}' 重复。";
+                }
+
+                string? label = string.IsNullOrWhiteSpace(raw.Label) ? null : raw.Label.Trim();
+                if (label is { Length: > MaxOptionLabelLength })
+                {
+                    return $"第 {number} 题选项 '{Shorten(value)}' 的展示名超过 {MaxOptionLabelLength} 个字符。";
+                }
+
+                string? description = string.IsNullOrWhiteSpace(raw.Description) ? null : raw.Description.Trim();
+                if (description is { Length: > MaxOptionDescriptionLength })
+                {
+                    return $"第 {number} 题选项 '{Shorten(value)}' 的说明超过 {MaxOptionDescriptionLength} 个字符。";
+                }
+
+                options.Add(new ElicitationOption(value, label, description));
+                if (options.Count > MaxOptionCount)
+                {
+                    return $"第 {number} 题选项最多 {MaxOptionCount} 个。";
+                }
+            }
+
+            bool isChoice = type is ElicitationTypes.Single or ElicitationTypes.Multi;
+            if (isChoice && options.Count == 0)
+            {
+                return $"第 {number} 题是选择题，至少需要一个选项。";
+            }
+
+            if (!isChoice && options.Count > 0)
+            {
+                return $"第 {number} 题是 {type} 题，不接受 options。";
+            }
+
+            if (!isChoice && question.AllowOther)
+            {
+                return $"第 {number} 题是 {type} 题，不支持 allowOther。";
+            }
+
+            bool allowOther = isChoice && question.AllowOther;
+            int capacity = options.Count + (allowOther ? 1 : 0);
+            int minSelections = Math.Max(0, question.MinSelections);
+            int? maxSelections = question.MaxSelections;
+            if (type == ElicitationTypes.Single)
+            {
+                if (minSelections > 1)
+                {
+                    return $"第 {number} 题是单选题，minSelections 不能大于 1。";
+                }
+
+                if (maxSelections is > 1)
+                {
+                    return $"第 {number} 题是单选题，maxSelections 不能大于 1。";
+                }
+
+                maxSelections = 1;
+            }
+            else if (type == ElicitationTypes.Multi)
+            {
+                if (minSelections == 0 && question.Required)
+                {
+                    minSelections = 1;
+                }
+
+                maxSelections ??= capacity;
+                if (maxSelections > capacity)
+                {
+                    return $"第 {number} 题最多只能选 {capacity} 项，maxSelections={maxSelections} 越界。";
+                }
+
+                if (maxSelections < minSelections)
+                {
+                    return $"第 {number} 题的 maxSelections 不能小于 minSelections。";
+                }
+            }
+
+            int? minLength = null;
+            int? maxLength = null;
+            if (type == ElicitationTypes.Text)
+            {
+                minLength = question.MinLength is > 0 ? question.MinLength : null;
+                maxLength = question.MaxLength is > 0 ? question.MaxLength : null;
+                if (maxLength > MaxAnswerLength)
+                {
+                    return $"第 {number} 题的 maxLength 不能超过 {MaxAnswerLength}。";
+                }
+
+                if (minLength is int low && maxLength is int high && low > high)
+                {
+                    return $"第 {number} 题的 minLength 不能大于 maxLength。";
+                }
+            }
+
+            string? defaultValue = string.IsNullOrWhiteSpace(question.DefaultValue) ? null : question.DefaultValue.Trim();
+            if (defaultValue is not null)
+            {
+                if (isChoice && !options.Any(option =>
+                        string.Equals(option.Value, defaultValue, StringComparison.Ordinal) ||
+                        string.Equals(option.Label, defaultValue, StringComparison.Ordinal)))
+                {
+                    return $"第 {number} 题的 defaultValue '{Shorten(defaultValue)}' 不在选项内。";
+                }
+
+                if (type == ElicitationTypes.Confirm)
+                {
+                    defaultValue = ElicitationTypes.NormalizeConfirmValue(defaultValue);
+                    if (!ElicitationTypes.IsConfirmValue(defaultValue))
+                    {
+                        return $"第 {number} 题是确认题，defaultValue 只能是 yes 或 no。";
+                    }
+                }
+
+                if (type == ElicitationTypes.Text && maxLength is int limit && defaultValue.Length > limit)
+                {
+                    return $"第 {number} 题的 defaultValue 超过 maxLength（{limit}）。";
+                }
+
+                if (isChoice)
+                {
+                    defaultValue = options
+                        .FirstOrDefault(option => string.Equals(option.Label, defaultValue, StringComparison.Ordinal)
+                                                  || string.Equals(option.Value, defaultValue, StringComparison.Ordinal))
+                        ?.Value ?? defaultValue;
+                }
+            }
+
+            string? otherLabel = allowOther && !string.IsNullOrWhiteSpace(question.OtherLabel)
+                ? question.OtherLabel.Trim()
+                : null;
+            if (otherLabel is { Length: > 16 })
+            {
+                return $"第 {number} 题的 otherLabel 最多 16 个字符。";
+            }
+
+            result.Add(new ElicitationQuestion(
+                id,
+                prompt,
+                type,
+                options,
+                type == ElicitationTypes.Confirm || question.Required,
+                defaultValue,
+                string.IsNullOrWhiteSpace(question.Placeholder) ? null : question.Placeholder.Trim(),
+                minSelections,
+                maxSelections,
+                minLength,
+                maxLength,
+                allowOther,
+                otherLabel,
+                type == ElicitationTypes.Text || (isChoice && question.AllowFreeText)));
+        }
+
+        normalized = result;
+        return null;
+    }
+
+    /// <summary>规范化候选值：去空白、去重（忽略大小写）、截断超长项、限制数量。仅用于展示与旧调用兼容。</summary>
     public static IReadOnlyList<string> NormalizeOptionValues(IEnumerable<string?>? values)
     {
         var result = new List<string>();
@@ -196,39 +551,317 @@ public static class ElicitationValidation
     }
 
     /// <summary>问题的「其他」展示名（后端与前端共用同一默认值，避免两处漂移）。</summary>
-    public static string OtherLabelOf(ElicitationRequest request)
-        => string.IsNullOrWhiteSpace(request.OtherLabel)
+    public static string OtherLabelOf(ElicitationQuestion question)
+        => string.IsNullOrWhiteSpace(question.OtherLabel)
             ? DefaultOtherLabel
-            : request.OtherLabel.Trim();
+            : question.OtherLabel.Trim();
+
+    public static string OtherLabelOf(ElicitationRequest request)
+    {
+        IReadOnlyList<ElicitationQuestion> questions = request.EffectiveQuestions();
+        return questions.Count > 0 ? OtherLabelOf(questions[0]) : DefaultOtherLabel;
+    }
 
     /// <summary>
-    /// 把结构化回答组合成写回模型上下文的一段文本：选中项、其他内容、自由补充各自成行。
-    /// 模型不需要猜哪段是选项、哪段是用户自己写的；纯文本问题原样返回。
+    /// 把结构化回答组合成写回模型上下文的一段文本。
+    /// 单题保持旧格式（已选 / 其他 / 补充），多题按题号分行，模型不需要猜哪段对应哪道题。
     /// </summary>
     public static string ComposeAnswerText(ElicitationRequest request, ElicitationAnswer answer)
     {
         ArgumentNullException.ThrowIfNull(request);
         ArgumentNullException.ThrowIfNull(answer);
 
-        string text = (answer.Answer ?? string.Empty).Trim();
-        IReadOnlyList<string> selected = NormalizeSelected(answer.Selected);
-        string otherText = (answer.OtherText ?? string.Empty).Trim();
-
-        if (selected.Count == 0 && !answer.OtherSelected)
+        IReadOnlyList<ElicitationQuestion> questions = request.EffectiveQuestions();
+        IReadOnlyList<ElicitationAnswerItem> items = ResolveItems(request, answer);
+        if (questions.Count == 1)
         {
-            // 纯文本问题，或用户只写了补充：原文回填，保持旧行为。
-            return text.Length > 0 ? text : otherText;
+            ElicitationAnswerItem? item = items.FirstOrDefault(candidate =>
+                string.Equals(candidate.QuestionId, questions[0].Id, StringComparison.Ordinal)) ?? items.FirstOrDefault();
+            return item is null ? (answer.Answer ?? string.Empty).Trim() : ComposeItem(questions[0], item);
+        }
+
+        var parts = new List<string>();
+        for (int index = 0; index < questions.Count; index++)
+        {
+            ElicitationQuestion question = questions[index];
+            ElicitationAnswerItem? item = items.FirstOrDefault(candidate =>
+                string.Equals(candidate.QuestionId, question.Id, StringComparison.Ordinal));
+            string text = item is null ? "（未回答）" : ComposeItem(question, item);
+            parts.Add($"{index + 1}. {question.Question}\n   {text}");
+        }
+
+        return string.Join("\n", parts);
+    }
+
+    /// <summary>
+    /// 校验回答是否满足问题约束；返回 null 表示通过，否则返回可直接展示给用户的错误文案。
+    /// 服务端在唤醒挂起运行之前调用，防止前端校验被绕过。
+    /// </summary>
+    public static string? Validate(ElicitationRequest request, ElicitationAnswer answer)
+    {
+        ArgumentNullException.ThrowIfNull(request);
+        ArgumentNullException.ThrowIfNull(answer);
+
+        IReadOnlyList<ElicitationQuestion> questions = request.EffectiveQuestions();
+        IReadOnlyList<ElicitationAnswerItem> items = ResolveItems(request, answer);
+
+        if (answer.Answers is { Count: > 0 })
+        {
+            var knownIds = new HashSet<string>(questions.Select(question => question.Id), StringComparer.Ordinal);
+            foreach (ElicitationAnswerItem item in answer.Answers)
+            {
+                string id = (item.QuestionId ?? string.Empty).Trim();
+                if (id.Length > 0 && !knownIds.Contains(id))
+                {
+                    return $"回答了不存在的问题：'{Shorten(id)}'。";
+                }
+            }
+        }
+
+        for (int index = 0; index < questions.Count; index++)
+        {
+            ElicitationQuestion question = questions[index];
+            ElicitationAnswerItem? item = items.FirstOrDefault(candidate =>
+                string.Equals((candidate.QuestionId ?? string.Empty).Trim(), question.Id, StringComparison.Ordinal));
+            string prefix = questions.Count > 1
+                ? $"第 {index + 1} 题「{Shorten(question.Question)}」："
+                : string.Empty;
+
+            if (item is null || item.IsEmpty)
+            {
+                if (question.Required)
+                {
+                    return prefix + (question.IsText ? "请填写回答。" : "请先选择或输入回答。");
+                }
+
+                continue;
+            }
+
+            string? invalid = ValidateItem(question, item, prefix);
+            if (invalid is not null)
+            {
+                return invalid;
+            }
+        }
+
+        return null;
+    }
+
+    /// <summary>
+    /// 把旧版单题字段与新版多题答案统一成「按问题 Id 对齐」的答案项。
+    /// 单题且未显式给 QuestionId 时，把旧字段归属到第一题。
+    /// </summary>
+    public static IReadOnlyList<ElicitationAnswerItem> ResolveItems(ElicitationRequest request, ElicitationAnswer answer)
+    {
+        IReadOnlyList<ElicitationQuestion> questions = request.EffectiveQuestions();
+        if (answer.Answers is { Count: > 0 })
+        {
+            return answer.Answers
+                .Select(item => string.IsNullOrWhiteSpace(item.QuestionId) && questions.Count == 1
+                    ? item with { QuestionId = questions[0].Id }
+                    : item)
+                .ToList();
+        }
+
+        if (questions.Count == 0)
+        {
+            return [];
+        }
+
+        return
+        [
+            new ElicitationAnswerItem(
+                questions[0].Id,
+                answer.Answer,
+                answer.Selected,
+                answer.OtherSelected,
+                answer.OtherText),
+        ];
+    }
+
+    private static string? ValidateItem(ElicitationQuestion question, ElicitationAnswerItem item, string prefix)
+    {
+        string text = (item.Text ?? string.Empty).Trim();
+        IReadOnlyList<string> selected = NormalizeSelected(item.Selected);
+        string otherText = (item.OtherText ?? string.Empty).Trim();
+        bool otherSelected = item.OtherSelected;
+
+        if (otherSelected && !question.AllowOther)
+        {
+            return prefix + "该问题不支持「其他」选项。";
+        }
+
+        if (otherSelected && otherText.Length == 0)
+        {
+            return prefix + $"选择了「{OtherLabelOf(question)}」后需要填写具体内容。";
+        }
+
+        if (otherText.Length > MaxOtherLength)
+        {
+            return prefix + $"「{OtherLabelOf(question)}」内容最多 {MaxOtherLength} 个字符（当前 {otherText.Length}）。";
+        }
+
+        if (text.Length > MaxAnswerLength)
+        {
+            return prefix + $"回答过长，最多 {MaxAnswerLength} 个字符。";
+        }
+
+        if (question.IsConfirm)
+        {
+            if (selected.Count == 0)
+            {
+                return question.Required ? prefix + "请选择「确认」或「取消」。" : null;
+            }
+
+            if (selected.Count != 1 || !ElicitationTypes.IsConfirmValue(selected[0]))
+            {
+                return prefix + "确认题只能回答 yes 或 no。";
+            }
+
+            if (text.Length > 0 && !ElicitationTypes.IsConfirmValue(text))
+            {
+                return prefix + "确认题不接受额外文本。";
+            }
+
+            return null;
+        }
+
+        if (question.IsText)
+        {
+            if (selected.Count > 0 || otherSelected)
+            {
+                return prefix + "文本题不接受选项。";
+            }
+
+            if (text.Length == 0)
+            {
+                return question.Required ? prefix + "请填写回答。" : null;
+            }
+
+            if (question.MinLength is int minLength && text.Length < minLength)
+            {
+                return prefix + $"回答至少需要 {minLength} 个字符（当前 {text.Length}）。";
+            }
+
+            if (question.MaxLength is int maxLength && text.Length > maxLength)
+            {
+                return prefix + $"回答最多 {maxLength} 个字符（当前 {text.Length}）。";
+            }
+
+            return null;
+        }
+
+        var optionValues = new HashSet<string>(
+            question.Options.Select(option => option.Value),
+            StringComparer.Ordinal);
+        foreach (string value in selected)
+        {
+            if (!optionValues.Contains(value))
+            {
+                return prefix + $"选项“{Shorten(value)}”不在可选范围内，请重新选择。";
+            }
+        }
+
+        int selectionCount = selected.Count + (otherSelected ? 1 : 0);
+        if (text.Length == 0 && selectionCount == 0 && otherText.Length == 0)
+        {
+            return question.Required ? prefix + "请先选择或输入回答。" : null;
+        }
+
+        if (!question.Multiple && selectionCount > 1)
+        {
+            return prefix + "该问题只允许选择一个选项。";
+        }
+
+        if (question.MaxSelections is int maxSelections && selectionCount > maxSelections)
+        {
+            return prefix + $"最多选择 {maxSelections} 项（当前 {selectionCount} 项）。";
+        }
+
+        if (selectionCount > 0 && selectionCount < Math.Max(0, question.MinSelections))
+        {
+            return prefix + $"至少选择 {question.MinSelections} 项（当前 {selectionCount} 项）。";
+        }
+
+        // 只接受选项时，允许把选项的展示名作为回答回传（某些客户端只发 label），
+        // 也允许回传「其他」里填的内容（它本身就是用户给出的答案）。
+        bool derivedFromSelection =
+            selectionCount > 0 &&
+            (text.Length == 0 ||
+             string.Equals(text, string.Join("、", selected), StringComparison.Ordinal) ||
+             string.Equals(text, string.Join(", ", selected), StringComparison.Ordinal) ||
+             (selected.Count == 1 && !otherSelected && string.Equals(text, selected[0], StringComparison.Ordinal)) ||
+             (otherText.Length > 0 && string.Equals(text, otherText, StringComparison.Ordinal)));
+
+        if (!question.AllowFreeText && text.Length > 0 && !derivedFromSelection)
+        {
+            bool matchesLabel = question.Options.Any(option =>
+                string.Equals(option.Label, text, StringComparison.Ordinal) ||
+                string.Equals(option.Value, text, StringComparison.Ordinal));
+            if (!matchesLabel)
+            {
+                return prefix + "该问题只接受给定选项，请直接选择。";
+            }
+        }
+
+        if (!derivedFromSelection)
+        {
+            if (question.MinLength is int min && min > 0 && text.Length < min)
+            {
+                return prefix + $"回答至少需要 {min} 个字符（当前 {text.Length}）。";
+            }
+
+            if (question.MaxLength is int limit && limit > 0 && text.Length > limit)
+            {
+                return prefix + $"回答最多 {limit} 个字符（当前 {text.Length}）。";
+            }
+        }
+
+        return null;
+    }
+
+    private static string ComposeItem(ElicitationQuestion question, ElicitationAnswerItem item)
+    {
+        string text = (item.Text ?? string.Empty).Trim();
+        IReadOnlyList<string> selected = NormalizeSelected(item.Selected);
+        string otherText = (item.OtherText ?? string.Empty).Trim();
+
+        if (question.IsConfirm)
+        {
+            if (selected.Count == 0)
+            {
+                return text.Length > 0 && ElicitationTypes.IsConfirmValue(text)
+                    ? ConfirmText(text)
+                    : "（未回答）";
+            }
+
+            return ConfirmText(selected[0]);
+        }
+
+        if (question.IsText)
+        {
+            return text.Length > 0 ? text : otherText.Length > 0 ? otherText : "（未填写）";
+        }
+
+        if (selected.Count == 0 && !item.OtherSelected)
+        {
+            return text.Length > 0 ? text : otherText.Length > 0 ? otherText : "（未填写）";
         }
 
         var parts = new List<string>();
         if (selected.Count > 0)
         {
-            parts.Add("已选：" + string.Join("、", selected));
+            // 回显优先用展示名，模型与用户看到的是「修缺陷」而不是内部值 fix；
+            // 结构化答案仍保留 value，程序化消费不受影响。
+            IEnumerable<string> labels = selected.Select(value =>
+                question.Options.FirstOrDefault(option => string.Equals(option.Value, value, StringComparison.Ordinal))
+                    ?.Label ?? value);
+            parts.Add("已选：" + string.Join("、", labels));
         }
 
-        if (answer.OtherSelected)
+        if (item.OtherSelected)
         {
-            parts.Add($"{OtherLabelOf(request)}：{otherText}");
+            parts.Add($"{OtherLabelOf(question)}：{otherText}");
         }
         else if (otherText.Length > 0 && !string.Equals(otherText, text, StringComparison.Ordinal))
         {
@@ -249,118 +882,8 @@ public static class ElicitationValidation
         return parts.Count > 0 ? string.Join("\n", parts) : text;
     }
 
-    /// <summary>
-    /// 校验回答是否满足问题约束；返回 null 表示通过，否则返回可直接展示给用户的错误文案。
-    /// 服务端在唤醒挂起运行之前调用，防止前端校验被绕过。
-    ///
-    /// 与「其他」相关的规则：
-    /// <list type="bullet">
-    /// <item>问题未开放「其他」时不能提交其他项；</item>
-    /// <item>选了「其他」必须填写内容（这是唯一允许的“半空”状态，否则拒绝）；</item>
-    /// <item>「其他」计入选中数量，因此同样占用最小/最大选择数；</item>
-    /// <item>未选择「其他」但带了自定义文本时，按普通补充文本处理，不报错也不丢失。</item>
-    /// </list>
-    /// </summary>
-    public static string? Validate(ElicitationRequest request, ElicitationAnswer answer)
-    {
-        ArgumentNullException.ThrowIfNull(request);
-        ArgumentNullException.ThrowIfNull(answer);
-
-        string text = (answer.Answer ?? string.Empty).Trim();
-        IReadOnlyList<string> selected = NormalizeSelected(answer.Selected);
-        string otherText = (answer.OtherText ?? string.Empty).Trim();
-        bool otherSelected = answer.OtherSelected;
-        int selectionCount = selected.Count + (otherSelected ? 1 : 0);
-
-        if (otherSelected && !request.AllowOther)
-        {
-            return "该问题不支持「其他」选项。";
-        }
-
-        if (otherSelected && otherText.Length == 0)
-        {
-            return $"选择了「{OtherLabelOf(request)}」后需要填写具体内容。";
-        }
-
-        if (otherText.Length > MaxOtherLength)
-        {
-            return $"「{OtherLabelOf(request)}」内容最多 {MaxOtherLength} 个字符（当前 {otherText.Length}）。";
-        }
-
-        if (text.Length == 0 && selectionCount == 0 && otherText.Length == 0)
-        {
-            return request.Required ? "请先选择或输入回答。" : null;
-        }
-
-        var optionValues = new HashSet<string>(
-            request.Options.Select(option => option.Value),
-            StringComparer.Ordinal);
-        foreach (string value in selected)
-        {
-            if (!optionValues.Contains(value))
-            {
-                return $"选项“{Shorten(value)}”不在可选范围内，请重新选择。";
-            }
-        }
-
-        if (!request.Multiple && selectionCount > 1)
-        {
-            return "该问题只允许选择一个选项。";
-        }
-
-        if (request.MaxSelections is int maxSelections && selectionCount > maxSelections)
-        {
-            return $"最多选择 {maxSelections} 项（当前 {selectionCount} 项）。";
-        }
-
-        if (selectionCount > 0 && selectionCount < Math.Max(0, request.MinSelections))
-        {
-            return $"至少选择 {request.MinSelections} 项（当前 {selectionCount} 项）。";
-        }
-
-        string joined = string.Join(", ", selected);
-        string composed = ComposeAnswerText(request, answer);
-        bool derivedFromSelection =
-            selectionCount > 0 &&
-            (text.Length == 0 ||
-             string.Equals(text, joined, StringComparison.Ordinal) ||
-             string.Equals(text, composed, StringComparison.Ordinal) ||
-             (selected.Count == 1 && !otherSelected && string.Equals(text, selected[0], StringComparison.Ordinal)) ||
-             (otherText.Length > 0 && string.Equals(text, otherText, StringComparison.Ordinal)));
-
-        if (!request.AllowFreeText && text.Length > 0 && !derivedFromSelection)
-        {
-            // 只接受选项时，允许把选项的展示名作为回答回传（前端某些客户端只发 label），
-            // 也允许回传「其他」里填的内容（它本身就是用户给出的答案）。
-            bool matchesLabel = request.Options.Any(option =>
-                string.Equals(option.Label, text, StringComparison.Ordinal) ||
-                string.Equals(option.Value, text, StringComparison.Ordinal));
-            if (!matchesLabel)
-            {
-                return "该问题只接受给定选项，请直接选择。";
-            }
-        }
-
-        if (text.Length > MaxAnswerLength)
-        {
-            return $"回答过长，最多 {MaxAnswerLength} 个字符。";
-        }
-
-        if (!derivedFromSelection)
-        {
-            if (request.MinLength is int minLength && minLength > 0 && text.Length < minLength)
-            {
-                return $"回答至少需要 {minLength} 个字符（当前 {text.Length}）。";
-            }
-
-            if (request.MaxLength is int maxLength && maxLength > 0 && text.Length > maxLength)
-            {
-                return $"回答最多 {maxLength} 个字符（当前 {text.Length}）。";
-            }
-        }
-
-        return null;
-    }
+    private static string ConfirmText(string value)
+        => ElicitationTypes.NormalizeConfirmValue(value) == ElicitationTypes.ConfirmYes ? "是" : "否";
 
     private static string Shorten(string value)
         => value.Length <= 40 ? value : value[..40] + "…";
@@ -376,7 +899,7 @@ public interface IElicitationBroker
     bool Enabled { get; }
 
     /// <summary>
-    /// 注册一个待回答请求：写入会话状态并发 <c>ElicitationRequestedEvent</c>。
+    /// 注册一个待回答请求：写入会话状态并发 <c>UserInputRequestedEvent</c>。
     /// 调用方应在注册后立刻做一次会话检查点，保证进程异常时仍能恢复。
     /// </summary>
     ElicitationTicket Begin(ElicitationRequest request, AgentSession session, IAgentEventSink sink);
@@ -407,6 +930,9 @@ public sealed class ElicitationTicket
     /// <summary>等待槽：先注册再等待，避免回答先于等待到达。</summary>
     public TaskCompletionSource<ElicitationAnswer?> Completion { get; } =
         new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+    /// <summary>是否是用户主动跳过（区别于超时）；由 broker 在挂起槽上标记。</summary>
+    public bool Dismissed { get; set; }
 }
 
 /// <summary>会话状态袋中的待回答记录（可序列化，刷新/重启后可恢复卡片）。</summary>
@@ -420,6 +946,14 @@ public sealed record PendingElicitationState(
     string? Reason,
     DateTimeOffset CreatedAt)
 {
+    public string? Title { get; init; }
+
+    /// <summary>结构化问题列表；旧数据可能为空，由 <see cref="ToRequest"/> 合成单题。</summary>
+    public IReadOnlyList<ElicitationQuestion> Questions { get; init; } = [];
+
+    /// <summary>发起提问的工具调用 ID。</summary>
+    public string? CallId { get; init; }
+
     public bool Multiple { get; init; }
 
     public bool Required { get; init; } = true;
@@ -450,6 +984,9 @@ public sealed record PendingElicitationState(
     {
         Source = this.Source,
         Reason = this.Reason,
+        Title = this.Title,
+        Questions = this.Questions,
+        CallId = this.CallId,
         Multiple = this.Multiple,
         Required = this.Required,
         MinSelections = this.MinSelections,
@@ -466,18 +1003,42 @@ public sealed record PendingElicitationState(
 /// <summary>断流后已回答、等待续跑的记录。</summary>
 public sealed record ElicitationResumeState(string Id, string Answer, DateTimeOffset At);
 
+/// <summary>
+/// 反问问答的审计记录：问题、结构化答案与写回模型的文本一起持久化，
+/// 刷新/重启后可用于诊断，不依赖模型上下文是否仍保留原始问题。
+/// </summary>
+public sealed record ElicitationLogEntry(
+    string Id,
+    string Source,
+    string Status,
+    DateTimeOffset At,
+    string? Title,
+    IReadOnlyList<ElicitationQuestion> Questions,
+    IReadOnlyList<ElicitationAnswerItem> Answers,
+    string Composed)
+{
+    /// <summary>
+    /// 回答发生时历史中的消息数。时间线据此把「用户回答」插回工具结果之后，
+    /// 刷新后仍能在正确位置回显，而不必往模型上下文里追加重复消息。
+    /// </summary>
+    public int Anchor { get; init; }
+}
+
 /// <summary>单次运行的反问开关与规则（由宿主按配置注入，便于 CLI/测试独立控制）。</summary>
 public sealed class ElicitationRunOptions
 {
     public IElicitationBroker? Broker { get; set; }
 
-    /// <summary>是否在模型调用前用确定性规则做一次前置判定。</summary>
-    public bool Preflight { get; set; } = true;
+    /// <summary>是否在模型调用前用确定性规则做一次前置判定（默认关闭，提问以 ask_user 工具为主）。</summary>
+    public bool Preflight { get; set; }
 
     /// <summary>前置判定规则；为空时使用内置规则。</summary>
     public IReadOnlyList<ElicitationRule> Rules { get; set; } = [];
 
     public int TimeoutSeconds { get; set; } = 300;
+
+    /// <summary>提问挂起前的检查点回调（宿主注入），保证进程异常时问题已落盘。</summary>
+    public Func<CancellationToken, Task>? CheckpointAsync { get; set; }
 
     public bool IsActive => this.Broker is { Enabled: true };
 }

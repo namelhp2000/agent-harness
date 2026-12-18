@@ -32,13 +32,16 @@ public sealed class PendingElicitation
 ///
 /// 持久化策略：
 /// - 注册时把 <see cref="PendingElicitationState"/> 写入会话 StateBag，宿主检查点/结束时落盘；
-/// - 超时/回答后清除；
+/// - 回答/超时/跳过时清除 pending，并把问答审计记录写入 <see cref="LogStateKey"/>；
 /// - 客户端断开（取消等待）时保留记录，刷新后可由会话详情还原卡片并续跑。
 /// </summary>
 public sealed class ElicitationBroker : IElicitationBroker
 {
     public const string PendingStateKey = "elicitation.pending";
     public const string ResumeStateKey = "elicitation.resume";
+
+    /// <summary>问答审计记录（问题 + 结构化答案 + 写回模型的文本），最多保留 20 条。</summary>
+    public const string LogStateKey = "userinput.log";
 
     private readonly object _gate = new();
     private readonly Dictionary<string, PendingElicitation> _pending = new(StringComparer.Ordinal);
@@ -76,6 +79,7 @@ public sealed class ElicitationBroker : IElicitationBroker
     {
         var ticket = new ElicitationTicket(request, session, sink);
         PendingElicitationState state = request.ToState(DateTimeOffset.UtcNow);
+        IReadOnlyList<ElicitationQuestion> questions = request.EffectiveQuestions();
 
         // 同一会话串行运行，同一时刻只应有一个待回答记录；出现覆盖说明有并行提问，记日志便于定位。
         if (session.StateBag.GetValue<PendingElicitationState>(PendingStateKey) is { } previous)
@@ -92,32 +96,23 @@ public sealed class ElicitationBroker : IElicitationBroker
             this._pending[request.Id] = new PendingElicitation(ticket, session.StateBag.GetValue<string>("web_owner"));
         }
 
-        sink.Emit(new ElicitationRequestedEvent(
+        sink.Emit(new UserInputRequestedEvent(
             request.Id,
-            request.Question,
-            request.Options,
-            request.AllowFreeText,
+            request.Title,
+            questions,
             Math.Clamp(request.TimeoutSeconds, 5, 3600),
             request.Source)
         {
             Reason = request.Reason,
-            Multiple = request.Multiple,
-            Required = request.Required,
-            MinSelections = request.MinSelections,
-            MaxSelections = request.MaxSelections,
-            MinLength = request.MinLength,
-            MaxLength = request.MaxLength,
-            DefaultValue = request.DefaultValue,
-            Placeholder = request.Placeholder,
-            AllowOther = request.AllowOther,
-            OtherLabel = request.OtherLabel,
+            CallId = request.CallId,
+            CreatedAt = state.CreatedAt,
         });
 
         this._logger?.Info(
             "elicitation",
             $"begin id={request.Id} session={session.SessionId} source={request.Source} reason={request.Reason ?? "-"} " +
-            $"options={request.Options.Count} multiple={request.Multiple} required={request.Required} " +
-            $"other={request.AllowOther} timeout={Math.Clamp(request.TimeoutSeconds, 5, 3600)}s");
+            $"questions={questions.Count} types={string.Join(",", questions.Select(question => question.Type))} " +
+            $"timeout={Math.Clamp(request.TimeoutSeconds, 5, 3600)}s");
 
         return ticket;
     }
@@ -130,48 +125,35 @@ public sealed class ElicitationBroker : IElicitationBroker
         int timeoutSeconds = Math.Clamp(ticket.Request.TimeoutSeconds, 5, 3600);
         long started = Stopwatch.GetTimestamp();
 
+        ElicitationAnswer? answer;
         try
         {
-            ElicitationAnswer? answer = await ticket.Completion.Task
+            answer = await ticket.Completion.Task
                 .WaitAsync(TimeSpan.FromSeconds(timeoutSeconds), cancellationToken)
                 .ConfigureAwait(false);
-
-            this.Remove(id);
-            ticket.Session.StateBag.Remove(PendingStateKey);
-            if (answer is null)
-            {
-                ticket.Sink.Emit(new ElicitationCancelledEvent(id, "dismissed"));
-                this._logger?.Info(
-                    "elicitation",
-                    $"dismissed id={id} session={ticket.Session.SessionId} elapsed={Elapsed(started)}");
-                return null;
-            }
-
-            // 事件里的 answer 与写回模型上下文的文本保持一致，避免前端/日志/模型看到三种说法。
-            string composed = ElicitationValidation.ComposeAnswerText(ticket.Request, answer);
-            ticket.Sink.Emit(new ElicitationAnsweredEvent(id, composed, ticket.Request.Source)
-            {
-                Selected = answer.Selected,
-                OtherSelected = answer.OtherSelected,
-                OtherText = answer.OtherText,
-            });
-            this._logger?.Info(
-                "elicitation",
-                $"answered id={id} session={ticket.Session.SessionId} source={ticket.Request.Source} " +
-                $"selected={answer.Selected?.Count ?? 0} other={answer.OtherSelected} " +
-                $"chars={composed.Length} elapsed={Elapsed(started)}");
-            return answer;
+        }
+        catch (TimeoutException) when (ticket.Completion.Task.IsCompletedSuccessfully)
+        {
+            // 回答与超时同时到达：以已经写入等待槽的回答为准，避免“HTTP 说成功、运行却按超时结束”。
+            answer = ticket.Completion.Task.Result;
         }
         catch (TimeoutException)
         {
+            // 先原子地摘掉等待槽，再清理状态：保证并发回答不会拿到一个已经结束的 ticket。
             this.Remove(id);
             ticket.Session.StateBag.Remove(PendingStateKey);
-            ticket.Sink.Emit(new ElicitationCancelledEvent(id, "timeout"));
+            ticket.Sink.Emit(new UserInputCancelledEvent(id, "timeout"));
+            this.Record(ticket, "timeout", string.Empty, []);
             this._logger?.Warn(
                 "elicitation",
                 $"timeout id={id} session={ticket.Session.SessionId} source={ticket.Request.Source} " +
                 $"after={timeoutSeconds}s");
             return null;
+        }
+        catch (OperationCanceledException) when (ticket.Completion.Task.IsCompletedSuccessfully)
+        {
+            // 客户端断开与回答竞态：回答已到达就照常写回历史，后续模型调用会因取消而自然结束。
+            answer = ticket.Completion.Task.Result;
         }
         catch (OperationCanceledException)
         {
@@ -183,6 +165,35 @@ public sealed class ElicitationBroker : IElicitationBroker
                 $"detached id={id} session={ticket.Session.SessionId} elapsed={Elapsed(started)}（保留 pending 供恢复）");
             throw;
         }
+
+        this.Remove(id);
+        ticket.Session.StateBag.Remove(PendingStateKey);
+        if (answer is null)
+        {
+            ticket.Sink.Emit(new UserInputCancelledEvent(id, "dismissed"));
+            this.Record(ticket, "dismissed", string.Empty, []);
+            this._logger?.Info(
+                "elicitation",
+                $"dismissed id={id} session={ticket.Session.SessionId} elapsed={Elapsed(started)}");
+            return null;
+        }
+
+        // 事件里的 answer 与写回模型上下文的文本保持一致，避免前端/日志/模型看到三种说法。
+        string composed = ElicitationValidation.ComposeAnswerText(ticket.Request, answer);
+        IReadOnlyList<ElicitationAnswerItem> answers = ElicitationValidation.ResolveItems(ticket.Request, answer);
+        ticket.Sink.Emit(new UserInputResolvedEvent(id, composed, ticket.Request.Source)
+        {
+            Answers = answers,
+            Selected = answer.Selected,
+            OtherSelected = answer.OtherSelected,
+            OtherText = answer.OtherText,
+        });
+        this.Record(ticket, "answered", composed, answers);
+        this._logger?.Info(
+            "elicitation",
+            $"answered id={id} session={ticket.Session.SessionId} source={ticket.Request.Source} " +
+            $"items={answers.Count} chars={composed.Length} elapsed={Elapsed(started)}");
+        return answer;
     }
 
     /// <summary>回答一个仍在本进程等待的请求；返回是否命中活等待者。</summary>
@@ -210,7 +221,41 @@ public sealed class ElicitationBroker : IElicitationBroker
         }
 
         pending.Ticket.Session.StateBag.Remove(PendingStateKey);
+        pending.Ticket.Dismissed = true;
         return pending.Ticket.Completion.TrySetResult(null);
+    }
+
+    /// <summary>把问答审计记录写入会话状态（随会话持久化，刷新/重启后可诊断）。</summary>
+    public static void AppendLog(AgentSession session, ElicitationLogEntry entry)
+    {
+        List<ElicitationLogEntry> log = session.StateBag.GetValue<List<ElicitationLogEntry>>(LogStateKey) ?? [];
+        log.Add(entry);
+        if (log.Count > 20)
+        {
+            log.RemoveRange(0, log.Count - 20);
+        }
+
+        session.StateBag.SetValue(LogStateKey, log);
+    }
+
+    private void Record(
+        ElicitationTicket ticket,
+        string status,
+        string composed,
+        IReadOnlyList<ElicitationAnswerItem> answers)
+    {
+        AppendLog(ticket.Session, new ElicitationLogEntry(
+            ticket.Request.Id,
+            ticket.Request.Source,
+            status,
+            DateTimeOffset.UtcNow,
+            ticket.Request.Title,
+            ticket.Request.EffectiveQuestions(),
+            answers,
+            composed)
+        {
+            Anchor = ticket.Session.ChatHistory.Count,
+        });
     }
 
     private static string Elapsed(long started)

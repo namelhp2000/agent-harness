@@ -166,6 +166,61 @@ public sealed class MockChatClient : IChatClient
         // 纯文本 / 单选 / 多选 / 单选（多选）+「其他」。
         if (FindTool(options, "ask_user") is AITool formAskTool)
         {
+            // 多题表单：单选 + 多选 + 文本 + 确认，用于离线验证内置 user input 契约。
+            if (Contains(text, "多题澄清"))
+            {
+                return Task.FromResult(ToolCall(formAskTool.Name, JsonSerializer.Serialize(new
+                {
+                    title = "发布前确认",
+                    questions = new object[]
+                    {
+                        new
+                        {
+                            id = "goal",
+                            question = "本次发布的主要目标？",
+                            type = "single",
+                            options = new object[]
+                            {
+                                new { value = "fix", label = "修缺陷", description = "只修问题，不加功能" },
+                                new { value = "feature", label = "加功能" },
+                            },
+                            required = true,
+                        },
+                        new
+                        {
+                            id = "modules",
+                            question = "涉及哪些模块？（可多选）",
+                            type = "multi",
+                            options = new object[]
+                            {
+                                new { value = "front", label = "前端" },
+                                new { value = "back", label = "后端" },
+                                new { value = "db", label = "数据库" },
+                            },
+                            minSelections = 1,
+                            maxSelections = 2,
+                            required = true,
+                        },
+                        new
+                        {
+                            id = "note",
+                            question = "补充说明（可留空）",
+                            type = "text",
+                            required = false,
+                            placeholder = "例如：本次只灰度 10%",
+                            maxLength = 100,
+                        },
+                        new
+                        {
+                            id = "confirm",
+                            question = "确认按以上范围发布？",
+                            type = "confirm",
+                            required = true,
+                        },
+                    },
+                })));
+            }
+
             if (Contains(text, "纯文本澄清"))
             {
                 return Task.FromResult(ToolCall(formAskTool.Name, JsonSerializer.Serialize(new

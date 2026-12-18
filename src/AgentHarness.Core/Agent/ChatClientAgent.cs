@@ -521,7 +521,7 @@ public sealed class ChatClientAgent : AIAgent
 
         chatOptions.Instructions = CombineInstructions(chatOptions.Instructions, context.Instructions);
 
-        return new RunState
+        var runState = new RunState
         {
             Session = actualSession,
             Sink = sink,
@@ -542,6 +542,14 @@ public sealed class ChatClientAgent : AIAgent
             InputMessageCount = inputMessages.Count(message => !string.IsNullOrWhiteSpace(message.Text)),
             Stopwatch = stopwatch,
         };
+
+        // 工具路径（ask_user）在挂起前需要主动落一次检查点：把宿主提供的持久化回调交给反问问选项。
+        if (runState.Elicitation is { } runElicitation)
+        {
+            runElicitation.CheckpointAsync = ct => this.CheckpointAsync(runState, ct);
+        }
+
+        return runState;
     }
 
     /// <summary>

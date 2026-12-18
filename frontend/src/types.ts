@@ -221,13 +221,17 @@ export interface SessionDetail {
   /** 刷新/重开后仍在等待回答的问题 */
   pendingElicitation?: {
     id: string
+    title?: string | null
     question: string
-    options: ElicitationOption[]
-    allowFreeText: boolean
+    options?: ElicitationOption[]
+    allowFreeText?: boolean
     timeoutSeconds: number
     source: string
     reason?: string | null
     createdAt: string
+    /** 结构化问题列表（新契约）；旧数据没有该字段，前端会按旧字段合成一题。 */
+    questions?: ElicitationQuestion[]
+    callId?: string | null
     multiple?: boolean
     required?: boolean
     minSelections?: number
@@ -252,35 +256,54 @@ export interface ApprovalRequest {
   receivedAt: number
 }
 
-/** 反问 / 澄清：后端挂起的问题卡片。 */
+/** 反问 / 澄清：候选选项。 */
 export interface ElicitationOption {
   value: string
   label?: string | null
   description?: string | null
 }
 
-export interface ElicitationPrompt {
+/** 题型：单选 / 多选 / 文本 / 确认。 */
+export type ElicitationType = 'single' | 'multi' | 'text' | 'confirm'
+
+/** 一道结构化问题；字段与后端 ElicitationQuestion 一一对应。 */
+export interface ElicitationQuestion {
   id: string
   question: string
+  type: ElicitationType
   options: ElicitationOption[]
-  allowFreeText: boolean
-  timeoutSeconds: number
-  source: string
-  multiple: boolean
   required: boolean
+  defaultValue?: string | null
+  placeholder?: string | null
   minSelections: number
   maxSelections?: number | null
   minLength?: number | null
   maxLength?: number | null
-  defaultValue?: string | null
-  placeholder?: string | null
-  /** 是否提供「其他」选项（仅在存在候选选项时生效） */
   allowOther: boolean
-  /** 「其他」的展示名，后端未下发时用「其他」 */
-  otherLabel: string
+  otherLabel?: string | null
+  allowFreeText: boolean
+}
+
+/** 后端挂起的问题卡片（可包含 1-5 道题）。 */
+export interface ElicitationPrompt {
+  id: string
+  title?: string | null
+  source: string
+  questions: ElicitationQuestion[]
+  timeoutSeconds: number
   reason?: string | null
+  callId?: string | null
   /** 服务端创建时间（毫秒）；刷新后据此还原真实剩余时间。 */
   receivedAt: number
+}
+
+/** 单题回答：按 questionId 对齐。 */
+export interface UserInputAnswer {
+  questionId: string
+  answer?: string
+  selected?: string[]
+  otherSelected?: boolean
+  otherText?: string
 }
 
 export interface AdminAgent {

@@ -19,19 +19,22 @@ internal static partial class SelfTestRunner
         private readonly IReadOnlyList<string>? _selected;
         private readonly bool _otherSelected;
         private readonly string? _otherText;
+        private readonly IReadOnlyList<ElicitationAnswerItem>? _answers;
 
         public StubElicitationBroker(
             string? answer,
             bool enabled = true,
             IReadOnlyList<string>? selected = null,
             bool otherSelected = false,
-            string? otherText = null)
+            string? otherText = null,
+            IReadOnlyList<ElicitationAnswerItem>? answers = null)
         {
             this._answer = answer;
             this._enabled = enabled;
             this._selected = selected;
             this._otherSelected = otherSelected;
             this._otherText = otherText;
+            this._answers = answers;
         }
 
         public List<ElicitationRequest> Requests { get; } = [];
@@ -41,25 +44,15 @@ internal static partial class SelfTestRunner
         public ElicitationTicket Begin(ElicitationRequest request, AgentSession session, IAgentEventSink sink)
         {
             this.Requests.Add(request);
-            sink.Emit(new ElicitationRequestedEvent(
+            sink.Emit(new UserInputRequestedEvent(
                 request.Id,
-                request.Question,
-                request.Options,
-                request.AllowFreeText,
+                request.Title,
+                request.EffectiveQuestions(),
                 request.TimeoutSeconds,
                 request.Source)
             {
                 Reason = request.Reason,
-                Multiple = request.Multiple,
-                Required = request.Required,
-                MinSelections = request.MinSelections,
-                MaxSelections = request.MaxSelections,
-                MinLength = request.MinLength,
-                MaxLength = request.MaxLength,
-                DefaultValue = request.DefaultValue,
-                Placeholder = request.Placeholder,
-                AllowOther = request.AllowOther,
-                OtherLabel = request.OtherLabel,
+                CallId = request.CallId,
             });
             return new ElicitationTicket(request, session, sink);
         }
@@ -70,7 +63,7 @@ internal static partial class SelfTestRunner
         {
             if (this._answer is null)
             {
-                ticket.Sink.Emit(new ElicitationCancelledEvent(ticket.Request.Id, "timeout"));
+                ticket.Sink.Emit(new UserInputCancelledEvent(ticket.Request.Id, "timeout"));
                 return new ValueTask<ElicitationAnswer?>((ElicitationAnswer?)null);
             }
 
@@ -78,12 +71,14 @@ internal static partial class SelfTestRunner
             {
                 OtherSelected = this._otherSelected,
                 OtherText = this._otherText,
+                Answers = this._answers,
             };
-            ticket.Sink.Emit(new ElicitationAnsweredEvent(
+            ticket.Sink.Emit(new UserInputResolvedEvent(
                 ticket.Request.Id,
                 ElicitationValidation.ComposeAnswerText(ticket.Request, answer),
                 ticket.Request.Source)
             {
+                Answers = ElicitationValidation.ResolveItems(ticket.Request, answer),
                 Selected = this._selected,
                 OtherSelected = this._otherSelected,
                 OtherText = this._otherText,
@@ -138,8 +133,8 @@ internal static partial class SelfTestRunner
 
         Assert(broker.Requests.Count == 1, "应发起一次反问");
         Assert(broker.Requests[0].Source == "preflight", "来源应为 preflight");
-        Assert(events.OfType<ElicitationRequestedEvent>().Any(), "应发出 elicitation 请求事件");
-        Assert(events.OfType<ElicitationAnsweredEvent>().Any(), "应发出回答事件");
+        Assert(events.OfType<UserInputRequestedEvent>().Any(), "应发出 user_input 请求事件");
+        Assert(events.OfType<UserInputResolvedEvent>().Any(), "应发出回答事件");
         Assert(
             session.ChatHistory.Any(message => message.Role == ChatRole.Assistant && message.Text == broker.Requests[0].Question),
             "问题应写入会话历史");
@@ -212,7 +207,7 @@ internal static partial class SelfTestRunner
 
         Assert(client.Requests.Count == 0, "未回答时本轮不应调用模型");
         Assert(session.ChatHistory.Count == 2, "历史应包含用户问题与助手反问");
-        Assert(events.OfType<ElicitationCancelledEvent>().Any(item => item.Reason == "timeout"), "应发出超时事件");
+        Assert(events.OfType<UserInputCancelledEvent>().Any(item => item.Reason == "timeout"), "应发出超时事件");
         Assert(events.OfType<WarningEvent>().Any(item => item.Message.Contains("未收到澄清回答")), "应给出警告");
     }
 
@@ -235,7 +230,7 @@ internal static partial class SelfTestRunner
             CancellationToken.None);
 
         Assert(broker.Requests.Count == 0, "关闭反问后不应提问");
-        Assert(!events.OfType<ElicitationRequestedEvent>().Any(), "关闭反问后不应发出请求事件");
+        Assert(!events.OfType<UserInputRequestedEvent>().Any(), "关闭反问后不应发出请求事件");
         Assert(response.Messages.Any(message => message.Text == "直接回答。"), "应直接返回模型回答");
     }
 
@@ -294,75 +289,40 @@ internal static partial class SelfTestRunner
         return Task.CompletedTask;
     }
 
-    /// <summary>工具兜底：模型乱填参数（重复/超量/空问题）不会击穿到前端；关闭时不提问。</summary>
+    /// <summary>工具兜底：模型乱填参数（重复/超量/空题/未知题型）返回可读错误，不击穿到前端；关闭时不提问。</summary>
     private static async Task TestElicitationToolGuardsAsync(IHarnessLogger logger)
     {
-        var toolOptions = new List<string> { " 重复 ", "重复" };
-        for (int index = 0; index < 30; index++)
-        {
-            toolOptions.Add($"选项{index}");
-        }
+        var duplicateOptions = new List<string> { " 重复 ", "重复", "另一个" };
+        (int requests, string duplicateError) = await RunRawAskUserAsync(
+            JsonSerializer.Serialize(new { question = "请选择范围", options = duplicateOptions, allowFreeText = false, multiple = true }),
+            logger);
+        Assert(requests == 0, "重复选项不应发起提问");
+        Assert(duplicateError.Contains("重复", StringComparison.Ordinal), "重复选项应返回可读错误：" + duplicateError);
 
-        string rawArguments = JsonSerializer.Serialize(new
-        {
-            question = "请选择范围",
-            options = toolOptions,
-            allowFreeText = false,
-            multiple = true,
-            maxLength = 999999,
-            defaultValue = " 选项0 ",
-            placeholder = " 输入范围 ",
-        });
+        var tooManyOptions = Enumerable.Range(0, 30).Select(index => $"选项{index}").ToList();
+        (int tooManyRequests, string tooManyError) = await RunRawAskUserAsync(
+            JsonSerializer.Serialize(new { question = "选一个", options = tooManyOptions }),
+            logger);
+        Assert(tooManyRequests == 0, "超量选项不应发起提问");
+        Assert(tooManyError.Contains("最多 20 个", StringComparison.Ordinal), "超量选项应返回上限错误：" + tooManyError);
 
-        var client = new ScriptedChatClient().ThenCallTool("ask_user", rawArguments).ThenText("已继续。");
-        var broker = new StubElicitationBroker("重复");
-        var agentOptions = new ChatClientAgentOptions { EnableCompaction = false };
-        agentOptions.Tools.Add(ElicitationTools.CreateAskUserTool());
-        var agent = new ChatClientAgent(client, agentOptions, logger);
-        var session = new AgentSession { SessionId = "elicit-guards" };
+        (int emptyRequests, string emptyError) = await RunRawAskUserAsync(
+            """{"question":"   ","options":["a","b"]}""",
+            logger);
+        Assert(emptyRequests == 0, "空问题不应发起提问");
+        Assert(emptyError.Contains("题面不能为空", StringComparison.Ordinal), "空问题应返回可读错误：" + emptyError);
 
-        await agent.RunAsync(
-            [ChatMessage.User("这个需求信息不全，先问我")],
-            session,
-            new AgentRunOptions
-            {
-                EventSink = new DelegateAgentEventSink(_ => { }),
-                Elicitation = new ElicitationRunOptions { Broker = broker, Preflight = false },
-            },
-            CancellationToken.None);
+        (int unknownRequests, string unknownError) = await RunRawAskUserAsync(
+            """{"questions":[{"question":"选一个","type":"dropdown","options":["a","b"]}]}""",
+            logger);
+        Assert(unknownRequests == 0, "未知题型不应发起提问");
+        Assert(unknownError.Contains("不支持", StringComparison.Ordinal), "未知题型应返回可读错误：" + unknownError);
 
-        ElicitationRequest request = broker.Requests.Single();
-        Assert(request.Options.Count == ElicitationValidation.MaxOptionCount, "超量选项应截断到上限");
-        Assert(request.Options[0].Value == "重复", "重复选项应去重并保留首个");
-        Assert(request.Options.Select(option => option.Value).Distinct(StringComparer.OrdinalIgnoreCase).Count()
-               == request.Options.Count, "选项值不应重复");
-        Assert(request.Multiple && request.MaxSelections == ElicitationValidation.MaxOptionCount,
-            "多选上限应跟随规范化后的选项数量");
-        Assert(request.MaxLength == ElicitationValidation.MaxAnswerLength, "模型给出的超长上限应被钳制");
-        Assert(request.DefaultValue == "选项0" && request.Placeholder == "输入范围", "默认值与占位应去空白");
-
-        var emptyClient = new ScriptedChatClient()
-            .ThenCallTool("ask_user", """{"question":"   ","options":["a","b"]}""")
-            .ThenText("已基于假设继续。");
-        var emptyBroker = new StubElicitationBroker("a");
-        var emptyAgentOptions = new ChatClientAgentOptions { EnableCompaction = false };
-        emptyAgentOptions.Tools.Add(ElicitationTools.CreateAskUserTool());
-        var emptyAgent = new ChatClientAgent(emptyClient, emptyAgentOptions, logger);
-        var emptySession = new AgentSession { SessionId = "elicit-empty-question" };
-
-        await emptyAgent.RunAsync(
-            [ChatMessage.User("这个需求信息不全，先问我")],
-            emptySession,
-            new AgentRunOptions
-            {
-                EventSink = new DelegateAgentEventSink(_ => { }),
-                Elicitation = new ElicitationRunOptions { Broker = emptyBroker, Preflight = false },
-            },
-            CancellationToken.None);
-
-        Assert(emptyBroker.Requests.Count == 0, "空问题不应发起提问");
-        Assert(emptySession.ChatHistory.SelectMany(message => message.FunctionResults)
-            .Any(result => result.Result.Contains("question 不能为空")), "空问题应作为工具错误回填");
+        (int missingRequests, string missingError) = await RunRawAskUserAsync(
+            """{"questions":[{"question":"选一个","type":"single","options":[]}]}""",
+            logger);
+        Assert(missingRequests == 0, "空选项的选择题不应发起提问");
+        Assert(missingError.Contains("至少需要一个选项", StringComparison.Ordinal), "空选项应返回可读错误：" + missingError);
 
         var disabledClient = new ScriptedChatClient()
             .ThenCallTool("ask_user", """{"question":"目标是什么？"}""")
@@ -516,6 +476,32 @@ internal static partial class SelfTestRunner
             "没有选项时「其他」应退化为自由输入");
     }
 
+    /// <summary>用原始 JSON 调用一次 ask_user，返回（实际发起的提问数，工具结果文本）。</summary>
+    private static async Task<(int Requests, string Result)> RunRawAskUserAsync(string rawArguments, IHarnessLogger logger)
+    {
+        var client = new ScriptedChatClient().ThenCallTool("ask_user", rawArguments).ThenText("已继续。");
+        var broker = new StubElicitationBroker("a");
+        var options = new ChatClientAgentOptions { EnableCompaction = false };
+        options.Tools.Add(ElicitationTools.CreateAskUserTool());
+        var agent = new ChatClientAgent(client, options, logger);
+        var session = new AgentSession { SessionId = "elicit-guards-" + Guid.NewGuid().ToString("N")[..6] };
+
+        await agent.RunAsync(
+            [ChatMessage.User("这个需求信息不全，先问我")],
+            session,
+            new AgentRunOptions
+            {
+                EventSink = new DelegateAgentEventSink(_ => { }),
+                Elicitation = new ElicitationRunOptions { Broker = broker, Preflight = false },
+            },
+            CancellationToken.None);
+
+        string result = session.ChatHistory
+            .SelectMany(message => message.FunctionResults)
+            .LastOrDefault()?.Result ?? string.Empty;
+        return (broker.Requests.Count, result);
+    }
+
     /// <summary>跑一次 ask_user 工具调用，返回请求与工具结果文本。</summary>
     private static async Task<(ElicitationRequest Request, string Result)> RunAskUserAsync(
         string toolArguments,
@@ -550,5 +536,174 @@ internal static partial class SelfTestRunner
             .SelectMany(message => message.FunctionResults)
             .FirstOrDefault()?.Result ?? string.Empty;
         return (broker.Requests.Single(), result);
+    }
+
+    /// <summary>多题表单：单选 + 多选 + 文本 + 确认，逐题答案回填与检查点。</summary>
+    private static async Task TestUserInputMultiQuestionAsync(IHarnessLogger logger)
+    {
+        const string rawArguments = """
+        {"title":"发布前确认","questions":[
+          {"id":"goal","question":"本次发布目标？","type":"single",
+           "options":[{"value":"fix","label":"修缺陷"},{"value":"feature","label":"加功能"}],"required":true},
+          {"id":"mods","question":"涉及哪些模块？","type":"multi",
+           "options":["前端","后端"],"minSelections":1,"maxSelections":2,"required":true},
+          {"id":"note","question":"补充说明","type":"text","required":false,"maxLength":20},
+          {"id":"ok","question":"确认发布？","type":"confirm","required":true}
+        ]}
+        """;
+        var answers = new List<ElicitationAnswerItem>
+        {
+            new("goal", null, ["fix"]),
+            new("mods", null, ["前端", "后端"]),
+            new("note", "灰度 10%"),
+            new("ok", null, ["yes"]),
+        };
+        var client = new ScriptedChatClient().ThenCallTool("ask_user", rawArguments).ThenText("已按确认继续。");
+        var broker = new StubElicitationBroker(string.Empty, answers: answers);
+        var options = new ChatClientAgentOptions { EnableCompaction = false };
+        options.Tools.Add(ElicitationTools.CreateAskUserTool());
+        var agent = new ChatClientAgent(client, options, logger);
+        var session = new AgentSession { SessionId = "user-input-multi" };
+        int checkpoints = 0;
+
+        AgentResponse response = await agent.RunAsync(
+            [ChatMessage.User("这个需求信息不全，先问我")],
+            session,
+            new AgentRunOptions
+            {
+                EventSink = new DelegateAgentEventSink(_ => { }),
+                CheckpointAsync = (_, _) =>
+                {
+                    checkpoints++;
+                    return Task.CompletedTask;
+                },
+                Elicitation = new ElicitationRunOptions { Broker = broker, Preflight = false },
+            },
+            CancellationToken.None);
+
+        ElicitationRequest request = broker.Requests.Single();
+        Assert(request.Questions.Count == 4, "应携带 4 道题");
+        Assert(request.Questions.Select(question => question.Type).SequenceEqual(["single", "multi", "text", "confirm"]),
+            "题型应保持 single/multi/text/confirm 顺序");
+        Assert(request.Title == "发布前确认", "表单标题应保留");
+        Assert(request.Questions[1].MaxSelections == 2, "多选上限应保留");
+        Assert(request.Questions[0].Options[0].Label == "修缺陷", "选项展示名应保留");
+
+        string result = session.ChatHistory
+            .SelectMany(message => message.FunctionResults)
+            .FirstOrDefault()?.Result ?? string.Empty;
+        Assert(result.Contains("1. 本次发布目标？", StringComparison.Ordinal), "多题回答应按题号回填：" + result);
+        Assert(result.Contains("已选：修缺陷", StringComparison.Ordinal), "单选答案应按展示名回填");
+        Assert(result.Contains("已选：前端、后端", StringComparison.Ordinal), "多选答案应回填");
+        Assert(result.Contains("灰度 10%", StringComparison.Ordinal), "文本答案应回填");
+        Assert(result.Contains("是", StringComparison.Ordinal), "确认答案应回填");
+        Assert(checkpoints >= 2, "ask_user 挂起前应额外落一次检查点（实际 " + checkpoints + " 次）");
+        Assert(response.Messages.Any(message => message.Text.Contains("已按确认继续")), "回答后应继续生成最终回答");
+    }
+
+    /// <summary>严格校验：未知题型 / 重复与空选项 / 缺题 / 可选空答案 / 多题缺答与未知题号。</summary>
+    private static Task TestUserInputValidationAsync()
+    {
+        static ElicitationQuestion Question(string id, string type, params string[] options)
+            => new(id, "题面 " + id, type, options.Select(option => new ElicitationOption(option)).ToList());
+
+        Assert(
+            ElicitationValidation.ValidateDefinition([Question("q1", "dropdown", "a")], out _)
+                ?.Contains("不支持", StringComparison.Ordinal) == true,
+            "未知题型应拒绝");
+        Assert(
+            ElicitationValidation.ValidateDefinition([Question("q1", "single", "a", "a")], out _)
+                ?.Contains("重复", StringComparison.Ordinal) == true,
+            "重复选项应拒绝");
+        Assert(
+            ElicitationValidation.ValidateDefinition(
+                [new ElicitationQuestion("q1", "题面", "single", [new(" "), new("a")])],
+                out _)?.Contains("空选项", StringComparison.Ordinal) == true,
+            "空选项应拒绝");
+        Assert(
+            ElicitationValidation.ValidateDefinition([Question("q1", "text", "a")], out _)
+                ?.Contains("不接受 options", StringComparison.Ordinal) == true,
+            "文本题不应接受选项");
+        Assert(
+            ElicitationValidation.ValidateDefinition([Question("q1", "confirm", "yes")], out _)
+                ?.Contains("不接受 options", StringComparison.Ordinal) == true,
+            "确认题不应接受选项");
+        Assert(
+            ElicitationValidation.ValidateDefinition(
+                Enumerable.Range(0, ElicitationValidation.MaxQuestions + 1)
+                    .Select(index => Question($"q{index}", "text"))
+                    .ToList(),
+                out _)?.Contains("最多", StringComparison.Ordinal) == true,
+            "超过题目数量上限应拒绝");
+        Assert(
+            ElicitationValidation.ValidateDefinition(
+                [new ElicitationQuestion("q1", "题面", "single", [new("a")], DefaultValue: "b")],
+                out _)?.Contains("不在选项内", StringComparison.Ordinal) == true,
+            "默认值不在选项内应拒绝");
+
+        Assert(
+            ElicitationValidation.ValidateDefinition(
+                [
+                    Question("goal", "single", "fix", "feature"),
+                    new ElicitationQuestion("note", "说明", "text", [], Required: false),
+                ],
+                out IReadOnlyList<ElicitationQuestion> normalized) is null,
+            "合法多题定义应通过");
+        Assert(normalized[0].MaxSelections == 1 && normalized[0].MinSelections == 0, "单选题应被约束为最多一项");
+
+        var request = new ElicitationRequest("form1", string.Empty, [], true, 300) { Questions = normalized };
+        Assert(
+            ElicitationValidation.Validate(request, new ElicitationAnswer("form1", string.Empty)
+            {
+                Answers = [new ElicitationAnswerItem("goal", null, ["fix"])],
+            }) is null,
+            "可选文本题缺省应通过");
+        Assert(
+            ElicitationValidation.Validate(request, new ElicitationAnswer("form1", string.Empty)
+            {
+                Answers = [new ElicitationAnswerItem("goal", null, ["bad"])],
+            })?.Contains("不在可选范围", StringComparison.Ordinal) == true,
+            "未知选项应拒绝");
+        Assert(
+            ElicitationValidation.Validate(request, new ElicitationAnswer("form1", string.Empty)
+            {
+                Answers = [new ElicitationAnswerItem("goal", null, ["fix"]), new ElicitationAnswerItem("ghost", "x")],
+            })?.Contains("不存在的问题", StringComparison.Ordinal) == true,
+            "未知题号应拒绝");
+
+        var requiredTwo = new ElicitationRequest("form2", string.Empty, [], true, 300)
+        {
+            Questions =
+            [
+                Question("a", "single", "x"),
+                Question("b", "text"),
+            ],
+        };
+        Assert(
+            ElicitationValidation.Validate(requiredTwo, new ElicitationAnswer("form2", string.Empty)
+            {
+                Answers = [new ElicitationAnswerItem("a", null, ["x"])],
+            })?.Contains("第 2 题", StringComparison.Ordinal) == true,
+            "多题缺少必答项应指出题号");
+
+        var confirm = new ElicitationRequest("c1", "确认？", [], true, 300)
+        {
+            Questions = [new ElicitationQuestion("ok", "确认？", "confirm", [])],
+        };
+        Assert(ElicitationValidation.Validate(confirm, new ElicitationAnswer("c1", string.Empty) { Selected = ["yes"] }) is null,
+            "确认题 yes 应通过");
+        Assert(ElicitationValidation.Validate(confirm, new ElicitationAnswer("c1", string.Empty) { Selected = ["maybe"] }) is not null,
+            "确认题非法值应拒绝");
+        Assert(
+            ElicitationValidation.ComposeAnswerText(confirm, new ElicitationAnswer("c1", string.Empty) { Selected = ["no"] }) == "否",
+            "确认题组合文本应为是/否");
+
+        var optionalText = new ElicitationRequest("t1", "说明", [], true, 300)
+        {
+            Questions = [new ElicitationQuestion("note", "说明", "text", [], Required: false)],
+        };
+        Assert(ElicitationValidation.Validate(optionalText, new ElicitationAnswer("t1", string.Empty)) is null,
+            "可选文本题允许空答案（不再强制跳过整轮）");
+        return Task.CompletedTask;
     }
 }

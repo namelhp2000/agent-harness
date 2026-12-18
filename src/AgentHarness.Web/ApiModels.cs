@@ -13,17 +13,26 @@ public sealed record ChatRequest(
     IReadOnlyList<ChatImageInput>? Images = null,
     string? ResumeElicitationId = null);
 
+/// <summary>多题回答中的一道题；单题请求可继续使用 ElicitationAnswerRequest 的顶层字段。</summary>
+public sealed record UserInputAnswerInput(
+    string? QuestionId,
+    string? Answer = null,
+    IReadOnlyList<string>? Selected = null,
+    bool OtherSelected = false,
+    string? OtherText = null);
+
 /// <summary>
 /// 回答一个反问；dismissed=true 表示跳过（不回答，结束本轮）。
-/// Answer 是自由输入框文本，Selected 是候选项值，OtherSelected/OtherText 是「其他」及其内容；
-/// 三者分开传输，由服务端统一组合后写回模型。
+/// 顶层 Answer/Selected/OtherSelected/OtherText 是单题兼容字段，Answers 是多题逐题答案；
+/// 服务端按问题定义统一校验并组合后写回模型。
 /// </summary>
 public sealed record ElicitationAnswerRequest(
     string? Answer,
     IReadOnlyList<string>? Selected = null,
     bool Dismissed = false,
     bool OtherSelected = false,
-    string? OtherText = null);
+    string? OtherText = null,
+    IReadOnlyList<UserInputAnswerInput>? Answers = null);
 
 /// <summary>会话时间线中的图片（前端直接渲染缩略图）。</summary>
 public sealed record ChatImageDto(string Url, string? Name, string? MediaType, int? SizeBytes);
@@ -240,10 +249,20 @@ public static class TimelineBuilder
     public static IReadOnlyList<TimelineItemDto> Build(
         AgentSession session,
         IReadOnlyList<RunStatsRecord>? runs = null,
-        IReadOnlyDictionary<string, ToolMetaRecord>? toolMeta = null)
+        IReadOnlyDictionary<string, ToolMetaRecord>? toolMeta = null,
+        IReadOnlyList<ElicitationLogEntry>? inputLog = null)
     {
         var items = new List<TimelineItemDto>();
         var toolIndexes = new Dictionary<string, int>(StringComparer.Ordinal);
+
+        // 工具路径的回答不是历史消息（在 tool result 里），刷新后单独插回时间线，
+        // 让用户看到与实时一致的「已回答」气泡；前置路径本身已有 user 消息，不重复插入。
+        var answersByAnchor = (inputLog ?? [])
+            .Where(entry => entry.Status == "answered" &&
+                            string.Equals(entry.Source, "tool", StringComparison.Ordinal) &&
+                            !string.IsNullOrWhiteSpace(entry.Composed))
+            .GroupBy(entry => entry.Anchor)
+            .ToDictionary(group => group.Key, group => group.ToList());
         var runsByAnchor = new Dictionary<int, List<RunStatsRecord>>();
         foreach (RunStatsRecord run in runs ?? [])
         {
@@ -322,6 +341,15 @@ public static class TimelineBuilder
                 }
             }
 
+            // 工具路径的用户回答：插在对应 tool result 之后（Anchor 记录回答时的历史条数）。
+            if (answersByAnchor.TryGetValue(i, out List<ElicitationLogEntry>? anchorAnswers))
+            {
+                foreach (ElicitationLogEntry entry in anchorAnswers)
+                {
+                    items.Add(new TimelineItemDto("user", Text: entry.Composed));
+                }
+            }
+
             // 该轮运行在结束时记录的历史条数；命中则在本条消息之后插入统计卡片。
             if (runsByAnchor.TryGetValue(i + 1, out List<RunStatsRecord>? anchorRuns))
             {
@@ -329,6 +357,16 @@ public static class TimelineBuilder
                 {
                     items.Add(ToRunItem(run));
                 }
+            }
+        }
+
+        // 回答锚点在历史末尾之后（没有 tool result 可依附）：追加到末尾。
+        foreach ((int _, List<ElicitationLogEntry> anchorAnswers) in answersByAnchor
+                     .Where(pair => pair.Key >= session.ChatHistory.Count))
+        {
+            foreach (ElicitationLogEntry entry in anchorAnswers)
+            {
+                items.Add(new TimelineItemDto("user", Text: entry.Composed));
             }
         }
 

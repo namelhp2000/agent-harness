@@ -843,8 +843,11 @@ public sealed class ElicitationSettings
 {
     public bool Enabled { get; set; } = true;
 
-    /// <summary>是否启用确定性规则的前置判定。</summary>
-    public bool Preflight { get; set; } = true;
+    /// <summary>
+    /// 是否启用确定性规则的前置判定。默认关闭：由模型调用 ask_user 决定何时提问，
+    /// 避免规则误命中正常请求；需要“模型调用前拦截”的场景可显式开启。
+    /// </summary>
+    public bool Preflight { get; set; }
 
     /// <summary>是否向模型暴露 ask_user 工具。</summary>
     public bool Tool { get; set; } = true;

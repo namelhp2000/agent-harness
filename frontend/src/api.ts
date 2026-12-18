@@ -8,6 +8,7 @@ import type {
   SkillConflict, SkillDetail, SkillFileContent, SkillIntegrationSource, SkillTreeNode,
   LogPage, ErrorLogEntry, OperationLogEntry, LogCenterStats,
   AdminDictItemPage, AdminDictTypePage, AdminParameter, AdminParameterPage, DictBundle, DictTreeNode, DictTypeView,
+  UserInputAnswer,
 } from './types'
 import { clearToken, getRefreshToken, getToken, setRefreshToken, setToken } from './token'
 
@@ -281,6 +282,8 @@ export const api = {
       otherSelected?: boolean
       /** 「其他」里填写的内容 */
       otherText?: string
+      /** 多题逐题答案（新契约）；单题时后端也接受上面的兼容字段。 */
+      answers?: UserInputAnswer[]
     },
   ) => request<{ accepted: boolean; live: boolean; dismissed?: boolean; resume?: boolean; sessionId?: string }>(
     `/api/sessions/${encodeURIComponent(sessionId)}/elicitations/${encodeURIComponent(elicitationId)}`, json(body)),

@@ -774,12 +774,15 @@ app.MapPost("/api/sessions/{sessionId}/elicitations/{elicitationId}", async (
     {
         OtherSelected = request.OtherSelected,
         OtherText = (request.OtherText ?? string.Empty).Trim(),
+        Answers = request.Answers?
+            .Select(item => new ElicitationAnswerItem(
+                (item.QuestionId ?? string.Empty).Trim(),
+                (item.Answer ?? string.Empty).Trim(),
+                ElicitationValidation.NormalizeSelected(item.Selected),
+                item.OtherSelected,
+                (item.OtherText ?? string.Empty).Trim()))
+            .ToList(),
     };
-
-    if (!request.Dismissed && answer.IsEmpty)
-    {
-        return Results.BadRequest(new { error = "回答不能为空。" });
-    }
 
     if (state.Elicitations.TryGetPending(elicitationId, out PendingElicitation? pending) && pending is not null)
     {
@@ -848,7 +851,21 @@ app.MapPost("/api/sessions/{sessionId}/elicitations/{elicitationId}", async (
         {
             // 问题已在历史中（前置路径）或工具调用参数中（ask_user 路径），这里只追加回答。
             // 选中项 / 其他内容 / 自由补充由服务端统一组合，前端不需要自己拼接文本。
-            string composed = ElicitationValidation.ComposeAnswerText(stored.ToRequest(), answer);
+            ElicitationRequest resolvedRequest = stored.ToRequest();
+            string composed = ElicitationValidation.ComposeAnswerText(resolvedRequest, answer);
+            int answerAnchor = entry.Session.ChatHistory.Count;
+            ElicitationBroker.AppendLog(entry.Session, new ElicitationLogEntry(
+                stored.Id,
+                stored.Source,
+                "answered",
+                DateTimeOffset.UtcNow,
+                stored.Title,
+                resolvedRequest.EffectiveQuestions(),
+                ElicitationValidation.ResolveItems(resolvedRequest, answer),
+                composed)
+            {
+                Anchor = answerAnchor,
+            });
 
             // 工具路径断流时，历史末尾是带 tool_calls 的助手消息；直接追加用户消息会违反
             // 「tool_calls 后必须紧跟 tool 消息」的协议约束，真实模型会直接拒绝。这里把回答补成工具结果。
@@ -874,6 +891,18 @@ app.MapPost("/api/sessions/{sessionId}/elicitations/{elicitationId}", async (
             entry.Session.StateBag.SetValue(
                 ElicitationBroker.ResumeStateKey,
                 new ElicitationResumeState(elicitationId, composed, DateTimeOffset.UtcNow));
+        }
+        else
+        {
+            ElicitationBroker.AppendLog(entry.Session, new ElicitationLogEntry(
+                stored.Id,
+                stored.Source,
+                "dismissed",
+                DateTimeOffset.UtcNow,
+                stored.Title,
+                stored.ToRequest().EffectiveQuestions(),
+                [],
+                string.Empty));
         }
 
         await state.Sessions.SaveAsync(entry, cancellationToken);
@@ -944,6 +973,15 @@ app.MapPost("/api/sessions/{sessionId}/elicitations/{elicitationId}/dismiss", as
         }
 
         entry.Session.StateBag.Remove(ElicitationBroker.PendingStateKey);
+        ElicitationBroker.AppendLog(entry.Session, new ElicitationLogEntry(
+            stored.Id,
+            stored.Source,
+            "dismissed",
+            DateTimeOffset.UtcNow,
+            stored.Title,
+            stored.ToRequest().EffectiveQuestions(),
+            [],
+            string.Empty));
         await state.Sessions.SaveAsync(entry, cancellationToken);
     }
     finally
@@ -1301,7 +1339,8 @@ static SessionDetailDto BuildSessionDetail(SessionEntry entry, FileRollbackDto? 
         TimelineBuilder.Build(
             entry.Session,
             ChatRunStore.GetRuns(entry.Session),
-            ChatRunStore.GetToolMeta(entry.Session)),
+            ChatRunStore.GetToolMeta(entry.Session),
+            entry.Session.StateBag.GetValue<List<ElicitationLogEntry>>(ElicitationBroker.LogStateKey)),
         rollback,
         ReadPendingElicitation(entry));
 }

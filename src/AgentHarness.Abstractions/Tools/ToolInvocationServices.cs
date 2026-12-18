@@ -2,6 +2,9 @@ using AgentHarness.Abstractions.Agent;
 
 namespace AgentHarness.Abstractions.Tools;
 
+/// <summary>当前工具调用的标识：需要把“用户可见动作”关联回具体调用时使用（如 ask_user 的问题卡片）。</summary>
+public sealed record ToolCallContext(string CallId, string ToolName);
+
 /// <summary>
 /// 工具执行期可用的服务容器：由 ToolInvoker 在调用工具前注入会话、事件接收器与运行参数，
 /// 让需要「和用户交互」的工具（如 ask_user）拿到运行上下文，而不是依赖全局状态。
@@ -37,11 +40,17 @@ public sealed class ToolInvocationServices : IServiceProvider
     public static ToolInvocationServices Create(
         AgentSession session,
         IAgentEventSink sink,
-        AgentRunOptions? runOptions)
+        AgentRunOptions? runOptions,
+        ToolCallContext? call = null)
     {
         var services = new ToolInvocationServices()
             .Add(session)
             .Add(sink);
+
+        if (call is not null)
+        {
+            services.Add(call);
+        }
 
         if (runOptions?.Elicitation?.Broker is { } broker)
         {
