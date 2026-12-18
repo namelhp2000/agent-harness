@@ -124,6 +124,11 @@ internal static partial class SelfTestRunner
             await RunTestAsync("多模态校验：MIME / 大小 / 数量 / 文件头 / 视觉能力", () => { TestMultimodalValidation(); return Task.CompletedTask; });
             await RunTestAsync("多模态请求：content array 构造与思考不回传", () => TestMultimodalRequestAsync());
             await RunTestAsync("多模态 Mock：收到图片的演示回答", () => TestMockMultimodalAsync());
+            await RunTestAsync("反问判定：规则命中 / 缺槽短路 / 自定义规则", TestElicitationDetectorAsync);
+            await RunTestAsync("反问前置：暂停 -> 回答 -> 同轮继续并写入历史", () => TestElicitationPreflightAsync(workRoot, logger));
+            await RunTestAsync("反问工具：ask_user 挂起与工具结果回填", () => TestElicitationToolAsync(workRoot, logger));
+            await RunTestAsync("反问超时：未回答结束本轮且不调用模型", () => TestElicitationTimeoutAsync(logger));
+            await RunTestAsync("反问关闭：不判定 / 不提问 / 直接回答", () => TestElicitationDisabledAsync(logger));
         }
         finally
         {

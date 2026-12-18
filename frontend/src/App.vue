@@ -3,15 +3,15 @@ import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import {
   ArrowDown, ArrowRight, ChatDotRound, Clock, Coin, Connection, Cpu, Delete, Edit, MagicStick, Menu,
-  Monitor, Picture, Plus, Promotion, Refresh, RefreshLeft, Search, Setting, Tools, User, UserFilled, VideoPause, Warning,
+  Monitor, Picture, Plus, Promotion, QuestionFilled, Refresh, RefreshLeft, Search, Setting, Tools, User, UserFilled, VideoPause, Warning,
 } from '@element-plus/icons-vue'
 import { api, ApiError, refreshAccessToken } from './api'
 import { auth, can, canAny, logout } from './auth'
 import { buildRoutes, firstRoute, resolveRoute } from './router'
 import { getToken } from './token'
 import type {
-  AgentProfile, ApprovalRequest, BackgroundTask, ChatImage, MenuNode, Meta, RunStats, SessionDetail, SessionSummary,
-  SlashCommand, TimelineGroup, TimelineItem,
+  AgentProfile, ApprovalRequest, BackgroundTask, ChatImage, ElicitationOption, ElicitationPrompt, MenuNode, Meta, RunStats,
+  SessionDetail, SessionSummary, SlashCommand, TimelineGroup, TimelineItem,
 } from './types'
 import ToolCard from './components/ToolCard.vue'
 import MarkdownView from './components/MarkdownView.vue'
@@ -36,6 +36,11 @@ const running = ref(false)
 const models = ref<string[]>([])
 const routePath = ref('')
 const approvalQueue = ref<ApprovalRequest[]>([])
+const elicitationQueue = ref<ElicitationPrompt[]>([])
+const elicitationAnswer = ref('')
+const elicitationSelected = ref<string[]>([])
+const elicitationSubmitting = ref(false)
+const elicitTick = ref(Date.now())
 const stats = ref({ iterations: 0, toolCalls: 0, durationMs: 0, input: 0, output: 0, contextTokens: 0, contextBudget: 0 })
 const chatScroll = ref<HTMLElement | null>(null)
 const autoScroll = ref(true)
@@ -52,6 +57,7 @@ const sidebarOpen = ref(false)
 const showJump = ref(false)
 const pendingNewCount = ref(0)
 let backgroundTimer: number | null = null
+let elicitTimer: number | null = null
 
 let assistantDraft: string | null = null
 let abortController: AbortController | null = null
@@ -61,6 +67,15 @@ let liveRunId: string | null = null
 const nowId = (prefix: string) => `${prefix}-${Date.now()}-${sequence++}`
 
 const activeApproval = computed(() => approvalQueue.value[0])
+/** 反问卡片：一次只展示一个，按到达顺序排队。 */
+const activeElicitation = computed(() => elicitationQueue.value[0])
+/** 剩余秒数：用于卡片倒计时（超时由后端判定，这里只做展示）。 */
+const elicitationRemaining = computed(() => {
+  const prompt = activeElicitation.value
+  if (!prompt) return 0
+  const elapsed = Math.floor((elicitTick.value - prompt.receivedAt) / 1000)
+  return Math.max(0, prompt.timeoutSeconds - elapsed)
+})
 const approvalArgs = computed(() => {
   if (!activeApproval.value) return ''
   try {
@@ -205,6 +220,7 @@ onMounted(async () => {
     await loadMeta()
     await refreshBackgroundTasks()
     backgroundTimer = window.setInterval(refreshBackgroundTasks, 4000)
+    elicitTimer = window.setInterval(() => { elicitTick.value = Date.now() }, 1000)
   }
   if (canAny('agents.view', 'models.view', 'tools.view', 'mcp.view', 'skills.view')) {
     try {
@@ -220,6 +236,7 @@ onMounted(async () => {
 onUnmounted(() => {
   window.removeEventListener('hashchange', applyRoute)
   if (backgroundTimer !== null) window.clearInterval(backgroundTimer)
+  if (elicitTimer !== null) window.clearInterval(elicitTimer)
 })
 
 /** Hash 路由守卫：路由表来自后端菜单树，未授权的路径不在表中，直接回退到第一个可见页面。 */
@@ -346,6 +363,9 @@ async function newSession() {
     const detail = await api.createSession()
     session.value = detail
     timeline.value = []
+    elicitationQueue.value = []
+    elicitationAnswer.value = ''
+    elicitationSelected.value = []
     stats.value = { iterations: 0, toolCalls: 0, durationMs: 0, input: 0, output: 0, contextTokens: 0, contextBudget: 0 }
     sidebarOpen.value = false
     await refreshSessions()
@@ -364,6 +384,7 @@ async function openSession(id: string) {
     session.value = detail
     timeline.value = detail.items.map(mapTimeline)
     liveRunId = null
+    restoreElicitation(detail)
     sidebarOpen.value = false
     await scrollToBottom()
     await refreshBackgroundTasks()
@@ -440,6 +461,7 @@ async function rollbackSession() {
     const detail = await api.rollbackSession(current.sessionId)
     session.value = detail
     timeline.value = detail.items.map(mapTimeline)
+    elicitationQueue.value = []
     liveRunId = null
     stats.value = { iterations: 0, toolCalls: 0, durationMs: 0, input: 0, output: 0, contextTokens: 0, contextBudget: 0 }
     await refreshSessions()
@@ -816,6 +838,34 @@ function handleEvent(event: string, data: Record<string, any>) {
     case 'approval_decided':
       addNote(`审批结果：${data.name} ${data.approved ? '已允许' : '已拒绝'}`, data.approved ? 'success' : 'warning')
       break
+    case 'elicitation_required':
+      pushElicitation({
+        id: String(data.id || ''),
+        question: String(data.question || ''),
+        options: Array.isArray(data.options) ? data.options : [],
+        allowFreeText: data.allowFreeText !== false,
+        timeoutSeconds: Number(data.timeoutSeconds || 300),
+        source: String(data.source || 'preflight'),
+        receivedAt: Date.now(),
+      })
+      break
+    case 'elicitation_answered':
+      removeElicitation(String(data.id || ''))
+      if (data.source === 'preflight') {
+        // 前置反问的回答会作为用户消息写入会话历史，这里同步补一条气泡。
+        timeline.value.push({ id: nowId('user'), type: 'user', text: String(data.answer || '') })
+        scheduleScroll()
+      } else {
+        addNote(`你的回答：${data.answer}`, 'info')
+      }
+      break
+    case 'elicitation_cancelled':
+      removeElicitation(String(data.id || ''))
+      addNote(
+        data.reason === 'timeout' ? '澄清等待超时，本轮已结束。' : '已跳过本次澄清。',
+        'warning',
+      )
+      break
     case 'message_injected':
       addNote(`已注入${data.role === 'user' ? '用户' : ''}消息：${data.text}`, 'info')
       break
@@ -872,6 +922,132 @@ async function decideApproval(approved: boolean, always: boolean) {
     ElMessage.success(approved ? '已允许工具调用' : '已拒绝工具调用')
   } catch (error) {
     fail(error)
+  }
+}
+
+// ---------------- 反问 / 澄清（Elicitation） ----------------
+
+/** 入队一个问题卡片；同 id 不重复入队（SSE 重连/刷新可能与历史恢复重叠）。 */
+function pushElicitation(prompt: ElicitationPrompt) {
+  if (!prompt.id || elicitationQueue.value.some((item) => item.id === prompt.id)) return
+  elicitationQueue.value.push(prompt)
+  elicitTick.value = Date.now()
+  scheduleScroll()
+}
+
+function removeElicitation(id: string) {
+  elicitationQueue.value = elicitationQueue.value.filter((item) => item.id !== id)
+  if (!elicitationQueue.value.length) {
+    elicitationAnswer.value = ''
+    elicitationSelected.value = []
+  }
+}
+
+/** 从会话详情恢复未回答的问题（刷新、断流后重开）。 */
+function restoreElicitation(detail: SessionDetail) {
+  const pending = detail.pendingElicitation
+  if (!pending) return
+  pushElicitation({
+    id: pending.id,
+    question: pending.question,
+    options: Array.isArray(pending.options) ? pending.options : [],
+    allowFreeText: pending.allowFreeText !== false,
+    timeoutSeconds: Number(pending.timeoutSeconds || 300),
+    source: pending.source || 'preflight',
+    receivedAt: Date.now(),
+  })
+}
+
+/** 提交回答：点选项直接提交；自由输入走文本框。 */
+async function submitElicitation(option?: ElicitationOption) {
+  const prompt = activeElicitation.value
+  const current = session.value
+  if (!prompt || !current || elicitationSubmitting.value) return
+
+  const text = (option ? option.value : elicitationAnswer.value).trim()
+  if (!text) return
+
+  elicitationSubmitting.value = true
+  try {
+    const result = await api.answerElicitation(current.sessionId, prompt.id, {
+      answer: text,
+      selected: option ? [option.value] : [],
+    })
+    removeElicitation(prompt.id)
+
+    // 有活等待者时，运行会继续并通过 elicitation_answered 事件回流；
+    // 无活等待者（刷新/断流）时不会再有事件，这里本地补气泡并续跑。
+    if (!result.live) {
+      if (prompt.source === 'preflight') {
+        timeline.value.push({ id: nowId('user'), type: 'user', text })
+        scheduleScroll()
+      } else {
+        addNote(`你的回答：${text}`, 'info')
+      }
+
+      if (result.resume) {
+        await resumeAfterElicitation(prompt.id)
+      }
+    }
+  } catch (error) {
+    fail(error)
+  } finally {
+    elicitationSubmitting.value = false
+  }
+}
+
+async function dismissElicitation() {
+  const prompt = activeElicitation.value
+  const current = session.value
+  if (!prompt || !current || elicitationSubmitting.value) return
+
+  elicitationSubmitting.value = true
+  try {
+    const result = await api.dismissElicitation(current.sessionId, prompt.id)
+    removeElicitation(prompt.id)
+    if (!result.live) addNote('已跳过本次澄清。', 'warning')
+  } catch (error) {
+    fail(error)
+  } finally {
+    elicitationSubmitting.value = false
+  }
+}
+
+/** 断流续跑：历史里已含问题与回答，这里用空输入继续同一会话。 */
+async function resumeAfterElicitation(elicitationId: string) {
+  const current = session.value
+  if (!current) return
+
+  running.value = true
+  assistantDraft = null
+  liveRunId = null
+  runStartedAt = Date.now()
+  stats.value = { iterations: 0, toolCalls: 0, durationMs: 0, input: 0, output: 0, contextTokens: 0, contextBudget: 0 }
+  abortController = new AbortController()
+
+  try {
+    await streamChat(
+      {
+        sessionId: current.sessionId,
+        message: '',
+        agent: currentAgent.value,
+        resumeElicitationId: elicitationId,
+      },
+      handleEvent,
+      abortController.signal,
+    )
+  } catch (error) {
+    if ((error as Error)?.name !== 'AbortError') {
+      fail(error)
+      addNote(String((error as Error)?.message || error), 'error')
+      finishRun('error', String((error as Error)?.message || error))
+    }
+  } finally {
+    running.value = false
+    abortController = null
+    assistantDraft = null
+    await refreshSessions()
+    await refreshBackgroundTasks()
   }
 }
 
@@ -1262,6 +1438,48 @@ function fail(error: unknown) {
               </div>
             </template>
           </template>
+
+          <div v-if="activeElicitation" class="elicit-card">
+            <div class="elicit-head">
+              <el-icon color="#6d7cff"><QuestionFilled /></el-icon>
+              <b>需要你补充信息</b>
+              <el-tag size="small" :type="activeElicitation.source === 'tool' ? 'warning' : 'info'">
+                {{ activeElicitation.source === 'tool' ? '模型提问' : '规则判定' }}
+              </el-tag>
+              <span class="elicit-timer">
+                {{ elicitationRemaining }}s 内未回答将结束本轮
+              </span>
+            </div>
+            <p class="elicit-question">{{ activeElicitation.question }}</p>
+            <div v-if="activeElicitation.options.length" class="elicit-options">
+              <el-button
+                v-for="option in activeElicitation.options" :key="option.value"
+                :disabled="elicitationSubmitting" @click="submitElicitation(option)"
+              >
+                {{ option.label || option.value }}
+                <span v-if="option.description" class="elicit-option-desc">{{ option.description }}</span>
+              </el-button>
+            </div>
+            <el-input
+              v-if="activeElicitation.allowFreeText"
+              v-model="elicitationAnswer" type="textarea" :autosize="{ minRows: 1, maxRows: 4 }"
+              resize="none" placeholder="也可以直接输入补充信息，Enter 提交"
+              :disabled="elicitationSubmitting"
+              @keydown.enter.exact.prevent="submitElicitation()"
+            />
+            <div class="elicit-actions">
+              <el-button
+                type="primary" :loading="elicitationSubmitting"
+                :disabled="!elicitationAnswer.trim() || !can('chat.use')" @click="submitElicitation()"
+              >
+                提交回答
+              </el-button>
+              <el-button :disabled="elicitationSubmitting" @click="dismissElicitation()">跳过</el-button>
+              <span v-if="elicitationQueue.length > 1" class="elicit-timer">
+                还有 {{ elicitationQueue.length - 1 }} 个问题排队
+              </span>
+            </div>
+          </div>
         </div>
 
         <button v-if="showJump" type="button" class="jump-bottom" @click="scrollToBottom">

@@ -475,7 +475,45 @@ app.MapPost("/api/chat", async (HttpContext context, ChatRequest request, Cancel
     }
 
     bool hasImages = request.Images is { Count: > 0 };
-    if (messageText.Length == 0 && !hasImages)
+
+    // 断流续跑：回答已在回答接口里写入会话历史，这里只校验续跑令牌并跳过新消息校验。
+    bool resumeElicitation = !string.IsNullOrWhiteSpace(request.ResumeElicitationId);
+    SessionEntry? resumeEntry = null;
+    if (resumeElicitation)
+    {
+        if (!state.Config.Elicitation.Enabled)
+        {
+            return Results.BadRequest(new { error = "反问机制已关闭（elicitation.enabled=false），无法续跑。" });
+        }
+
+        if (request.SessionId is null || !SessionManager.IsValidId(request.SessionId))
+        {
+            return Results.BadRequest(new { error = "续跑澄清回答必须指定有效会话。" });
+        }
+
+        resumeEntry = await state.Sessions.FindAsync(request.SessionId, cancellationToken);
+        if (resumeEntry is null)
+        {
+            return Results.NotFound(new { error = "会话不存在。" });
+        }
+
+        if (!CanAccessSession(context, resumeEntry))
+        {
+            return Results.Json(new { error = "无权访问其他用户的会话。" }, statusCode: 403);
+        }
+
+        ElicitationResumeState? resume = resumeEntry.Session.StateBag.GetValue<ElicitationResumeState>(
+            ElicitationBroker.ResumeStateKey);
+        if (resume is null || !string.Equals(resume.Id, request.ResumeElicitationId, StringComparison.Ordinal))
+        {
+            return Results.BadRequest(new { error = "澄清回答不存在或已失效，请重新提问。" });
+        }
+
+        resumeEntry.Session.StateBag.Remove(ElicitationBroker.ResumeStateKey);
+        messageText = string.Empty;
+    }
+
+    if (messageText.Length == 0 && !hasImages && !resumeElicitation)
     {
         return Results.BadRequest(new { error = "消息不能为空。" });
     }
@@ -504,7 +542,9 @@ app.MapPost("/api/chat", async (HttpContext context, ChatRequest request, Cancel
         return Results.BadRequest(new { error = imageValidation.Error });
     }
 
-    SessionEntry entry = await state.Sessions.GetOrCreateAsync(request.SessionId, cancellationToken);
+    SessionEntry entry = resumeElicitation
+        ? resumeEntry!
+        : await state.Sessions.GetOrCreateAsync(request.SessionId, cancellationToken);
 
     // 会话归属校验：dataScope=self 的用户只能在自己创建（或尚无归属）的会话里运行。
     if (!CanClaimSession(context, entry))
@@ -577,10 +617,23 @@ app.MapPost("/api/chat", async (HttpContext context, ChatRequest request, Cancel
                 CheckpointAsync = current.Sessions.CheckpointEachStep
                     ? (_, ct) => state.Sessions.SaveWithCheckpointAsync(entry, "step", ct)
                     : null,
+                Elicitation = current.Elicitation.Enabled
+                    ? new ElicitationRunOptions
+                    {
+                        Broker = state.Elicitations,
+                        Preflight = current.Elicitation.Preflight,
+                        Rules = HarnessRuntimeBuilder.BuildElicitationRules(current),
+                        TimeoutSeconds = current.Elicitation.TimeoutSeconds,
+                    }
+                    : null,
             };
 
+            IReadOnlyList<ChatMessage> runMessages = resumeElicitation
+                ? []
+                : [BuildUserMessage(messageText, imageValidation.Images)];
+
             await foreach (AgentResponseUpdate update in entryAgent.Runtime.Agent
-                .RunStreamingAsync([BuildUserMessage(messageText, imageValidation.Images)], entry.Session, runOptions, cancellationToken)
+                .RunStreamingAsync(runMessages, entry.Session, runOptions, cancellationToken)
                 .ConfigureAwait(false))
             {
                 // 文本增量已通过 TextDeltaEvent 进入 SSE 通道，这里只负责驱动 Agent 循环。
@@ -650,6 +703,156 @@ app.MapPost("/api/chat", async (HttpContext context, ChatRequest request, Cancel
     {
         entry.Gate.Release();
     }
+});
+
+// ---------------- 反问 / 澄清（Elicitation） ----------------
+
+// 回答一个反问。有活等待者时唤醒本轮运行（SSE 继续）；否则把回答写入会话历史并返回 resume，
+// 由前端用 /api/chat + resumeElicitationId 续跑（刷新、断流、进程重启后的恢复路径）。
+app.MapPost("/api/sessions/{sessionId}/elicitations/{elicitationId}", async (
+    string sessionId,
+    string elicitationId,
+    ElicitationAnswerRequest request,
+    HttpContext context,
+    CancellationToken cancellationToken) =>
+{
+    if (!SessionManager.IsValidId(sessionId) ||
+        string.IsNullOrWhiteSpace(elicitationId) ||
+        elicitationId.Length > 128)
+    {
+        return Results.BadRequest(new { error = "非法的会话或问题 ID。" });
+    }
+
+    if (!state.Config.Elicitation.Enabled)
+    {
+        return Results.BadRequest(new { error = "反问机制已关闭（elicitation.enabled=false）。" });
+    }
+
+    string answerText = (request.Answer ?? string.Empty).Trim();
+    if (answerText.Length == 0 && request.Selected is { Count: > 0 })
+    {
+        answerText = string.Join(", ", request.Selected);
+    }
+
+    if (!request.Dismissed && answerText.Length == 0)
+    {
+        return Results.BadRequest(new { error = "回答不能为空。" });
+    }
+
+    if (state.Elicitations.TryGetPending(elicitationId, out PendingElicitation? pending) && pending is not null)
+    {
+        if (!string.Equals(pending.SessionId, sessionId, StringComparison.Ordinal))
+        {
+            return Results.Conflict(new { error = "该问题不属于当前会话。" });
+        }
+
+        if (!CanAccessOwner(context, pending.OwnerUserId))
+        {
+            return Results.Json(new { error = "无权回答其他用户会话的问题。" }, statusCode: 403);
+        }
+
+        bool resolved = request.Dismissed
+            ? state.Elicitations.TryDismiss(elicitationId)
+            : state.Elicitations.TryAnswer(
+                elicitationId,
+                new ElicitationAnswer(elicitationId, answerText, request.Selected));
+        if (resolved)
+        {
+            return Results.Ok(new { accepted = true, live = true, dismissed = request.Dismissed, resume = false });
+        }
+    }
+
+    // 无活等待者：从会话状态判断问题是否仍然有效。
+    SessionEntry? entry = await state.Sessions.FindAsync(sessionId, cancellationToken);
+    if (entry is null)
+    {
+        return Results.NotFound(new { error = "会话不存在。" });
+    }
+
+    if (!CanAccessSession(context, entry))
+    {
+        return Results.Json(new { error = "无权访问其他用户的会话。" }, statusCode: 403);
+    }
+
+    PendingElicitationState? stored = entry.Session.StateBag.GetValue<PendingElicitationState>(
+        ElicitationBroker.PendingStateKey);
+    if (stored is null || !string.Equals(stored.Id, elicitationId, StringComparison.Ordinal))
+    {
+        return Results.Conflict(new { error = "该问题已回答、已跳过或已超时。" });
+    }
+
+    entry.Session.StateBag.Remove(ElicitationBroker.PendingStateKey);
+    if (!request.Dismissed)
+    {
+        // 问题已在历史中（前置路径）或工具调用参数中（ask_user 路径），这里只追加回答。
+        entry.Session.ChatHistory.Add(ChatMessage.User(answerText));
+        entry.Session.StateBag.SetValue(
+            ElicitationBroker.ResumeStateKey,
+            new ElicitationResumeState(elicitationId, answerText, DateTimeOffset.UtcNow));
+    }
+
+    await state.Sessions.SaveAsync(entry, cancellationToken);
+    return Results.Ok(new
+    {
+        accepted = true,
+        live = false,
+        dismissed = request.Dismissed,
+        resume = !request.Dismissed,
+        sessionId,
+    });
+});
+
+// 跳过问题：清除待回答记录，结束本轮提问；不写入历史、不续跑。
+app.MapPost("/api/sessions/{sessionId}/elicitations/{elicitationId}/dismiss", async (
+    string sessionId,
+    string elicitationId,
+    HttpContext context,
+    CancellationToken cancellationToken) =>
+{
+    if (!SessionManager.IsValidId(sessionId))
+    {
+        return Results.BadRequest(new { error = "非法的会话 ID。" });
+    }
+
+    SessionEntry? entry = await state.Sessions.FindAsync(sessionId, cancellationToken);
+    if (entry is null)
+    {
+        return Results.NotFound(new { error = "会话不存在。" });
+    }
+
+    if (!CanAccessSession(context, entry))
+    {
+        return Results.Json(new { error = "无权访问其他用户的会话。" }, statusCode: 403);
+    }
+
+    if (state.Elicitations.TryGetPending(elicitationId, out PendingElicitation? pending) && pending is not null)
+    {
+        if (!string.Equals(pending.SessionId, sessionId, StringComparison.Ordinal))
+        {
+            return Results.Conflict(new { error = "该问题不属于当前会话。" });
+        }
+
+        if (!CanAccessOwner(context, pending.OwnerUserId))
+        {
+            return Results.Json(new { error = "无权跳过其他用户会话的问题。" }, statusCode: 403);
+        }
+
+        if (state.Elicitations.TryDismiss(elicitationId))
+        {
+            return Results.Ok(new { dismissed = true, live = true });
+        }
+    }
+
+    PendingElicitationState? stored = entry.Session.StateBag.GetValue<PendingElicitationState>(
+        ElicitationBroker.PendingStateKey);
+    if (stored is null || !string.Equals(stored.Id, elicitationId, StringComparison.Ordinal))
+    {
+        return Results.Conflict(new { error = "该问题已回答、已跳过或已超时。" });
+    }
+
+    entry.Session.StateBag.Remove(ElicitationBroker.PendingStateKey);
+    await state.Sessions.SaveAsync(entry, cancellationToken);
+    return Results.Ok(new { dismissed = true, live = false });
 });
 
 app.MapGet("/api/approvals", (HttpContext context) => Results.Ok(state.Approvals
@@ -1000,7 +1203,8 @@ static SessionDetailDto BuildSessionDetail(SessionEntry entry, FileRollbackDto? 
             entry.Session,
             ChatRunStore.GetRuns(entry.Session),
             ChatRunStore.GetToolMeta(entry.Session)),
-        rollback);
+        rollback,
+        entry.Session.StateBag.GetValue<PendingElicitationState>(ElicitationBroker.PendingStateKey));
 }
 
 // ---------------- 会话数据范围（all / self） ----------------

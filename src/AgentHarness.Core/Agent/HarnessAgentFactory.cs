@@ -185,6 +185,9 @@ public sealed class HarnessOptions
     /// <summary>运行中消息注入（由宿主在 AgentRunOptions 中提供消息源）。</summary>
     public bool EnableMessageInjection { get; set; } = true;
 
+    /// <summary>是否暴露内置 ask_user 工具（反问 / 澄清）。</summary>
+    public bool EnableElicitationTool { get; set; }
+
     /// <summary>统一工具过滤器：在静态工具、技能工具、MCP 工具合并后生效。</summary>
     public Func<AITool, bool>? ToolFilter { get; set; }
 
@@ -371,6 +374,11 @@ public static class HarnessAgentFactory
             tools.AddRange(shellTools.CreateTools());
         }
 
+        if (options.EnableElicitationTool)
+        {
+            tools.Add(ElicitationTools.CreateAskUserTool());
+        }
+
         tools.AddRange(options.ExtraTools);
 
         // 3. MCP：连接服务器并把远端工具适配为本地工具
@@ -544,7 +552,7 @@ public static class HarnessAgentFactory
 
         foreach (AITool tool in tools)
         {
-            if (options.ToolFilter is null || options.ToolFilter(tool))
+            if (tool.IsSystem || options.ToolFilter is null || options.ToolFilter(tool))
             {
                 coreOptions.Tools.Add(tool);
             }

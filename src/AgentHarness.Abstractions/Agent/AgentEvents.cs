@@ -38,6 +38,21 @@ public sealed record ApprovalRequestedEvent(string CallId, string ToolName, stri
 
 public sealed record ApprovalDecidedEvent(string ToolName, bool Approved) : AgentEvent;
 
+/// <summary>运行需要用户补充信息（反问 / 澄清）。宿主据此渲染问题卡片。</summary>
+public sealed record ElicitationRequestedEvent(
+    string Id,
+    string Question,
+    IReadOnlyList<ElicitationOption> Options,
+    bool AllowFreeText,
+    int TimeoutSeconds,
+    string Source) : AgentEvent;
+
+/// <summary>用户已回答；来源为 preflight/tool，前端据此决定是否补一条用户气泡。</summary>
+public sealed record ElicitationAnsweredEvent(string Id, string Answer, string Source) : AgentEvent;
+
+/// <summary>反问被取消（超时 / 跳过 / 会话中断）。</summary>
+public sealed record ElicitationCancelledEvent(string Id, string Reason) : AgentEvent;
+
 public sealed record CompactionEvent(int RemovedMessages, int RemainingMessages) : AgentEvent;
 
 /// <summary>运行中注入的用户/系统消息（对应 MessageInjectingChatClient）。</summary>
@@ -101,6 +116,9 @@ public sealed class AgentRunOptions
 
     /// <summary>每个模型/工具步骤后的持久化回调（对应 PerServiceCallChatHistoryPersisting）。</summary>
     public Func<AgentSession, CancellationToken, Task>? CheckpointAsync { get; set; }
+
+    /// <summary>反问 / 澄清：前置规则判定与挂起等待（为空表示本轮不启用）。</summary>
+    public ElicitationRunOptions? Elicitation { get; set; }
 
     public IAgentEventSink Events => this.EventSink ?? NullAgentEventSink.Instance;
 }

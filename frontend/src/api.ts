@@ -215,6 +215,16 @@ export const api = {
       `/api/sessions/${encodeURIComponent(id)}/checkpoints`),
   inject: (id: string, message: string) =>
     request<{ queued: boolean }>(`/api/sessions/${encodeURIComponent(id)}/inject`, json({ message })),
+  answerElicitation: (
+    sessionId: string,
+    elicitationId: string,
+    body: { answer?: string; selected?: string[]; dismissed?: boolean },
+  ) => request<{ accepted: boolean; live: boolean; dismissed?: boolean; resume?: boolean; sessionId?: string }>(
+    `/api/sessions/${encodeURIComponent(sessionId)}/elicitations/${encodeURIComponent(elicitationId)}`, json(body)),
+  dismissElicitation: (sessionId: string, elicitationId: string) =>
+    request<{ dismissed: boolean; live: boolean }>(
+      `/api/sessions/${encodeURIComponent(sessionId)}/elicitations/${encodeURIComponent(elicitationId)}/dismiss`,
+      { method: 'POST' }),
 
   backgroundTasks: (sessionId?: string) =>
     request<{ enabled: boolean; tasks: BackgroundTask[]; maxConcurrent?: number; timeoutSeconds?: number }>(

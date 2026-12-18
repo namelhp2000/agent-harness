@@ -48,7 +48,8 @@ public sealed class ToolInvoker
         AgentSession session,
         IAgentEventSink sink,
         IToolApprovalPolicy? policyOverride = null,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        AgentRunOptions? runOptions = null)
     {
         using Activity? activity = HarnessDiagnostics.Source.StartActivity("tool.call");
         activity?.SetTag("gen_ai.tool.name", call.Name);
@@ -78,6 +79,9 @@ public sealed class ToolInvoker
         }
 
         arguments.Raw = call.Arguments;
+
+        // 工具执行期服务：需要与用户交互的工具（ask_user）据此拿到会话、事件流与运行参数。
+        arguments.Services = ToolInvocationServices.Create(session, sink, runOptions);
 
         // 1. 受限模式（plan / readonly）：运行时拒绝有副作用的工具，避免模型绕过模式约束。
         if (tool.RequiresApproval && AgentModeProvider.IsRestrictedMode(session))
