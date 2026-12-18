@@ -369,7 +369,10 @@ public static class MenuCatalog
         string Name, string DisplayName, string Description, IReadOnlyList<string> Menus);
 
     private static readonly string[] ConfigPages =
-        ["config", "config.agents", "config.models", "config.tools", "config.mcp", "config.skills"];
+    [
+        "config", "config.agents", "config.models", "config.tools", "config.mcp", "config.skills",
+        "config.dicts", "config.params",
+    ];
 
     /// <summary>页面码 → 读取（查看）按钮码。用于“能操作必能查看”的自动补齐。</summary>
     public static IReadOnlyDictionary<string, string> PageReadCodes { get; } =
@@ -381,6 +384,8 @@ public static class MenuCatalog
             ["config.tools"] = "tools.view",
             ["config.mcp"] = "mcp.view",
             ["config.skills"] = "skills.view",
+            ["config.dicts"] = "dicts.view",
+            ["config.params"] = "params.view",
             ["system.users"] = "users.view",
             ["system.menus"] = "menus.view",
             ["system.roles"] = "roles.view",
@@ -423,13 +428,13 @@ public static class MenuCatalog
         new Dictionary<string, IReadOnlyList<string>>(StringComparer.OrdinalIgnoreCase)
         {
             ["menu.chat"] = ["chat", "chat.use"],
-            ["menu.config"] = [.. ConfigPages, "agents.view", "models.view", "tools.view", "mcp.view", "skills.view"],
+            ["menu.config"] = [.. ConfigPages, "agents.view", "models.view", "tools.view", "mcp.view", "skills.view", "dicts.view", "params.view"],
             ["menu.profile"] = ["profile"],
             ["menu.users"] = ["system", "system.users", "users.view"],
             ["menu.roles"] = ["system", "system.roles", "roles.view"],
             ["chat.use"] = ["chat.use"],
             ["chat.approve"] = ["chat.approve"],
-            ["config.view"] = [.. ConfigPages, "agents.view", "models.view", "tools.view", "mcp.view", "skills.view"],
+            ["config.view"] = [.. ConfigPages, "agents.view", "models.view", "tools.view", "mcp.view", "skills.view", "dicts.view", "params.view"],
             ["agents.manage"] = ["agents.view", "agents.create", "agents.edit", "agents.delete", "agents.toggle", "agents.default"],
             ["models.manage"] = ["models.view", "models.create", "models.edit", "models.delete", "models.toggle", "models.default"],
             ["tools.manage"] = ["tools.view", "tools.create", "tools.edit", "tools.delete", "tools.toggle"],

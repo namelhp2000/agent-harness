@@ -185,6 +185,9 @@ await notificationService.FlushPendingAsync();
 await RaiseStartupAlertsAsync(state, notificationService);
 app.MapNotificationApi(state);
 
+// 字典配置 + 系统参数：登录可读的查询接口 + RBAC 管理接口（含缓存失效与热更新）。
+app.MapConfigurationApi(state);
+
 app.MapHealthEndpoints(
     state,
     database,

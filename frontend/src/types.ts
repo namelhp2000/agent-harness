@@ -787,3 +787,113 @@ export interface RolePreview {
   parentRoleIds?: string[]
   dataScope?: 'all' | 'self'
 }
+
+/** 字典项（运行期查询接口）。 */
+export interface DictItemView {
+  id?: number
+  typeCode: string
+  value: string
+  label: string
+  parentValue?: string | null
+  level: number
+  path?: string | null
+  sort: number
+  tagColor?: string | null
+  enabled?: boolean
+  isSystem?: boolean
+  remark?: string | null
+  updatedAt?: string
+}
+
+/** 树形字典节点（/api/dicts/{code} 返回）。 */
+export interface DictTreeNode {
+  value: string
+  label: string
+  tagColor?: string | null
+  sort: number
+  children: DictTreeNode[]
+}
+
+export interface DictTypeView {
+  code: string
+  name: string
+  description?: string | null
+  isTree: boolean
+  sort: number
+  enabled?: boolean
+  items: DictItemView[]
+}
+
+export interface DictBundle {
+  version: number
+  types: DictTypeView[]
+}
+
+/** 管理端字典类型（含启用状态与项数量）。 */
+export interface AdminDictType {
+  code: string
+  name: string
+  description?: string | null
+  isTree: boolean
+  sort: number
+  enabled: boolean
+  isSystem: boolean
+  itemCount: number
+  updatedAt?: string
+}
+
+export interface AdminDictTypePage {
+  enabled: boolean
+  types: AdminDictType[]
+  total: number
+  page: number
+  pageSize: number
+  cache?: { version: number; loadedAt?: string | null; types: number; items: number }
+}
+
+export interface AdminDictItemPage {
+  enabled: boolean
+  items: DictItemView[]
+  total: number
+  page: number
+  pageSize: number
+}
+
+/** 前端可读的系统参数。 */
+export interface PublicParameter {
+  key: string
+  group: string
+  name: string
+  value?: string | null
+  valueType: 'string' | 'number' | 'bool' | 'json' | 'secret' | string
+  description?: string | null
+}
+
+/** 管理端系统参数（secret 的 value 为掩码）。 */
+export interface AdminParameter {
+  key: string
+  group: string
+  name: string
+  value?: string | null
+  valueType: string
+  description?: string | null
+  isSystem: boolean
+  isPublic: boolean
+  isEditable: boolean
+  isSecret: boolean
+  hasValue: boolean
+  encrypted: boolean
+  updatedAt: string
+  updatedBy?: string | null
+}
+
+export interface AdminParameterPage {
+  enabled: boolean
+  items: AdminParameter[]
+  total: number
+  page: number
+  pageSize: number
+  groups: string[]
+  valueTypes: string[]
+  cache?: { version: number; loadedAt?: string | null; count: number }
+}

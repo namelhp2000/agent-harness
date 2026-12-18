@@ -16,6 +16,7 @@ ENTITY_FILES = [
     ROOT / "src/AgentHarness.Data/Entities.cs",
     ROOT / "src/AgentHarness.Data/SecurityEntities.cs",
     ROOT / "src/AgentHarness.Data/LogEntities.cs",
+    ROOT / "src/AgentHarness.Data/ConfigurationEntities.cs",
 ]
 OUTPUT = ROOT / "docs/data-dictionary.md"
 

@@ -137,6 +137,18 @@ seed 标记（`seed.agents` / `seed.models` / `seed.tools` / `seed.mcp` / `seed.
 | DELETE | `/api/admin/skills/{**name}` | 删除 |
 | POST | `/api/admin/skills/import/zip` | multipart 上传 zip（字段 `file`），解压到 `skills/imported/<name>` 并热重载；返回 `{imported,skipped,directory}` |
 | POST | `/api/admin/skills/import/git` | 请求体 `{url,path?}`，浅克隆 http/https 仓库并导入其中含 `SKILL.md` 的技能 |
+| GET | `/api/dicts` | 登录可读：`{version,types[]}`，仅启用类型与启用项 |
+| GET | `/api/dicts/{code}` | 登录可读：`{dict,tree}`，tree 为按 `ParentValue` 组装的层级结构 |
+| GET | `/api/admin/dicts/types` | 分页 `{enabled,types[],total,page,pageSize,cache}`；支持 `keyword` |
+| POST/PUT/DELETE | `/api/admin/dicts/types[/{code}]` | 类型增删改；系统内置类型不可删除 |
+| POST | `/api/admin/dicts/types/{code}/toggle` | 启停类型并失效缓存 |
+| GET | `/api/admin/dicts/items` | 分页 `{items[],total}`；支持 `typeCode/keyword` |
+| POST/PUT/DELETE | `/api/admin/dicts/items[/{id}]` | 字典项增删改；服务端计算 `level/path`，系统内置项不可删除 |
+| POST | `/api/admin/dicts/items/{id}/toggle` | 启停字典项并失效缓存 |
+| GET | `/api/system/params` | 登录可读：`{version,items[]}`，仅 `isPublic` 且非 secret |
+| GET | `/api/system/params/{key}` | 登录可读：单个公开参数 |
+| GET | `/api/admin/sys-params` | 分页 `{items[],total,groups[],valueTypes[],cache}`；secret 值固定 `******` |
+| POST/PUT/DELETE | `/api/admin/sys-params[/{key}]` | 参数增删改；secret 加密落库，`isEditable=false` 拒绝修改，内置项拒绝删除 |
 | GET | `/api/admin/database` | `{enabled,provider,connection(脱敏),isSqlite,path,schemaVersion,tables[],warning}` |
 | POST | `/api/admin/database/transaction-probe` | `{rolledBack,committed,rowsAfterRollback,rowsAfterCommit}` |
 | POST | `/api/admin/database/reseed` | 兼容别名：补齐缺失种子（需 confirm=true） |
@@ -944,3 +956,25 @@ pnpm run build
 - 不改后端接口、数据库与鉴权；主题切换不影响登录态、SSE、配置保存、分页请求。
 - 主题仅保存在当前浏览器 localStorage，不跨设备同步；登录页复用上次选择，但登录页本身不放置切换按钮。
 - 代码块与 diff 跟随主题使用浅色/深色代码背景，语法高亮颜色由 `--hljs-*` 控制。
+
+## 15. 增量契约：字典与系统参数（2026-12-18）
+
+### 15.1 前端结构
+
+- 配置中心新增两个页签：`字典管理`（`/config/dicts`）与 `系统参数`（`/config/params`），复用后端菜单下发的页面码与按钮码；无权限时页签不渲染，接口同时 403。
+- `frontend/src/dicts.ts`：登录后拉取 `/api/dicts` 并缓存类型/项；`reloadDicts()` 在管理端保存后刷新；`dictLabel/dictColor/dictItems` 统一提供“字典优先 + 调用方回退”的读取方式。
+- `DictTag.vue`：状态标签组件，props 为 `code/value/fallback/type/size/effect`；标签色来自字典项 `tagColor`，字典不可用时自动退回静态文案。
+- 通知抽屉、公告管理、日志中心已迁移到字典标签；`features.dicts.enabled=false` 时整体回退到原静态映射，行为与旧版本一致。
+- 窄屏：类型/字典项在 ≤900px 折为单列，≤720px 使用移动端抽屉导航；表格横向滚动由 Element Plus 容器承担，页面本身不产生横向溢出。
+
+### 15.2 管理页交互
+
+- 字典管理：左侧类型分页 + 搜索，右侧字典项分页 + 搜索；新增/编辑弹窗支持树形父级、标签色、排序、启停与备注；树形预览按 `/api/dicts/{code}` 展示层级。
+- 系统参数：分组筛选 + 关键字搜索 + 分页；新增/编辑弹窗按值类型提示，secret 值不回显（留空保留原密文）；预览弹窗展示脱敏值与元信息。
+- 保存成功后同时刷新本地列表与全局字典缓存，状态标签无需刷新页面即可更新。
+
+### 15.3 兼容与限制
+
+- 新增接口只增不改，旧的 5 个配置页签、登录、SSE、主题、通知、分页与日志行为保持不变。
+- 字典缓存为单进程快照，多实例部署时其他实例需等待自身缓存失效（当前项目单实例）。
+- 树形字典移动父级不会级联重写子节点路径，需从根到叶调整。

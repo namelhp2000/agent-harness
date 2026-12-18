@@ -116,6 +116,8 @@ internal static partial class SelfTestRunner
             await RunTestAsync("日志脱敏：JSON / 文本 / 查询串与截断", TestLogMaskingAsync);
             await RunTestAsync("日志中心：异步落库 / 过滤 / 分页 / 清理", () => TestLogStoreAsync(workRoot, logger));
             await RunTestAsync("站内通知：公告/告警读写、去重、过期与目标范围", () => TestNotificationsAsync(workRoot, logger));
+            await RunTestAsync("字典配置：种子 / 树形 / 缓存失效 / 内置回退", () => TestDictionaryAsync(workRoot, repoRoot));
+            await RunTestAsync("系统参数：AES 加密 / 掩码 / 类型校验 / 热更新", () => TestSystemParametersAsync(workRoot, repoRoot));
             await RunTestAsync("日志配置：级别 / 队列 / 保留天数校验与覆盖", () => TestLogConfigAsync(repoRoot));
             await RunTestAsync("思考解析：OpenAI/DeepSeek/Anthropic 字段与正文分离", TestReasoningParsingAsync);
             await RunTestAsync("思考流式：reasoning_delta 顺序与聚合 + Anthropic 事件", TestReasoningStreamingAsync);

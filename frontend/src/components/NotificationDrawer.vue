@@ -5,6 +5,7 @@ import { ElMessage } from 'element-plus'
 import { api } from '../api'
 import type { NotificationItem } from '../types'
 import ListPager from './ListPager.vue'
+import DictTag from './DictTag.vue'
 
 const props = defineProps<{ modelValue: boolean }>()
 const emit = defineEmits<{
@@ -159,12 +160,14 @@ function timeText(value?: string | null) {
             :class="{ unread: !item.read }" @click="openItem(item)"
           >
             <div class="notice-item-head">
-              <el-tag size="small" :type="levelMeta[item.level]?.type || 'info'">
-                {{ levelMeta[item.level]?.text || item.level }}
-              </el-tag>
-              <el-tag size="small" effect="plain">
-                {{ item.type === 'announcement' ? '公告' : '告警' }}
-              </el-tag>
+              <DictTag
+                code="notification.level" :value="item.level"
+                :fallback="levelMeta[item.level]?.text" :type="levelMeta[item.level]?.type || 'info'"
+              />
+              <DictTag
+                code="notification.type" :value="item.type"
+                :fallback="item.type === 'announcement' ? '公告' : '告警'" effect="plain"
+              />
               <span class="notice-time">{{ timeText(item.lastOccurredAt || item.publishAt) }}</span>
               <span v-if="!item.read" class="notice-dot" aria-label="未读" />
             </div>

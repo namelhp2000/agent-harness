@@ -130,6 +130,10 @@ profile              页面  /profile               User
 | `/api/admin/tools` | `tools.view` | `tools.create/edit/delete/toggle` |
 | `/api/admin/mcp-servers` | `mcp.view` | `mcp.create/edit/delete/toggle` |
 | `/api/admin/skills`、`/api/admin/skills/toggle/{name}` | `skills.view` | `skills.create/edit/delete/toggle`、`/import/*`→`skills.import` |
+| `/api/dicts*` | 仅需登录（只返回启用中的字典） | — |
+| `/api/system/params*` | 仅需登录（只返回 `isPublic` 且非 secret 的参数） | — |
+| `/api/admin/dicts*` | `dicts.view` | `dicts.create/edit/delete`、`*/toggle`→`dicts.toggle` |
+| `/api/admin/sys-params*` | `params.view` | `params.create/edit/delete` |
 | `/api/admin/users` | `users.view`（含 `GET /{id}/effective`、`GET /{id}/grants`） | `users.create/edit/reset`、`POST /{id}/toggle`→`users.toggle`、`PUT /{id}/grants`→`users.grant` |
 | `/api/admin/roles` | `roles.view` | `roles.create/edit/delete`、`POST /{id}/copy`→`roles.copy`、`POST /{id}/toggle`→`roles.toggle` |
 | `/api/admin/menus` | `roles.view` 或 `menus.view` | `POST`→`menus.create`、`PUT /{code}`→`menus.edit`、`DELETE /{code}`→`menus.delete` |

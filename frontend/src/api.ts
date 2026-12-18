@@ -7,6 +7,7 @@ import type {
   SkillCatalogItem, SlashCommand,
   SkillConflict, SkillDetail, SkillFileContent, SkillIntegrationSource, SkillTreeNode,
   LogPage, ErrorLogEntry, OperationLogEntry, LogCenterStats,
+  AdminDictItemPage, AdminDictTypePage, AdminParameter, AdminParameterPage, DictBundle, DictTreeNode, DictTypeView,
 } from './types'
 import { clearToken, getRefreshToken, getToken, setRefreshToken, setToken } from './token'
 
@@ -365,8 +366,69 @@ export const api = {
       `/api/skills/${encodeURIComponent(name)}/file?path=${encodeURIComponent(path)}${agent ? `&agent=${encodeURIComponent(agent)}` : ''}`,
     ),
 
-  adminDatabase: () => request<AdminDatabase>('/api/admin/database'),
-  adminAudit: (params?: { category?: string; userId?: string; action?: string; limit?: number }) => {
+  // ---------------- 字典与系统参数 ----------------
+  dicts: () => request<DictBundle>('/api/dicts'),
+  dict: (code: string) =>
+    request<{ dict: DictTypeView; tree: DictTreeNode[] }>(`/api/dicts/${encodeURIComponent(code)}`),
+  publicParams: () => request<{ version: number; items: { key: string; group: string; name: string; value?: string | null; valueType: string; description?: string | null }[] }>(
+    '/api/system/params'),
+
+  adminDictTypes: (params?: { keyword?: string; page?: number; pageSize?: number }) => {
+    const query = new URLSearchParams()
+    if (params?.keyword?.trim()) query.set('keyword', params.keyword.trim())
+    if (params?.page) query.set('page', String(params.page))
+    if (params?.pageSize) query.set('pageSize', String(params.pageSize))
+    const suffix = query.toString() ? `?${query.toString()}` : ''
+    return request<AdminDictTypePage>(`/api/admin/dicts/types${suffix}`)
+  },
+  createDictType: (body: unknown) =>
+    request<{ created: boolean; code: string }>('/api/admin/dicts/types', json(body)),
+  updateDictType: (code: string, body: unknown) =>
+    request<{ updated: boolean; code: string }>(`/api/admin/dicts/types/${encodeURIComponent(code)}`, put(body)),
+  deleteDictType: (code: string) =>
+    request<{ deleted: boolean; code: string; items: number }>(
+      `/api/admin/dicts/types/${encodeURIComponent(code)}`, { method: 'DELETE' }),
+  toggleDictType: (code: string, enabled: boolean) =>
+    request<{ code: string; enabled: boolean }>(
+      `/api/admin/dicts/types/${encodeURIComponent(code)}/toggle`, json({ enabled })),
+
+  adminDictItems: (params?: { typeCode?: string; keyword?: string; page?: number; pageSize?: number }) => {
+    const query = new URLSearchParams()
+    if (params?.typeCode) query.set('typeCode', params.typeCode)
+    if (params?.keyword?.trim()) query.set('keyword', params.keyword.trim())
+    if (params?.page) query.set('page', String(params.page))
+    if (params?.pageSize) query.set('pageSize', String(params.pageSize))
+    const suffix = query.toString() ? `?${query.toString()}` : ''
+    return request<AdminDictItemPage>(`/api/admin/dicts/items${suffix}`)
+  },
+  createDictItem: (body: unknown) =>
+    request<{ created: boolean; item: unknown }>('/api/admin/dicts/items', json(body)),
+  updateDictItem: (id: number, body: unknown) =>
+    request<{ updated: boolean; item: unknown }>(`/api/admin/dicts/items/${id}`, put(body)),
+  deleteDictItem: (id: number) =>
+    request<{ deleted: boolean; id: number }>(`/api/admin/dicts/items/${id}`, { method: 'DELETE' }),
+  toggleDictItem: (id: number, enabled: boolean) =>
+    request<{ id: number; enabled: boolean }>(`/api/admin/dicts/items/${id}/toggle`, json({ enabled })),
+
+  adminParams: (params?: { group?: string; keyword?: string; page?: number; pageSize?: number }) => {
+    const query = new URLSearchParams()
+    if (params?.group) query.set('group', params.group)
+    if (params?.keyword?.trim()) query.set('keyword', params.keyword.trim())
+    if (params?.page) query.set('page', String(params.page))
+    if (params?.pageSize) query.set('pageSize', String(params.pageSize))
+    const suffix = query.toString() ? `?${query.toString()}` : ''
+    return request<AdminParameterPage>(`/api/admin/sys-params${suffix}`)
+  },
+  createParam: (body: unknown) =>
+    request<{ created: boolean; param: AdminParameter }>('/api/admin/sys-params', json(body)),
+  updateParam: (key: string, body: unknown) =>
+    request<{ updated: boolean; param: AdminParameter }>(
+      `/api/admin/sys-params/${encodeURIComponent(key)}`, put(body)),
+  deleteParam: (key: string) =>
+    request<{ deleted: boolean; key: string }>(
+      `/api/admin/sys-params/${encodeURIComponent(key)}`, { method: 'DELETE' }),
+
+  adminDatabase: () => request<AdminDatabase>('/api/admin/database'),  adminAudit: (params?: { category?: string; userId?: string; action?: string; limit?: number }) => {
     const query = new URLSearchParams()
     if (params?.category) query.set('category', params.category)
     if (params?.userId) query.set('userId', params.userId)

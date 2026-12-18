@@ -88,6 +88,30 @@ public sealed class CoreMenuSeed : ISqlSugarEntitySeedData<MenuEntity>
         Menu("skills.browse", "浏览技能文件", MenuTypes.Button, "config.skills", sort: 6,
             description: "查看技能目录树与文件内容"),
 
+        Menu("config.dicts", "字典管理", MenuTypes.Page, "config", route: "/config/dicts", component: "config",
+            icon: "Collection", sort: 26, description: "字典类型与字典项：树形层级、标签色、启停与内置标记"),
+        Menu("dicts.view", "查看字典", MenuTypes.Button, "config.dicts", sort: 0,
+            description: "读取字典类型/字典项（进入页面）"),
+        Menu("dicts.create", "新增字典", MenuTypes.Button, "config.dicts", sort: 1,
+            description: "新增字典类型或字典项"),
+        Menu("dicts.edit", "编辑字典", MenuTypes.Button, "config.dicts", sort: 2,
+            description: "修改字典类型/字典项、层级与标签色"),
+        Menu("dicts.delete", "删除字典", MenuTypes.Button, "config.dicts", sort: 3,
+            description: "删除自定义字典类型或字典项"),
+        Menu("dicts.toggle", "启停字典", MenuTypes.Button, "config.dicts", sort: 4,
+            description: "启用或禁用字典类型/字典项"),
+
+        Menu("config.params", "系统参数", MenuTypes.Page, "config", route: "/config/params", component: "config",
+            icon: "SetUp", sort: 27, description: "分组参数、值类型、敏感加密、前端可读与热更新"),
+        Menu("params.view", "查看参数", MenuTypes.Button, "config.params", sort: 0,
+            description: "读取系统参数列表与缓存状态（进入页面）"),
+        Menu("params.create", "新增参数", MenuTypes.Button, "config.params", sort: 1,
+            description: "新增自定义系统参数"),
+        Menu("params.edit", "编辑参数", MenuTypes.Button, "config.params", sort: 2,
+            description: "修改参数值、说明、前端可读与可编辑标记"),
+        Menu("params.delete", "删除参数", MenuTypes.Button, "config.params", sort: 3,
+            description: "删除自定义参数（系统内置项受保护）"),
+
         Menu("system", "系统管理", MenuTypes.Directory, icon: "Setting", sort: 30, description: "用户、角色与系统维护"),
         Menu("system.users", "用户管理", MenuTypes.Page, "system", route: "/system/users", component: "users",
             icon: "User", sort: 31, description: "本地账号、重置密码与启停"),
@@ -206,7 +230,10 @@ public sealed record BuiltinRoleSeed(
 public sealed class CoreRoleSeed : ISqlSugarEntitySeedData<RoleEntity>, ISeedRoleMenus, ISeedEntityHooks<RoleEntity>
 {
     private static readonly string[] ConfigPages =
-        ["config", "config.agents", "config.models", "config.tools", "config.mcp", "config.skills"];
+    [
+        "config", "config.agents", "config.models", "config.tools", "config.mcp", "config.skills",
+        "config.dicts", "config.params",
+    ];
 
     private static readonly string[] AllMenuCodes = CoreMenuSeed.Create().Select(item => item.Code).ToArray();
 
@@ -315,13 +342,18 @@ public sealed class CoreRoleSeed : ISqlSugarEntitySeedData<RoleEntity>, ISeedRol
             "mcp.view", "mcp.create", "mcp.edit", "mcp.delete", "mcp.toggle", "mcp.debug",
             "skills.view", "skills.create", "skills.edit", "skills.delete", "skills.toggle", "skills.import",
             "skills.browse",
+            "config.dicts", "config.params",
+            "dicts.view", "dicts.create", "dicts.edit", "dicts.delete", "dicts.toggle",
+            "params.view", "params.create", "params.edit", "params.delete",
         };
 
         var viewerMenus = new List<string>
         {
             "home", "chat", "chat.use", "profile",
             "config", "config.agents", "config.models", "config.tools", "config.mcp", "config.skills",
+            "config.dicts", "config.params",
             "agents.view", "models.view", "tools.view", "mcp.view", "skills.view", "skills.browse",
+            "dicts.view", "params.view",
         };
 
         return

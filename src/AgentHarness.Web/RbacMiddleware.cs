@@ -86,10 +86,13 @@ public static class RbacMiddleware
             PermissionRequirement? required = RequiredPermission(context.Request.Method, path);
             if (required is null &&
                 !path.StartsWithSegments("/api/auth", StringComparison.OrdinalIgnoreCase) &&
-                !path.StartsWithSegments("/api/notifications", StringComparison.OrdinalIgnoreCase))
+                !path.StartsWithSegments("/api/notifications", StringComparison.OrdinalIgnoreCase) &&
+                !path.StartsWithSegments("/api/dicts", StringComparison.OrdinalIgnoreCase) &&
+                !path.StartsWithSegments("/api/system/params", StringComparison.OrdinalIgnoreCase))
             {
                 // 默认拒绝：新接口必须先登记权限码，避免“忘记加鉴权”导致裸奔。
-                // /api/auth 与 /api/notifications 例外：登录后即可访问，数据范围在接口内部按当前用户收敛。
+                // /api/auth、/api/notifications、/api/dicts、/api/system/params 例外：
+                // 登录后即可访问，数据范围在接口内部按当前用户/可见性收敛。
                 logger.Warn("auth", $"403 {context.Request.Method} {path} 未登记权限码（默认拒绝）");
                 await WriteErrorAsync(
                     context,
@@ -333,6 +336,49 @@ public static class RbacMiddleware
             return post && value.Equals("/api/admin/skills", StringComparison.OrdinalIgnoreCase)
                 ? Any("skills.create")
                 : Any("skills.edit");
+        }
+
+        // ---------------- 字典管理 ----------------
+        if (value.StartsWith("/api/admin/dicts", StringComparison.OrdinalIgnoreCase))
+        {
+            if (read)
+            {
+                return Any("dicts.view");
+            }
+
+            if (value.EndsWith("/toggle", StringComparison.OrdinalIgnoreCase))
+            {
+                return Any("dicts.toggle");
+            }
+
+            if (HttpMethods.IsDelete(method))
+            {
+                return Any("dicts.delete");
+            }
+
+            return post &&
+                   (value.Equals("/api/admin/dicts/types", StringComparison.OrdinalIgnoreCase) ||
+                    value.Equals("/api/admin/dicts/items", StringComparison.OrdinalIgnoreCase))
+                ? Any("dicts.create")
+                : Any("dicts.edit");
+        }
+
+        // ---------------- 系统参数 ----------------
+        if (value.StartsWith("/api/admin/sys-params", StringComparison.OrdinalIgnoreCase))
+        {
+            if (read)
+            {
+                return Any("params.view");
+            }
+
+            if (HttpMethods.IsDelete(method))
+            {
+                return Any("params.delete");
+            }
+
+            return post && value.Equals("/api/admin/sys-params", StringComparison.OrdinalIgnoreCase)
+                ? Any("params.create")
+                : Any("params.edit");
         }
 
         // ---------------- 系统维护 ----------------

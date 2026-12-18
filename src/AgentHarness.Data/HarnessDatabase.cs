@@ -24,7 +24,7 @@ public sealed record TransactionProbeResult(bool RolledBack, bool Committed, int
 /// </summary>
 public sealed class HarnessDatabase : IDisposable
 {
-    public const int SchemaVersion = 14;
+    public const int SchemaVersion = 15;
 
     private static readonly Regex PasswordPattern = new(
         @"(?i)\b(password|pwd)\s*=\s*[^;]*",
@@ -170,7 +170,10 @@ public sealed class HarnessDatabase : IDisposable
             typeof(ErrorLogEntity),
             typeof(OperationLogEntity),
             typeof(NotificationEntity),
-            typeof(NotificationReadEntity));
+            typeof(NotificationReadEntity),
+            typeof(DictTypeEntity),
+            typeof(DictItemEntity),
+            typeof(SystemParameterEntity));
 
         // SQL Server：TEXT 为旧类型且不支持中文/默认值/索引，启动时统一升级为 nvarchar(max)。
         this.ApplySqlServerTextCompatibility();
@@ -234,6 +237,12 @@ public sealed class HarnessDatabase : IDisposable
         if (previousVersion < 14)
         {
             this.BackfillVersion14();
+        }
+
+        // v15：字典类型/字典项与系统参数表上线；数据由代码种子写入，无需回填旧行。
+        if (previousVersion < 15)
+        {
+            this.Log?.Invoke("数据库已升级到 schema v15：字典与系统参数表已就绪。");
         }
 
         this.SetMeta("schema.version", SchemaVersion.ToString());

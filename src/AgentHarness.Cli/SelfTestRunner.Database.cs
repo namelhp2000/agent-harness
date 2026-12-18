@@ -114,6 +114,7 @@ internal static partial class SelfTestRunner
             typeof(RoleMenuEntity), typeof(UserMenuEntity), typeof(RoleParentEntity),
             typeof(AuthSessionEntity), typeof(AuthAuditEntity), typeof(PasswordHistoryEntity),
             typeof(ErrorLogEntity), typeof(OperationLogEntity),
+            typeof(DictTypeEntity), typeof(DictItemEntity), typeof(SystemParameterEntity),
         ];
 
         foreach (Type type in entities)
@@ -198,6 +199,7 @@ internal static partial class SelfTestRunner
             typeof(RoleMenuEntity), typeof(UserMenuEntity), typeof(RoleParentEntity),
             typeof(AuthSessionEntity), typeof(AuthAuditEntity), typeof(PasswordHistoryEntity),
             typeof(ErrorLogEntity), typeof(OperationLogEntity),
+            typeof(DictTypeEntity), typeof(DictItemEntity), typeof(SystemParameterEntity),
         ];
 
         var database = new SqlSugarClient(new ConnectionConfig

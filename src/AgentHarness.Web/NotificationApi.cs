@@ -28,11 +28,17 @@ public static class NotificationApi
             }
 
             var repository = new NotificationRepository(state.Database);
+            // 默认每页条数来自系统参数，修改后无需重启即可生效。
+            int size = Math.Clamp(
+                pageSize ?? await state.Params.GetIntAsync("notifications.pageSize.default", 20, cancellationToken)
+                    .ConfigureAwait(false),
+                1,
+                100);
             NotificationQueryResult result = await repository.QueryForUserAsync(new NotificationQuery(
                 NormalizeType(type),
                 unread == true,
                 page ?? 1,
-                pageSize ?? 20,
+                size,
                 principal.User.Id,
                 principal.User.RoleIds,
                 DateTime.UtcNow)).ConfigureAwait(false);

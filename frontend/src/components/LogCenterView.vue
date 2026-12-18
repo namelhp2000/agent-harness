@@ -8,6 +8,7 @@ import type {
 } from '../types'
 import PermissionButton from './PermissionButton.vue'
 import ListPager from './ListPager.vue'
+import { dictLabel } from '../dicts'
 
 defineProps<{ modelValue?: boolean; inline?: boolean }>()
 
@@ -157,15 +158,15 @@ function openDetail(row: LogRow, kind: TabKey) {
 }
 
 function moduleLabel(module: string): string {
-  return moduleLabels[module] || module
+  return dictLabel('log.module', module, moduleLabels[module])
 }
 
 function actionLabel(action: string): string {
-  return actionLabels[action] || action
+  return dictLabel('log.action', action, actionLabels[action])
 }
 
 function loginActionLabel(action: string): string {
-  return loginActionLabels[action] || action
+  return dictLabel('auth.action', action, loginActionLabels[action])
 }
 
 async function copyTrace(traceId?: string | null) {

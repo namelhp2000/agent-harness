@@ -3651,3 +3651,78 @@ Chrome CDP 实际登录，桌面 1920/1440/1280：
 - 登录页沿用上次主题，但不提供切换入口（入口按截图固定在登录后的顶栏）。
 - 主题切换不改变图片内容、第三方嵌入内容与浏览器原生控件（滚动条、日期面板等跟随 `color-scheme`）。
 - 1024/390 为 CDP 设备模拟，未覆盖真实触摸与软键盘。
+
+---
+
+## 25. 字典配置与系统参数（2026-12-18，schema v15）
+
+### 25.1 交付范围
+
+- 新增 `ah_dict_types` / `ah_dict_items` / `ah_sys_params` 三张表，schema 从 v14 升到 v15；旧库启动自动建表。
+- 字典：类型 + 项，树形父级/层级/路径、标签色、排序、启停、内置标记；登录可读 `/api/dicts`，管理端 `/api/admin/dicts*` 走 `dicts.*` 按钮权限；写后缓存失效。
+- 系统参数：分组/键/值/类型（string/number/bool/json/secret）/说明/内置/前端可读/运行时可改；secret 使用 AES-GCM 加密落库，接口只返回 `******`；修改后缓存失效并热生效；写操作进入现有操作日志。
+- 枚举迁移：通知类型/级别、公告状态、日志级别/模块/动作、登录动作、审批结论/模式、智能体模式、参数值类型共 13 个字典类型、81 个内置项；前端 `DictTag` 统一展示，未知值回退原值，`features.dicts.enabled=false` 回退静态文案。
+- 前端：配置中心新增「字典管理」「系统参数」页签，含搜索、分页、编辑弹窗、启停、树形预览、脱敏预览；菜单/按钮/角色种子同步。
+
+### 25.2 第一轮：接口与权限
+
+| 检查项 | 结果 |
+| --- | --- |
+| admin 登录、字典包 200、13 个类型 | 通过 |
+| 枚举已入库（notification.level / log.level / approval.decision） | 通过 |
+| 行政区划树深度 ≥3、字典标签解析 | 通过 |
+| 类型分页（total=13、pageSize=5） | 通过 |
+| 新增类型/父项/子项，`level=2`、`path=p1/c1` | 通过（首轮发现新增字典项返回 `id=0`，修复 `ExecuteReturnIdentityAsync` 后通过） |
+| 写后 `cache.version` 递增、公开树包含子项 | 通过 |
+| 禁用字典项/类型后从公开接口消失 | 通过（首轮因 id=0 未命中，修复后通过） |
+| 自定义类型删除级联 2 项、内置类型删除 400 | 通过 |
+| 参数列表、secret 掩码 + `encrypted=true`、公开接口排除 secret | 通过 |
+| 数值参数修改后下一次读取即为新值 | 通过 |
+| 非法 number 400、内置参数删除 400、自定义参数增改删 | 通过 |
+| viewer 登录：可读字典/公开参数/参数管理列表，写接口 403 | 通过（首轮把 `params.view` 误判为 403，修正断言后通过） |
+
+首轮 3 个失败均已定位：1 个真实缺陷（新增字典项未回填自增 ID）已修复；2 个为测试断言错误（viewer 拥有 `params.view`，可读管理列表）。修复后第二轮接口回归 **13/13 通过**。
+
+### 25.3 第二轮：树形/迁移/缓存/加密/前端
+
+| 检查项 | 结果 |
+| --- | --- |
+| 代码种子写入 13 类型、81 项，内置标记正确 | 通过 |
+| 字典缓存：写后未失效仍读旧快照，`Invalidate()` 后版本递增并读到新项 | 通过 |
+| 内置回退：数据库关闭时仍能解析 `notification.level` / `approval.decision` | 通过 |
+| 树形：根节点、子节点、三级路径；`BuildTree` 孤儿/环保护 | 通过 |
+| v14→v15 迁移：删除字典表并写回 schema.version=14，重新 Initialize 自动建表并恢复种子 | 通过 |
+| AES-GCM：密文前缀、同密钥解密、历史明文透传、错误密钥抛错 | 通过 |
+| secret 落库无明文、管理端读取 `******`、后端可解密 | 通过 |
+| secret 空值保留原密文、提交新值重新加密、Changed 事件触发 | 通过 |
+| 参数缓存版本递增、`GetIntAsync` 热读、非法 number/bool/json 拒绝 | 通过 |
+| 公开参数只含 `isPublic` 且非 secret；内置参数删除保护 | 通过 |
+| 浏览器：admin 登录 → `#/config/dicts`，13 类型 / 81 项 | 通过 |
+| 浏览器：`#/config/params`，4 个参数，secret 显示 `******` + AES-GCM | 通过 |
+| 浏览器：org.region 树形预览 浙江省→杭州市→西湖区 | 通过 |
+| 窄屏 390×844：单列布局、无横向溢出、页签可滚动 | 通过（Chromium 无头截图） |
+| 通知默认分页热更新：参数改 37 后 `GET /api/notifications` 返回 `pageSize=37` | 通过 |
+
+截图：
+- [dict-admin.jpg](../screenshots/dict-admin.jpg)：字典管理页（13 个类型、内置标记、启停）
+- [system-params.jpg](../screenshots/system-params.jpg)：系统参数页（secret 掩码 + AES-GCM）
+- [dict-tree-preview.jpg](../screenshots/dict-tree-preview.jpg)：行政区划三级树形预览
+- [dict-admin-narrow.png](../screenshots/dict-admin-narrow.png)：390×844 窄屏单列布局
+
+### 25.4 第三轮：全量回归
+
+| 项目 | 结果 |
+| --- | --- |
+| `dotnet build AgentHarness.sln` | **0 警告 / 0 错误** |
+| `npm run build`（vue-tsc + vite） | **0 警告 / 0 错误** |
+| `dotnet run --project src/AgentHarness.Cli -- --self-test` | **95/95 通过**（含新增字典/参数 2 组，及登录/RBAC、SSE、通知、分页、日志、种子、SQL Server 映射审计等既有用例） |
+| 服务启动（旧库升级） | 日志出现“数据库已升级到 schema v15：字典与系统参数表已就绪”，登录/配置/通知均正常 |
+| 旧功能抽查 | 登录、菜单/角色、通知抽屉、参数化默认分页、日志中心标签均正常；主题与 SSE 代码路径未改动 |
+
+### 25.5 仍存在的限制
+
+- 字典/参数缓存是单进程快照，多实例部署时实例间不实时同步。
+- 树形字典移动父级不会级联重写子节点 `Level/Path`，需要按层级从根到叶调整。
+- 敏感参数只加密“值”，键名/分组/说明仍会进入管理与操作日志。
+- `docs/sqlserver-schema.sql` 仍是 21 张表的历史 DDL 快照，未包含 v15 新增的 3 张表；以实体注解和 `data-dictionary.md` 为准。
+- 窄屏验证使用无头 Chromium 固定视口截图；未在真实移动设备上做触摸手势测试。

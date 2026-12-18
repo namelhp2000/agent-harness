@@ -2,10 +2,11 @@
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import {
-  ArrowDown, Bell, ChatDotRound, Clock, Close, Coin, Connection, Cpu, Delete, Edit, Expand, Fold, Grid, MagicStick, Menu,
-  Monitor, Plus, QuestionFilled, Refresh, Search, Setting, Tools, User, UserFilled, Warning,
+  ArrowDown, Bell, ChatDotRound, Clock, Close, Coin, Collection, Connection, Cpu, Delete, Edit, Expand, Fold, Grid, MagicStick, Menu,
+  Monitor, Plus, QuestionFilled, Refresh, Search, SetUp, Setting, Tools, User, UserFilled, Warning,
 } from '@element-plus/icons-vue'
 import { api, ApiError, refreshAccessToken } from './api'
+import { ensureDicts } from './dicts'
 import { auth, can, canAny, logout } from './auth'
 import { buildRoutes, firstRoute, resolveRoute } from './router'
 import { getToken } from './token'
@@ -199,6 +200,7 @@ const agentName = computed(() => meta.value?.agentName || currentAgent.value)
 
 const iconMap: Record<string, unknown> = {
   ChatDotRound, Setting, Cpu, Coin, Tools, Connection, MagicStick, User, UserFilled, Monitor, Menu,
+  Collection, SetUp,
 }
 
 /** 菜单树（目录/页面，按钮不进入导航），完全由后端下发；visible=false 只在侧边栏隐藏，路由仍然有效。 */
@@ -354,6 +356,8 @@ onMounted(async () => {
   sidebarCollapsed.value = window.innerWidth < 1100
   applyRoute()
   void refreshUnread()
+  // 字典：登录后拉取一次启用中的类型/项，状态标签与树形选择复用同一份数据。
+  void ensureDicts()
   unreadTimer = window.setInterval(refreshUnread, 30000)
   if (can('chat.use')) {
     await Promise.all([loadAgents(), refreshSessions()])

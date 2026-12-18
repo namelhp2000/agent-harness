@@ -5,6 +5,7 @@ import { api } from '../api'
 import { can } from '../auth'
 import type { AdminRole, AdminUser, AnnouncementInput, NotificationItem } from '../types'
 import ListPager from './ListPager.vue'
+import DictTag from './DictTag.vue'
 
 const props = defineProps<{ modelValue: boolean; inline?: boolean }>()
 const emit = defineEmits<{ 'update:modelValue': [boolean] }>()
@@ -285,18 +286,20 @@ function search() {
       <el-table-column prop="title" label="标题" min-width="200">
         <template #default="{ row }">
           <div class="title-cell">
-            <el-tag size="small" :type="levelMeta[row.level]?.type || 'info'">
-              {{ levelMeta[row.level]?.text || row.level }}
-            </el-tag>
+            <DictTag
+              code="notification.level" :value="row.level"
+              :fallback="levelMeta[row.level]?.text" :type="levelMeta[row.level]?.type || 'info'"
+            />
             <b>{{ row.title }}</b>
           </div>
         </template>
       </el-table-column>
       <el-table-column label="状态" width="90">
         <template #default="{ row }">
-          <el-tag size="small" :type="statusMeta[row.status]?.type || 'info'">
-            {{ statusMeta[row.status]?.text || row.status }}
-          </el-tag>
+          <DictTag
+            code="notice.status" :value="row.status"
+            :fallback="statusMeta[row.status]?.text" :type="statusMeta[row.status]?.type || 'info'"
+          />
         </template>
       </el-table-column>
       <el-table-column label="目标范围" min-width="150">

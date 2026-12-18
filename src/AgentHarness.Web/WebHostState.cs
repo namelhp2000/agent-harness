@@ -12,6 +12,7 @@ using AgentHarness.Core.Sessions;
 using AgentHarness.Core.Skills;
 using AgentHarness.Data;
 using AgentHarness.Hosting;
+using AgentHarness.Hosting.Configuration;
 
 namespace AgentHarness.Web;
 
@@ -89,6 +90,14 @@ public sealed class WebHostState : IAsyncDisposable
         this.Elicitations = elicitations;
         this.Sessions = new SessionManager(store, config, repoRoot);
         this.ConfigReload = new ConfigReloadService(this);
+        this.Dicts = new DictionaryService(database, logger);
+        this.Params = new SystemParameterService(database, SecretProtector.Create(repoRoot), logger);
+        this.Params.Changed += key =>
+        {
+            // 参数变更后清掉元信息缓存，下一次请求即按新值重建（不重启进程）。
+            this._metaByAgent.Clear();
+            logger.Debug("params", $"系统参数已热更新：{key}");
+        };
         this.JournalSink = journal is null
             ? null
             : new DelegateAgentEventSink(agentEvent =>
@@ -132,6 +141,12 @@ public sealed class WebHostState : IAsyncDisposable
     public AgentRuntimeEntry DefaultEntry => this._defaultEntry;
 
     public HarnessDatabase? Database => this._database;
+
+    /// <summary>字典服务（登录用户读取 + 管理端维护，带缓存失效）。</summary>
+    public DictionaryService Dicts { get; }
+
+    /// <summary>系统参数服务（加密存储 / 掩码读取 / 修改后热生效）。</summary>
+    public SystemParameterService Params { get; }
 
     public ApprovalRuleRepository? RuleRepository => this._ruleRepository;
 
@@ -314,6 +329,8 @@ public sealed class WebHostState : IAsyncDisposable
             plugins,
             backgroundAgents);
 
+        // 历史明文敏感参数就地加密（幂等）；密钥来自环境变量或 .harness/param-secret.key。
+        await state.Params.EnsureEncryptedAsync(cancellationToken).ConfigureAwait(false);
         return state;
     }
 

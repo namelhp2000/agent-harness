@@ -187,6 +187,10 @@ public static class SeedClassCatalog
         [typeof(ApprovalRuleEntity)] = (item => ApprovalRuleKey(
             ((ApprovalRuleEntity)item).ToolPattern,
             ((ApprovalRuleEntity)item).Category), "approvalRules"),
+        [typeof(DictTypeEntity)] = (item => ((DictTypeEntity)item).Code, "dictTypes"),
+        [typeof(DictItemEntity)] = (item => ((DictItemEntity)item).TypeCode + "|" + ((DictItemEntity)item).Value,
+            "dictItems"),
+        [typeof(SystemParameterEntity)] = (item => ((SystemParameterEntity)item).Key, "sysParams"),
     };
 
     public static IReadOnlyList<CodeSeedDescriptor> Load(

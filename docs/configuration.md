@@ -436,11 +436,11 @@ SQL Server 专项处理：
    SQLite/MySQL/PostgreSQL 不受影响。
 8. 读取 `schema.version` 前先用 `DbMaintenance.IsAnyTable` 判断 `ah_meta` 是否存在，
    全新 SQL Server 库不再产生“对象名 'ah_meta' 无效”的多余异常。
-9. 静态 DDL 快照见 [sqlserver-schema.sql](sqlserver-schema.sql)：21 张表、主键、默认值、描述与索引；
+9. 静态 DDL 快照见 [sqlserver-schema.sql](sqlserver-schema.sql)：21 张历史表、主键、默认值、描述与索引；v15 新增的字典/参数 3 张表以 [data-dictionary.md](data-dictionary.md) 为准；
    生成过程不连接数据库，实体变更后需同步更新。
 
 > 验证状态：已在 Debian 13 上安装 SQL Server 2022 Developer Edition（16.0.4315.2）并完成真实实例验证：
-> CodeFirst 建 21 张表、种子执行、登录、配置读写、会话/日志写入、重启恢复均通过；
+> CodeFirst 建 24 张表、种子执行、登录、配置读写、会话/日志写入、重启恢复均通过；
 > 启动步骤、连接串与注意事项见 [sqlserver-runbook.md](sqlserver-runbook.md)。
 > 静态审计仍保留（`SQL Server 映射静态审计` + `SQL Server DDL 静态审计`，离线自测 59/59 通过），
 > 覆盖 TEXT 默认值、TEXT 索引、唯一索引宽度、默认值引号、表名复数/约束名与保留字引用；
@@ -969,7 +969,7 @@ HARNESS_ADMIN_PASSWORD='NewPass@123456' dotnet run --project src/AgentHarness.Cl
 ## 23. 数据库映射与数据字典
 
 - 实体映射规范、索引策略与升级兼容说明见 `docs/architecture.md` 第 15 节。
-- 完整数据字典（21 张表、216 个字段、49 个索引）见 [data-dictionary.md](data-dictionary.md)。
+- 完整数据字典（24 张表、253 个字段、53 个索引）见 [data-dictionary.md](data-dictionary.md)。
 - 数据字典由实体注解生成，字段/索引变更后执行：
 
 ```bash
@@ -1296,3 +1296,54 @@ export HARNESS_CFG__WEB__CHAT__COLLAPSETOOLDETAILS=false
 | `notices.delete` | 删除公告 |
 
 仅内置 `admin` 角色默认拥有；`operator`、`viewer` 均无公告管理权限。所有登录用户都可以读取自己的通知。
+
+## 29. 字典配置与系统参数（2026-12-18，schema v15）
+
+### 29.1 数据表
+
+| 表 | 主键 | 说明 |
+| --- | --- | --- |
+| `ah_dict_types` | `Code` | 字典类型（稳定小写点分编码），含名称、说明、树形标记、排序、启停与内置标记 |
+| `ah_dict_items` | `Id`（自增） | 字典项，唯一约束 `(TypeCode, Value)`；含 `ParentValue / Level / Path` 树形字段、`TagColor`、排序、启停、备注 |
+| `ah_sys_params` | `Key` | 系统参数，含分组、名称、值、值类型、说明、`IsPublic`、`IsEditable`、`UpdatedBy` |
+
+schema 版本从 v14 升到 **v15**；`HarnessDatabase.Initialize()` 自动建表，旧库升级不需要手工 DDL。
+完整字段与索引见 [data-dictionary.md](data-dictionary.md)。
+
+### 29.2 字典
+
+- 运行期读取：`GET /api/dicts`（登录即可）返回启用类型与启用项的完整包；`GET /api/dicts/{code}` 额外返回树形结构。
+- 管理接口：`/api/admin/dicts/types*` 与 `/api/admin/dicts/items*`，支持分页、关键字、树形父子、标签色与启停；系统内置类型/项不可删除，但可禁用或调整。
+- RBAC：`dicts.view/create/edit/delete/toggle`；页面码 `config.dicts`，读取码 `dicts.view`。
+- 缓存：`DictionaryService` 持有进程内快照，任何写操作调用 `Invalidate()` 递增版本并清空快照；管理接口响应中的 `cache.version` 可用于确认失效。
+- 树形：层级与路径由服务端根据父级自动计算（`level=parent.level+1`，`path=parent.path/value`），拒绝自引用、成环与超过 16 级。
+- 兼容回退：数据库关闭、升级未执行或某内置类型缺失时，服务使用与前端静态文案一致的内置字典；未知值原样返回，旧数据不会显示为空白。
+- 前端：`dicts.ts` 登录后拉取一次字典，`DictTag.vue` 供状态字段展示标签与颜色；通知抽屉/公告管理/日志中心的硬编码枚举已改为“字典优先 + 静态文案回退”。开关参数 `features.dicts.enabled=false` 可让前端整体回退到静态文案。
+
+### 29.3 系统参数
+
+- 公开读取：`GET /api/system/params`（登录即可）只返回 `isPublic=true` 且非 `secret` 的参数；`GET /api/system/params/{key}` 同上。
+- 管理接口：`GET/POST /api/admin/sys-params`、`PUT/DELETE /api/admin/sys-params/{key}`，响应中 secret 值固定为 `******`，并带 `encrypted / hasValue` 标记。
+- 值类型：`string / number / bool / json / secret`；写入时按类型校验，非法数字/布尔/JSON 返回 400。
+- RBAC：`params.view/create/edit/delete`；页面码 `config.params`，读取码 `params.view`。
+- 加密：secret 值使用 AES-GCM（12 字节 nonce + 16 字节 tag）加密后落库，格式 `enc:v1:base64(...)`。密钥优先级：
+  1. 环境变量 `HARNESS_PARAM_SECRET`（任意口令，SHA-256 派生）；
+  2. 仓库根 `.harness/param-secret.key`（首次自动生成 32 字节，Unix 权限 0600）。
+  历史明文 secret 在启动时由 `EnsureEncryptedAsync()` 就地加密（幂等）；错误密钥解密会记录告警并回退默认值，不会把密文当明文返回。
+- 热更新：`SystemParameterService` 写入后失效缓存并触发 `Changed`；内置消费点 `notifications.pageSize.default` 在每次通知列表请求时读取，修改后无需重启立即生效。
+- 只读保护：`isEditable=false` 的系统参数拒绝修改；系统内置参数拒绝删除。
+- 操作日志：所有写接口由现有 `UseHarnessOperationLogging` 自动记录（模块 `dicts` / `sys-params`）；请求体字段 `paramValue` 已加入 `logs.sensitiveKeys`，敏感值不会以明文进入操作日志。
+
+### 29.4 种子与升级
+
+- 代码种子（`SeedData(40/41/42)`，`profile=minimal`）写入 13 个字典类型与 81 个字典项、4 个系统参数；自然键分别为 `Code` 与 `TypeCode|Value`、`Key`。
+- 菜单新增 `config.dicts`、`config.params` 及按钮权限；admin 自动获得全部权限，operator 获得字典/参数维护权限，viewer 只读。
+- `force` 只重置内置项，管理员新增/修改的数据保留；禁用/删除行为与既有配置模块一致。
+- 自测：`--self-test` 新增“字典配置”“系统参数”两组用例，覆盖种子、树形、缓存失效、内置回退、v14→v15 升级、AES 加解密、掩码、类型校验、热更新与删除保护。
+
+### 29.5 已知限制
+
+- 字典/参数缓存为单进程内存快照；多实例部署时各自失效，跨实例一致性依赖数据库轮询（当前项目为单实例部署）。
+- 树形字典的父级变更不会级联重写子节点的 `Level/Path`；需要移动子树时请按层级从根到叶调整。
+- 敏感参数只保护“值”，键名、分组与说明仍会出现在管理与操作日志中。
+- `docs/sqlserver-schema.sql` 是历史静态快照，未包含 v15 新增的 3 张表；SQL Server 实际建表以实体注解与 [data-dictionary.md](data-dictionary.md) 为准。
