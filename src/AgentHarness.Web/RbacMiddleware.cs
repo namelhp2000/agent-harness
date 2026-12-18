@@ -329,6 +329,12 @@ public static class RbacMiddleware
                 return Any("skills.import");
             }
 
+            // 预览是只读接口，但入口属于“新增/导入”，因此与导入或新增同权，而不是跟随 edit。
+            if (value.StartsWith("/api/admin/skills/preview", StringComparison.OrdinalIgnoreCase))
+            {
+                return Any("skills.create", "skills.import");
+            }
+
             if (read)
             {
                 return Any("skills.view");

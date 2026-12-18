@@ -14,6 +14,7 @@ import type {
 } from '../types'
 import PermissionButton from './PermissionButton.vue'
 import ListPager from './ListPager.vue'
+import SkillAddDialog from './SkillAddDialog.vue'
 
 const props = defineProps<{ modelValue: boolean; models: string[]; inline?: boolean; tab?: string }>()
 const emit = defineEmits<{
@@ -99,6 +100,13 @@ const skillConflicts = ref<SkillConflict[]>([])
 const skillScanPaths = ref<string[]>([])
 /** 每个智能体当前启用的技能（技能页“智能体绑定”视图）。 */
 const skillBindings = ref<AgentSkillBinding[]>([])
+const skillAddVisible = ref(false)
+const skillAddInitial = ref<'zip' | 'directory' | 'inline'>('zip')
+
+function openAddSkill(source: 'zip' | 'directory' | 'inline' = 'zip') {
+  skillAddInitial.value = source
+  skillAddVisible.value = true
+}
 /** 旧绑定迁移报告：仅首次迁移时出现，需要显式提示。 */
 const skillMigration = ref<SkillBindingMigration | null>(null)
 /** 技能页视图：技能库（发现/浏览）与智能体绑定（谁能用）分开。 */
@@ -2430,7 +2438,7 @@ function emptyDescription(kind: TabName) {
                 />
               </el-select>
               <el-button :icon="Refresh" :loading="loading" @click="loadAll">刷新</el-button>
-              <PermissionButton code="skills.import" :icon="Upload" @click="openImport">导入</PermissionButton>
+              <PermissionButton code="skills.create" type="primary" :icon="Plus" @click="openAddSkill()">添加技能</PermissionButton>
             </template>
             <el-button v-else :icon="Refresh" :loading="loading" @click="loadAll">刷新</el-button>
           </div>
@@ -2531,7 +2539,7 @@ function emptyDescription(kind: TabName) {
               <span v-if="skillCatalog.length">清空搜索或来源筛选后再试。</span>
               <span v-else-if="!skillScanPaths.length">还没有启用的目录来源。在下方「扫描与接入设置」中新增目录，或直接导入技能。</span>
               <span v-else>扫描目录：{{ skillScanPaths.join('、') }}。请确认每个技能目录下存在 <code>SKILL.md</code>，或直接导入 zip / Git 技能包。</span>
-              <PermissionButton code="skills.import" v-if="!skillCatalog.length" type="primary" plain size="small" :icon="Upload" @click="openImport">导入技能</PermissionButton>
+              <PermissionButton code="skills.create" v-if="!skillCatalog.length" type="primary" plain size="small" :icon="Plus" @click="openAddSkill()">添加技能</PermissionButton>
             </div>
           </template>
         </el-table>
@@ -2568,7 +2576,7 @@ function emptyDescription(kind: TabName) {
                     <b>目录来源</b>
                     <span>递归扫描目录下的 <code>&lt;技能名&gt;/SKILL.md</code>，符合 agentskills.io 约定 · 最近扫描 {{ skillScannedLabel }}</span>
                   </div>
-                  <PermissionButton code="skills.create" size="small" :icon="Plus" @click="openSkill(undefined, 'directory')">新增目录来源</PermissionButton>
+                  <PermissionButton code="skills.create" size="small" :icon="Plus" @click="openAddSkill('directory')">添加目录来源</PermissionButton>
                 </div>
                 <el-table :data="directorySources" row-key="name" size="small" class="config-table source-table" max-height="280">
                   <el-table-column label="名称" min-width="120">
@@ -2614,7 +2622,7 @@ function emptyDescription(kind: TabName) {
                       <el-icon :size="26"><FolderOpened /></el-icon>
                       <b>还没有目录来源</b>
                       <span>技能会落在 <code>skills/imported</code> 或磁盘目录中；新增目录来源后即可扫描。</span>
-                      <PermissionButton code="skills.create" type="primary" plain size="small" :icon="Plus" @click="openSkill(undefined, 'directory')">新增目录来源</PermissionButton>
+                      <PermissionButton code="skills.create" type="primary" plain size="small" :icon="Plus" @click="openAddSkill('directory')">添加目录来源</PermissionButton>
                     </div>
                   </template>
                 </el-table>
@@ -2681,7 +2689,7 @@ function emptyDescription(kind: TabName) {
                     <b>内联技能</b>
                     <span>正文直接写在配置里，不扫描目录；它们同样会出现在上方技能列表</span>
                   </div>
-                  <PermissionButton code="skills.create" size="small" :icon="Plus" @click="openSkill(undefined, 'inline')">新增内联技能</PermissionButton>
+                  <PermissionButton code="skills.create" size="small" :icon="Plus" @click="openAddSkill('inline')">添加内联技能</PermissionButton>
                 </div>
                 <el-table :data="inlineSources" row-key="name" size="small" class="config-table source-table" max-height="220">
                   <el-table-column label="技能" min-width="180">
@@ -2721,7 +2729,7 @@ function emptyDescription(kind: TabName) {
                       <el-icon :size="26"><Document /></el-icon>
                       <b>没有内联技能</b>
                       <span>轻量能力可以直接写正文，无需维护磁盘目录。</span>
-                      <PermissionButton code="skills.create" type="primary" plain size="small" :icon="Plus" @click="openSkill(undefined, 'inline')">新增内联技能</PermissionButton>
+                      <PermissionButton code="skills.create" type="primary" plain size="small" :icon="Plus" @click="openAddSkill('inline')">添加内联技能</PermissionButton>
                     </div>
                   </template>
                 </el-table>
@@ -4008,6 +4016,17 @@ function emptyDescription(kind: TabName) {
         <PermissionButton code="skills.import" type="primary" :loading="importing" @click="submitImport">开始导入</PermissionButton>
       </template>
     </el-dialog>
+
+    <SkillAddDialog
+      v-model="skillAddVisible"
+      :initial-source="skillAddInitial"
+      :agents="agents"
+      :bindings="skillBindings"
+      :catalog="skillCatalog"
+      :scan-paths="skillScanPaths"
+      @changed="loadAll"
+      @git="openImport"
+    />
   </component>
 </template>
 

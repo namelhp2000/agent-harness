@@ -4407,3 +4407,108 @@ Gitee Agent Harness、北京 天气预报。
 - 基准为脚本进程级计时（含 Python 启动），未接真实厂商模型；模型总结耗时未计入。
 - 质量门控在主源结果覆盖不足时会多请求一次备份源，p95 因此高于 p50；最坏仍 <0.7s。
 - 仓库新增内置 `skills/web-search`，与用户已导入的同名 v2.2.0 可能冲突，导入时需替换/禁用旧版。
+
+## 65. 技能新增/导入界面重设计（2026-12-19，起点 HEAD `27acfb9`）
+
+### 65.1 范围与约束
+
+- 只重做配置中心「技能」页的**新增/导入界面与交互**；技能发现、`SKILL.md` 解析、渐进式披露与
+  `list_skills / load_skill / read_skill_resource / run_skill_script` 工具链保持现状，
+  继续遵循 [microsoft/agent-framework](https://github.com/microsoft/agent-framework) 的 Agent Skills 目录约定。
+- 后端只新增**只读预览接口**；`POST /api/admin/skills/import/zip`、`/import/git`、`POST /api/admin/skills`
+  与绑定接口的请求/响应语义不变，已导入技能与内置技能无需迁移。
+- 参考开源技能管理页：Open WebUI 的「来源配置与条目分离」、Dify 的「提供方状态前置」、
+  Agent Skills 的「目录即技能、SKILL.md 即正文」。
+
+### 65.2 界面方案
+
+| 区域 | 方案 |
+| --- | --- |
+| 主入口 | 技能页顶部只保留一个「添加技能」主按钮；空态（无扫描结果）同样给出该按钮，不再并列零散的“导入/新增目录/新增内联” |
+| 第 1 步 · 选择来源 | 三张来源卡片：上传 zip、接入目录来源、内联编写 SKILL.md；每张卡有适用场景、结构示例与限制说明；底部保留「从 Git 仓库导入」旧入口（兼容既有 Git 导入弹窗） |
+| 第 2 步 · 填写 | zip：拖拽/点选 + 200 MB 前端拦截 + 结构示例；目录：路径/来源名/描述，名称随路径自动推导；内联：名称、描述、SKILL.md 正文（预填模板） |
+| 预览与校验 | 先调只读预览接口，展示名称、版本、文件数、总字节、脚本与资源清单、警告、导入位置；同名冲突/缺 SKILL.md/非法 zip/路径穿越/超限均给可定位错误；`ok=false` 时「确认导入」禁用，预览不落库 |
+| 第 3 步 · 导入 | 预览通过后才写库/落盘；可选「立即绑定到智能体」，selected 模式按现有 names 合并，all/inherit 跳过并说明原因 |
+| 完成页 | 显示导入技能、跳过/冲突项、绑定结果与下一步入口（配置绑定 / 再添加 / 完成）；绑定成功后不再显示服务端“绑定前”的过滤告警，避免自相矛盾 |
+| 列表回归 | 保留搜索（名称/描述/路径）、来源多选筛选、分页、详情抽屉、智能体绑定视图与绑定入口 |
+| 主题与窄屏 | 复用现有 CSS 变量，亮/暗色一致；1024 三列卡片、390 单列来源卡与单列内联表单，步骤条收窄 |
+
+### 65.3 新增只读预览接口
+
+| 接口 | 入参 | 说明 |
+| --- | --- | --- |
+| `POST /api/admin/skills/preview/zip` | multipart `file` | 临时目录解压后解析，不写入 `skills/imported`；体积、条目数、路径逃逸校验与导入共用 `SkillImporter` |
+| `POST /api/admin/skills/preview` | `{kind:"directory"|"inline", path, name, description, body}` | 目录直接扫描；内联解析 frontmatter，名称/描述以表单为准并提示不一致 |
+
+返回结构 `{ ok, kind, importRoot, skills[], conflicts[], errors[], totalFiles, totalBytes }`，
+每个技能包含 `name/description/version/directory/fileCount/totalBytes/scripts[]/resources[]/warnings[]/conflict`。
+版本同时读取 `version` 与 `metadata.version`；同名判定覆盖已发现技能、配置行与 `imported/<name>` 目录。
+
+上传链路同时对齐体积上限：Kestrel 请求体与表单 multipart 上限放宽到 `200 MB + 10 MB`，
+仅作用于导入/预览端点，保证 200 MB 的声明在到达体积校验前不会被 413 提前拒绝。
+
+### 65.4 三轮验证
+
+#### R1 · 预览接口边界（14/14）
+
+| 用例 | 结果 |
+| --- | --- |
+| 合法 zip | `ok=true`，`demo-skill`，v1.0.0，2 文件，脚本 `scripts/hello.py` |
+| 缺 SKILL.md | `ok=false`，错误含“未找到 SKILL.md + 当前顶层条目” |
+| 非法 zip | HTTP 400，“zip 文件损坏或格式不受支持” |
+| 路径穿越 | HTTP 400，“zip 包含非法路径：../evil/SKILL.md” |
+| 同名冲突（web-search） | `ok=false`，`conflicts=["web-search"]` |
+| 超大 zip（205 MB） | HTTP 400，“zip 包不能超过 200 MB” |
+| 目录来源 | `/tmp/harness-skill-source/dir-skill` → `ok=true`，1 文件 |
+| 越权目录 `/etc` | `ok=false`，返回可定位的访问错误 |
+| 内联预览 | v0.1.0，语法通过 |
+| 内联无 frontmatter | 允许保存，提示补 description |
+| 内联同名冲突 | `conflicts=["web-search"]` |
+| 预览不落库 | 预览后 catalog 无 `demo-skill`、无 imported 配置行 |
+| 未登录 | HTTP 401 |
+
+#### R2 · UI 主流程与窄屏（暗色）
+
+- 来源选择 → zip 上传 → 预览（版本 `v1.0.0`、脚本/资源、导入位置）→ 绑定「只读研究员」→ 确认导入 → 完成页；
+  绑定后 `researcher.names` 由 `["workspace-inspector"]` 合并为 `["demo-skill","workspace-inspector"]`，`effectiveSkills` 同步生效。
+- 目录来源、内联编写的表单与预览均正常；390 宽度下 `scrollWidth=390`，来源卡与内联表单单列。
+- 控制台错误 `0`；截图 11 张（`skill-add-r3-*`）。
+
+#### R3 · 对话链路、权限与回归
+
+| 项目 | 结果 |
+| --- | --- |
+| viewer 预览 zip | HTTP 403 |
+| viewer 目录/内联预览 | HTTP 403 |
+| viewer zip 导入 | HTTP 403 |
+| viewer 绑定写入 | HTTP 403 |
+| viewer 技能列表 | HTTP 200（只读权限 `skills.view`，符合预期） |
+| 绑定后对话（mock 模型） | `list_skills → load_skill → run_skill_script`，脚本审批放行后输出 `hello from demo-skill`；`run_complete` 3 次工具调用 / 4 轮 |
+| 亮色主题 + 搜索 | 搜 `web` 只剩 web-search；详情抽屉展示 SKILL.md |
+| 1024 宽度 | `scrollWidth=1024`，来源卡三列 |
+| 390 宽度 | 来源卡单列（`gridTemplateColumns=334px`），`scrollWidth=390` |
+| 旧 Git 导入入口 | 「从 Git 仓库导入」仍可打开旧弹窗，取消正常 |
+| 既有页面 | 智能体、模型页加载正常；控制台错误 `0` |
+
+### 65.5 构建
+
+- 前端 `npm run build`（`vue-tsc -b && vite build`）：通过，0 警告。
+- 后端 `dotnet build AgentHarness.sln`：0 警告，0 错误。
+
+### 65.6 截图
+
+暗色主流程：`screenshots/skill-add-r3-list-dark.png`、`source-dark`、`zip-form-dark`、`zip-preview-dark`、
+`bind-dark`、`done-dark`、`directory-form-dark`、`directory-preview-dark`、`inline-form-dark`、
+`inline-preview-dark`、`inline-preview-390-dark`。
+
+亮色回归：`screenshots/skill-regress-list-light.png`、`search-light`、`detail-light`、
+`source-1024-light`、`source-390-light`、`git-import-light`。
+
+### 65.7 限制
+
+- 预览会把 zip 解压到系统临时目录，要求运行账号可写临时目录；205 MB 级上传仍消耗磁盘与请求内存。
+- 同名冲突只提示，不自动重命名或覆盖；需用户改名或先删除同名技能。
+- 内联预览不能验证脚本可执行性（内联本身不支持 scripts/）；脚本执行需绑定后开启 `enableScripts`，且默认仍走审批。
+- zip 导入落点仍是“第一个启用扫描目录/imported”，预览只展示该路径，不改变导入语义。
+- Git 仓库导入保留旧弹窗，未接入新的预览步骤（属既有功能，本轮未改语义）。
+- 用户管理暂无删除接口，权限验证复用已有只读账号 `round1viewer`，未新增测试账号。

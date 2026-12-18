@@ -176,6 +176,14 @@ public sealed record SkillUpsertRequest(
     string? Body,
     bool? Enabled);
 
+/// <summary>只读预览请求：zip 走 multipart，目录/内联走该 JSON 结构。</summary>
+public sealed record SkillPreviewRequest(
+    string? Kind,
+    string? Path,
+    string? Name,
+    string? Description,
+    string? Body);
+
 /// <summary>技能页的绑定更新：只表达启用哪些技能，不影响来源与工具清单。</summary>
 public sealed record SkillBindingRequest(
     string? Mode,

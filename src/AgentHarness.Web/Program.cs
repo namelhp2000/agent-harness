@@ -74,6 +74,9 @@ var builder = WebApplication.CreateBuilder(new WebApplicationOptions
 
 builder.WebHost.UseUrls($"http://{config.Web.Host}:{config.Web.Port}");
 builder.WebHost.ConfigureKestrel(options => options.AddServerHeader = false);
+// 技能 zip 导入/预览的声明上限是 200 MB；表单默认 128 MB 会先一步拒绝合法包。
+builder.Services.Configure<FormOptions>(options =>
+    options.MultipartBodyLengthLimit = SkillImporter.MaxArchiveBytes + 10L * 1024 * 1024);
 builder.Logging.ClearProviders();
 builder.Logging.AddSimpleConsole(options =>
 {

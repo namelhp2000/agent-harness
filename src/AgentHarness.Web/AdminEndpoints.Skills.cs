@@ -5,6 +5,7 @@ using AgentHarness.Core.Skills;
 using AgentHarness.Data;
 using AgentHarness.Hosting;
 using AgentHarness.Hosting.Seed;
+using Microsoft.AspNetCore.Http.Features;
 
 namespace AgentHarness.Web;
 
@@ -237,6 +238,7 @@ public static partial class AdminApi
                 return Invalid("请以 multipart/form-data 上传 zip 文件。");
             }
 
+            AllowSkillZipUpload(request);
             IFormCollection form;
             try
             {
@@ -296,6 +298,111 @@ public static partial class AdminApi
                 return Invalid(ex.Message);
             }
         });
+
+        // 只读预览：解析 zip / 目录 / 内联正文，返回元数据、冲突与错误，不落库、不触发重载。
+        app.MapPost("/api/admin/skills/preview/zip", async (HttpRequest request, CancellationToken cancellationToken) =>
+        {
+            if (!request.HasFormContentType)
+            {
+                return Invalid("请以 multipart/form-data 上传 zip 文件。");
+            }
+
+            AllowSkillZipUpload(request);
+            IFormCollection form;
+            try
+            {
+                form = await request.ReadFormAsync(cancellationToken);
+            }
+            catch (InvalidDataException)
+            {
+                return Invalid("无法解析上传的表单内容。");
+            }
+
+            IFormFile? file = form.Files.GetFile("file") ?? form.Files.FirstOrDefault();
+            if (file is null || file.Length == 0)
+            {
+                return Invalid("请选择要预览的 zip 文件。");
+            }
+
+            if (file.Length > SkillImporter.MaxArchiveBytes)
+            {
+                return Invalid($"zip 包不能超过 {SkillImporter.MaxArchiveBytes / 1024 / 1024} MB。");
+            }
+
+            try
+            {
+                await using Stream stream = file.OpenReadStream();
+                SkillPreviewResult preview = SkillPreviewService.PreviewZip(
+                    stream,
+                    state.RepoRoot,
+                    state.Config,
+                    await ExistingSkillNamesAsync(state, cancellationToken),
+                    cancellationToken);
+                return Results.Ok(preview);
+            }
+            catch (InvalidDataException)
+            {
+                return Invalid("zip 文件损坏或格式不受支持。请重新打包为标准 zip 后重试。");
+            }
+            catch (InvalidOperationException ex)
+            {
+                return Invalid(ex.Message);
+            }
+        }).DisableAntiforgery();
+
+        app.MapPost("/api/admin/skills/preview", async (SkillPreviewRequest request, CancellationToken cancellationToken) =>
+        {
+            string kind = (request.Kind ?? string.Empty).Trim().ToLowerInvariant();
+            HashSet<string> names = await ExistingSkillNamesAsync(state, cancellationToken);
+            if (kind == "directory")
+            {
+                return Results.Ok(SkillPreviewService.PreviewDirectory(request.Path ?? string.Empty, state.RepoRoot, names));
+            }
+
+            if (kind == "inline")
+            {
+                return Results.Ok(SkillPreviewService.PreviewInline(
+                    request.Name ?? string.Empty,
+                    request.Description ?? string.Empty,
+                    request.Body ?? string.Empty,
+                    names));
+            }
+
+            return Invalid("kind 只能是 directory 或 inline。");
+        });
+    }
+
+    /// <summary>
+    /// 技能 zip 上传体积上限与 <see cref="SkillImporter.MaxArchiveBytes"/> 对齐：
+    /// Kestrel 默认 30 MB、表单默认 128 MB，不放开会让 200 MB 的承诺在到达体积校验前就被 413 拒绝。
+    /// 仅对导入/预览两个端点生效，其余接口保持默认限制。
+    /// </summary>
+    private static void AllowSkillZipUpload(HttpRequest request)
+    {
+        if (request.HttpContext.Features.Get<IHttpMaxRequestBodySizeFeature>() is { IsReadOnly: false } feature)
+        {
+            feature.MaxRequestBodySize = SkillImporter.MaxArchiveBytes + 10L * 1024 * 1024;
+        }
+    }
+
+    private static async Task<HashSet<string>> ExistingSkillNamesAsync(WebHostState state, CancellationToken cancellationToken)
+    {
+        var names = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        (IReadOnlyList<AgentSkill> catalog, _) = await state.BuildSkillCatalogAsync(cancellationToken);
+        foreach (AgentSkill skill in catalog)
+        {
+            names.Add(skill.Name);
+        }
+
+        if (state.Database is not null)
+        {
+            foreach (SkillConfigEntity row in await new SkillConfigRepository(state.Database).GetAllAsync())
+            {
+                names.Add(row.Name);
+            }
+        }
+
+        return names;
     }
 
     /// <summary>

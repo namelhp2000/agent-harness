@@ -427,6 +427,32 @@ export interface SkillConflict {
 }
 
 /** 智能体的技能绑定（技能页“智能体绑定”视图）。 */
+/** 导入前只读预览：单个技能。 */
+export interface SkillPreviewItem {
+  name: string
+  description: string
+  version?: string | null
+  directory: string
+  fileCount: number
+  totalBytes: number
+  scripts: string[]
+  resources: string[]
+  warnings: string[]
+  conflict: boolean
+}
+
+/** 导入前只读预览结果；不落库。 */
+export interface SkillPreviewResult {
+  ok: boolean
+  kind: string
+  importRoot?: string | null
+  skills: SkillPreviewItem[]
+  conflicts: string[]
+  errors: string[]
+  totalFiles: number
+  totalBytes: number
+}
+
 export interface AgentSkillBinding {
   agentId: string
   agentName: string

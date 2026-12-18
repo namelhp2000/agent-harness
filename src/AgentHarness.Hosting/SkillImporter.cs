@@ -173,7 +173,7 @@ public static class SkillImporter
         }
     }
 
-    private static void ExtractArchive(string archivePath, string destination)
+    internal static void ExtractArchive(string archivePath, string destination)
     {
         Directory.CreateDirectory(destination);
         using ZipArchive archive = ZipFile.OpenRead(archivePath);
@@ -307,7 +307,7 @@ public static class SkillImporter
     }
 
     /// <summary>列出目录顶层条目，帮助用户定位“SKILL.md 不在期望层级”的问题。</summary>
-    private static string DescribeTopLevel(string root)
+    internal static string DescribeTopLevel(string root)
     {
         try
         {
@@ -327,7 +327,7 @@ public static class SkillImporter
     }
 
     /// <summary>安全扫描 SKILL.md：跳过符号链接目录与 .git，避免遍历到宿主机其他位置。</summary>
-    private static List<string> FindSkillFiles(string searchRoot)
+    internal static List<string> FindSkillFiles(string searchRoot)
     {
         var results = new List<string>();
         var pending = new Stack<string>();
@@ -409,7 +409,7 @@ public static class SkillImporter
         }
     }
 
-    private static string SanitizeName(string name)
+    internal static string SanitizeName(string name)
     {
         var builder = new StringBuilder();
         foreach (char ch in name.Trim())

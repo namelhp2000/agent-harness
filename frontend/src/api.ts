@@ -5,7 +5,7 @@ import type {
   MenuNode, Meta, MutationResult, ModelTestResult, NotificationItem, NotificationPage, AnnouncementInput, PermissionDef, RolePreview,
   SessionDetail, SessionSummary, SkillBindingMigration,
   SkillCatalogItem, SlashCommand,
-  SkillConflict, SkillDetail, SkillFileContent, SkillIntegrationSource, SkillTreeNode,
+  SkillConflict, SkillDetail, SkillFileContent, SkillIntegrationSource, SkillPreviewResult, SkillTreeNode,
   LogPage, ErrorLogEntry, OperationLogEntry, LogCenterStats,
   AdminDictItemPage, AdminDictTypePage, AdminParameter, AdminParameterPage, DictBundle, DictTreeNode, DictTypeView,
   UserInputAnswer,
@@ -350,6 +350,13 @@ export const api = {
   },
   importSkillGit: (url: string, path?: string) =>
     request<MutationResult>('/api/admin/skills/import/git', json({ url, path: path || null })),
+  previewSkillZip: (file: File) => {
+    const form = new FormData()
+    form.append('file', file)
+    return request<SkillPreviewResult>('/api/admin/skills/preview/zip', { method: 'POST', body: form })
+  },
+  previewSkill: (body: { kind: 'directory' | 'inline'; path?: string; name?: string; description?: string; body?: string }) =>
+    request<SkillPreviewResult>('/api/admin/skills/preview', json(body)),
 
   adminModels: () => request<{ enabled: boolean; providers: AdminModelProvider[]; models: AdminModel[] }>('/api/admin/models'),
   createModel: (body: unknown) => request<MutationResult>('/api/admin/models', json(body)),
