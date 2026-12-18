@@ -5,6 +5,7 @@ import { api, ApiError } from '../api'
 import { refreshMe } from '../auth'
 import type { AdminRole, AdminUser, MenuNode } from '../types'
 import PermissionButton from './PermissionButton.vue'
+import ListPager from './ListPager.vue'
 
 const props = defineProps<{ modelValue: boolean; inline?: boolean }>()
 const emit = defineEmits<{ 'update:modelValue': [boolean]; changed: [] }>()
@@ -20,6 +21,11 @@ const dialogProps = computed(() => (props.inline ? {} : {
 const users = ref<AdminUser[]>([])
 const roles = ref<AdminRole[]>([])
 const loading = ref(false)
+const page = ref(1)
+const pageSize = ref(20)
+const total = ref(0)
+const keyword = ref('')
+let loadSeq = 0
 const createVisible = ref(false)
 const editVisible = ref(false)
 const resetVisible = ref(false)
@@ -45,16 +51,32 @@ watch(() => [props.modelValue, props.inline] as const, ([visible, inline]) => { 
 onMounted(() => { if (props.modelValue || props.inline) void load() })
 
 async function load() {
+  const seq = ++loadSeq
   loading.value = true
   try {
-    const [userResult, roleResult] = await Promise.all([api.adminUsers(), api.adminRoles()])
+    const [userResult, roleResult] = await Promise.all([
+      api.adminUsers({ page: page.value, pageSize: pageSize.value, keyword: keyword.value }),
+      api.adminRoles(),
+    ])
+    if (seq !== loadSeq) return
     users.value = userResult.users
+    total.value = userResult.total ?? userResult.users.length
     roles.value = roleResult.roles
+    const pages = Math.max(1, Math.ceil(total.value / pageSize.value))
+    if (users.value.length === 0 && total.value > 0 && page.value > pages) {
+      page.value = pages
+      await load()
+    }
   } catch (error) {
-    fail(error)
+    if (seq === loadSeq) fail(error)
   } finally {
-    loading.value = false
+    if (seq === loadSeq) loading.value = false
   }
+}
+
+function search() {
+  page.value = 1
+  void load()
 }
 
 function roleNames(user: AdminUser) {
@@ -207,7 +229,14 @@ function fail(error: unknown) {
         <b>本地账号</b>
         <span class="admin-sub">密码使用 PBKDF2 加盐哈希；重置后强制下次登录改密。</span>
       </div>
-      <PermissionButton code="users.create" type="primary" @click="openCreate">新建用户</PermissionButton>
+      <div class="toolbar-actions">
+        <el-input
+          v-model="keyword" size="small" clearable placeholder="搜索用户名 / 显示名"
+          style="width: 220px" @keyup.enter="search" @clear="search"
+        />
+        <el-button size="small" @click="search">查询</el-button>
+        <PermissionButton code="users.create" type="primary" @click="openCreate">新建用户</PermissionButton>
+      </div>
     </div>
 
     <el-table v-loading="loading" :data="users" size="small" height="480">
@@ -241,6 +270,10 @@ function fail(error: unknown) {
         </template>
       </el-table-column>
     </el-table>
+    <ListPager
+      v-model:page="page" v-model:page-size="pageSize" :total="total"
+      :page-sizes="[10, 20, 50, 100]" :disabled="loading" @change="load"
+    />
 
     <el-dialog v-model="createVisible" title="新建用户" width="440px" append-to-body>
       <el-form label-width="90px">

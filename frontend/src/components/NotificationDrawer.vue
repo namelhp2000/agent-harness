@@ -4,6 +4,7 @@ import { Bell, Refresh, Warning } from '@element-plus/icons-vue'
 import { ElMessage } from 'element-plus'
 import { api } from '../api'
 import type { NotificationItem } from '../types'
+import ListPager from './ListPager.vue'
 
 const props = defineProps<{ modelValue: boolean }>()
 const emit = defineEmits<{
@@ -178,12 +179,10 @@ function timeText(value?: string | null) {
         </div>
       </div>
 
-      <div v-if="total > pageSize" class="notice-pager">
-        <el-pagination
-          v-model:current-page="page" small background layout="prev, pager, next"
-          :page-size="pageSize" :total="total" @current-change="load"
-        />
-      </div>
+      <ListPager
+        v-model:page="page" :page-size="pageSize" :total="total"
+        :page-sizes="[pageSize]" compact :disabled="loading" @change="load"
+      />
 
       <div class="notice-foot">
         <el-icon><Warning /></el-icon>

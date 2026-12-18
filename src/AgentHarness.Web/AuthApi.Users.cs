@@ -8,10 +8,22 @@ internal static partial class AuthApi
 {
     private static void MapUsers(WebApplication app, AuthService auth)
     {
-        app.MapGet("/api/admin/users", async () =>
+        app.MapGet("/api/admin/users", async (int? page, int? pageSize, string? keyword) =>
         {
-            List<AuthUserInfo> users = await auth.ListUsersAsync();
-            return Results.Ok(new { users });
+            List<AuthUserInfo> all = await auth.ListUsersAsync();
+            List<AuthUserInfo> filtered = string.IsNullOrWhiteSpace(keyword)
+                ? all
+                : all.Where(user => ListPaging.Match(keyword, user.Username, user.DisplayName)).ToList();
+            (int current, int size, int pages) = ListPaging.Resolve(page, pageSize, filtered.Count);
+            List<AuthUserInfo> users = ListPaging.Slice(filtered, page, pageSize);
+            return Results.Ok(new
+            {
+                users,
+                total = filtered.Count,
+                page = current,
+                pageSize = ListPaging.Requested(page, pageSize) ? size : filtered.Count,
+                totalPages = ListPaging.Requested(page, pageSize) ? pages : 1,
+            });
         });
 
         app.MapPost("/api/admin/users/{id}/toggle", async (string id, ToggleRequest request, HttpContext context) =>

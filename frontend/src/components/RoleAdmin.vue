@@ -5,6 +5,7 @@ import { api, ApiError } from '../api'
 import { can, refreshMe } from '../auth'
 import type { AdminRole, MenuNode, PermissionDef, RolePreview } from '../types'
 import PermissionButton from './PermissionButton.vue'
+import ListPager from './ListPager.vue'
 
 const props = defineProps<{ modelValue: boolean; inline?: boolean }>()
 const emit = defineEmits<{ 'update:modelValue': [boolean]; changed: [] }>()
@@ -18,6 +19,12 @@ const dialogProps = computed(() => (props.inline ? {} : {
 }))
 
 const roles = ref<AdminRole[]>([])
+const allRoles = ref<AdminRole[]>([])
+const page = ref(1)
+const pageSize = ref(20)
+const total = ref(0)
+const keyword = ref('')
+let loadSeq = 0
 const menuTree = ref<MenuNode[]>([])
 const flat = ref<PermissionDef[]>([])
 const counts = ref({ directory: 0, page: 0, button: 0 })
@@ -65,18 +72,57 @@ onMounted(() => { if (props.inline) void load() })
 watch(filterText, (value) => treeRef.value?.filter(value))
 
 async function load() {
+  const seq = ++loadSeq
   loading.value = true
   try {
-    const [roleResult, menuResult] = await Promise.all([api.adminRoles(), api.adminMenus()])
+    const [roleResult, allRoleResult, menuResult] = await Promise.all([
+      api.adminRoles({ page: page.value, pageSize: pageSize.value, keyword: keyword.value }),
+      api.adminRoles(),
+      api.adminMenus(),
+    ])
+    if (seq !== loadSeq) return
     roles.value = roleResult.roles
+    allRoles.value = allRoleResult.roles
+    total.value = roleResult.total ?? roleResult.roles.length
     menuTree.value = menuResult.tree
     flat.value = menuResult.flat
     counts.value = menuResult.counts
+    const pages = Math.max(1, Math.ceil(total.value / pageSize.value))
+    if (roles.value.length === 0 && total.value > 0 && page.value > pages) {
+      page.value = pages
+      await load()
+    }
   } catch (error) {
-    fail(error)
+    if (seq === loadSeq) fail(error)
   } finally {
-    loading.value = false
+    if (seq === loadSeq) loading.value = false
   }
+}
+
+/** 翻页/切每页条数只重取当前页角色，父角色选项与菜单树沿用已加载数据。 */
+async function loadPage() {
+  const seq = ++loadSeq
+  loading.value = true
+  try {
+    const roleResult = await api.adminRoles({ page: page.value, pageSize: pageSize.value, keyword: keyword.value })
+    if (seq !== loadSeq) return
+    roles.value = roleResult.roles
+    total.value = roleResult.total ?? roleResult.roles.length
+    const pages = Math.max(1, Math.ceil(total.value / pageSize.value))
+    if (roles.value.length === 0 && total.value > 0 && page.value > pages) {
+      page.value = pages
+      await loadPage()
+    }
+  } catch (error) {
+    if (seq === loadSeq) fail(error)
+  } finally {
+    if (seq === loadSeq) loading.value = false
+  }
+}
+
+function search() {
+  page.value = 1
+  void load()
 }
 
 function countOf(role: AdminRole, type: 'page' | 'button') {
@@ -255,10 +301,10 @@ function grantedPages(codes: string[]) {
   return codes.filter((code) => typeOf.value.get(code) === 'page').map((code) => nameOf.value.get(code) || code)
 }
 
-const parentOptions = computed(() => roles.value.filter((role) => role.id !== editing.value?.id))
+const parentOptions = computed(() => allRoles.value.filter((role) => role.id !== editing.value?.id))
 
 function roleName(id: string) {
-  return roles.value.find((role) => role.id === id)?.displayName || id
+  return allRoles.value.find((role) => role.id === id)?.displayName || id
 }
 
 function parentNames(role: AdminRole) {
@@ -288,7 +334,14 @@ function fail(error: unknown) {
           菜单/按钮 {{ counts.page }} 页 · {{ counts.button }} 个操作码；内置角色权限由系统维护。
         </span>
       </div>
-      <PermissionButton code="roles.create" type="primary" @click="openCreate">新建角色</PermissionButton>
+      <div class="toolbar-actions">
+        <el-input
+          v-model="keyword" size="small" clearable placeholder="搜索标识 / 名称 / 说明"
+          style="width: 220px" @keyup.enter="search" @clear="search"
+        />
+        <el-button size="small" @click="search">查询</el-button>
+        <PermissionButton code="roles.create" type="primary" @click="openCreate">新建角色</PermissionButton>
+      </div>
     </div>
 
     <el-table v-loading="loading" :data="roles" size="small" height="440">
@@ -328,6 +381,10 @@ function fail(error: unknown) {
         </template>
       </el-table-column>
     </el-table>
+    <ListPager
+      v-model:page="page" v-model:page-size="pageSize" :total="total"
+      :page-sizes="[10, 20, 50, 100]" :disabled="loading" @change="loadPage"
+    />
 
     <el-dialog v-model="editorVisible" :title="editing ? `编辑角色 · ${editing.displayName}` : '新建角色'" width="720px" append-to-body>
       <el-form label-width="90px">

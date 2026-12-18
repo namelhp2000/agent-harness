@@ -832,3 +832,68 @@ pnpm run build
 - `navigate()` 统一关闭手机抽屉与浮层，避免遮住目标页面；路由前进/后退也会关闭抽屉。
 - 折叠态首页快捷入口、状态卡、最近会话保持可点击；对话 SSE、配置中心、技能、日志、通知铃铛不受影响。
 - 聊天会话栏仍使用原有 `sidebarOpen/sidebarCollapsed`，与主导航状态互不覆盖；手机端打开导航会先关闭会话抽屉。
+
+## 13. 增量契约：列表分页统一（2026-12-18）
+
+### 13.1 统一分页组件
+
+前端新增 `frontend/src/components/ListPager.vue`，包装 Element Plus `el-pagination`，所有列表分页必须复用它，不再各自拼 `el-pagination`。
+
+| 能力 | 桌面（>720px） | 窄屏（≤720px）或 `compact` |
+| --- | --- | --- |
+| 布局 | `total, sizes, prev, pager, next, jumper` | `total, prev, pager, next` |
+| 页码按钮 | `pager-count=7` | `pager-count=3` |
+| 每页条数 | 由 `page-sizes` 决定（默认 10/20/50/100） | 隐藏 |
+| 跳页 | 显示 | 隐藏 |
+
+- Props：`page`、`pageSize`、`total`、`pageSizes`、`disabled`、`compact`；事件：`update:page`、`update:pageSize`、`change`。
+- `total=0` 时不渲染分页条，避免空列表下方出现孤立页码。
+- 当前页由 `Element Plus` 的 `is-active` 同步 `aria-current="page"`；根节点为 `role="navigation"`、`aria-label="列表分页"`，可用键盘 Tab/Enter 操作。
+- 窄屏由 `window.innerWidth` 媒体查询与 `resize` 监听共同驱动，分页条 `flex-wrap` 换行且页面不产生横向溢出。
+- 切换每页条数时组件内部同时把 `page` 置 1，避免停留在越界页。
+
+样式统一在 `frontend/src/styles.css` 的 `.list-pager`（桌面右对齐、≤720px 居中紧凑）。
+
+### 13.2 分页清单与前后端取舍
+
+| 列表 | 位置 | 分页方式 | 默认每页 | 排序/筛选 | 说明 |
+| --- | --- | --- | --- | --- | --- |
+| 用户管理 | `#/system/users` | 后端 | 20（10/20/50/100） | 关键词按用户名/显示名，后端过滤 | 角色下拉仍取全量角色 |
+| 角色管理 | `#/system/roles` | 后端 | 20（10/20/50/100） | 关键词按名称/显示名/描述 | 父角色选项使用全量 `allRoles` |
+| 菜单管理 | `#/system/menus` | 后端（按顶层节点） | 20（10/20/50/100） | 关键词匹配节点并保留祖先/子树 | 子节点随父展示，不单独计数 |
+| 公告管理 | `#/system/notices` | 后端 | 20（10/20/50/100） | 状态 + 关键词 | 删除最后一条自动回退上一页 |
+| 日志中心（异常/操作/登录） | `#/system/logs` | 后端 | 50（20/50/100/200） | 时间、级别、关键字、结果等 | 三个页签各自请求与页码 |
+| 通知抽屉 | 顶栏铃铛 | 后端 | 20（固定） | 全部/未读/公告/告警 | `compact` 布局，仅页码与总数 |
+| 配置中心：智能体 | `#/config/agents` | 前端 | 10（10/20/50） | 关键词前端过滤 | 配置数据量小，接口保持全量 |
+| 配置中心：模型 | `#/config/models` | 前端 | 10（10/20/50） | 同上 | |
+| 配置中心：工具 | `#/config/tools` | 前端 | 10（10/20/50） | 同上 | |
+| 配置中心：MCP | `#/config/mcp` | 前端 | 10（10/20/50） | 同上 | |
+| 配置中心：技能 | `#/config/skills` | 前端 | 10（10/20/50） | 同上 | 扫描结果保留在内存 |
+| 对话会话栏 / 个人中心登录会话 / 后台任务 | 侧栏与弹窗 | 不分页 | — | — | 非表格型小列表，保持现有滚动/加载更多语义 |
+
+### 13.3 后端分页接口（只增字段，兼容旧调用）
+
+新增 `src/AgentHarness.Web/ListPaging.cs`：`Requested`、`Resolve`（默认 20、上限 100、页码收敛到 `1..totalPages`）、`Slice`、`Match`。
+
+| 方法 | 路径 | 新增查询参数 | 响应新增字段 |
+| --- | --- | --- | --- |
+| GET | `/api/admin/users` | `page`、`pageSize`、`keyword` | `total`、`page`、`pageSize`、`totalPages` |
+| GET | `/api/admin/roles` | `page`、`pageSize`、`keyword` | 同上；`roles`/`builtin` 保留 |
+| GET | `/api/admin/menus` | `page`、`pageSize`、`keyword` | 同上；`tree` 为分页后的顶层树，`flat` 仍为全量 |
+
+- **兼容性**：未传 `page`/`pageSize` 时 `Slice` 返回全量，`pageSize` 回填为当前条数、`totalPages=1`，旧前端与旧脚本行为不变。
+- `page` 越界（含 0、负数、999）由 `Resolve` 收敛到边界页；非法 `pageSize` 收敛到 `1..100`。
+- 用户/角色先过滤后分页；`total` 为过滤后的总数，与 `items` 同源，避免 total/items 不一致。
+- 菜单分页只对**顶层节点**计数：`total` 为可见顶层数，`tree` 只含当前页顶层节点及其完整子树；`flat` 保持全量，供表单父级下拉使用。
+- 菜单关键词筛选：命中的节点连同其整棵子树保留，并补齐所有祖先；筛选后不会出现孤立子节点。过滤只影响 `tree`/`total`，不影响表单使用的 `flat`。
+- 日志与通知沿用原有后端分页；`NotificationRepository` 在 count 后把 `page` 收敛到 `totalPages`，两个通知接口均返回 `totalPages`。
+
+### 13.4 前端行为约定
+
+- 搜索/筛选变化统一 `page=1` 后重新加载；搜索框回车与「查询」按钮等价。
+- 请求使用递增 `loadSeq` 序号，只接受最后一次请求的响应，快速连点/连续筛选不会用旧响应覆盖新结果。
+- 删除或下架导致当前页为空且 `total>0` 时，自动回退到上一页；`total=0` 时隐藏分页条并展示空态。
+- 加载中保留分页条（`disabled`），空表不闪现分页；表格 `v-loading` 与分页请求共用同一状态。
+- 配置中心的前端分页在关键词/页签/每页条数变化时将对应列表页码重置为 1。
+- 分页状态不写入 URL/localStorage，刷新后回到第 1 页（与现有筛选条件一致）。
+

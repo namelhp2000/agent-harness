@@ -4,9 +4,10 @@ import { ElMessage } from 'element-plus'
 import { api, ApiError, type LogQueryParams } from '../api'
 import { can } from '../auth'
 import type {
-  AuthAuditEntry, ErrorLogEntry, LogCenterStats, LogPage, OperationLogEntry,
+  AuthAuditEntry, ErrorLogEntry, LogCenterStats, OperationLogEntry,
 } from '../types'
 import PermissionButton from './PermissionButton.vue'
+import ListPager from './ListPager.vue'
 
 defineProps<{ modelValue?: boolean; inline?: boolean }>()
 
@@ -67,13 +68,6 @@ const canView = computed(() => can('logs.view'))
 const canExport = computed(() => can('logs.export'))
 const canClean = computed(() => can('logs.clean'))
 
-const pageData = computed<LogPage<LogRow>>(() => ({
-  items: rows.value as LogRow[],
-  total: total.value,
-  page: page.value,
-  pageSize: pageSize.value,
-  totalPages: Math.ceil(total.value / pageSize.value),
-}))
 
 function formatTime(value?: string | null): string {
   if (!value) return ''
@@ -110,8 +104,11 @@ async function loadStats() {
   }
 }
 
+let loadSeq = 0
+
 async function load() {
   if (!canView.value) return
+  const seq = ++loadSeq
   loading.value = true
   try {
     const params = queryParams()
@@ -120,15 +117,18 @@ async function load() {
       : activeTab.value === 'operations'
         ? await api.logOperations(params)
         : await api.logLogin({ ...params, level: undefined, module: undefined })
+    if (seq !== loadSeq) return
     rows.value = result.items as LogRow[]
     total.value = result.total
     page.value = result.page
   } catch (error) {
-    rows.value = []
-    total.value = 0
-    ElMessage.error(error instanceof ApiError ? error.message : '日志查询失败')
+    if (seq === loadSeq) {
+      rows.value = []
+      total.value = 0
+      ElMessage.error(error instanceof ApiError ? error.message : '日志查询失败')
+    }
   } finally {
-    loading.value = false
+    if (seq === loadSeq) loading.value = false
   }
 }
 
@@ -422,14 +422,10 @@ onMounted(() => {
       </template>
     </el-table>
 
-    <div class="log-pager">
-      <el-pagination
-        :current-page="pageData.page" :page-size="pageData.pageSize" :total="pageData.total"
-        :page-sizes="[20, 50, 100, 200]" layout="total, sizes, prev, pager, next"
-        @current-change="(value: number) => { page = value; load() }"
-        @size-change="(value: number) => { pageSize = value; page = 1; load() }"
-      />
-    </div>
+    <ListPager
+      v-model:page="page" v-model:page-size="pageSize" :total="total"
+      :page-sizes="[20, 50, 100, 200]" :disabled="loading" @change="load"
+    />
 
     <el-dialog v-model="detailVisible" title="日志详情" width="min(820px, 94vw)">
       <template v-if="detail">

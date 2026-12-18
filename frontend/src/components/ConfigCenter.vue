@@ -13,6 +13,7 @@ import type {
   SkillDetail, SkillFileContent, SkillIntegrationSource, SkillTreeNode,
 } from '../types'
 import PermissionButton from './PermissionButton.vue'
+import ListPager from './ListPager.vue'
 
 const props = defineProps<{ modelValue: boolean; models: string[]; inline?: boolean; tab?: string }>()
 const emit = defineEmits<{
@@ -880,6 +881,36 @@ const filteredAgents = computed(() => filterList(agents.value, (row) => [row.id,
 const filteredModels = computed(() => filterList(models.value, (row) => [row.name, row.provider, row.model, row.baseUrl, row.description]))
 const filteredTools = computed(() => filterList(tools.value, (row) => [row.name, row.kind, row.category, row.description]))
 const filteredMcps = computed(() => filterList(mcps.value, (row) => [row.name, row.transport, row.url, row.command, ...(row.args || [])]))
+
+/** 配置类列表数据量小，保留前端分页，但统一使用 ListPager 视觉与交互。 */
+type ConfigListKey = 'agents' | 'models' | 'tools' | 'mcp' | 'skills'
+const configPage = reactive<Record<ConfigListKey, number>>({ agents: 1, models: 1, tools: 1, mcp: 1, skills: 1 })
+const configPageSize = ref(10)
+const pageSlice = <T,>(items: T[], key: ConfigListKey) => {
+  const start = (configPage[key] - 1) * configPageSize.value
+  return items.slice(start, start + configPageSize.value)
+}
+const pagedAgents = computed(() => pageSlice(filteredAgents.value, 'agents'))
+const pagedModels = computed(() => pageSlice(filteredModels.value, 'models'))
+const pagedTools = computed(() => pageSlice(filteredTools.value, 'tools'))
+const pagedMcps = computed(() => pageSlice(filteredMcps.value, 'mcp'))
+const pagedCatalog = computed(() => pageSlice(filteredCatalog.value, 'skills'))
+const configTotal = (key: ConfigListKey) => ({
+  agents: filteredAgents.value.length,
+  models: filteredModels.value.length,
+  tools: filteredTools.value.length,
+  mcp: filteredMcps.value.length,
+  skills: filteredCatalog.value.length,
+}[key])
+
+watch([keyword, tab, configPageSize], () => {
+  for (const key of Object.keys(configPage) as ConfigListKey[]) configPage[key] = 1
+})
+watch(filteredAgents, () => { configPage.agents = 1 })
+watch(filteredModels, () => { configPage.models = 1 })
+watch(filteredTools, () => { configPage.tools = 1 })
+watch(filteredMcps, () => { configPage.mcp = 1 })
+watch(filteredCatalog, () => { configPage.skills = 1 })
 
 watch(() => [visible.value, props.inline] as const, ([open]) => {
   if (open) {
@@ -2047,7 +2078,7 @@ function emptyDescription(kind: TabName) {
 
       <div v-if="tab === 'agents'">
         <el-table
-          v-loading="loading" element-loading-text="正在加载智能体…" :data="filteredAgents"
+          v-loading="loading" element-loading-text="正在加载智能体…" :data="pagedAgents"
           row-key="id" size="small" class="config-table" max-height="460"
         >
           <el-table-column label="智能体" min-width="200">
@@ -2105,11 +2136,15 @@ function emptyDescription(kind: TabName) {
             </div>
           </template>
         </el-table>
+        <ListPager
+          v-model:page="configPage.agents" v-model:page-size="configPageSize"
+          :total="configTotal('agents')" :page-sizes="[10, 20, 50]"
+        />
       </div>
 
       <div v-else-if="tab === 'models'">
         <el-table
-          v-loading="loading" element-loading-text="正在加载模型档案…" :data="filteredModels"
+          v-loading="loading" element-loading-text="正在加载模型档案…" :data="pagedModels"
           row-key="name" size="small" class="config-table" max-height="460"
         >
           <el-table-column label="模型档案" min-width="170">
@@ -2166,6 +2201,10 @@ function emptyDescription(kind: TabName) {
             </div>
           </template>
         </el-table>
+        <ListPager
+          v-model:page="configPage.models" v-model:page-size="configPageSize"
+          :total="configTotal('models')" :page-sizes="[10, 20, 50]"
+        />
       </div>
 
       <div v-else-if="tab === 'tools'">
@@ -2174,7 +2213,7 @@ function emptyDescription(kind: TabName) {
           由运行时按技能绑定自动注入，不在此列表；脚本执行由「技能」页的全局与档案开关控制。
         </el-alert>
         <el-table
-          v-loading="loading" element-loading-text="正在加载工具配置…" :data="filteredTools"
+          v-loading="loading" element-loading-text="正在加载工具配置…" :data="pagedTools"
           row-key="name" size="small" class="config-table" max-height="460"
         >
           <el-table-column label="工具" min-width="190">
@@ -2219,11 +2258,15 @@ function emptyDescription(kind: TabName) {
             </div>
           </template>
         </el-table>
+        <ListPager
+          v-model:page="configPage.tools" v-model:page-size="configPageSize"
+          :total="configTotal('tools')" :page-sizes="[10, 20, 50]"
+        />
       </div>
 
       <div v-else-if="tab === 'mcp'">
         <el-table
-          v-loading="loading" element-loading-text="正在加载 MCP 服务器…" :data="filteredMcps"
+          v-loading="loading" element-loading-text="正在加载 MCP 服务器…" :data="pagedMcps"
           row-key="name" size="small" class="config-table" max-height="460"
         >
           <el-table-column label="服务器" min-width="180">
@@ -2268,6 +2311,10 @@ function emptyDescription(kind: TabName) {
             </div>
           </template>
         </el-table>
+        <ListPager
+          v-model:page="configPage.mcp" v-model:page-size="configPageSize"
+          :total="configTotal('mcp')" :page-sizes="[10, 20, 50]"
+        />
       </div>
 
       <div v-else class="skill-page">
@@ -2361,7 +2408,7 @@ function emptyDescription(kind: TabName) {
         </div>
 
         <el-table
-          v-loading="loading" element-loading-text="正在扫描技能…" :data="filteredCatalog"
+          v-loading="loading" element-loading-text="正在扫描技能…" :data="pagedCatalog"
           row-key="name" size="small" class="config-table skill-table" max-height="420"
           @row-click="openSkillDetail"
         >
@@ -2410,6 +2457,10 @@ function emptyDescription(kind: TabName) {
             </div>
           </template>
         </el-table>
+        <ListPager
+          v-model:page="configPage.skills" v-model:page-size="configPageSize"
+          :total="configTotal('skills')" :page-sizes="[10, 20, 50]"
+        />
 
         <div ref="skillSettingsRef" class="skill-settings">
           <el-collapse v-model="skillSettingsOpen">

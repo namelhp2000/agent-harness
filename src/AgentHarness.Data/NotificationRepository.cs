@@ -91,6 +91,8 @@ public sealed class NotificationRepository
         }
 
         int total = await query.CountAsync().ConfigureAwait(false);
+        int totalPages = Math.Max(1, (int)Math.Ceiling(total / (double)safeSize));
+        safePage = Math.Min(safePage, totalPages);
         List<NotificationEntity> items = await query
             .OrderBy(item => item.CreatedAt, OrderByType.Desc)
             .Skip((safePage - 1) * safeSize)
@@ -130,14 +132,18 @@ public sealed class NotificationRepository
         IEnumerable<NotificationEntity> filtered = query.UnreadOnly
             ? visible.Where(item => !readIds.Contains(item.Id))
             : visible;
-        List<NotificationEntity> pageItems = filtered
+        List<NotificationEntity> filteredItems = filtered.ToList();
+        int total = filteredItems.Count;
+        int totalPages = Math.Max(1, (int)Math.Ceiling(total / (double)safeSize));
+        safePage = Math.Min(safePage, totalPages);
+        List<NotificationEntity> pageItems = filteredItems
             .Skip((safePage - 1) * safeSize)
             .Take(safeSize)
             .ToList();
 
         return new NotificationQueryResult(
             pageItems,
-            filtered.Count(),
+            total,
             safePage,
             safeSize,
             unread,

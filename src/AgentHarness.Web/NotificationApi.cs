@@ -43,6 +43,7 @@ public static class NotificationApi
                 page = result.Page,
                 pageSize = result.PageSize,
                 total = result.Total,
+                totalPages = Math.Max(1, (int)Math.Ceiling(result.Total / (double)result.PageSize)),
                 unread = result.Unread,
             });
         });
@@ -112,9 +113,10 @@ public static class NotificationApi
             return Results.Ok(new
             {
                 items = items.Select(item => ToDto(item, false)).ToList(),
-                page = Math.Max(1, page ?? 1),
+                page = Math.Min(Math.Max(1, page ?? 1), Math.Max(1, (int)Math.Ceiling(total / (double)Math.Clamp(pageSize ?? 20, 1, 100)))),
                 pageSize = Math.Clamp(pageSize ?? 20, 1, 100),
                 total,
+                totalPages = Math.Max(1, (int)Math.Ceiling(total / (double)Math.Clamp(pageSize ?? 20, 1, 100))),
             });
         });
 

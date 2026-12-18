@@ -4,6 +4,7 @@ import { ElMessage, ElMessageBox } from 'element-plus'
 import { api } from '../api'
 import { can } from '../auth'
 import type { AdminRole, AdminUser, AnnouncementInput, NotificationItem } from '../types'
+import ListPager from './ListPager.vue'
 
 const props = defineProps<{ modelValue: boolean; inline?: boolean }>()
 const emit = defineEmits<{ 'update:modelValue': [boolean] }>()
@@ -18,6 +19,7 @@ const keyword = ref('')
 const page = ref(1)
 const pageSize = ref(20)
 const total = ref(0)
+let loadSeq = 0
 
 const dialogVisible = ref(false)
 const saving = ref(false)
@@ -57,6 +59,7 @@ watch(() => [props.modelValue, props.inline] as const, ([visible, inline]) => {
 onMounted(() => { if (props.modelValue || props.inline) void load() })
 
 async function load() {
+  const seq = ++loadSeq
   loading.value = true
   error.value = ''
   try {
@@ -66,12 +69,18 @@ async function load() {
       page: page.value,
       pageSize: pageSize.value,
     })
+    if (seq !== loadSeq) return
     items.value = result.items || []
     total.value = result.total || 0
+    const pages = Math.max(1, Math.ceil(total.value / pageSize.value))
+    if (items.value.length === 0 && total.value > 0 && page.value > pages) {
+      page.value = pages
+      await load()
+    }
   } catch (caught) {
-    error.value = caught instanceof Error ? caught.message : String(caught)
+    if (seq === loadSeq) error.value = caught instanceof Error ? caught.message : String(caught)
   } finally {
-    loading.value = false
+    if (seq === loadSeq) loading.value = false
   }
 }
 
@@ -217,6 +226,7 @@ async function remove(item: NotificationItem) {
     await ElMessageBox.confirm(`确定删除公告「${item.title}」？已读记录会一并清理。`, '删除公告', { type: 'warning' })
     await api.deleteAnnouncement(item.id)
     ElMessage.success('公告已删除')
+    if (items.value.length === 1 && page.value > 1) page.value -= 1
     await load()
   } catch (caught) {
     if (caught !== 'cancel') ElMessage.error(caught instanceof Error ? caught.message : String(caught))
@@ -318,13 +328,10 @@ function search() {
       </el-table-column>
     </el-table>
 
-    <div class="admin-pager">
-      <el-pagination
-        v-model:current-page="page" v-model:page-size="pageSize" small background
-        layout="total, prev, pager, next, sizes" :total="total" :page-sizes="[10, 20, 50]"
-        @current-change="load" @size-change="search"
-      />
-    </div>
+    <ListPager
+      v-model:page="page" v-model:page-size="pageSize" :total="total"
+      :page-sizes="[10, 20, 50]" :disabled="loading" @change="load"
+    />
 
     <el-dialog
       v-model="dialogVisible" :title="editing ? '编辑公告' : '发布公告'"

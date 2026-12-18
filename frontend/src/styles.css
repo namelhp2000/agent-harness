@@ -1610,3 +1610,20 @@ button, input, textarea { font-family: inherit; }
   .right-panel { width: min(100vw, 420px); }
   .panel-metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
+
+/* ---------------- 统一列表分页 ---------------- */
+.list-pager {
+  display: flex; justify-content: flex-end; align-items: center;
+  gap: 8px; padding: 10px 2px 2px; margin-top: 4px;
+}
+.list-pager .el-pagination { flex-wrap: wrap; justify-content: flex-end; row-gap: 6px; }
+.list-pager .el-pagination__total { color: var(--muted); font-size: 12px; }
+@media (max-width: 720px) {
+  .list-pager { justify-content: center; padding: 8px 0 2px; }
+  .list-pager .el-pagination {
+    justify-content: center; flex-wrap: nowrap; gap: 2px; width: 100%;
+  }
+  .list-pager .el-pagination__total { margin-right: 2px; }
+  .list-pager .el-pagination button,
+  .list-pager .el-pager li { min-width: 26px; height: 26px; line-height: 26px; }
+}

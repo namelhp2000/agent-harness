@@ -721,6 +721,10 @@ export interface MenuCatalogResponse {
   tree: MenuNode[]
   flat: PermissionDef[]
   counts: { directory: number; page: number; button: number }
+  total?: number
+  page?: number
+  pageSize?: number
+  totalPages?: number
 }
 
 /** 站内通知（公告 / 告警）；正文按纯文本渲染。 */

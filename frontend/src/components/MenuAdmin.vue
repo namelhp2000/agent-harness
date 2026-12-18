@@ -7,16 +7,23 @@ import {
 } from '@element-plus/icons-vue'
 import { api, ApiError } from '../api'
 import { refreshMe } from '../auth'
-import type { PermissionDef } from '../types'
+import type { MenuNode, PermissionDef } from '../types'
 import PermissionButton from './PermissionButton.vue'
+import ListPager from './ListPager.vue'
 
 interface MenuRow extends PermissionDef {
   children: MenuRow[]
 }
 
 const flat = ref<PermissionDef[]>([])
+const treeData = ref<MenuNode[]>([])
 const counts = ref({ directory: 0, page: 0, button: 0 })
 const loading = ref(false)
+const page = ref(1)
+const pageSize = ref(20)
+const total = ref(0)
+const keyword = ref('')
+let loadSeq = 0
 const editorVisible = ref(false)
 const editing = ref<PermissionDef | null>(null)
 const saving = ref(false)
@@ -52,20 +59,11 @@ function iconOf(row: PermissionDef) {
 }
 
 const rows = computed<MenuRow[]>(() => {
-  const byCode = new Map<string, MenuRow>()
-  for (const item of flat.value) byCode.set(item.code, { ...item, children: [] })
-  const roots: MenuRow[] = []
-  for (const row of byCode.values()) {
-    const parent = row.parentCode ? byCode.get(row.parentCode) : undefined
-    if (parent) parent.children.push(row)
-    else roots.push(row)
-  }
-  const sortRows = (list: MenuRow[]) => {
-    list.sort((a, b) => a.sort - b.sort || a.code.localeCompare(b.code))
-    list.forEach((row) => sortRows(row.children))
-  }
-  sortRows(roots)
-  return roots
+  const convert = (nodes: MenuNode[]): MenuRow[] => nodes.map((node) => ({
+    ...(node as unknown as PermissionDef),
+    children: convert(node.children || []),
+  }))
+  return convert(treeData.value)
 })
 
 const parentOptions = computed(() => {
@@ -77,16 +75,30 @@ const parentOptions = computed(() => {
 onMounted(() => { void load() })
 
 async function load() {
+  const seq = ++loadSeq
   loading.value = true
   try {
-    const result = await api.adminMenus()
+    const result = await api.adminMenus({ page: page.value, pageSize: pageSize.value, keyword: keyword.value })
+    if (seq !== loadSeq) return
     flat.value = result.flat
+    treeData.value = result.tree
     counts.value = result.counts
+    total.value = result.total ?? result.tree.length
+    const pages = Math.max(1, Math.ceil(total.value / pageSize.value))
+    if (result.tree.length === 0 && total.value > 0 && page.value > pages) {
+      page.value = pages
+      await load()
+    }
   } catch (error) {
-    fail(error)
+    if (seq === loadSeq) fail(error)
   } finally {
-    loading.value = false
+    if (seq === loadSeq) loading.value = false
   }
+}
+
+function search() {
+  page.value = 1
+  void load()
 }
 
 function resetForm(type: 'directory' | 'page' | 'button') {
@@ -241,6 +253,11 @@ function fail(error: unknown) {
         </span>
       </div>
       <div class="toolbar-actions">
+        <el-input
+          v-model="keyword" size="small" clearable placeholder="搜索名称 / 权限码 / 路由"
+          style="width: 220px" @keyup.enter="search" @clear="search"
+        />
+        <el-button size="small" @click="search">查询</el-button>
         <el-button size="small" :loading="loading" @click="load">刷新</el-button>
         <PermissionButton code="menus.create" type="primary" @click="openCreate()">新增根节点</PermissionButton>
       </div>
@@ -303,6 +320,10 @@ function fail(error: unknown) {
         </template>
       </el-table-column>
     </el-table>
+    <ListPager
+      v-model:page="page" v-model:page-size="pageSize" :total="total"
+      :page-sizes="[10, 20, 50, 100]" :disabled="loading" @change="load"
+    />
 
     <el-dialog
       v-model="editorVisible" :title="editing ? `编辑菜单 · ${editing.name}` : '新增菜单'"

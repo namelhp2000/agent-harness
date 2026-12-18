@@ -142,6 +142,21 @@ async function requestBlob(path: string, allowRefresh = true): Promise<Blob> {
   return response.blob()
 }
 
+export interface ListQuery {
+  page?: number
+  pageSize?: number
+  keyword?: string
+}
+
+function listQuery(params?: ListQuery): string {
+  if (!params) return ''
+  const query = new URLSearchParams()
+  if (params.page) query.set('page', String(params.page))
+  if (params.pageSize) query.set('pageSize', String(params.pageSize))
+  if (params.keyword?.trim()) query.set('keyword', params.keyword.trim())
+  return query.toString() ? `?${query.toString()}` : ''
+}
+
 export const api = {
   login: (username: string, password: string) =>
     request<AuthSession>('/api/auth/login', json({ username, password })),
@@ -155,7 +170,8 @@ export const api = {
     request<{ revoked: boolean }>(`/api/auth/sessions/${encodeURIComponent(id)}`, { method: 'DELETE' }),
   changePassword: (currentPassword: string, newPassword: string) =>
     request<AuthSession>('/api/auth/change-password', json({ currentPassword, newPassword })),
-  adminUsers: () => request<{ users: AdminUser[] }>('/api/admin/users'),
+  adminUsers: (params?: ListQuery) =>
+    request<{ users: AdminUser[]; total?: number; page?: number; pageSize?: number }>(`/api/admin/users${listQuery(params)}`),
   createUser: (body: unknown) => request<{ user: AdminUser; temporaryPassword?: string }>('/api/admin/users', json(body)),
   updateUser: (id: string, body: unknown) =>
     request<{ user: AdminUser }>(`/api/admin/users/${encodeURIComponent(id)}`, put(body)),
@@ -164,9 +180,11 @@ export const api = {
       `/api/admin/users/${encodeURIComponent(id)}/reset-password`, json({ newPassword: newPassword || null })),
   toggleUser: (id: string, enabled: boolean) =>
     request<{ user: AdminUser }>(`/api/admin/users/${encodeURIComponent(id)}/toggle`, json({ enabled })),
-  adminRoles: () => request<{ roles: AdminRole[]; builtin: string[] }>('/api/admin/roles'),
+  adminRoles: (params?: ListQuery) =>
+    request<{ roles: AdminRole[]; builtin: string[]; total?: number; page?: number; pageSize?: number }>(
+      `/api/admin/roles${listQuery(params)}`),
   adminPermissions: () => request<{ permissions: PermissionDef[] }>('/api/admin/permissions'),
-  adminMenus: () => request<MenuCatalogResponse>('/api/admin/menus'),
+  adminMenus: (params?: ListQuery) => request<MenuCatalogResponse>(`/api/admin/menus${listQuery(params)}`),
   createRole: (body: unknown) => request<{ id: string }>('/api/admin/roles', json(body)),
   updateRole: (id: string, body: unknown) => request<{ id: string }>(`/api/admin/roles/${encodeURIComponent(id)}`, put(body)),
   deleteRole: (id: string) => request<{ deleted: boolean }>(`/api/admin/roles/${encodeURIComponent(id)}`, { method: 'DELETE' }),
