@@ -2,7 +2,7 @@
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import {
-  ArrowDown, Bell, ChatDotRound, Clock, Coin, Connection, Cpu, Delete, Edit, Grid, MagicStick, Menu,
+  ArrowDown, Bell, ChatDotRound, Clock, Close, Coin, Connection, Cpu, Delete, Edit, Expand, Fold, Grid, MagicStick, Menu,
   Monitor, Plus, QuestionFilled, Refresh, Search, Setting, Tools, User, UserFilled, Warning,
 } from '@element-plus/icons-vue'
 import { api, ApiError, refreshAccessToken } from './api'
@@ -63,6 +63,14 @@ const imageError = ref('')
 const sessionSearch = ref('')
 const sidebarOpen = ref(false)
 const sidebarCollapsed = ref(false)
+const MENU_COLLAPSE_KEY = 'ah.menu.collapsed'
+const menuCollapsed = ref(typeof window !== 'undefined' && window.localStorage.getItem(MENU_COLLAPSE_KEY) === '1')
+const menuDrawerOpen = ref(false)
+const viewportWidth = ref(typeof window === 'undefined' ? 1280 : window.innerWidth)
+const flyoutCode = ref('')
+const flyoutStyle = ref<Record<string, string>>({})
+let flyoutAnchor: HTMLElement | null = null
+let flyoutCloseTimer: number | null = null
 const rightPanelOpen = ref(false)
 const rightPanelTab = ref('tools')
 const panelRef = ref<{ refreshCheckpoints: () => void } | null>(null)
@@ -205,6 +213,110 @@ const navGroups = computed(() =>
     .filter((group) => group.node.type === 'page' || group.pages.length > 0),
 )
 
+/** 视口断点：>1024 桌面，721–1024 平板自动折叠，≤720 抽屉导航。 */
+const isMobileViewport = computed(() => viewportWidth.value <= 720)
+const isTabletViewport = computed(() => viewportWidth.value > 720 && viewportWidth.value <= 1024)
+/** 平板强制折叠；桌面沿用用户持久化偏好；手机抽屉始终展示完整名称。 */
+const railCollapsed = computed(() => !isMobileViewport.value && (isTabletViewport.value || menuCollapsed.value))
+const flyoutGroup = computed(() => navGroups.value.find((group) => group.node.code === flyoutCode.value) || null)
+const menuToggleTitle = computed(() => {
+  if (isMobileViewport.value) return menuDrawerOpen.value ? '关闭导航' : '打开导航'
+  return railCollapsed.value ? '展开导航' : '折叠导航'
+})
+
+function groupActive(group: { node: MenuNode; pages: MenuNode[] }) {
+  return group.node.code === currentPage.value?.code || group.pages.some((page) => page.code === currentPage.value?.code)
+}
+
+function persistMenuCollapsed() {
+  try {
+    window.localStorage.setItem(MENU_COLLAPSE_KEY, menuCollapsed.value ? '1' : '0')
+  } catch {
+    // 隐私模式等场景忽略持久化失败，折叠状态仍在当前会话生效。
+  }
+}
+
+function toggleMenu() {
+  if (isMobileViewport.value) {
+    menuDrawerOpen.value = !menuDrawerOpen.value
+    if (menuDrawerOpen.value) sidebarOpen.value = false
+    closeMenuFlyout()
+    return
+  }
+  if (isTabletViewport.value) return
+  menuCollapsed.value = !menuCollapsed.value
+  persistMenuCollapsed()
+  closeMenuFlyout()
+}
+
+function closeMenuDrawer() {
+  menuDrawerOpen.value = false
+}
+
+/** 子菜单浮层用 fixed 定位 + Teleport 到 body，避免被滚动容器裁剪。 */
+function positionMenuFlyout() {
+  if (!flyoutAnchor || !flyoutCode.value) return
+  const rect = flyoutAnchor.getBoundingClientRect()
+  const railRect = document.querySelector('.menu-rail')?.getBoundingClientRect()
+  const itemCount = flyoutGroup.value?.pages.length || 0
+  const estimatedHeight = Math.min(360, 50 + itemCount * 36)
+  const top = Math.max(8, Math.min(rect.top, window.innerHeight - estimatedHeight - 12))
+  const left = (railRect?.right ?? rect.right) + 8
+  flyoutStyle.value = { top: `${Math.round(top)}px`, left: `${Math.round(left)}px` }
+}
+
+function openMenuFlyout(group: { node: MenuNode; pages: MenuNode[] }, event?: Event) {
+  if (!railCollapsed.value || group.node.type !== 'directory') return
+  if (event?.currentTarget instanceof HTMLElement) flyoutAnchor = event.currentTarget
+  flyoutCode.value = group.node.code
+  cancelFlyoutClose()
+  positionMenuFlyout()
+}
+
+function toggleMenuFlyout(group: { node: MenuNode; pages: MenuNode[] }, event: Event) {
+  if (flyoutCode.value === group.node.code) {
+    closeMenuFlyout()
+    return
+  }
+  openMenuFlyout(group, event)
+}
+
+function closeMenuFlyout() {
+  flyoutCode.value = ''
+  flyoutAnchor = null
+  cancelFlyoutClose()
+}
+
+function cancelFlyoutClose() {
+  if (flyoutCloseTimer !== null) {
+    window.clearTimeout(flyoutCloseTimer)
+    flyoutCloseTimer = null
+  }
+}
+
+function scheduleFlyoutClose() {
+  cancelFlyoutClose()
+  flyoutCloseTimer = window.setTimeout(() => closeMenuFlyout(), 160)
+}
+
+function onMenuScroll() {
+  if (flyoutCode.value) positionMenuFlyout()
+}
+
+function onDocumentPointerDown(event: PointerEvent) {
+  if (!flyoutCode.value) return
+  const target = event.target as Element | null
+  if (target?.closest('.rail-flyout') || target?.closest('.rail-directory')) return
+  closeMenuFlyout()
+}
+
+function onViewportResize() {
+  viewportWidth.value = window.innerWidth
+  if (!isMobileViewport.value) menuDrawerOpen.value = false
+  if (!railCollapsed.value) closeMenuFlyout()
+  else if (flyoutCode.value) positionMenuFlyout()
+}
+
 const routes = computed(() => buildRoutes())
 const currentRoute = computed(() => routes.value.find((item) => item.path === routePath.value) || null)
 const currentPage = computed(() => currentRoute.value?.page || null)
@@ -221,12 +333,22 @@ watch(() => auth.menuTree, () => {
   if (auth.token) applyRoute()
 })
 
+// 手机抽屉在路由变化（含浏览器前进/后退）后自动关闭。
+watch(routePath, () => {
+  if (isMobileViewport.value) menuDrawerOpen.value = false
+  closeMenuFlyout()
+})
+
 onMounted(async () => {
+  viewportWidth.value = window.innerWidth
   window.addEventListener('hashchange', applyRoute)
   window.addEventListener('online', onOnline)
   window.addEventListener('offline', onOffline)
   window.addEventListener('keydown', onGlobalKeydown)
   window.addEventListener('focus', onWindowFocus)
+  window.addEventListener('resize', onViewportResize)
+  window.addEventListener('scroll', onMenuScroll, true)
+  document.addEventListener('pointerdown', onDocumentPointerDown)
   // 1024/1280 等较窄桌面默认收起会话栏，让正文保持接近 760-880px 的阅读宽度。
   sidebarCollapsed.value = window.innerWidth < 1100
   applyRoute()
@@ -256,6 +378,10 @@ onUnmounted(() => {
   window.removeEventListener('offline', onOffline)
   window.removeEventListener('keydown', onGlobalKeydown)
   window.removeEventListener('focus', onWindowFocus)
+  window.removeEventListener('resize', onViewportResize)
+  window.removeEventListener('scroll', onMenuScroll, true)
+  document.removeEventListener('pointerdown', onDocumentPointerDown)
+  if (flyoutCloseTimer !== null) window.clearTimeout(flyoutCloseTimer)
   if (backgroundTimer !== null) window.clearInterval(backgroundTimer)
   if (elicitTimer !== null) window.clearInterval(elicitTimer)
   if (unreadTimer !== null) window.clearInterval(unreadTimer)
@@ -304,6 +430,14 @@ function onOffline() {
 /** Esc 优先关闭覆盖层（审批弹窗打开时不抢占）。 */
 function onGlobalKeydown(event: KeyboardEvent) {
   if (event.key !== 'Escape' || activeApproval.value) return
+  if (flyoutCode.value) {
+    closeMenuFlyout()
+    return
+  }
+  if (menuDrawerOpen.value) {
+    menuDrawerOpen.value = false
+    return
+  }
   if (rightPanelOpen.value) {
     rightPanelOpen.value = false
     return
@@ -349,6 +483,9 @@ function applyRoute() {
 }
 
 function navigate(path: string) {
+  // 移动端抽屉导航：选中后立即关闭，避免遮住目标页面。
+  menuDrawerOpen.value = false
+  closeMenuFlyout()
   if (location.hash === `#${path}`) applyRoute()
   else location.hash = `#${path}`
 }
@@ -361,6 +498,9 @@ async function onUserCommand(command: string) {
   if (command === 'profile') {
     navigate('/profile')
   } else if (command === 'logout') {
+    menuDrawerOpen.value = false
+    closeMenuFlyout()
+    sidebarOpen.value = false
     await logout()
     location.hash = '#/'
     ElMessage.success('已退出登录')
@@ -1471,6 +1611,15 @@ function fail(error: unknown) {
 <template>
   <div class="app-shell">
     <header class="topbar">
+      <el-button
+        v-if="!isTabletViewport"
+        class="menu-toggle" size="small"
+        :icon="isMobileViewport ? Menu : (railCollapsed ? Expand : Fold)"
+        :title="menuToggleTitle" :aria-label="menuToggleTitle"
+        :aria-expanded="isMobileViewport ? menuDrawerOpen : !railCollapsed"
+        aria-controls="main-navigation"
+        @click="toggleMenu"
+      />
       <div class="brand">
         <div class="brand-mark">AH</div>
         <div>
@@ -1546,39 +1695,102 @@ function fail(error: unknown) {
 
     <div class="workspace">
       <div v-if="sidebarOpen" class="sidebar-backdrop" @click="sidebarOpen = false" />
-      <aside class="menu-rail">
-        <div class="rail-caption">导航</div>
+      <div
+        v-if="isMobileViewport && menuDrawerOpen" class="menu-backdrop"
+        @click="closeMenuDrawer"
+      />
+      <aside
+        id="main-navigation" class="menu-rail"
+        :class="{ collapsed: railCollapsed, 'mobile-open': isMobileViewport && menuDrawerOpen }"
+        aria-label="主导航"
+      >
+        <div class="rail-head">
+          <div v-if="!railCollapsed" class="rail-caption">导航</div>
+          <button
+            v-if="isMobileViewport" class="rail-close" type="button"
+            title="关闭导航" aria-label="关闭导航" @click="closeMenuDrawer"
+          >
+            <el-icon><Close /></el-icon>
+          </button>
+        </div>
         <template v-for="group in navGroups" :key="group.node.code">
           <button
             v-if="group.node.type === 'page'"
             class="rail-item" :class="{ active: currentPage?.code === group.node.code }"
+            :title="group.node.name" :aria-label="group.node.name"
             @click="navigate(group.node.route || '/')"
           >
             <el-icon><component :is="iconOf(group.node)" /></el-icon>
-            <span>{{ group.node.name }}</span>
+            <span v-if="!railCollapsed" class="rail-label">{{ group.node.name }}</span>
           </button>
-          <div v-else class="rail-group">
-            <div class="rail-group-title">
-              <el-icon><component :is="iconOf(group.node)" /></el-icon>
-              <span>{{ group.node.name }}</span>
-            </div>
+          <div v-else class="rail-group" :class="{ active: groupActive(group) }">
             <button
-              v-for="page in group.pages" :key="page.code"
-              class="rail-item rail-child" :class="{ active: currentPage?.code === page.code }"
-              :title="page.description"
-              @click="navigate(page.route || '/')"
+              v-if="railCollapsed"
+              class="rail-group-title rail-directory" type="button"
+              :class="{ active: groupActive(group) }"
+              :title="group.node.name" :aria-label="group.node.name"
+              :aria-haspopup="true" :aria-expanded="flyoutCode === group.node.code"
+              @mouseenter="openMenuFlyout(group, $event)"
+              @mouseleave="scheduleFlyoutClose"
+              @click="openMenuFlyout(group, $event)"
+              @keydown.enter.prevent="toggleMenuFlyout(group, $event)"
+              @keydown.space.prevent="toggleMenuFlyout(group, $event)"
+              @keydown.esc.stop="closeMenuFlyout"
             >
-              <el-icon><component :is="iconOf(page)" /></el-icon>
-              <span>{{ page.name }}</span>
+              <el-icon><component :is="iconOf(group.node)" /></el-icon>
             </button>
+            <div v-else class="rail-group-title">
+              <el-icon><component :is="iconOf(group.node)" /></el-icon>
+              <span class="rail-label">{{ group.node.name }}</span>
+            </div>
+            <div v-if="!railCollapsed" class="rail-children">
+              <button
+                v-for="page in group.pages" :key="page.code"
+                class="rail-item rail-child" :class="{ active: currentPage?.code === page.code }"
+                :title="page.description || page.name" :aria-label="page.name"
+                @click="navigate(page.route || '/')"
+              >
+                <el-icon><component :is="iconOf(page)" /></el-icon>
+                <span class="rail-label">{{ page.name }}</span>
+              </button>
+            </div>
           </div>
         </template>
-        <div v-if="!navGroups.length" class="rail-empty">没有可访问的菜单</div>
+        <div v-if="!navGroups.length" class="rail-empty" title="没有可访问的菜单">
+          <el-icon><Warning /></el-icon>
+          <span v-if="!railCollapsed">没有可访问的菜单</span>
+        </div>
         <div class="rail-foot">
-          <div class="rail-user">{{ auth.user?.displayName || auth.user?.username }}</div>
-          <div class="rail-roles">{{ auth.user?.roles.join(' / ') || '无角色' }}</div>
+          <div v-if="railCollapsed" class="rail-avatar" :title="auth.user?.displayName || auth.user?.username || '账号'">
+            {{ (auth.user?.displayName || auth.user?.username || '?').slice(0, 1) }}
+          </div>
+          <template v-else>
+            <div class="rail-user">{{ auth.user?.displayName || auth.user?.username }}</div>
+            <div class="rail-roles">{{ auth.user?.roles.join(' / ') || '无角色' }}</div>
+          </template>
         </div>
       </aside>
+
+      <Teleport to="body">
+        <div
+          v-if="railCollapsed && flyoutGroup" class="rail-flyout" :style="flyoutStyle"
+          role="menu" :aria-label="flyoutGroup.node.name"
+          @mouseenter="cancelFlyoutClose" @mouseleave="scheduleFlyoutClose"
+        >
+          <div class="rail-flyout-title">{{ flyoutGroup.node.name }}</div>
+          <button
+            v-for="page in flyoutGroup.pages" :key="page.code"
+            class="rail-flyout-item" :class="{ active: currentPage?.code === page.code }"
+            type="button" role="menuitem"
+            :title="page.description || page.name" :aria-label="page.name"
+            @click="navigate(page.route || '/')"
+          >
+            <el-icon><component :is="iconOf(page)" /></el-icon>
+            <span>{{ page.name }}</span>
+            <span v-if="currentPage?.code === page.code" class="rail-flyout-current">当前</span>
+          </button>
+        </div>
+      </Teleport>
 
       <aside v-if="isChatPage" class="sidebar" :class="{ open: sidebarOpen, collapsed: sidebarCollapsed }">
         <div class="sidebar-head">
