@@ -4390,13 +4390,14 @@ Gitee Agent Harness、北京 天气预报。
 
 ### 64.5 交付物
 
-- `dist/web-search-skill.zip`（10,974 字节，9 个文件：SKILL.md、manifest.json、
+- `dist/web-search-skill.zip`（10,969 字节，9 个文件：SKILL.md、manifest.json、
   scripts/search.py、tests/test_search.py、README.md、requirements.txt）
-- SHA256：`f945a46b1e3f18b17e455845ddd53ee12f9e6c0d0732ad616455ae969265e12e`
+- SHA256：`9dd9d2ef00422a871f203cb4809129f10bb687b0ad8aca137fbcb8dcadb85f36`
 
 ### 64.6 提交
 
-本轮提交 SHA：`658320e`（`perf(skills): web-search v2.3.0 单次调用快路径与质量门控`）。
+功能提交 SHA：`658320e`（`perf(skills): web-search v2.3.0 单次调用快路径与质量门控`）；
+最终 HEAD（含 SKILL.md 措辞与 zip 校验和更新）以远程 `main` 为准。
 
 ### 64.7 限制
 
