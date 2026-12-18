@@ -21,8 +21,9 @@ public sealed class MockChatClient : IChatClient
         ChatMessage? last = messages.Count > 0 ? messages[^1] : null;
         string lastUserText = messages.LastOrDefault(m => m.Role == ChatRole.User)?.Text ?? string.Empty;
 
-        // 多模态演示：本轮首轮模型调用且用户消息带图片时，说明收到图片（Mock 不真正理解图像内容）。
-        ChatMessage? imageMessage = messages.LastOrDefault(m => m.Role == ChatRole.User && m.HasImages);
+        // 多模态演示：仅当本轮用户消息（最后一条用户消息）带图片时说明收到图片；
+        // 历史里存在图片不应影响后续无关轮次（否则同一会话之后的提问都会被当成图片消息）。
+        ChatMessage? imageMessage = last is { Role: ChatRole.User, HasImages: true } ? last : null;
         if (imageMessage is not null && last is not null && last.Role != ChatRole.Tool)
         {
             List<ImageContent> images = imageMessage.Images.ToList();

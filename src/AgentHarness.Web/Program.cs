@@ -189,8 +189,12 @@ app.MapGet("/api/agents", () => Results.Ok(new
         .ToList(),
 }));
 
+// 档案必须是当前已启用的档案：与 /api/chat 保持一致，避免对已禁用/不存在的档案
+// 静默回退到默认档案，让前端以为仍在使用受限档案。
 app.MapGet("/api/meta", async (string? agent, CancellationToken cancellationToken) =>
-    Results.Ok(await state.GetMetaAsync(agent, cancellationToken)));
+    state.HasEntry(agent)
+        ? Results.Ok(await state.GetMetaAsync(agent, cancellationToken))
+        : Results.BadRequest(new { error = $"智能体 '{agent}' 不存在或已禁用，请重新选择档案。" }));
 
 // 自定义斜杠命令：只返回启用项，命令正文用于前端选择与参数提示。
 app.MapGet("/api/commands", () =>

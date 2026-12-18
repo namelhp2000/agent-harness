@@ -3136,3 +3136,194 @@ hooks 真实触发（临时配置 `hooks.enabled=true`，不提交）：
 - 文件回退只覆盖 write_file / edit_file / delete_file；命令执行的副作用不在快照范围。
 - 仓库地图是目录/语言级摘要，不是符号级 repo map；超大仓库会截断。
 - 斜杠命令模板由管理员配置，不支持模型生成或参数级校验（仅整体 `allowArguments`）。
+
+## 52. 前后端真实运行 · 全功能域三轮验收 + 全量回归（2026-12-18，本轮）
+
+### 52.1 运行形态与构建
+
+| 项 | 值 |
+| --- | --- |
+| 后端 | `dotnet run --project src/AgentHarness.Web`（.NET 11.0.101），端口 5170 |
+| 数据库 | SQLite `/tmp/e2e/run/agentux.db`（一次性测试库；仓库 `.harness/harness.db` 未改动） |
+| 模型 | 未配置密钥 → 运行时按设计回退离线 Mock（`HarnessRuntimeBuilder.CreateChatClient`） |
+| 审批 | readonly（7 条规则），审批超时 300s |
+| 前端开发态 | Vite 5173，`/api` 代理到 5170 |
+| 前端生产态 | `npm run build` → `src/AgentHarness.Web/wwwroot`，由 5170 静态托管 |
+| 构建 | `dotnet build -c Debug`：**0 警告 0 错误**；`npm run build`：**0 警告 0 错误**（见 52.9） |
+
+测试脚本位于一次性目录 `/tmp/e2e`（不入库）：`run.py` 编排 + `suite_auth/admin/chat/session/system/hosting.py` 域套件 + `cdp.py/suite_browser.py` 浏览器套件 + `mcp_http_server.py`（最小 Streamable HTTP MCP）。
+
+### 52.2 第一轮：全量执行 → 发现失败 → 修复 → 复跑
+
+首次全量执行 **206 项 / 失败 26 项**。按根因分类：
+
+| 类别 | 现象 | 根因 | 处理 |
+| --- | --- | --- | --- |
+| 产品缺陷 | `GET /api/meta?agent=<已禁用档案>` 返回 200 并静默使用默认档案的工具/技能/MCP | `/api/meta` 未像 `/api/chat` 一样校验档案有效性 | 改为 400，与对话入口一致（`Program.cs:194`） |
+| 产品缺陷 | 同一会话发过图片后，后续无关提问都被 Mock 当成图片消息回复 | Mock 用「历史上任意一条带图消息」判定多模态意图 | 改为只看本轮最后一条用户消息（`MockChatClient.cs:24`） |
+| 测试脚本 | `Client` 缺 `patch`、`reasoning_delta` 未解析、角色权限码写错、检查点选到最新一条（无文件快照） | 断言/客户端实现问题，非产品缺陷 | 修正脚本后重跑 |
+| 环境 | 新增 HTTP MCP 连接失败（Connection refused） | 测试用 MCP HTTP 进程随父 shell 退出 | 以受管后台进程重启，重载后连通 |
+| 语义澄清 | 强制重置种子不删除用户自建档案/MCP | force 只重置系统内置配置（`isSystem=true`），用户配置保留属预期 | 调整断言，测试数据改由 API 显式清理 |
+
+修复后同轮复跑：**247/247 通过**（auth 58、admin 65、chat 53、session 32、system 39）。
+
+### 52.3 第二轮
+
+**261/262**：API 247/247 全绿；`hosting` 域因编排脚本未把 admin 密码传入上下文而中断（测试脚本缺陷），修复后 `hosting` **15/15**。
+
+### 52.4 第三轮
+
+**262/262 全绿**：auth 58、admin 65、chat 53、session 32、system 39、hosting 15。
+
+### 52.5 完整回归（第四轮，确认互不影响）
+
+**262/262 全绿** + 浏览器 **26/26**。逐域覆盖：
+
+| 域 | 覆盖点 |
+| --- | --- |
+| auth (58) | 登录、强制改密（错误当前密码/密码复用）、刷新令牌轮换、登出后令牌与刷新令牌失效、未知用户限速 429、已知账号失败锁定、用户增改/禁用/重置密码、角色增改复制删除预览、菜单按钮增改删、直授权 allow/deny 即时生效、dataScope=self 会话隔离与越权 403、审计 |
+| admin (65) | 四内置档案、档案 CRUD/生效预览/plan 模式/停用、模型档案 CRUD/启停/默认切换、工具启停对 `/api/meta` 即时生效、技能库/目录/来源/绑定/详情/文件树/文件内容/路径穿越拒绝/zip 导入、MCP stdio 与 HTTP 的 list/call/resource/prompt、MCP 增删启停 |
+| chat (53) | SSE 事件序列、reasoning_delta、工具调用与结果回填、MCP 工具经对话调用、审批允许/拒绝、技能四步（list→load→resource→script，含审批）、无技能档案工具不可见、多模态图片（含非法 MIME/超量拒绝）、斜杠命令展开、运行中插话、停止与 cancelled 统计、上下文压缩事件、后台子智能体 |
+| session (32) | 会话创建/重命名/列表/续聊/恢复（工具卡片类别与耗时）、检查点列表与文件数、文件级回退（新建文件回退为删除、外部修改跳过保留）、仓库地图、项目规则发现与热重载、hooks 默认关闭状态、会话删除与非法 ID |
+| system (39) | 配置快照与按档案快照、validateOnly/热重载/带种子重载、数据库诊断与事务探针、种子二次确认与 missing-only、异常探针→异常日志 TraceId、操作/登录日志、三页签 CSV 导出、非法 kind 400、清理二次确认、健康/存活/就绪探针、插件生态、force 重置恢复内置配置 |
+| hosting (15) | 5170 托管首页与 5 个构建产物 200、CSP 头、托管下 API 可用、5173 首页与模块入口、5173 `/api` 代理健康检查/登录/`/api/meta` |
+
+### 52.6 浏览器证据（CDP 1280×900 / 720×900）
+
+| 证据 | 结果 |
+| --- | --- |
+| `screenshots/e2e-2026-12-18/chat-login-toolcall.jpg` | 真实登录页 → 对话页；发送「现在几点了」出现 `demo__get_current_time · mcp` 工具卡片与「已执行完毕」回答 |
+| `screenshots/e2e-2026-12-18/rollback.png` | 选中历史会话 → 回退 → 确认框 → 「已回退」提示 |
+| `screenshots/e2e-2026-12-18/narrow.png` | 720px：`scrollWidth=720` 无横向溢出，侧栏切换按钮出现并可展开 |
+| `screenshots/e2e-2026-12-18/config-drawer.png` | 配置中心 → 智能体 → 编辑抽屉（工具/技能/MCP 继承说明） |
+| `screenshots/e2e-2026-12-18/skill-detail.png` | 技能页 → 详情抽屉（来源、资源/脚本计数、引用档案、SKILL.md 正文） |
+| `screenshots/e2e-2026-12-18/logs.png` | 日志中心三页签（异常 1 / 操作 50 / 登录 40 行）可切换 |
+
+另由 BrowserUse 独立会话完成一次纯 UI 登录 + 对话 + 工具卡片验证（4 步），结论一致。
+
+### 52.7 hooks 在线触发（临时配置，不提交）
+
+以 `HARNESS_CONFIG=/tmp/e2e/hooks-config.json` 启动独立实例（5184），开启 4 个扩展点：
+
+- `/api/hooks` → `enabled=true, count=4, events=[run_start,pre_tool,post_tool,run_end]`；
+- 一次写文件对话产生：`run_start` → `pre_tool tool=write_file` → `post_tool tool=write_file ok=true` → `run_end`（落盘脚本输出逐条核对）；
+- 追加 `pre_tool match=demo__* exit 5 failurePolicy=abort` 后热重载，时间工具调用被中止并回填「Hook 'pre_tool' 执行失败（退出码 5），按失败策略已中止本次运行」；
+- 默认配置下 `/api/hooks` 与 `/api/meta.hooks` 均为 `enabled=false`（三轮断言）。
+
+### 52.8 测试数据与基线
+
+- 每轮使用全新 SQLite；轮内创建临时档案/模型/MCP/技能，结束后通过 API 删除并清理 `workspace/mock-demo.txt`、`workspace/AGENTS.md`、`skills/imported/e2e-*`。
+- 临时用户无删除接口（当前只有禁用/重置），保留在一次性测试库中；仓库基线库 `.harness/harness.db` 未被本轮修改。
+- `POST /api/admin/database/reseed-force` 验证通过：内置档案/模型/工具/菜单恢复且 `isSystem=true`，用户自建配置按设计保留。
+
+### 52.9 修复清单
+
+| 文件 | 变更 |
+| --- | --- |
+| `src/AgentHarness.Web/Program.cs:194` | `/api/meta` 对不存在/已禁用档案返回 400，禁止静默回退 |
+| `src/AgentHarness.Core/ChatClients/MockChatClient.cs:24` | 多模态意图只看本轮最后一条用户消息，历史图片不再污染后续轮次 |
+| `frontend/vite.config.ts:24` | 拆分 vue / element-plus / markdown 供应商块并显式设定 1024KB 体积阈值，构建 0 警告 |
+| `docs/frontend-backend.md:86` | 补充 `/api/meta` 无效档案 400 契约 |
+
+### 52.10 未验证与限制
+
+- **未验证（外部条件）**：真实模型密钥（OpenAI/Azure/DeepSeek）下的推理质量、真实视觉理解；第三方公网 MCP 服务；操作系统级沙箱。当前对话结论全部基于离线 Mock，工具/审批/SSE/回退链路为真实执行。
+- hooks 以 `/bin/sh -c` 在本机执行，无 OS 隔离；`post_tool`/`run_end` 失败只能审计，无法回滚副作用。
+- 文件回退只覆盖文件写类工具，命令执行副作用不在快照内。
+- 用户删除缺少 API（仅禁用），临时用户只能留在测试库。
+- 720px 通过 CDP `Emulation.setDeviceMetricsOverride` 验证，未覆盖真实移动设备与触摸手势。
+- 前端 element-plus 为全量引入（962KB / gzip 310KB），按需引入可进一步缩小，本轮未改。
+
+### 52.11 服务地址与账号
+
+- 后端：`http://localhost:5170`（生产构建托管）
+- 前端开发态：`http://localhost:5173`（`/api` 代理 5170）
+- 账号：`admin` / 由 `--reset-admin-password` 重置后的密码（见交付说明）；首登若要求改密，按页面提示设置新密码。
+
+## 53. 对话页重做：单列极简 + 右侧按需面板（2026-12-18，本轮）
+
+### 53.1 范围与实现
+
+- 按「单列极简 + 右侧按需面板」重做对话页：正文单列（最大 820px 居中）、左侧会话栏可收起、右侧运行面板默认关闭。
+- 新增 `ChatMessage / ToolTimeline / ChatRightPanel / ChatComposer` 四个组件；`ToolCard` 增加 diff 自动展开。
+- 信息分层：思考默认一行细条、连续工具合并为时间线摘要、运行统计退到一行入口 + 右侧面板；图片/审批拒绝/diff 保持可见。
+- 响应式：≥1280 单列 + 固定 360px 面板；1024 面板与 390 会话栏均为抽屉；≤720 单列无横向溢出。
+- 后端接口与 SSE 语义未改动，仅复用既有可选字段；契约见 `docs/frontend-backend.md` §10。
+
+### 53.2 构建结果
+
+| 项目 | 命令 | 结果 |
+| --- | --- | --- |
+| 前端类型检查 + 构建 | `cd frontend && npm run build` | `vue-tsc -b` 通过；Vite 1749 modules；**0 告警** |
+| 生产包体积 | — | index 353.57 kB / element-plus 963.04 kB / markdown 127.01 kB；CSS 427.11 kB（gzip 60.49 kB） |
+| 后端 | `dotnet build -c Debug` | **0 警告 0 错误** |
+| 生产托管 | `http://localhost:5170` | 静态资源 `index-DVrrhVyg.js` / `index-Bh-tADtz.css` 已更新；对话可用 |
+
+### 53.3 三轮结果
+
+| 轮次 | 地址 | 用例 | 结果 |
+| --- | --- | --- | --- |
+| 第 1 轮 | 开发态 `5173`（代理 5170） | 45 | **45/45 通过** |
+| 第 2 轮 | 开发态 `5173` | 49（新增多智能体/会话切换/登录回归） | **49/49 通过** |
+| 第 3 轮 | 生产托管 `5170` | 48 | **48/48 通过** |
+
+逐轮覆盖：1920/1440/1280/1024/390 五档宽度；单列 820/766/780/366px；无横向溢出；侧栏收起/恢复；1024 右面板为抽屉；390 会话抽屉与面板抽屉；工具摘要（次数/耗时/成功）；思考折叠与展开；历史刷新后折叠保持；审批拒绝可见；diff 行内着色；图片缩略图与消息图片；斜杠命令提示/Esc/Enter；停止反馈；审批等待期间插话；面板四页签；检查点加载；关闭后页签状态保留；Esc 关闭面板；断线提示；日志中心与返回对话；console 无错误。
+
+第 2 轮额外回归：退出登录 → 登录页 → admin 重新登录成功。
+
+### 53.4 发现并修复的问题
+
+| # | 现象 | 根因 | 修复 |
+| --- | --- | --- | --- |
+| 1 | 1024px 首次打开正文只有 510px | 挂载时未按视口收起会话栏 | `App.vue` 挂载时 `innerWidth<1100` 默认收起，1024 正文 780px |
+| 2 | 首条消息后头部仍显示「新会话」 | 后端自动标题未回写到 `session` | `refreshSessions()` 用列表数据同步当前会话标题/消息数/token |
+| 3 | 斜杠命令只能用鼠标按下选择，键盘/程序点击不回填 | 只绑定了 `mousedown` | `ChatComposer.vue` 同时绑定 `click`，保留 Enter/↑/↓/Esc |
+| 4 | diff 需要展开分组后再展开工具卡片才能看到 | 工具卡片默认收起 | `ToolTimeline` 对 diff 结果默认展开；`ToolCard` 监听结果变化自动展开 |
+| 5 | 小于 1KB 的图片显示「0KB」 | 字节格式化四舍五入 | `ChatComposer`/`ChatMessage` 小于 1024B 显示 `B` |
+| — | 测试脚本偶发拿旧令牌/未刷新导致登录页 | 测试 harness 问题，非产品缺陷 | 每次验收重新登录并在设置令牌后强制 `Page.reload` |
+
+修复后按轮重跑，第三轮生产托管全绿。
+
+### 53.5 截图证据
+
+目录：`screenshots/chat-redesign-2026-12-18/`（26 张，5.2MB）。
+
+| 截图 | 关键状态 |
+| --- | --- |
+| `round1-1920.png` / `round1-1440.png` / `round1-1280.png` | 单列 820/820/766px，顶部仅智能体/模式/连接状态 |
+| `round1-1024.png` / `round1-1024-panel.png` | 1024 默认收起会话栏，正文 780px；面板为右侧抽屉 |
+| `round1-390.png` / `round1-390-sidebar.png` / `round1-390-panel.png` | 手机单列 366px；会话与面板抽屉；无横向溢出 |
+| `round1-tool-summary.png` | 工具时间线摘要（次数/耗时/成功）与运行统计一行入口 |
+| `round1-history.png` | 刷新后工具/思考默认收起，分组可展开 |
+| `round1-denied.png` | 审批拒绝：红色状态 + 「审批被拒绝，工具未执行」 |
+| `round1-diff.png` | `edit_file` unified diff 新增/删除着色 |
+| `round1-image.png` | 待发送缩略图与消息图片 |
+| `round1-slash.png` | 斜杠命令菜单与键盘提示 |
+| `round1-panel-stats.png` / `round1-panel-session.png` | 运行统计、检查点、回退与后台任务 |
+| `r1-reasoning-1440.png` / `r1-rollback-1440.png` / `r1-running-inject-1440.png` / `r1-jump-1440.png` | 思考细条、回退确认、运行中插话、回到底部 |
+| `round1-login.png` / `round1-main-1440.png` | 登录页与主界面 |
+| `round2-*.png` / `round3-*.png` | 第 2/3 轮复跑与生产托管证据 |
+
+### 53.6 旧功能回归
+
+- 登录：退出登录 → 登录页 → admin 重新登录成功（第 2 轮脚本断言，`round1-login.png`）。
+- 会话：切换历史会话、选中态与标题同步、刷新后恢复历史（工具/思考/运行统计）。
+- 多智能体：顶部切换「编码助手」再切回，`/api/meta` 工具/技能/MCP 随档案更新。
+- MCP/技能：右侧「技能/MCP」页签显示 5 个技能与 `demo` 服务 6 个工具。
+- 日志/配置：菜单进入日志中心、配置中心各页签、用户/菜单/角色/系统维护/个人中心，页面正常且无横向溢出。
+- 键盘：Enter 发送、Shift+Enter 换行、↑/↓ 选择命令、Enter 回填、Esc 关闭命令/面板/会话抽屉。
+
+### 53.7 限制与未验证
+
+- **真实模型未验证**：本轮对话/工具/审批/SSE 基于离线 Mock（`ui-check` 临时档案，验收后已删除），未配置 OpenAI/Azure/DeepSeek 真实密钥，不评价真实推理质量与视觉理解。
+- 390/1024 通过 CDP `Emulation.setDeviceMetricsOverride` 验证，未覆盖真实手机/平板触摸手势与软键盘顶起。
+- 右侧面板固定 360px，未实现拖拽调宽；如需调整宽度需改 CSS 变量。
+- 会话未做虚拟滚动；超长历史（数百条）下的滚动性能未压测。
+- 测试产生的历史会话保留在本地 SQLite 中；临时档案 `ui-check` 与 `workspace/mock-demo.txt` 已清理。
+
+### 53.8 服务地址与账号
+
+- 后端（生产托管）：`http://localhost:5170`
+- 前端开发态：`http://localhost:5173`（`/api` 代理 5170）
+- 账号：`admin` / `Admin12345!`（本地验收环境，已重置为可直接登录）
+- 截图：`screenshots/chat-redesign-2026-12-18/`

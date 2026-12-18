@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref } from 'vue'
+import { computed, ref, watch } from 'vue'
 import {
   ArrowDown, ArrowRight, CircleCheckFilled, CircleCloseFilled, Loading, WarningFilled,
 } from '@element-plus/icons-vue'
@@ -84,6 +84,11 @@ const diffLines = computed(() => {
 function truncate(text: string, max = 88) {
   return text.length <= max ? text : `${text.slice(0, max)}…`
 }
+
+/** 工具结束返回 diff 时自动展开，避免精确改动被折叠隐藏。 */
+watch(() => props.item.result, () => {
+  if (diffLines.value) open.value = true
+})
 
 function formatDuration(ms: number) {
   return ms >= 1000 ? `${(ms / 1000).toFixed(2)} s` : `${Math.round(ms)} ms`

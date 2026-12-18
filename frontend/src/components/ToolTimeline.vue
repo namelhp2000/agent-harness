@@ -1,0 +1,81 @@
+<script setup lang="ts">
+import { computed, ref, watch } from 'vue'
+import { ArrowDown, ArrowRight, Tools } from '@element-plus/icons-vue'
+import type { TimelineItem } from '../types'
+import ToolCard from './ToolCard.vue'
+
+const props = withDefaults(defineProps<{
+  items: TimelineItem[]
+  /** web.chat.collapseToolDetails=false：历史分组默认展开。 */
+  defaultOpen?: boolean
+}>(), {
+  defaultOpen: false,
+})
+
+/**
+ * 连续工具调用合并为一条时间线摘要：
+ * - 历史分组默认收起，只保留次数/总耗时/成功失败；
+ * - 运行中的分组自动展开，运行中的工具始终可见；
+ * - 审批拒绝 / 失败的工具即使在收起态也直接展示，避免关键状态被折叠隐藏。
+ */
+const open = ref(props.defaultOpen)
+
+const runningCount = computed(() => props.items.filter((item) => item.status === 'running').length)
+const okCount = computed(() => props.items.filter((item) => item.status === 'done').length)
+const failCount = computed(() => props.items.filter((item) => item.status === 'error').length)
+const deniedCount = computed(() => props.items.filter((item) => item.status === 'denied').length)
+const cancelledCount = computed(() => props.items.filter((item) => item.status === 'cancelled').length)
+const totalDurationMs = computed(() => props.items.reduce((sum, item) => sum + (item.durationMs || 0), 0))
+const durationText = computed(() => (totalDurationMs.value >= 1000
+  ? `${(totalDurationMs.value / 1000).toFixed(2)} s`
+  : `${Math.round(totalDurationMs.value)} ms`))
+
+const visibleItems = computed(() => {
+  if (open.value) return props.items
+  return props.items.filter((item) => item.status !== 'done' || item.denied)
+})
+
+watch(runningCount, (count, previous) => {
+  if (count > 0) {
+    open.value = true
+  } else if ((previous ?? 0) > 0 && !props.defaultOpen) {
+    // 本轮工具全部结束：回到默认收起，避免历史分组常驻占用正文。
+    open.value = false
+  }
+}, { immediate: true })
+
+const hintText = computed(() => (open.value ? '收起' : '展开'))
+
+/** edit_file 的 unified diff：展开分组后直接看清改动，不再要求二次展开。 */
+function isDiff(item: TimelineItem) {
+  const text = item.result || ''
+  return text.startsWith('--- a/') && text.includes('\n+++ b/')
+}
+</script>
+
+<template>
+  <div class="tool-group">
+    <button
+      type="button" class="tool-group-head" :aria-expanded="open"
+      @click="open = !open"
+    >
+      <el-icon><Tools /></el-icon>
+      <span class="tool-group-title">工具调用 · {{ items.length }} 次</span>
+      <span class="tool-group-duration">{{ durationText }}</span>
+      <span v-if="okCount" class="tool-group-state ok">成功 {{ okCount }}</span>
+      <span v-if="failCount" class="tool-group-state error">失败 {{ failCount }}</span>
+      <span v-if="deniedCount" class="tool-group-state denied">拒绝 {{ deniedCount }}</span>
+      <span v-if="cancelledCount" class="tool-group-state muted">取消 {{ cancelledCount }}</span>
+      <span v-if="runningCount" class="tool-group-state running">运行中 {{ runningCount }}</span>
+      <span class="top-spacer" />
+      <span class="tool-group-hint">{{ hintText }}</span>
+      <el-icon><component :is="open ? ArrowDown : ArrowRight" /></el-icon>
+    </button>
+    <div v-if="visibleItems.length" class="tool-group-body">
+      <ToolCard
+        v-for="tool in visibleItems" :key="tool.id" :item="tool"
+        :default-open="defaultOpen || isDiff(tool)"
+      />
+    </div>
+  </div>
+</template>
