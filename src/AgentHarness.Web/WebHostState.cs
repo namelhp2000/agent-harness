@@ -31,6 +31,14 @@ public sealed class AgentRuntimeEntry
     public bool SupportsVision =>
         this.Profile.SupportsVision ||
         this.ChatClient.ProviderName.Contains("mock", StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>
+    /// 运行期是否真的走离线 Mock：配置写了 mock，或缺少密钥时 CreateChatClient 回退到了 MockChatClient。
+    /// 仅看配置会漏掉回退场景，导致 /api/health 与 /api/meta 报告 mock=false 却实际返回 Mock 回复。
+    /// </summary>
+    public bool IsMockRuntime =>
+        this.Profile.Model.IsMock ||
+        this.ChatClient.ProviderName.Contains("mock", StringComparison.OrdinalIgnoreCase);
 }
 
 /// <summary>Web 宿主持有的全部运行时资产（与进程同生命周期）。</summary>
@@ -114,6 +122,9 @@ public sealed class WebHostState : IAsyncDisposable
     public IChatClient ChatClient => this._defaultEntry.ChatClient;
 
     public ResolvedProfile DefaultProfile => this._defaultEntry.Profile;
+
+    /// <summary>默认档案的运行时条目（含实际 chat client，可用于判断是否回退到 Mock）。</summary>
+    public AgentRuntimeEntry DefaultEntry => this._defaultEntry;
 
     public HarnessDatabase? Database => this._database;
 
@@ -615,7 +626,7 @@ public sealed class WebHostState : IAsyncDisposable
                 this.Config.Web.Title,
                 entry.Profile.Model.Provider,
                 entry.Profile.Model.Model,
-                entry.Profile.Model.IsMock,
+                entry.IsMockRuntime,
                 this.RelativePath(this.Config.Tools.WorkspaceRoot),
                 this.Approvals.ModeName,
                 ["readonly", "all", "deny"],

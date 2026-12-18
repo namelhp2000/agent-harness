@@ -37,7 +37,7 @@ public static class HealthEndpoints
             uptimeSeconds = UptimeSeconds(startedAt),
             provider = state.DefaultProfile.Model.Provider,
             model = state.DefaultProfile.Model.Model,
-            mock = state.DefaultProfile.Model.IsMock,
+            mock = state.DefaultEntry.IsMockRuntime,
             approvalMode = state.Approvals.ModeName,
             profiles = state.Entries.Select(e => e.Profile.Id).ToList(),
             database = database is null ? null : new
