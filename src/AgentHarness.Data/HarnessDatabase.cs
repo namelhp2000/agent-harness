@@ -24,7 +24,7 @@ public sealed record TransactionProbeResult(bool RolledBack, bool Committed, int
 /// </summary>
 public sealed class HarnessDatabase : IDisposable
 {
-    public const int SchemaVersion = 16;
+    public const int SchemaVersion = 17;
 
     private static readonly Regex PasswordPattern = new(
         @"(?i)\b(password|pwd)\s*=\s*[^;]*",
@@ -249,6 +249,12 @@ public sealed class HarnessDatabase : IDisposable
         if (previousVersion < 16)
         {
             this.BackfillVersion16();
+        }
+
+        // v17：模型档案支持直接保存 API Key（仅密文），CodeFirst 自动加列，旧行保持 ApiKeyCipher=NULL。
+        if (previousVersion < 17)
+        {
+            this.Log?.Invoke("数据库已升级到 schema v17：模型档案支持加密保存 API Key（旧档案继续使用环境变量）。");
         }
 
         this.SetMeta("schema.version", SchemaVersion.ToString());

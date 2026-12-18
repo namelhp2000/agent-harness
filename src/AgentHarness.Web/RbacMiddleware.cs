@@ -242,6 +242,12 @@ public static class RbacMiddleware
                 return Any("models.view");
             }
 
+            if (value.EndsWith("/test", StringComparison.OrdinalIgnoreCase))
+            {
+                // 保存前/保存后测试连接：查看、新增、编辑权限均可触发，不写入数据库。
+                return Any("models.view", "models.create", "models.edit");
+            }
+
             if (value.EndsWith("/default", StringComparison.OrdinalIgnoreCase))
             {
                 return Any("models.default");

@@ -319,6 +319,40 @@ internal static partial class SelfTestRunner
         Assert(applied.Model.ApiKeyEnv == "TEST_DEEPSEEK_KEY", "数据库应覆盖密钥引用。");
         Assert(applied.Models.ContainsKey("ollama") && !applied.Models.ContainsKey("default"), "模型档案映射错误。");
 
+        // 档案密钥：只存密文，运行时解密后优先于环境变量。
+        var protector = AgentHarness.Hosting.Configuration.SecretProtector.Create(workRoot);
+        string cipher = protector.Protect("sk-db-secret-1234");
+        defaultRow.ApiKeyCipher = cipher;
+        defaultRow.ApiKeyEnv = "TEST_FALLBACK_KEY";
+        await repo.UpdateAsync(defaultRow);
+        Assert(!cipher.Contains("sk-db-secret", StringComparison.Ordinal) && cipher.StartsWith("enc:v1:", StringComparison.Ordinal),
+            "档案密钥必须以 AES-GCM 密文（enc:v1:）落库。");
+        ModelConfigEntity reloaded = await repo.FindAsync("default") ?? defaultRow;
+        Assert(reloaded.ApiKeyCipher == cipher, "数据库不应保存密钥明文。");
+
+        const string fallbackEnv = "TEST_FALLBACK_KEY";
+        string? previousEnv = Environment.GetEnvironmentVariable(fallbackEnv);
+        Environment.SetEnvironmentVariable(fallbackEnv, "sk-from-env-should-lose");
+        try
+        {
+            var appliedKey = new HarnessConfig();
+            await DatabaseConfigStore.ApplyAsync(database, appliedKey, workRoot);
+            ModelConnection keyConnection = ConfigLoader.ResolveModel(appliedKey.Model);
+            Assert(keyConnection.ApiKey == "sk-db-secret-1234", "运行时应解密档案密钥。");
+            Assert(keyConnection.ApiKeySource == "模型档案密钥", $"密钥来源应为档案密钥，实际 {keyConnection.ApiKeySource}。");
+
+            defaultRow.ApiKeyCipher = null;
+            await repo.UpdateAsync(defaultRow);
+            var appliedEnv = new HarnessConfig();
+            await DatabaseConfigStore.ApplyAsync(database, appliedEnv, workRoot);
+            ModelConnection envConnection = ConfigLoader.ResolveModel(appliedEnv.Model);
+            Assert(envConnection.ApiKey == "sk-from-env-should-lose", "清除档案密钥后应回落到 apiKeyEnv。");
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable(fallbackEnv, previousEnv);
+        }
+
         await repo.SetDefaultAsync("ollama");
         var applied2 = new HarnessConfig();
         await DatabaseConfigStore.ApplyAsync(database, applied2, workRoot);

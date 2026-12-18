@@ -57,22 +57,41 @@
 | `apiKeyEnv` | string | null | 密钥所在环境变量名；留空使用 provider 内置回退链 |
 | `description` | string | null | 说明 |
 
+> `apiKey` 只存在于数据库档案与管理接口，**不写入 appsettings**（`ModelSettings.ApiKey` 标记 `[JsonIgnore]`，且仅由运行时解密注入）。
+
 ### `models`（具名模型档案）
 
-键是档案名，值同上。智能体通过 `agent.model` / `agents.<id>.model` 引用，因此同一实例内不同智能体可以使用不同 provider、model、endpoint 与密钥引用。`default` 始终指向根 `model`（环境变量覆盖只作用于它）。
+键是档案名，值同上。智能体通过 `agent.model` / `agents.<id>.model` 引用，因此同一实例内不同智能体可以使用不同 provider、model、endpoint 与密钥。`default` 始终指向根 `model`（环境变量覆盖只作用于它）。
 
-模型档案同时持久化到数据库表 `ah_models`，可在配置中心「模型」页或 `/api/admin/models` 增删改；密钥本身永不入库，只保存 `apiKeyEnv`。数据库存在模型档案时以数据库为准，`appsettings` 负责首次 seed 与兜底。
+模型档案同时持久化到数据库表 `ah_models`，可在配置中心「模型」页或 `/api/admin/models` 增删改。密钥支持两种来源：
+
+- **档案内直接保存**：管理接口接收 `apiKey`，使用 `SecretProtector`（AES-GCM，`enc:v1:` 前缀）加密后写入 `ah_models.ApiKeyCipher`；数据库不保存明文，列表/详情只返回 `apiKeyMasked`（如 `sk-u******1234`）。
+- **环境变量引用**：`apiKeyEnv` 只保存变量名，由运行时解析。
+
+数据库存在模型档案时以数据库为准，`appsettings` 负责首次 seed 与兜底。
 
 `supportsVision` 也随档案入库（`ah_models.SupportsVision`，可空）：null 表示按 provider 默认（mock=true，其它=false），true/false 为显式声明。配置中心「模型」页的「图片输入能力」与智能体页的模型下拉徽标读取同一字段，`/api/admin/models` 会原样返回。
 
 ### 密钥引用与解析顺序
 
+0. 数据库档案内保存的密钥（解密后注入，来源标记「模型档案密钥」）；
 1. `model.apiKeyEnv` / `models.<name>.apiKeyEnv` 指定的环境变量；
 2. `HARNESS_API_KEY`；
 3. provider 专属变量（`OPENAI_API_KEY` / `DEEPSEEK_API_KEY` / `AZURE_OPENAI_API_KEY` / `OLLAMA_API_KEY`）；
 4. 常见 OpenAI 兼容变量回退。
 
-`GET /api/config` 与 `/api/admin/models` 会返回 `hasCredentials` 与 `apiKeySource`（变量名），不会返回密钥值。
+`GET /api/config` 与 `/api/admin/models` 会返回 `hasCredentials` 与 `apiKeySource`，模型列表额外返回 `hasApiKey` / `apiKeyMasked`；均不会返回密钥明文。
+
+保存与编辑语义（`POST/PUT /api/admin/models`）：
+
+| 场景 | 行为 |
+| --- | --- |
+| 新增云端厂商（openai / azure-openai / deepseek / OpenAI 兼容） | 必须能从 `apiKey`、已保存密文或 `apiKeyEnv` 解析到密钥，否则 400 |
+| 新增 Ollama / Mock | 允许无密钥 |
+| 编辑时 `apiKey` 留空或不传 | 保留原密文，不会误清空 |
+| `clearApiKey=true` | 显式清除已保存密钥，允许保存（运行时回落到环境变量/Mock） |
+| `apiKey` 与 `clearApiKey` 同时出现 | 400，提示二选一 |
+| 保存前测试连接 | `POST /api/admin/models/test`（草稿）与 `POST /api/admin/models/{name}/test`（已保存） |
 
 ### 模型环境变量
 
@@ -82,7 +101,7 @@
 | `HARNESS_MODEL` | 覆盖默认模型名 |
 | `HARNESS_BASE_URL` | 覆盖默认端点 |
 | `HARNESS_API_VERSION` | Azure api-version |
-| `HARNESS_API_KEY` | 通用密钥，优先级仅次于 `apiKeyEnv` |
+| `HARNESS_API_KEY` | 通用密钥，优先级仅次于档案密钥与 `apiKeyEnv` |
 | `OPENAI_API_KEY` / `DEEPSEEK_API_KEY` / `AZURE_OPENAI_API_KEY` | 按 provider 回退 |
 | `AZURE_OPENAI_ENDPOINT` | Azure 端点（当 `baseUrl` 为空时） |
 | `HARNESS_OLLAMA_MODEL` / `OLLAMA_MODEL` | Ollama 模型名，优先于 appsettings |

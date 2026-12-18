@@ -117,9 +117,11 @@ seed 标记（`seed.agents` / `seed.models` / `seed.tools` / `seed.mcp` / `seed.
 | PUT | `/api/admin/agents/{id}` | 更新（ID 不可改） |
 | DELETE | `/api/admin/agents/{id}` | 删除；默认智能体不可删，至少保留一个启用档案 |
 | POST | `/api/admin/agents/{id}/default` | 切换默认档案 |
-| GET | `/api/admin/models` | `{enabled,providers[],models[]}`；含 `hasCredentials` / `keySource`（变量名）与 `supportsVision`（可空，视觉能力） |
-| POST | `/api/admin/models` | 创建模型档案；校验 provider 注册、endpoint、密钥环境变量名 |
-| PUT | `/api/admin/models/{name}` | 更新；默认档案不可禁用或取消默认；`supportsVision` 不传时保持原值 |
+| GET | `/api/admin/models` | `{enabled,providers[],models[]}`；含 `hasCredentials` / `keySource`、`hasApiKey` / `apiKeyMasked`（只回显掩码）与 `supportsVision` |
+| POST | `/api/admin/models` | 创建模型档案；云端厂商必须能解析到 `apiKey` 或 `apiKeyEnv`，Ollama/Mock 可无密钥；`apiKey` 加密落库 |
+| PUT | `/api/admin/models/{name}` | 更新；`apiKey` 留空保留原密文，`clearApiKey=true` 显式清除；默认档案不可禁用或取消默认 |
+| POST | `/api/admin/models/test` | 保存前测试连接（可用草稿中的新 Key），不写数据库 |
+| POST | `/api/admin/models/{name}/test` | 已保存档案测试连接（解密库内密文） |
 | DELETE | `/api/admin/models/{name}` | 被智能体引用或最后一个启用档案时拒绝 |
 | POST | `/api/admin/models/{name}/default` | 切换默认模型 |
 | GET | `/api/admin/plugins` | 插件、模型 Provider、工具插件、MCP 传输、技能来源的注册与发现结果 |
@@ -979,3 +981,23 @@ pnpm run build
 - 新增接口只增不改，旧的 5 个配置页签、登录、SSE、主题、通知、分页与日志行为保持不变。
 - 字典缓存为单进程快照，多实例部署时其他实例需等待自身缓存失效（当前项目单实例）。
 - 树形字典移动父级不会级联重写子节点路径，需从根到叶调整。
+
+## 16. 增量契约：模型档案 API Key（2026-12-18）
+
+### 16.1 字段与接口
+
+| 变化 | 位置 | 兼容性 |
+| --- | --- | --- |
+| 请求新增 `apiKey` / `clearApiKey` | `POST/PUT /api/admin/models` | 追加字段；旧客户端不传时保持原密钥 |
+| 响应新增 `hasApiKey` / `apiKeyMasked` | `GET /api/admin/models`、`AdminModelDto` | 追加字段；不返回明文 |
+| `POST /api/admin/models/test` | 草稿测试连接 | 新增；权限 `models.view/create/edit` 任一 |
+| `POST /api/admin/models/{name}/test` | 已保存档案测试连接 | 新增；从 `ApiKeyCipher` 解密后调用 |
+| `ah_models.ApiKeyCipher` | 数据库 | 新增可空 TEXT 列，CodeFirst 自动加列；旧行保持 NULL，继续走 `apiKeyEnv` |
+
+### 16.2 行为约定
+
+- 新增云端厂商（`openai` / `azure-openai` / `deepseek` / OpenAI 兼容）必须能解析到密钥；Ollama / Mock 可无密钥。
+- 编辑时 `apiKey` 留空或不传 = 保留原密文；`clearApiKey=true` = 显式清除；两者同时出现返回 400。
+- 密钥使用 `SecretProtector`（AES-GCM）加密，列表只显示掩码；`keySource=模型档案密钥` 表示运行时使用档案密钥。
+- 测试连接返回 `{ok, provider, model, keySource, latencyMs, message|error}`；错误信息会脱敏 Key。
+- 前端兼容 provider 别名（`openai-compatible` / `custom` / `azure`），编辑旧别名档案不会误报“请选择已注册的厂商”。

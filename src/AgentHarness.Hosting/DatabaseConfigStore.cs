@@ -2,6 +2,7 @@ using System.Text.Json;
 using AgentHarness.Core.Diagnostics;
 using AgentHarness.Core.Mcp;
 using AgentHarness.Data;
+using AgentHarness.Hosting.Configuration;
 using AgentHarness.Hosting.Seed;
 
 namespace AgentHarness.Hosting;
@@ -35,7 +36,7 @@ public static class DatabaseConfigStore
     public static async Task ApplyAsync(HarnessDatabase database, HarnessConfig config, string repoRoot)
     {
         await ApplyAgentsAsync(database, config).ConfigureAwait(false);
-        await ApplyModelsAsync(database, config).ConfigureAwait(false);
+        await ApplyModelsAsync(database, config, repoRoot).ConfigureAwait(false);
         await ApplyToolsAsync(database, config).ConfigureAwait(false);
         await ApplyMcpAsync(database, config, repoRoot).ConfigureAwait(false);
         await ApplySkillsAsync(database, config, repoRoot).ConfigureAwait(false);
@@ -99,8 +100,9 @@ public static class DatabaseConfigStore
         }
     }
 
-    private static async Task ApplyModelsAsync(HarnessDatabase database, HarnessConfig config)
+    private static async Task ApplyModelsAsync(HarnessDatabase database, HarnessConfig config, string repoRoot)
     {
+        SecretProtector? protector = null;
         List<ModelConfigEntity> rows = await new ModelConfigRepository(database).GetAllAsync().ConfigureAwait(false);
         bool seeded = await database.HasMarkerAsync("seed.models").ConfigureAwait(false);
         if (rows.Count == 0)
@@ -128,7 +130,7 @@ public static class DatabaseConfigStore
                 continue;
             }
 
-            models[row.Name] = ToModelSettings(row);
+            models[row.Name] = ToModelSettings(row, protector ??= SecretProtector.Create(repoRoot));
         }
 
         config.Models = models;
@@ -137,11 +139,11 @@ public static class DatabaseConfigStore
                                        ?? enabled.FirstOrDefault(row => row.Name.Equals("default", StringComparison.OrdinalIgnoreCase));
         if (defaultRow is not null)
         {
-            config.Model = ToModelSettings(defaultRow);
+            config.Model = ToModelSettings(defaultRow, protector ?? SecretProtector.Create(repoRoot));
         }
     }
 
-    private static ModelSettings ToModelSettings(ModelConfigEntity row) => new()
+    private static ModelSettings ToModelSettings(ModelConfigEntity row, SecretProtector protector) => new()
     {
         Provider = row.Provider,
         Model = row.Model,
@@ -150,10 +152,33 @@ public static class DatabaseConfigStore
         TimeoutSeconds = row.TimeoutSeconds,
         MaxRetries = row.MaxRetries,
         ApiKeyEnv = row.ApiKeyEnv,
+        ApiKey = UnprotectKey(row, protector),
         ExtraHeaders = Deserialize(row.ExtraHeadersJson, new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)),
         Description = row.Description,
         SupportsVision = row.SupportsVision,
     };
+
+    /// <summary>
+    /// 解密档案内的 API Key；密文损坏或密钥文件不匹配时返回 null（回落到环境变量），
+    /// 避免单个档案的密钥问题阻断整站启动。
+    /// </summary>
+    private static string? UnprotectKey(ModelConfigEntity row, SecretProtector protector)
+    {
+        if (string.IsNullOrWhiteSpace(row.ApiKeyCipher))
+        {
+            return null;
+        }
+
+        try
+        {
+            string value = protector.Unprotect(row.ApiKeyCipher).Trim();
+            return value.Length == 0 ? null : value;
+        }
+        catch (Exception ex) when (ex is InvalidOperationException or FormatException or System.Security.Cryptography.CryptographicException)
+        {
+            return null;
+        }
+    }
 
     private static async Task ApplyToolsAsync(HarnessDatabase database, HarnessConfig config)
     {

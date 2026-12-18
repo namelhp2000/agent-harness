@@ -218,7 +218,9 @@ public sealed record AdminModelDto(
     string? KeySource,
     DateTime UpdatedAt,
     bool IsSystem = false,
-    bool? SupportsVision = null);
+    bool? SupportsVision = null,
+    bool HasApiKey = false,
+    string? ApiKeyMasked = null);
 
 public sealed record ModelUpsertRequest(
     string? Name,
@@ -233,7 +235,9 @@ public sealed record ModelUpsertRequest(
     string? Description,
     bool? Enabled,
     bool? IsDefault,
-    bool? SupportsVision = null);
+    bool? SupportsVision = null,
+    string? ApiKey = null,
+    bool? ClearApiKey = null);
 
 public sealed record AdminModelProviderDto(
     string Name,

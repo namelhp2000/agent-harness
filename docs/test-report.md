@@ -4032,3 +4032,94 @@ Chrome CDP 实际登录，桌面 1920/1440/1280：
 拆分提交 SHA：`fc5ce74`（随后的 docs 提交仅回填本行 SHA）
 
 
+## 60. 模型档案 API Key 全链路（2026-12-18）
+
+### 60.1 结论
+
+原实现只保存 `apiKeyEnv`（环境变量名），模型新增/编辑无法直接填写 Key，也没有加密存储、掩码回显、留空保留、显式清除与测试连接。本轮按厂商区分必填、加密落库、只回显掩码、编辑留空保留、显式清除、保存前校验与测试连接全部补齐，运行时优先使用档案内解密后的 Key。旧档案、环境变量回退链与种子数据保持兼容。
+
+### 60.2 与开源实现的差距清单
+
+| 能力 | One-API / New API | LibreChat | LobeChat | Dify | Open WebUI | 本轮处理 |
+| --- | --- | --- | --- | --- | --- | --- |
+| 云端厂商新增必填 Key | 渠道启用时必填 | 自定义 endpoint 必填 | 必填 | 必填 | 云端必填、本地可选 | ✅ 按 `RequiresApiKey` 区分，新增/切换厂商时校验 |
+| Key 存储方式 | 数据库（默认明文，可配加密） | 数据库/环境变量 | 服务端环境变量 | 加密存储 | 环境变量 | ✅ AES-GCM 密文 `enc:v1:`，不存明文 |
+| 接口回显 | 掩码/可选明文 | 不回显 | 不回显 | 掩码 | 不回显 | ✅ 仅 `apiKeyMasked` + `hasApiKey` |
+| 编辑留空保留 | 是 | 是 | 是 | 是 | 是 | ✅ PUT 未传/空串保留原密文 |
+| 显式清除 | 支持 | 支持 | 支持 | 支持 | 支持 | ✅ `clearApiKey=true` |
+| 测试连接 | 支持 | 无内置 | 部分 | 支持 | 支持 | ✅ 草稿与已保存两个接口，失败提示可读 |
+| 本地无 Key 放行 | Ollama 渠道可选 | Ollama 放行 | Ollama 放行 | 本地模型可选 | Ollama 放行 | ✅ `ollama` / `mock` 不要求密钥 |
+| 代理配置 | 支持 | 支持 | 支持 | 支持 | 支持 | ⚠️ 未实现（仅 baseUrl/超时/重试；见限制） |
+
+### 60.3 改动
+
+- `src/AgentHarness.Data/Entities.cs`：`ah_models.ApiKeyCipher`（TEXT，可空，AES-GCM 密文）；schema v17。
+- `src/AgentHarness.Hosting/HarnessConfig.cs`：`ModelSettings.ApiKey`（`[JsonIgnore]`，运行时注入）；密钥解析顺序新增“档案密钥”最高优先级；`CopyModelSettings` 保留 `ApiKey` / `SupportsVision`。
+- `src/AgentHarness.Hosting/DatabaseConfigStore.cs`：读取档案时解密，失败回落环境变量且不阻断启动。
+- `src/AgentHarness.Web/ModelAdminApi.cs`：`apiKey` / `clearApiKey` 入参、按厂商必填校验、长度/空白校验、密文写入、掩码 DTO、草稿与已保存测试连接、错误信息脱敏。
+- `src/AgentHarness.Web/AdminModels.cs`、`RbacMiddleware.cs`：DTO 扩展与 `/test` 权限映射（view/create/edit）。
+- `frontend/src/{types.ts,api.ts,components/ConfigCenter.vue}`：Key 密码输入、掩码占位、清除勾选、测试连接按钮与结果、云端必填即时校验、兼容别名（`openai-compatible` / `custom` / `azure`）识别。
+- 文档：`docs/configuration.md`、`docs/frontend-backend.md`。
+
+### 60.4 三轮结果矩阵
+
+API 回归脚本（每轮独立创建/清理，26 项断言）：
+
+| 轮次 | 新增有 Key | 新增无 Key 拒绝 | Ollama 无 Key | 编辑留空保留 | 显式清除 | 掩码/不回显明文 | 草稿测试连接 | 已保存测试连接 | 错误 Key 可读失败 | 对话链路真实取 Key | 旧模型回归 | 合计 |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| R1 | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | 26/26 |
+| R2 | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | 26/26 |
+| R3 | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | 26/26 |
+
+浏览器 UI 回归（1440 亮/暗、1024、390，每轮 9 项）：
+
+| 轮次 | 列表掩码 | 编辑抽屉掩码占位 | 测试连接成功提示 | 云端无 Key 前端拦截 | Ollama 允许无 Key | 暗色 | 1024 | 390 | 控制台错误 | 合计 |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| R1 | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | 0 | 9/9 |
+| R2 | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | 0 | 9/9 |
+| R3 | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | 0 | 9/9 |
+
+离线自测：
+
+| 轮次 | 结果 |
+| --- | --- |
+| R1 | 95/95 |
+| R2 | 95/95 |
+| R3 | 95/95 |
+
+新增自测断言：档案密钥必须为 `enc:v1:` 密文、数据库无明文、运行时解密优先于 `apiKeyEnv`、清除后回落环境变量。
+
+### 60.5 运行时真实取 Key 路径
+
+- 使用本地 OpenAI 兼容桩服务（非真实厂商）：分别验证草稿测试、已保存测试与 `/api/chat` 对话链路，桩服务收到的 `Authorization` 均为 `Bearer <档案 Key>`，证明“解密 → ModelConnection → OpenAI 客户端”整条路径生效。
+- 无真实 OpenAI / Azure / DeepSeek 密钥，未调用公网厂商；错误 Key 由桩服务返回 401，验证失败提示可读。
+- Ollama 未在本机运行，测试连接返回可读的连接失败提示，不代表真实 Ollama 推理通过。
+
+### 60.6 截图
+
+- [model-key-r1-list-masked.png](../screenshots/model-key-r1-list-masked.png)：列表仅显示 `sk-u******1234`
+- [model-key-r1-drawer-masked.png](../screenshots/model-key-r1-drawer-masked.png)：编辑抽屉掩码占位与「留空保持不变」
+- [model-key-r1-test-success.png](../screenshots/model-key-r1-test-success.png)：测试连接成功
+- [model-key-r1-required-error.png](../screenshots/model-key-r1-required-error.png)：云端无 Key 保存被前端拦截
+- [model-key-r1-ollama-no-key.png](../screenshots/model-key-r1-ollama-no-key.png)：Ollama 无 Key 可编辑
+- [model-key-r1-dark.png](../screenshots/model-key-r1-dark.png)：暗色主题
+- [model-key-r1-1024.png](../screenshots/model-key-r1-1024.png)、[model-key-r1-390.png](../screenshots/model-key-r1-390.png)：窄屏
+- 第 2/3 轮同名 `model-key-r{2,3}-*.png` 共 18 张。
+
+### 60.7 限制
+
+- 未接入真实第三方密钥，公网厂商的 401/配额/区域错误未实测；测试连接与对话链路使用本地桩服务。
+- 代理（HTTP_PROXY / 自定义代理）尚无模型级字段，沿用进程环境与 `HttpClient` 默认行为。
+- Key 加密密钥来自 `HARNESS_PARAM_SECRET` 或 `.harness/param-secret.key`；更换密钥文件后旧密文无法解密，会回落环境变量并需要重新录入。
+- 1024/390 为无头 Chrome `Emulation.setDeviceMetricsOverride`，非真机。
+- `apiKeyEnv` 指向的环境变量是否存在只能在服务端判断，前端仅做格式校验。
+
+### 60.8 构建与提交
+
+| 项目 | 结果 |
+| --- | --- |
+| `npm run build`（vue-tsc + vite） | **0 警告 / 0 错误** |
+| `dotnet build AgentHarness.sln` | **0 警告 / 0 错误** |
+| 提交 | 见本轮提交（schema v17 + 密钥全链路 + 文档与 18 张截图） |
+
+本轮提交 SHA：`（提交后回填）`

@@ -9,7 +9,7 @@ import { api, ApiError } from '../api'
 import { can } from '../auth'
 import type {
   AdminAgent, AdminDatabase, AdminMcp, AdminModel, AdminModelProvider, AdminPlugins,
-  AdminSkill, AdminTool, AgentSkillBinding, MutationResult, SkillBindingMigration, SkillCatalogItem, SkillConflict,
+  AdminSkill, AdminTool, AgentSkillBinding, MutationResult, ModelTestResult, SkillBindingMigration, SkillCatalogItem, SkillConflict,
   SkillDetail, SkillFileContent, SkillIntegrationSource, SkillTreeNode,
 } from '../types'
 import PermissionButton from './PermissionButton.vue'
@@ -154,6 +154,16 @@ const toolForm = reactive<Record<string, any>>({})
 const mcpForm = reactive<Record<string, any>>({})
 const skillForm = reactive<Record<string, any>>({})
 
+/** 模型连通性测试状态：草稿测试不写库，结果直接展示在抽屉内。 */
+const testingModel = ref(false)
+const modelTestResult = ref<ModelTestResult | null>(null)
+/** 当前选中的厂商是否强制要求 API Key（来自 Provider 注册表）。 */
+const modelKeyRequired = computed(
+  () => providers.value.find(
+    (item) => item.name === modelForm.provider || (item.aliases || []).includes(modelForm.provider),
+  )?.requiresApiKey === true,
+)
+
 /* ---------------- skill browser ---------------- */
 const browserVisible = ref(false)
 const browserSkill = ref('')
@@ -195,7 +205,8 @@ const modelOptions = computed(() => Array.from(new Set([
   ...(props.models || []),
 ])))
 const selectedModel = computed(() => models.value.find((item) => item.name === agentForm.model) || null)
-const modelProviderOptions = computed(() => providers.value.map((item) => item.name))
+/** 校验与后端一致：既接受厂商主名，也接受兼容别名（如 openai-compatible / custom）。 */
+const modelProviderOptions = computed(() => providers.value.flatMap((item) => [item.name, ...(item.aliases || [])]))
 const mcpOptions = computed(() => mcps.value.map((item) => item.name))
 
 /* ---------------- 智能体表单：选择器与校验辅助 ---------------- */
@@ -1177,6 +1188,7 @@ function openModel(row?: AdminModel) {
   editingId.value = row?.name || ''
   editorType.value = 'models'
   reset(modelForm)
+  modelTestResult.value = null
   if (row) {
     Object.assign(modelForm, {
       ...row,
@@ -1191,13 +1203,44 @@ function openModel(row?: AdminModel) {
     })
     applyProviderDefault()
   }
+  modelForm.apiKey = ''
+  modelForm.clearApiKey = false
+  modelForm.hasApiKey = Boolean(row?.hasApiKey)
+  modelForm.apiKeyMasked = row?.apiKeyMasked || ''
   editorVisible.value = true
+}
+
+/** 保存前测试连接：使用当前草稿（含新填写的 Key），不写数据库。 */
+async function testModelConnection() {
+  if (!validateModel()) {
+    Object.keys(errors).forEach((key) => touched.add(key))
+    focusFirstError()
+    return
+  }
+
+  testingModel.value = true
+  modelTestResult.value = null
+  try {
+    const result = await api.testModelDraft({
+      ...modelPayload(),
+      name: editingId.value || modelForm.name,
+    })
+    modelTestResult.value = result
+    ElMessage.success(result.message || '连接成功')
+  } catch (error) {
+    const message = error instanceof ApiError ? error.message : String(error)
+    modelTestResult.value = { ok: false, error: message }
+    ElMessage.error(message)
+  } finally {
+    testingModel.value = false
+  }
 }
 
 function applyProviderDefault() {
   const defaults: Record<string, string> = {
     openai: 'https://api.openai.com/v1',
     'openai-compatible': 'https://api.openai.com/v1',
+    custom: 'https://api.openai.com/v1',
     deepseek: 'https://api.deepseek.com/v1',
     ollama: 'http://localhost:11434/v1',
     mock: '',
@@ -1206,8 +1249,10 @@ function applyProviderDefault() {
   const keys: Record<string, string> = {
     openai: 'OPENAI_API_KEY',
     'openai-compatible': 'OPENAI_API_KEY',
+    custom: 'OPENAI_API_KEY',
     deepseek: 'DEEPSEEK_API_KEY',
     'azure-openai': 'AZURE_OPENAI_API_KEY',
+    azure: 'AZURE_OPENAI_API_KEY',
   }
   modelForm.baseUrl = defaults[modelForm.provider] ?? ''
   if (!editingId.value || !modelForm.apiKeyEnv) {
@@ -1456,7 +1501,7 @@ function editorTitle() {
 function editorSubtitle() {
   return {
     agents: '配置模型、指令、运行上限与可用能力；保存后热更新运行时。',
-    models: '厂商、模型名与 endpoint 独立配置；密钥只保存环境变量名。',
+    models: '厂商、模型名与 endpoint 独立配置；密钥加密保存且只回显掩码。',
     tools: '内置模块控制全局工具行为；工具覆盖按名称启用或禁用。',
     mcp: 'stdio 启动本地进程，HTTP 连接 Streamable MCP 服务。',
     skills: '来源决定从哪里发现技能；智能体绑定只决定谁能用。',
@@ -1527,6 +1572,20 @@ function validateModel(): boolean {
   checkNumber('maxRetries', modelForm.maxRetries, 0, 10, '重试次数')
   if (modelForm.apiKeyEnv && !/^[A-Za-z_][A-Za-z0-9_]*$/.test(modelForm.apiKeyEnv)) {
     errors.apiKeyEnv = '请填写合法的环境变量名，例如 OPENAI_API_KEY'
+  }
+  // 密钥：新填值立即校验；留空表示保留已保存密钥；显式清除与填写互斥。
+  const apiKey = String(modelForm.apiKey || '').trim()
+  if (apiKey && modelForm.clearApiKey) {
+    errors.apiKey = '不能同时填写新密钥与勾选「清除已保存密钥」'
+  } else if (apiKey && (apiKey.length < 8 || apiKey.length > 512)) {
+    errors.apiKey = '密钥长度需在 8-512 之间'
+  } else if (apiKey && /\s/.test(apiKey)) {
+    errors.apiKey = '密钥不能包含空白字符'
+  } else if (!offline && modelKeyRequired.value && !editingId.value) {
+    const hasSaved = Boolean(modelForm.hasApiKey) && !modelForm.clearApiKey
+    if (!apiKey && !hasSaved && !modelForm.apiKeyEnv) {
+      errors.apiKey = '该厂商需要 API Key：请填写密钥，或填写已设置的环境变量名'
+    }
   }
   try {
     parseObject(modelForm.extraHeadersText, '附加请求头')
@@ -1724,6 +1783,8 @@ function modelPayload() {
     timeoutSeconds: modelForm.timeoutSeconds,
     maxRetries: modelForm.maxRetries,
     apiKeyEnv: modelForm.apiKeyEnv || '',
+    apiKey: String(modelForm.apiKey || '').trim(),
+    clearApiKey: Boolean(modelForm.clearApiKey),
     extraHeaders: parseObject(modelForm.extraHeadersText, '附加请求头'),
     description: modelForm.description || null,
     supportsVision: modelForm.supportsVision ?? null,
@@ -2181,12 +2242,17 @@ function emptyDescription(kind: TabName) {
               <code class="cell-code" :title="row.baseUrl || '厂商默认'">{{ row.baseUrl || '厂商默认' }}</code>
             </template>
           </el-table-column>
-          <el-table-column label="密钥来源" width="190">
+          <el-table-column label="密钥" width="210">
             <template #default="{ row }">
-              <el-tag size="small" :type="row.hasCredentials ? 'success' : 'warning'" effect="plain">
+              <el-tag v-if="row.hasApiKey" size="small" type="success" effect="plain">
+                {{ row.apiKeyMasked || '已加密保存' }}
+              </el-tag>
+              <el-tag v-else size="small" :type="row.hasCredentials ? 'success' : 'warning'" effect="plain">
                 {{ row.hasCredentials ? (row.keySource || '已配置') : '未检测到' }}
               </el-tag>
-              <div class="cell-sub">{{ row.apiKeyEnv || 'provider 回退链' }}</div>
+              <div class="cell-sub">
+                {{ row.hasApiKey ? '档案密钥（AES-GCM 密文）' : (row.apiKeyEnv || 'provider 回退链') }}
+              </div>
             </template>
           </el-table-column>
           <el-table-column label="启用" width="78" align="center">
@@ -3262,6 +3328,10 @@ function emptyDescription(kind: TabName) {
                   <el-form-item label="模型厂商" :error="errors.provider">
                     <el-select v-model="modelForm.provider" style="width: 100%" @change="applyProviderDefault">
                       <el-option
+                        v-if="modelForm.provider && !providers.some(item => item.name === modelForm.provider)"
+                        :label="`${modelForm.provider} · 兼容别名（当前档案）`" :value="modelForm.provider"
+                      />
+                      <el-option
                         v-for="provider in providers" :key="provider.name"
                         :label="`${provider.name} · ${provider.description}`" :value="provider.name"
                       />
@@ -3288,7 +3358,7 @@ function emptyDescription(kind: TabName) {
               <section class="config-section">
                 <div class="section-head">
                   <span class="section-index">02</span>
-                  <div><h3>连接与鉴权</h3><p>endpoint、超时与密钥引用；密钥值不会写入数据库。</p></div>
+                  <div><h3>连接与鉴权</h3><p>endpoint、超时与密钥；密钥加密保存且只回显掩码。</p></div>
                 </div>
                 <div class="form-grid">
                   <el-form-item label="Base URL / Endpoint" class="full" :error="errors.baseUrl">
@@ -3302,6 +3372,24 @@ function emptyDescription(kind: TabName) {
                     <el-input v-model="modelForm.apiKeyEnv" placeholder="OPENAI_API_KEY" @input="clearError('apiKeyEnv')" />
                     <p class="field-hint">运行时读取该环境变量；留空使用 provider 内置回退链。</p>
                   </el-form-item>
+                  <el-form-item label="API Key" :error="errors.apiKey" class="full">
+                    <el-input
+                      v-model="modelForm.apiKey" type="password" show-password
+                      :placeholder="modelForm.hasApiKey
+                        ? `已保存 ${modelForm.apiKeyMasked || '******'}，留空保持不变`
+                        : (modelKeyRequired ? 'sk-...（该厂商必填）' : '本地模型可留空')"
+                      @input="clearError('apiKey')"
+                    />
+                    <p class="field-hint">
+                      直接填写的密钥以 AES-GCM 加密落库，列表与接口只返回掩码；编辑时留空表示保留原密钥。
+                    </p>
+                    <el-checkbox
+                      v-if="modelForm.hasApiKey" v-model="modelForm.clearApiKey"
+                      @change="clearError('apiKey')"
+                    >
+                      清除已保存的密钥
+                    </el-checkbox>
+                  </el-form-item>
                   <el-form-item label="超时（秒）" :error="errors.timeoutSeconds">
                     <el-input-number v-model="modelForm.timeoutSeconds" :min="5" :max="3600" style="width: 100%" />
                   </el-form-item>
@@ -3309,6 +3397,20 @@ function emptyDescription(kind: TabName) {
                     <el-input-number v-model="modelForm.maxRetries" :min="0" :max="10" style="width: 100%" />
                   </el-form-item>
                 </div>
+                <div style="display: flex; gap: 10px; align-items: center; flex-wrap: wrap; margin: 0 0 12px">
+                  <el-button :icon="Connection" :loading="testingModel" @click="testModelConnection">测试连接</el-button>
+                  <span class="field-hint">使用当前表单值发起一次最小对话，不会写入数据库。</span>
+                </div>
+                <el-alert
+                  v-if="modelTestResult"
+                  :type="modelTestResult.ok ? 'success' : 'error'"
+                  :closable="false" show-icon
+                  :title="modelTestResult.ok ? (modelTestResult.message || '连接成功') : (modelTestResult.error || '连接失败')"
+                  :description="modelTestResult.ok
+                    ? `${modelTestResult.provider} / ${modelTestResult.model} · 延迟 ${modelTestResult.latencyMs}ms · 密钥来源 ${modelTestResult.keySource || '无'}`
+                    : '请根据提示检查密钥、endpoint、网络或代理设置。'"
+                  style="margin-bottom: 12px"
+                />
                 <el-form-item label="附加请求头（JSON）" :error="errors.extraHeaders">
                   <el-input v-model="modelForm.extraHeadersText" type="textarea" :rows="4" class="code-input" />
                   <p class="field-hint">例如自定义网关需要的 X-Org；不要在这里写密钥。</p>

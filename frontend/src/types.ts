@@ -448,9 +448,26 @@ export interface AdminModel {
   isDefault: boolean
   hasCredentials: boolean
   keySource?: string | null
+  /** 是否在档案内保存了 API Key（仅密文；接口不回显明文）。 */
+  hasApiKey?: boolean
+  /** 已保存密钥的掩码展示，例如 sk-******abcd。 */
+  apiKeyMasked?: string | null
   /** 是否支持图片输入；null 表示按厂商默认（mock 为 true，其它为 false）。 */
   supportsVision?: boolean | null
   updatedAt: string
+}
+
+/** 模型连通性测试结果（/api/admin/models/test 与 /api/admin/models/{name}/test）。 */
+export interface ModelTestResult {
+  ok: boolean
+  offline?: boolean
+  provider?: string
+  model?: string
+  keySource?: string | null
+  latencyMs?: number
+  message?: string
+  sample?: string
+  error?: string
 }
 
 /** 单个技能详情（/api/skills/{name}）。 */

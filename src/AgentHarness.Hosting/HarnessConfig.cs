@@ -337,9 +337,17 @@ public sealed class ModelSettings
     /// <summary>
     /// 密钥引用：优先读取该环境变量的值作为 API Key。
     /// 留空时按 provider 使用内置回退链（HARNESS_API_KEY / OPENAI_API_KEY / DEEPSEEK_API_KEY / AZURE_OPENAI_API_KEY）。
-    /// 配置中永远不保存密钥本身。
+    /// 配置文件不保存密钥本身；数据库档案可用 <see cref="ApiKey"/>（加密列解密后注入）。
     /// </summary>
     public string? ApiKeyEnv { get; set; }
+
+    /// <summary>
+    /// 数据库模型档案中保存的 API Key（运行时解密后注入）。
+    /// 不参与配置序列化/反序列化，避免明文回写到 appsettings 或接口输出；
+    /// 非空时优先级高于 <see cref="ApiKeyEnv"/> 与内置回退链。
+    /// </summary>
+    [JsonIgnore]
+    public string? ApiKey { get; set; }
 
     public string? Description { get; set; }
 
@@ -1275,14 +1283,20 @@ public static class ConfigLoader
 
     /// <summary>
     /// 密钥解析顺序：
+    /// 0) 数据库档案加密保存的密钥（<see cref="ModelSettings.ApiKey"/>，仅运行时注入）；
     /// 1) model.apiKeyEnv 指定的环境变量（每模型可独立引用不同密钥）；
     /// 2) HARNESS_API_KEY；
     /// 3) provider 专属变量；
     /// 4) 常见 OpenAI 兼容变量回退。
-    /// 返回值包含变量名（用于诊断，不暴露密钥）。
+    /// 返回值包含变量名/来源（用于诊断，不暴露密钥）。
     /// </summary>
     private static (string? ApiKey, string? Source) ResolveApiKey(ModelSettings settings)
     {
+        if (!string.IsNullOrWhiteSpace(settings.ApiKey))
+        {
+            return (settings.ApiKey.Trim(), "模型档案密钥");
+        }
+
         if (!string.IsNullOrWhiteSpace(settings.ApiKeyEnv))
         {
             string name = settings.ApiKeyEnv.Trim();
@@ -1440,7 +1454,9 @@ public static class ConfigLoader
             ? new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
             : new Dictionary<string, string>(source.ExtraHeaders, StringComparer.OrdinalIgnoreCase),
         ApiKeyEnv = source.ApiKeyEnv,
+        ApiKey = source.ApiKey,
         Description = source.Description,
+        SupportsVision = source.SupportsVision,
     };
 
     /// <summary>把生效配置序列化为诊断 JSON（不含密钥，连接串密码会脱敏）。</summary>

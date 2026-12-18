@@ -2,7 +2,7 @@ import type {
   AdminAgent, AdminDatabase, AdminMcp, AdminModel, AdminModelProvider, AdminPlugins, AdminRole, AdminSkill, AdminTool,
   AdminUser, AgentProfile, AgentSkillBinding, AuthAuditEntry, AuthLoginSession, AuthMe, AuthSession, BackgroundTask,
   MenuCatalogResponse,
-  MenuNode, Meta, MutationResult, NotificationItem, NotificationPage, AnnouncementInput, PermissionDef, RolePreview,
+  MenuNode, Meta, MutationResult, ModelTestResult, NotificationItem, NotificationPage, AnnouncementInput, PermissionDef, RolePreview,
   SessionDetail, SessionSummary, SkillBindingMigration,
   SkillCatalogItem, SlashCommand,
   SkillConflict, SkillDetail, SkillFileContent, SkillIntegrationSource, SkillTreeNode,
@@ -355,6 +355,9 @@ export const api = {
   setDefaultModel: (name: string) => request<MutationResult>(`/api/admin/models/${encodeURIComponent(name)}/default`, { method: 'POST' }),
   toggleModel: (name: string, enabled: boolean) =>
     request<MutationResult>(`/api/admin/models/${encodeURIComponent(name)}/toggle`, json({ enabled })),
+  testModelDraft: (body: unknown) => request<ModelTestResult>('/api/admin/models/test', json(body)),
+  testModel: (name: string) =>
+    request<ModelTestResult>(`/api/admin/models/${encodeURIComponent(name)}/test`, { method: 'POST' }),
   adminPlugins: () => request<AdminPlugins>('/api/admin/plugins'),
 
   skillDetail: (name: string, agent?: string) =>

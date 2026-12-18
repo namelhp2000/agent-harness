@@ -254,7 +254,8 @@ public sealed class SkillConfigEntity
 
 /// <summary>
 /// 模型配置表：每个智能体可引用不同模型档案。
-/// 密钥不落库，只保存环境变量名（ApiKeyEnv），由运行时解析。
+/// 密钥支持两种来源：档案内直接保存（<see cref="ApiKeyCipher"/>，AES-GCM 密文，接口只回显掩码）
+/// 或引用环境变量（<see cref="ApiKeyEnv"/>，仅保存变量名）。运行时优先使用档案密钥。
 /// </summary>
 [SugarTable("ah_models", "模型档案")]
 [SugarIndex("ix_ah_models_provider", nameof(Provider), OrderByType.Asc)]
@@ -285,6 +286,14 @@ public sealed class ModelConfigEntity
     /// <summary>密钥所在环境变量名；为空表示使用 provider 内置回退链。</summary>
     [SugarColumn(ColumnName = nameof(ApiKeyEnv), Length = 128, IsNullable = true, ColumnDescription = "密钥环境变量名（不存密钥）")]
     public string? ApiKeyEnv { get; set; }
+
+    /// <summary>
+    /// 档案内保存的 API Key 密文（AES-GCM，格式 enc:v1:base64）。
+    /// 为 null 表示未保存密钥，运行时回落到 <see cref="ApiKeyEnv"/> 与 provider 内置回退链；
+    /// 明文永不落库，也不会通过管理接口返回。
+    /// </summary>
+    [SugarColumn(ColumnName = nameof(ApiKeyCipher), ColumnDataType = "TEXT", IsNullable = true, ColumnDescription = "API Key 密文（AES-GCM，不存明文）")]
+    public string? ApiKeyCipher { get; set; }
 
     [SugarColumn(ColumnName = nameof(ExtraHeadersJson), ColumnDataType = "TEXT", IsNullable = true, ColumnDescription = "额外请求头 JSON")]
     public string? ExtraHeadersJson { get; set; }
