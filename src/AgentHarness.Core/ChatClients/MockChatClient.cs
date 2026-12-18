@@ -105,6 +105,17 @@ public sealed class MockChatClient : IChatClient
                     ChatFinishReason.Stop));
             }
 
+            if (previousToolName == "ask_user" && result is not null)
+            {
+                string answer = result.Result;
+                return Task.FromResult(new ChatResponse(
+                    ChatMessage.Assistant(
+                        $"（离线 Mock 模型）已收到你的澄清：{answer}\n\n" +
+                        "我会按这个范围继续执行。这条链路演示了：模型调用 ask_user → 运行挂起 → 用户回答 → " +
+                        "回答作为工具结果回填 → 同一轮继续生成最终回答。"),
+                    ChatFinishReason.Stop));
+            }
+
             string summary = result is null ? "（没有结果）" : Truncate(result.Result, 1200);
             return Task.FromResult(new ChatResponse(
                 ChatMessage.Assistant(
@@ -148,6 +159,18 @@ public sealed class MockChatClient : IChatClient
                     title = "Mock 后台任务",
                 })));
             }
+        }
+
+        // 反问 / 澄清演示：仅当运行时装了 ask_user 工具时触发，便于离线验证挂起-回答-恢复链路。
+        if (FindTool(options, "ask_user") is AITool askTool &&
+            Contains(text, "信息不全", "先问我", "向我提问", "澄清一下"))
+        {
+            return Task.FromResult(ToolCall(askTool.Name, JsonSerializer.Serialize(new
+            {
+                question = "请补充这个任务的目标与范围？",
+                options = new[] { "只做演示", "按默认范围处理" },
+                allowFreeText = true,
+            })));
         }
 
         if (Contains(text, "技能", "skill"))

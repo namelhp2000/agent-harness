@@ -6,7 +6,15 @@ using AgentHarness.Hosting;
 namespace AgentHarness.Web;
 
 /// <summary>聊天请求：Message 为文本，Images 为可选图片（data URL 或 http(s) 直链）。</summary>
-public sealed record ChatRequest(string? SessionId, string Message, string? Agent = null, IReadOnlyList<ChatImageInput>? Images = null);
+public sealed record ChatRequest(
+    string? SessionId,
+    string Message,
+    string? Agent = null,
+    IReadOnlyList<ChatImageInput>? Images = null,
+    string? ResumeElicitationId = null);
+
+/// <summary>回答一个反问；dismissed=true 表示跳过（不回答，结束本轮）。</summary>
+public sealed record ElicitationAnswerRequest(string? Answer, IReadOnlyList<string>? Selected = null, bool Dismissed = false);
 
 /// <summary>会话时间线中的图片（前端直接渲染缩略图）。</summary>
 public sealed record ChatImageDto(string Url, string? Name, string? MediaType, int? SizeBytes);
@@ -93,7 +101,8 @@ public sealed record SessionDetailDto(
     int MessageCount,
     long TokenEstimate,
     IReadOnlyList<TimelineItemDto> Items,
-    FileRollbackDto? Rollback = null);
+    FileRollbackDto? Rollback = null,
+    PendingElicitationState? PendingElicitation = null);
 
 public sealed record ToolInfoDto(
     string Name,
@@ -167,7 +176,11 @@ public sealed record MetaDto(
     ChatUiInfoDto? ChatUi = null,
     IReadOnlyList<ProjectRuleDto>? ProjectRules = null,
     RepoMapDto? RepoMap = null,
-    HooksInfoDto? Hooks = null);
+    HooksInfoDto? Hooks = null,
+    ElicitationInfoDto? Elicitation = null);
+
+/// <summary>反问 / 澄清能力开关（前端据此显示提示与倒计时）。</summary>
+public sealed record ElicitationInfoDto(bool Enabled, bool Preflight, bool Tool, int TimeoutSeconds);
 
 /// <summary>仓库地图摘要（不含正文）：文件/目录数量、语言分布与生成时间。</summary>
 public sealed record RepoMapDto(

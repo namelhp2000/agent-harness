@@ -54,6 +54,9 @@ public sealed class HarnessConfig
     /// <summary>运行中消息注入（对应 agent-framework 的 MessageInjectingChatClient）。</summary>
     public MessageInjectionSettings MessageInjection { get; set; } = new();
 
+    /// <summary>反问 / 澄清：信息不全时先提问，回答后继续本轮。</summary>
+    public ElicitationSettings Elicitation { get; set; } = new();
+
     /// <summary>评测循环（对应 agent-framework 的 LoopAgent）。</summary>
     public LoopAgentSettings LoopAgent { get; set; } = new();
 
@@ -821,6 +824,47 @@ public sealed class MessageInjectionSettings
 
     /// <summary>单轮运行最多注入的消息数。</summary>
     public int MaxQueuedMessages { get; set; } = 8;
+}
+
+/// <summary>
+/// 反问 / 澄清配置。判定有两层：preflight 用确定性规则在模型调用前短路，
+/// tool 把 ask_user 暴露给模型自行判断；两层共用同一套暂停/恢复链路。
+/// </summary>
+public sealed class ElicitationSettings
+{
+    public bool Enabled { get; set; } = true;
+
+    /// <summary>是否启用确定性规则的前置判定。</summary>
+    public bool Preflight { get; set; } = true;
+
+    /// <summary>是否向模型暴露 ask_user 工具。</summary>
+    public bool Tool { get; set; } = true;
+
+    /// <summary>等待回答的秒数；超时按「未回答」处理，本轮结束。</summary>
+    public int TimeoutSeconds { get; set; } = 300;
+
+    /// <summary>自定义规则；为空时使用内置规则（见 ElicitationDetector.DefaultRules）。</summary>
+    public List<ElicitationRuleSettings> Rules { get; set; } = [];
+}
+
+/// <summary>单条反问规则：命中任一关键词且缺少任一必备信息时触发。</summary>
+public sealed class ElicitationRuleSettings
+{
+    public string Id { get; set; } = "rule";
+
+    public List<string> Keywords { get; set; } = [];
+
+    /// <summary>出现任一即表示信息完整、不再反问。</summary>
+    public List<string> RequireAny { get; set; } = [];
+
+    public string Question { get; set; } = string.Empty;
+
+    public List<string> Options { get; set; } = [];
+
+    public bool AllowFreeText { get; set; } = true;
+
+    /// <summary>仅对不超过该长度的消息生效；null 表示不限制。</summary>
+    public int? MaxLength { get; set; }
 }
 
 public sealed class LoopAgentSettings
@@ -1949,6 +1993,29 @@ public static class ConfigValidator
         if (config.MessageInjection.MaxQueuedMessages is < 1 or > 100)
         {
             result.Errors.Add("messageInjection.maxQueuedMessages 必须在 1-100 之间。");
+        }
+
+        if (config.Elicitation.TimeoutSeconds is < 5 or > 3600)
+        {
+            result.Errors.Add("elicitation.timeoutSeconds 必须在 5-3600 之间。");
+        }
+
+        foreach (ElicitationRuleSettings rule in config.Elicitation.Rules)
+        {
+            if (string.IsNullOrWhiteSpace(rule.Question))
+            {
+                result.Errors.Add($"elicitation.rules[{rule.Id}].question 不能为空。");
+            }
+
+            if (rule.Keywords.Count == 0)
+            {
+                result.Errors.Add($"elicitation.rules[{rule.Id}].keywords 至少需要一个关键词。");
+            }
+
+            if (rule.MaxLength is <= 0)
+            {
+                result.Errors.Add($"elicitation.rules[{rule.Id}].maxLength 必须大于 0。");
+            }
         }
 
         if (config.LoopAgent.Enabled && config.LoopAgent.MaxAttempts is < 1 or > 10)

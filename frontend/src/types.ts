@@ -114,6 +114,8 @@ export interface Meta {
   } | null
   /** hooks 开关状态（不包含命令正文） */
   hooks?: { enabled: boolean; count: number; events: string[] } | null
+  /** 反问 / 澄清开关 */
+  elicitation?: { enabled: boolean; preflight: boolean; tool: boolean; timeoutSeconds: number } | null
 }
 
 /** 自定义斜杠命令（后端只做提示词展开，不执行外部命令）。 */
@@ -216,6 +218,17 @@ export interface SessionDetail {
     denied?: boolean | null
     run?: RunStats | null
   }[]
+  /** 刷新/重开后仍在等待回答的问题 */
+  pendingElicitation?: {
+    id: string
+    question: string
+    options: ElicitationOption[]
+    allowFreeText: boolean
+    timeoutSeconds: number
+    source: string
+    reason?: string | null
+    createdAt: string
+  } | null
 }
 
 export interface ApprovalRequest {
@@ -224,6 +237,23 @@ export interface ApprovalRequest {
   category: string
   argumentsJson: string
   timeoutSeconds: number
+  receivedAt: number
+}
+
+/** 反问 / 澄清：后端挂起的问题卡片。 */
+export interface ElicitationOption {
+  value: string
+  label?: string | null
+  description?: string | null
+}
+
+export interface ElicitationPrompt {
+  id: string
+  question: string
+  options: ElicitationOption[]
+  allowFreeText: boolean
+  timeoutSeconds: number
+  source: string
   receivedAt: number
 }
 

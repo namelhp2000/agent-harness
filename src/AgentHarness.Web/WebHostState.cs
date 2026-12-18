@@ -62,6 +62,7 @@ public sealed class WebHostState : IAsyncDisposable
         AgentRuntimeEntry defaultEntry,
         IAgentSessionStore store,
         ApprovalBroker approvals,
+        ElicitationBroker elicitations,
         HarnessDatabase? database,
         EventJournal? journal,
         OtlpTelemetryExporter? otlp,
@@ -82,6 +83,7 @@ public sealed class WebHostState : IAsyncDisposable
         this._backgroundAgents = backgroundAgents;
         this._ruleRepository = database is null ? null : new ApprovalRuleRepository(database);
         this.Approvals = approvals;
+        this.Elicitations = elicitations;
         this.Sessions = new SessionManager(store, config, repoRoot);
         this.ConfigReload = new ConfigReloadService(this);
         this.JournalSink = journal is null
@@ -135,6 +137,9 @@ public sealed class WebHostState : IAsyncDisposable
     public SessionManager Sessions { get; }
 
     public ApprovalBroker Approvals { get; }
+
+    /// <summary>反问 / 澄清 broker（问题卡片、回答与断流续跑）。</summary>
+    public ElicitationBroker Elicitations { get; }
 
     /// <summary>后台智能体宿主（未启用时为 null）。</summary>
     public BackgroundAgentManager? BackgroundAgents => this._backgroundAgents;
@@ -273,6 +278,7 @@ public sealed class WebHostState : IAsyncDisposable
         }
 
         var approvals = new ApprovalBroker(config.Approval.ToMode(), config.Web.ApprovalTimeoutSeconds, rules);
+        var elicitations = new ElicitationBroker(config.Elicitation.Enabled);
         BackgroundAgentManager? backgroundAgents = null;
         var entries = new Dictionary<string, AgentRuntimeEntry>(StringComparer.OrdinalIgnoreCase);
 
@@ -297,6 +303,7 @@ public sealed class WebHostState : IAsyncDisposable
             defaultEntry,
             store,
             approvals,
+            elicitations,
             database,
             config.Telemetry.Enabled ? new EventJournal(config.Telemetry.JournalPath) : null,
             WebRuntimeComposer.CreateOtlpExporter(config, logger),
@@ -419,6 +426,7 @@ public sealed class WebHostState : IAsyncDisposable
             this._toolCategories.Clear();
             this.Sessions.UpdateConfig(config);
             this.Approvals.UpdateTimeout(config.Web.ApprovalTimeoutSeconds);
+            this.Elicitations.UpdateConfig(config);
             foreach (AgentRuntimeEntry entry in entries.Values)
             {
                 foreach (AITool tool in entry.Runtime.Tools)
@@ -655,7 +663,12 @@ public sealed class WebHostState : IAsyncDisposable
                     this.Config.Web.Chat.CollapseToolDetails),
                 projectRules is { Count: > 0 } ? projectRules : null,
                 repoMap,
-                hooksInfo);
+                hooksInfo,
+                new ElicitationInfoDto(
+                    this.Config.Elicitation.Enabled,
+                    this.Config.Elicitation.Preflight,
+                    this.Config.Elicitation.Tool,
+                    this.Config.Elicitation.TimeoutSeconds));
 
             this._metaByAgent[key] = meta;
             return meta;

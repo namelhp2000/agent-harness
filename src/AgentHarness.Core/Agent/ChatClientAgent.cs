@@ -224,6 +224,14 @@ public sealed class ChatClientAgent : AIAgent
 
         while (state.Iterations < state.MaxIterations)
         {
+            // 反问前置闸门：只在新输入的第一轮、且规则命中时执行；命中后本轮不调用模型。
+            if (state.Iterations == 0 &&
+                await this.RunPreflightElicitationAsync(state, cancellationToken).ConfigureAwait(false))
+            {
+                finishReason = ChatFinishReason.Stop;
+                break;
+            }
+
             state.Iterations++;
             this.InjectMessages(state);
             await this.EnsureContextBudgetAsync(state, cancellationToken).ConfigureAwait(false);
@@ -297,6 +305,14 @@ public sealed class ChatClientAgent : AIAgent
 
         while (state.Iterations < state.MaxIterations)
         {
+            // 反问前置闸门：只在新输入的第一轮、且规则命中时执行；命中后本轮不调用模型。
+            if (state.Iterations == 0 &&
+                await this.RunPreflightElicitationAsync(state, cancellationToken).ConfigureAwait(false))
+            {
+                finishReason = ChatFinishReason.Stop;
+                break;
+            }
+
             state.Iterations++;
             this.InjectMessages(state);
             await this.EnsureContextBudgetAsync(state, cancellationToken).ConfigureAwait(false);
@@ -518,8 +534,72 @@ public sealed class ChatClientAgent : AIAgent
             ApprovalPolicy = options?.ApprovalPolicy ?? this._options.ApprovalPolicy,
             MessageProvider = this._options.EnableMessageInjection ? options?.MessageProvider : null,
             Checkpoint = options?.CheckpointAsync,
+            RunOptions = options,
+            Elicitation = options?.Elicitation,
+            InputText = string.Join("\n", inputMessages
+                .Where(message => !string.IsNullOrWhiteSpace(message.Text))
+                .Select(message => message.Text.Trim())),
+            InputMessageCount = inputMessages.Count(message => !string.IsNullOrWhiteSpace(message.Text)),
             Stopwatch = stopwatch,
         };
+    }
+
+    /// <summary>
+    /// 前置反问：用确定性规则判断「动作明确但对象缺失」，命中时把问题写入会话并挂起等待。
+    /// 返回值表示本轮是否应直接结束（未回答 / 超时 / 跳过）。
+    /// </summary>
+    private async Task<bool> RunPreflightElicitationAsync(RunState state, CancellationToken cancellationToken)
+    {
+        if (state.PreflightChecked)
+        {
+            return false;
+        }
+
+        state.PreflightChecked = true;
+        ElicitationRunOptions? elicitation = state.Elicitation;
+        if (elicitation is not { Preflight: true } ||
+            !elicitation.IsActive ||
+            state.InputMessageCount == 0 ||
+            string.IsNullOrWhiteSpace(state.InputText))
+        {
+            return false;
+        }
+
+        ElicitationRequest? request = ElicitationDetector.Detect(
+            state.InputText,
+            elicitation.Rules,
+            elicitation.TimeoutSeconds);
+        if (request is null)
+        {
+            return false;
+        }
+
+        // 问题先进入历史：即使等待中被取消/刷新，用户重新打开会话仍能看到问过什么。
+        ChatMessage question = ChatMessage.Assistant(request.Question);
+        this.Append(state, question);
+        state.ApiMessages.Add(question.Clone());
+        state.Sink.Emit(new TextDeltaEvent(request.Question));
+        await this.CheckpointAsync(state, cancellationToken).ConfigureAwait(false);
+
+        ElicitationTicket ticket = elicitation.Broker!.Begin(request, state.Session, state.Sink);
+
+        // pending 记录写入 StateBag 后再落一次检查点，保证进程异常时仍可恢复。
+        await this.CheckpointAsync(state, cancellationToken).ConfigureAwait(false);
+
+        ElicitationAnswer? answer = await elicitation.Broker
+            .WaitAsync(ticket, cancellationToken)
+            .ConfigureAwait(false);
+        if (answer is null)
+        {
+            state.Sink.Emit(new WarningEvent("未收到澄清回答，已结束本轮；可直接回复补充信息继续。"));
+            return true;
+        }
+
+        ChatMessage answerMessage = ChatMessage.User(answer.Answer);
+        this.Append(state, answerMessage);
+        state.ApiMessages.Add(answerMessage.Clone());
+        await this.CheckpointAsync(state, cancellationToken).ConfigureAwait(false);
+        return false;
     }
 
     /// <summary>运行中消息注入：每轮模型调用前轮询宿主提供的消息源。</summary>
@@ -605,7 +685,7 @@ public sealed class ChatClientAgent : AIAgent
                 try
                 {
                     results[index] = await this._toolInvoker
-                        .InvokeAsync(call, state.Tools, state.Session, state.Sink, state.ApprovalPolicy, cancellationToken)
+                        .InvokeAsync(call, state.Tools, state.Session, state.Sink, state.ApprovalPolicy, cancellationToken, state.RunOptions)
                         .ConfigureAwait(false);
                 }
                 finally
@@ -619,7 +699,7 @@ public sealed class ChatClientAgent : AIAgent
             for (int index = 0; index < calls.Count; index++)
             {
                 results[index] = await this._toolInvoker
-                    .InvokeAsync(calls[index], state.Tools, state.Session, state.Sink, state.ApprovalPolicy, cancellationToken)
+                    .InvokeAsync(calls[index], state.Tools, state.Session, state.Sink, state.ApprovalPolicy, cancellationToken, state.RunOptions)
                     .ConfigureAwait(false);
             }
         }
@@ -926,6 +1006,16 @@ public sealed class ChatClientAgent : AIAgent
         public Func<IReadOnlyList<ChatMessage>>? MessageProvider { get; init; }
 
         public Func<AgentSession, CancellationToken, Task>? Checkpoint { get; init; }
+
+        public AgentRunOptions? RunOptions { get; init; }
+
+        public ElicitationRunOptions? Elicitation { get; init; }
+
+        public string InputText { get; init; } = string.Empty;
+
+        public int InputMessageCount { get; init; }
+
+        public bool PreflightChecked { get; set; }
 
         public UsageDetails Usage { get; set; } = new(0, 0);
 

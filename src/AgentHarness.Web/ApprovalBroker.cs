@@ -402,6 +402,31 @@ public sealed class SseEventSink : IAgentEventSink
             name = e.ToolName,
             approved = e.Approved,
         }),
+        ElicitationRequestedEvent e => new SseMessage("elicitation_required", new
+        {
+            id = e.Id,
+            question = e.Question,
+            options = e.Options.Select(option => new
+            {
+                value = option.Value,
+                label = option.Label,
+                description = option.Description,
+            }),
+            allowFreeText = e.AllowFreeText,
+            timeoutSeconds = e.TimeoutSeconds,
+            source = e.Source,
+        }),
+        ElicitationAnsweredEvent e => new SseMessage("elicitation_answered", new
+        {
+            id = e.Id,
+            answer = e.Answer,
+            source = e.Source,
+        }),
+        ElicitationCancelledEvent e => new SseMessage("elicitation_cancelled", new
+        {
+            id = e.Id,
+            reason = e.Reason,
+        }),
         MessageInjectedEvent e => new SseMessage("message_injected", new
         {
             role = e.Role.ToString().ToLowerInvariant(),

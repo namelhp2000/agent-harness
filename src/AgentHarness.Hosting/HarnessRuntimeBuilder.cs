@@ -1,3 +1,4 @@
+using AgentHarness.Abstractions.Agent;
 using AgentHarness.Abstractions.Chat;
 using AgentHarness.Abstractions.Tools;
 using AgentHarness.Core.Agent;
@@ -100,6 +101,7 @@ public static class HarnessRuntimeBuilder
             SkillScriptTimeout = TimeSpan.FromSeconds(config.Skills.ScriptTimeoutSeconds),
             ApprovalPolicy = approval,
             EnableMessageInjection = profile.EnableMessageInjection,
+            EnableElicitationTool = config.Elicitation.Enabled && config.Elicitation.Tool,
             ToolFilter = CombineToolFilters(
                 BuildToolFilter(agent.Tools),
                 BuildToolFilter(new ToolSelectionSettings { Exclude = [.. config.ToolExcludes] })),
@@ -201,6 +203,20 @@ public static class HarnessRuntimeBuilder
 
         return options;
     }
+
+    /// <summary>把配置规则翻译成运行期规则；为空时由 Core 使用内置规则。</summary>
+    public static IReadOnlyList<ElicitationRule> BuildElicitationRules(HarnessConfig config)
+        => config.Elicitation.Rules
+            .Where(rule => !string.IsNullOrWhiteSpace(rule.Question) && rule.Keywords.Count > 0)
+            .Select(rule => new ElicitationRule(
+                string.IsNullOrWhiteSpace(rule.Id) ? "rule" : rule.Id,
+                [.. rule.Keywords],
+                [.. rule.RequireAny],
+                rule.Question,
+                [.. rule.Options],
+                rule.AllowFreeText,
+                rule.MaxLength))
+            .ToList();
 
     /// <summary>把配置翻译为 hook 运行时参数（默认关闭；命令仅来自管理员配置）。</summary>
     public static HookOptions BuildHookOptions(HarnessConfig config)
