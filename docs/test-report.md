@@ -4268,3 +4268,74 @@ R2 关键事件：`tool_start {name:"", category:"unknown"}` → `tool_end {isEr
 - 截图来自无头 Chrome 模拟 390 宽度，非真机；只覆盖暗色主题。
 - 未能获取用户原始请求体/分片日志（截图来自用户环境），因此“空名由哪一家厂商的哪种分片形态产生”
   无法唯一确认；已用四种假设（空 name 覆盖、迟到分片、分片拼接、legacy function_call）逐一覆盖。
+
+## 63. web-search 无法执行（planner 切换 execute 后缺 run_skill_script）修复（2026-12-18，起点 HEAD `1050633`）
+
+### 63.1 根因
+
+不是技能扫描或 `run_skill_script` 注入代码失效，而是 **planner 档案的静态工具裁剪**：
+
+| 证据 | 结论 |
+| --- | --- |
+| 截图可用工具集与 `ah_agents.planner` 完全一致（无 `http_get`/`memory_*`/`demo__*`） | 会话使用 planner 档案 |
+| `ah_agents.planner` 的 `ToolsJson` 为只读白名单，`SkillsJson.enableScripts=false` | 脚本工具在装配阶段就不创建 |
+| `set_agent_mode` 只改运行时受限模式，不改档案工具表 | 切到 execute 后仍缺 `run_skill_script` |
+| 技能 `scripts/search.py` 可被 `read_skill_resource` 读取 | 技能扫描正常；“可读”不等于“可执行” |
+
+结论：这是 **配置/架构缺陷**（plan 模式能力被错误地做成静态裁剪），不是网络或技能代码缺陷。
+用户环境的 `web-search` v2.2.0 技能本身未随仓库提供，本轮用同结构临时技能
+（SKILL.md + `scripts/search.py`，Bing HTML 解析、标准库实现）走同一生产链路验证。
+
+### 63.2 改动
+
+- `planner` 种子恢复完整工具表与全局脚本开关；plan 模式继续由运行时拦截写/命令/脚本。
+- 新增 `PlannerCapabilityMigrator`（`agents.planner.execution.v1`）：仅迁移平台种子且仍是旧
+  只读裁剪形态的 planner，修复已有数据库，不覆盖用户自定义档案。
+- `AgentSkillsProvider`：脚本被关闭时在系统提示中明确写出原因与开启路径，避免“工具缺失”误判。
+- `SkillScriptRunner`：超时显式杀掉整棵进程树；stdout/stderr 各限 200k 字符；非零退出码
+  统一转为“错误：脚本退出码 N”，保证工具卡片与模型上下文按错误处理。
+- 分类兜底：上下文提供器工具（`set_agent_mode` 等）在 meta 探测前不再被误标为 unknown。
+
+### 63.3 三轮验证
+
+| 轮次 | 方式 | 结果 |
+| --- | --- | --- |
+| R1 工具注入与权限 | 自测 102/102；planner 迁移后 `/api/meta` 含 `run_skill_script`、`write_file`、`http_get`；`researcher` 仍无脚本工具 | 通过 |
+| R2 真实联网 3 次 | Web 5170 + 本地 OpenAI 兼容桩驱动 planner：`set_agent_mode execute` → `run_skill_script` → 真实 Bing 请求 | 3/3 通过，见下表 |
+| R3 前端展示与错误路径 | 暗色 + 390：展开工具卡片看到 `http_status/count/results/url`；缺失脚本错误可读；控制台 0 错误 | 通过 |
+
+**R2 真实联网明细**（均为 `exit_code=0`、`isError=false`、HTTP 200）：
+
+| # | 查询 | 工具耗时 | 脚本内耗时 | 条数 | 可核验链接（前 3） |
+| --- | --- | --- | --- | --- | --- |
+| 1 | OpenAI Agents SDK | 426.5 ms | 256 ms | 5 | https://openai.github.io/openai-agents-python/ · https://github.com/openai/openai-agents-python |
+| 2 | microsoft agent-framework github | 422.0 ms | 261 ms | 5 | https://github.com/microsoft/agent-framework · https://learn.microsoft.com/en-us/agent-framework/overview/ |
+| 3 | Gitee Agent Harness | 404.5 ms | 249 ms | 5 | https://gitee.com/ · https://gitee.com/explore |
+
+说明：结果来自实时 Bing 搜索页，不是模型记忆；第 3 条查询返回 Gitee 门户页，
+属于搜索排序结果，已在限制中注明。
+
+### 63.4 构建与截图
+
+| 项目 | 结果 |
+| --- | --- |
+| `dotnet build AgentHarness.sln` | **0 警告 / 0 错误** |
+| 自测 | **102/102**（新增技能脚本边界 + planner 能力 2 组） |
+| 前端控制台 | 0 错误；390 宽度 `scrollWidth=390` |
+
+- [web-search 真实结果（展开，暗色）](../screenshots/web-search-r3-result-expanded-dark.png)
+- [web-search 真实结果（390）](../screenshots/web-search-r3-result-390-dark.png)
+- [脚本不存在错误路径（暗色）](../screenshots/web-search-r3-error-dark.png)
+- [脚本不存在错误路径（390）](../screenshots/web-search-r3-error-390-dark.png)
+
+### 63.5 提交
+
+本轮提交 SHA：`待回填`。
+
+### 63.6 限制
+
+- 仓库内没有用户环境那份 `web-search` v2.2.0 技能，本轮用同结构临时技能验证；未逐行审计其
+  manifest/依赖。若其脚本依赖 `requests`/`bs4` 等未安装包，仍会返回可读的非零退出错误。
+- 模型侧使用 OpenAI 兼容桩驱动工具调用（环境无厂商密钥），搜索脚本与网络请求是真实的；
+  未验证真实厂商模型对工具结果的二次总结质量。
+- Bing 结果受地区/排序影响，查询 3 未命中目标仓库；仅证明链路真实联网且结果可核验。

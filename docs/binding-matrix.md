@@ -186,3 +186,11 @@
 5. **HTTP MCP 为自建桩**：验证的是传输与协议链路，未覆盖第三方服务器（如 SSE 长连接、鉴权头、会话恢复）。
 6. **数据库与种子漂移**：`ah_agents` 是可编辑配置源，种子不会覆盖既有行；例如既有库里 `planner.mode=execute`，而 seed 为 `plan`。全新库验证结果与本仓库 seed 一致。
 7. **本地导入技能**：`skills/imported/web-search` 属于运行期数据（未纳入版本管理），部署时需放在持久化卷，否则矩阵中的「imported 来源」用例会缺项。
+
+### 2026-12-18 更正：planner 不再静态裁剪工具
+
+上表 `planner` 的只读白名单与 `enableScripts=false` 属于旧种子/迁移行为，已修正：
+`planner` 保留完整工具表与脚本能力，plan 模式由运行时拦截写/命令/脚本，切换到 execute 后
+`run_skill_script`、`write_file`、`http_get` 等即可用（仍受审批规则约束）。
+历史库由 `PlannerCapabilityMigrator` 一次性迁移；`researcher` 仍保持脚本关闭的只读档案。
+因此上表 `planner` 行的工具数量与“不含脚本工具”描述仅代表修正前快照。

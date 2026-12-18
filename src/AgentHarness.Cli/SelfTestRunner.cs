@@ -141,6 +141,8 @@ internal static partial class SelfTestRunner
             await RunTestAsync("工具名解析：空名/迟到分片/分片拼接/legacy function_call", TestToolNameParsingAsync);
             await RunTestAsync("工具名兜底：空名与未知名拒绝执行且错误可读", () => TestToolNameRejectionAsync(logger));
             await RunTestAsync("工具名端到端：空名不崩溃 / ask_user 恢复 / legacy 执行", () => TestToolNameEndToEndAsync(logger));
+            await RunTestAsync("技能脚本边界：成功/非零退出/超时终止/非法 JSON/路径穿越/无网络", () => TestSkillScriptRuntimeAsync(workRoot, logger));
+            await RunTestAsync("planner 能力：不静态裁剪工具，execute 后可执行脚本", TestPlannerCapabilitySeedAsync);
         }
         finally
         {

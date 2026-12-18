@@ -10,6 +10,7 @@ using AgentHarness.Core.Mcp;
 using AgentHarness.Core.Providers;
 using AgentHarness.Core.Sessions;
 using AgentHarness.Core.Skills;
+using AgentHarness.Core.Tools;
 using AgentHarness.Data;
 using AgentHarness.Hosting;
 using AgentHarness.Hosting.Configuration;
@@ -357,7 +358,12 @@ public sealed class WebHostState : IAsyncDisposable
                 .RunAsync(this._database, catalogNames, this.Logger, cancellationToken)
                 .ConfigureAwait(false);
             this.SkillBindingMigration = report;
-            if (report.Converted == 0)
+
+            // 旧 planner 档案把工具按 plan 模式静态裁掉，切换 execute 后仍缺 run_skill_script 等能力。
+            int plannerConverted = await PlannerCapabilityMigrator
+                .RunAsync(this._database, this.Logger, cancellationToken)
+                .ConfigureAwait(false);
+            if (report.Converted == 0 && plannerConverted == 0)
             {
                 return;
             }
@@ -535,6 +541,19 @@ public sealed class WebHostState : IAsyncDisposable
             !toolName.Contains("__", StringComparison.Ordinal))
         {
             return "skill";
+        }
+
+        // 上下文提供器注入的工具在 /api/meta 探测前不在 _toolCategories 中：
+        // 这些名字是确定的系统工具，不能误标成 unknown。
+        if (toolName.Equals(ElicitationTools.AskUserToolName, StringComparison.OrdinalIgnoreCase))
+        {
+            return "elicitation";
+        }
+
+        if (toolName is "get_agent_mode" or "set_agent_mode" ||
+            toolName.StartsWith("background_", StringComparison.OrdinalIgnoreCase))
+        {
+            return "general";
         }
 
         // 不在当前工具表中的名字（模型幻觉 / 旧会话里已移除的工具）统一标记 unknown，

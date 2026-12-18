@@ -291,3 +291,24 @@ Anthropic Agent Skills 规范要点：
 | 档案 `mode` 已存在 | 跳过 | 幂等 |
 
 迁移在 Web 启动时执行（`SkillBindingMigrator`），转换后重新应用数据库配置并重建运行时；报告中每个档案的语义变化写入 `warnings`，`/api/admin/skills` 返回 `migration`，前端以提示条展示。多个技能同名冲突仍按 `inline > imported > external > builtin > mcp > class` 保留一个。
+
+## 9. planner 模式切换与脚本工具注入（2026-12-18 修正）
+
+旧种子/迁移把 `planner` 的写文件、`run_command`、脚本与网络工具按 **plan 模式** 静态裁掉。
+`set_agent_mode` 只改变运行时受限模式，不会改变工具表，因此切到 execute 后仍然没有
+`run_skill_script`，`web-search` 这类依赖脚本的技能只能报“缺少工具”。
+
+修正后的语义：
+
+- `planner` 档案不再静态裁剪工具，也不单独关闭 `enableScripts`；plan 模式由
+  `AgentModeProvider` 在运行时拦截需要审批的写/命令/脚本工具（返回可读错误），
+  切换到 execute 后即可按审批规则执行。
+- 已存在的历史库由 `PlannerCapabilityMigrator`（标记 `agents.planner.execution.v1`）
+  一次性修复；只处理平台种子且仍是旧只读裁剪形态的 `planner`，不覆盖用户自定义档案。
+- `researcher` 仍保持只读定位（脚本关闭）；需要技能脚本时应显式开启或改用默认档案。
+- 档案关闭脚本时，系统提示会明确写“`run_skill_script` 不在工具表中”及开启路径，
+  避免模型把“能力关闭”误判成“工具丢失”。
+
+脚本执行边界：工作目录固定为技能目录、路径逃逸拒绝、按解释器白名单启动（无 shell）、
+默认 60s 超时且超时会杀掉整棵进程树、stdout/stderr 各限制 200k 字符；非零退出码转换为
+`错误：脚本退出码 N`，确保工具运行时按 `isError` 回传。

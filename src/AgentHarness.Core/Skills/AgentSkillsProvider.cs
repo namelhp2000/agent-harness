@@ -119,6 +119,16 @@ public sealed class AgentSkillsProvider : AIContextProvider
             sb.AppendLine($"- `{skill.Name}`{source}: {skill.Description}{extras}");
         }
 
+        // 脚本被档案关闭时，必须让模型明确知道“不是技能缺失，而是脚本能力未启用”，
+        // 否则会出现“技能存在、脚本可读，但工具表里没有 run_skill_script”的误判。
+        if (!this._options.EnableScripts && skills.Any(skill => skill.Scripts.Count > 0))
+        {
+            sb.AppendLine();
+            sb.AppendLine("注意：当前智能体档案已关闭技能脚本（skills.enableScripts=false），" +
+                          "`run_skill_script` 不在本次会话工具表中。若技能说明要求执行 `scripts/` 下的脚本，" +
+                          "请让用户在 配置中心 → 智能体 → 技能脚本 中启用，或改用允许脚本执行的档案（如默认档案）。");
+        }
+
         return new ValueTask<AIContext>(new AIContext
         {
             Instructions = sb.ToString().TrimEnd(),
@@ -283,6 +293,9 @@ public sealed class AgentSkillsProvider : AIContextProvider
 /// <summary>技能脚本执行器：按扩展名选择解释器，带超时与输出截断。</summary>
 public sealed class SkillScriptRunner
 {
+    /// <summary>stdout/stderr 各自最多保留的字符数，防止脚本刷屏把内存打满。</summary>
+    private const int MaxCapturedChars = 200_000;
+
     private readonly bool _enabled;
     private readonly TimeSpan _timeout;
     private readonly IHarnessLogger _logger;
@@ -323,33 +336,116 @@ public sealed class SkillScriptRunner
             startInfo.ArgumentList.Add(part);
         }
 
-        var stdout = new StringBuilder();
-        var stderr = new StringBuilder();
+        var stdout = new OutputCapture();
+        var stderr = new OutputCapture();
 
         try
         {
             using var process = new Process { StartInfo = startInfo };
-            process.OutputDataReceived += (_, e) => { if (e.Data is not null) { lock (stdout) { stdout.AppendLine(e.Data); } } };
-            process.ErrorDataReceived += (_, e) => { if (e.Data is not null) { lock (stderr) { stderr.AppendLine(e.Data); } } };
+            process.OutputDataReceived += (_, e) => stdout.Append(e.Data);
+            process.ErrorDataReceived += (_, e) => stderr.Append(e.Data);
 
             process.Start();
             process.BeginOutputReadLine();
             process.BeginErrorReadLine();
 
             using var cts = new CancellationTokenSource(this._timeout);
-            await process.WaitForExitAsync(cts.Token).ConfigureAwait(false);
+            try
+            {
+                await process.WaitForExitAsync(cts.Token).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                // WaitForExitAsync 取消不会结束子进程；必须显式杀掉整棵进程树，避免超时后脚本继续联网/写盘。
+                TryKill(process);
+                return $"错误：脚本执行超时（{this._timeout.TotalSeconds:0}s），已终止进程。\nstdout:\n{stdout.Text}";
+            }
 
-            string output = $"exit_code={process.ExitCode}\n--- stdout ---\n{stdout}\n--- stderr ---\n{stderr}";
+            // 异步输出事件可能在 WaitForExitAsync 返回后才排空，再同步等待一次保证尾部输出完整。
+            process.WaitForExit();
+
+            string suffix = stdout.Truncated || stderr.Truncated
+                ? $"\n...[输出超过 {MaxCapturedChars} 字符已截断]"
+                : string.Empty;
+            string body = $"exit_code={process.ExitCode}\n--- stdout ---\n{stdout.Text}\n--- stderr ---\n{stderr.Text}{suffix}";
+            string output = body.Length > 20000 ? body[..20000] + "\n...[输出已截断]" : body;
             this._logger.Debug("skills", $"脚本 {Path.GetFileName(scriptPath)} 执行完成：exit={process.ExitCode}");
-            return output.Length > 20000 ? output[..20000] + "\n...[输出已截断]" : output;
+            return process.ExitCode == 0
+                ? output
+                : $"错误：脚本退出码 {process.ExitCode}。\n{output}";
         }
         catch (OperationCanceledException)
         {
-            return $"错误：脚本执行超时（{this._timeout.TotalSeconds:0}s）。\nstdout:\n{stdout}";
+            return $"错误：脚本执行超时（{this._timeout.TotalSeconds:0}s）。\nstdout:\n{stdout.Text}";
         }
         catch (Exception ex) when (ex is System.ComponentModel.Win32Exception or InvalidOperationException)
         {
             return $"错误：无法启动脚本解释器 {fileName}：{ex.Message}";
+        }
+    }
+
+    /// <summary>带上限的输出收集器：行回调可能并发，统一加锁并限制累计字符数。</summary>
+    private sealed class OutputCapture
+    {
+        private readonly StringBuilder _builder = new();
+
+        public bool Truncated { get; private set; }
+
+        public string Text
+        {
+            get
+            {
+                lock (this._builder)
+                {
+                    return this._builder.ToString();
+                }
+            }
+        }
+
+        public void Append(string? line)
+        {
+            if (line is null)
+            {
+                return;
+            }
+
+            lock (this._builder)
+            {
+                if (this.Truncated)
+                {
+                    return;
+                }
+
+                int remaining = MaxCapturedChars - this._builder.Length;
+                if (remaining <= 0)
+                {
+                    this.Truncated = true;
+                    return;
+                }
+
+                this._builder.AppendLine(line.Length <= remaining ? line : line[..remaining]);
+                if (this._builder.Length >= MaxCapturedChars)
+                {
+                    this.Truncated = true;
+                }
+            }
+        }
+    }
+
+    private void TryKill(Process process)
+    {
+        try
+        {
+            if (!process.HasExited)
+            {
+                process.Kill(entireProcessTree: true);
+            }
+
+            process.WaitForExit(2000);
+        }
+        catch (Exception ex) when (ex is InvalidOperationException or NotSupportedException or System.ComponentModel.Win32Exception)
+        {
+            this._logger.Warn("skills", $"终止超时脚本进程失败：{ex.Message}");
         }
     }
 

@@ -145,15 +145,15 @@ public sealed class PlatformAgentSeed : ISqlSugarEntitySeedData<AgentConfigEntit
         Agent(
             id: "planner",
             name: "计划模式助手",
-            description: "以 plan 模式启动：只分析与只读调查，写操作会被运行时拦截。",
+            description: "以 plan 模式启动：先只读分析并给出计划；切换到 execute 后获得完整工具（写/命令按审批执行）。",
             model: "ollama",
-            instructions: "你是一名规划助手。先输出可执行计划并等待用户同意；在 plan 模式下不要尝试修改文件或执行命令。",
+            instructions: "你是一名规划助手。先输出可执行计划并等待用户同意；plan 模式下写文件、命令与技能脚本会被运行时拦截，切换到 execute 后即可按审批规则执行。",
             mode: "plan",
             enableMemory: false,
-            toolsJson: """
-                {"include":["read_file","list_directory","search_files","grep","now","todos_*","memory_*","get_agent_mode","set_agent_mode"],"exclude":["write_file","create_directory","delete_file","run_command"],"excludeCategories":["shell","network"]}
-                """,
-            skillsJson: """{"mode":"all","names":[],"enableScripts":false,"include":[],"exclude":[],"additionalPaths":[]}"""),
+            // 不能按模式静态裁剪工具：plan 模式由运行时的受限模式拦截写/命令/脚本，
+            // 否则 set_agent_mode 切到 execute 后仍然缺工具（web-search 等技能无法执行）。
+            toolsJson: """{"include":[],"exclude":[],"excludeCategories":[]}""",
+            skillsJson: """{"mode":"all","names":[],"include":[],"exclude":[],"additionalPaths":[]}"""),
     ];
 
     private static AgentConfigEntity Agent(

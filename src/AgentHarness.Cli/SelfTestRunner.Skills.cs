@@ -1,4 +1,5 @@
 using System.IO.Compression;
+using System.Diagnostics;
 using System.Net;
 using System.Net.Sockets;
 using System.Runtime.CompilerServices;
@@ -23,6 +24,7 @@ using AgentHarness.Data;
 using AgentHarness.Hosting;
 using AgentHarness.Hosting.Logging;
 using AgentHarness.Hosting.Seed;
+using AgentHarness.Hosting.Seed.Seeds;
 using AgentHarness.Hosting.Security;
 
 namespace AgentHarness.Cli;
@@ -620,4 +622,114 @@ internal static partial class SelfTestRunner
         Assert(releaseNotes.Body.Contains("发布说明", StringComparison.Ordinal), "插件类技能正文缺失");
     }
 
+    /// <summary>
+    /// 技能脚本执行边界：成功、非零退出、超时终止、非法 JSON 透传、路径穿越、无网络降级。
+    /// 全部走生产 <see cref="SkillScriptRunner"/> 与 <see cref="AgentSkillsProvider"/>。
+    /// </summary>
+    private static async Task TestSkillScriptRuntimeAsync(string workRoot, IHarnessLogger logger)
+    {
+        string root = Path.Combine(workRoot, "script-skill");
+        string scripts = Path.Combine(root, "scripts");
+        Directory.CreateDirectory(scripts);
+        await File.WriteAllTextAsync(Path.Combine(root, "SKILL.md"),
+            "---\nname: script-runtime\ndescription: 脚本运行时自测\n---\n\n# 脚本运行时\n").ConfigureAwait(false);
+        await File.WriteAllTextAsync(Path.Combine(scripts, "ok.py"),
+            "import json,sys\nprint(json.dumps({'ok': True, 'args': sys.argv[1:]}, ensure_ascii=False))\n").ConfigureAwait(false);
+        await File.WriteAllTextAsync(Path.Combine(scripts, "fail.py"),
+            "import sys\nprint('boom', file=sys.stderr)\nsys.exit(3)\n").ConfigureAwait(false);
+        await File.WriteAllTextAsync(Path.Combine(scripts, "slow.py"),
+            "import time\nprint('start', flush=True)\ntime.sleep(5)\n").ConfigureAwait(false);
+        await File.WriteAllTextAsync(Path.Combine(scripts, "invalid.py"),
+            "print('not-json')\n").ConfigureAwait(false);
+        await File.WriteAllTextAsync(Path.Combine(scripts, "netfail.py"),
+            "import sys\nprint('错误：无网络连接（测试桩）')\nsys.exit(2)\n").ConfigureAwait(false);
+        await File.WriteAllTextAsync(Path.Combine(workRoot, "outside.py"), "print('should-not-run')\n").ConfigureAwait(false);
+
+        AgentSkillsSource source = AgentSkillsSource.FromDirectories([root], logger);
+        Assert(source.Skills.Count == 1, $"脚本自测技能应加载 1 个，实际 {source.Skills.Count}");
+        AgentSkill skill = source.Skills[0];
+        Assert(skill.Scripts.Contains("scripts/slow.py"), "scripts/ 下的文件应被识别为脚本");
+
+        var provider = new AgentSkillsProvider(
+            source,
+            new AgentSkillsProviderOptions { EnableScripts = true, ScriptTimeout = TimeSpan.FromSeconds(1) },
+            logger);
+        AIContext context = await provider
+            .InvokingAsync(new InvokingContext(new ChatClientAgent(new MockChatClient()), new AgentSession(), new AIContext()))
+            .ConfigureAwait(false);
+        List<AITool> tools = context.Tools!.ToList();
+        Assert(tools.Any(tool => tool.Name == "run_skill_script"), "启用脚本时应暴露 run_skill_script");
+        Assert(context.Instructions!.Contains("skills.enableScripts=false") == false, "启用脚本时不应出现禁用提示");
+
+        var invoker = new ToolInvoker(logger, new ToolInvokerOptions());
+        var approval = new PolicyToolApprovalPolicy(ApprovalMode.ApproveAll);
+
+        async Task<FunctionResultContent> RunAsync(string script, string arguments = "")
+            => await invoker.InvokeAsync(
+                Call("run_skill_script", new { skill = skill.Name, script, arguments }),
+                tools,
+                new AgentSession(),
+                NullAgentEventSink.Instance,
+                approval).ConfigureAwait(false);
+
+        FunctionResultContent ok = await RunAsync("scripts/ok.py", "a b").ConfigureAwait(false);
+        Assert(!ok.IsError, $"成功脚本不应报错：{ok.Result}");
+        Assert(ok.Result.Contains("\"ok\": true", StringComparison.Ordinal) && ok.Result.Contains("exit_code=0", StringComparison.Ordinal),
+            $"成功脚本输出不符合预期：{ok.Result}");
+
+        FunctionResultContent failed = await RunAsync("scripts/fail.py").ConfigureAwait(false);
+        Assert(failed.IsError, "非零退出必须标记为错误");
+        Assert(failed.Result.Contains("退出码 3", StringComparison.Ordinal) && failed.Result.Contains("boom", StringComparison.Ordinal),
+            $"非零退出应同时给出退出码与 stderr：{failed.Result}");
+
+        var started = Stopwatch.GetTimestamp();
+        FunctionResultContent timeout = await RunAsync("scripts/slow.py").ConfigureAwait(false);
+        TimeSpan elapsed = Stopwatch.GetElapsedTime(started);
+        Assert(timeout.IsError && timeout.Result.Contains("超时", StringComparison.Ordinal), $"超时应返回可读错误：{timeout.Result}");
+        Assert(timeout.Result.Contains("已终止进程", StringComparison.Ordinal), "超时必须显式终止子进程");
+        Assert(elapsed < TimeSpan.FromSeconds(4), $"超时脚本应被及时终止，实际耗时 {elapsed.TotalSeconds:0.0}s");
+
+        FunctionResultContent invalidJson = await RunAsync("scripts/invalid.py").ConfigureAwait(false);
+        Assert(!invalidJson.IsError && invalidJson.Result.Contains("not-json", StringComparison.Ordinal),
+            "非法 JSON 应原样透传给模型/技能自行处理，不崩溃");
+
+        FunctionResultContent netFail = await RunAsync("scripts/netfail.py").ConfigureAwait(false);
+        Assert(netFail.IsError && netFail.Result.Contains("无网络连接", StringComparison.Ordinal),
+            $"无网络等业务失败应返回可读错误：{netFail.Result}");
+
+        FunctionResultContent traversal = await RunAsync("../outside.py").ConfigureAwait(false);
+        Assert(traversal.IsError && traversal.Result.Contains("拒绝访问", StringComparison.Ordinal),
+            $"脚本路径穿越必须拒绝：{traversal.Result}");
+
+        var disabledProvider = new AgentSkillsProvider(
+            source,
+            new AgentSkillsProviderOptions { EnableScripts = false },
+            logger);
+        AIContext disabledContext = await disabledProvider
+            .InvokingAsync(new InvokingContext(new ChatClientAgent(new MockChatClient()), new AgentSession(), new AIContext()))
+            .ConfigureAwait(false);
+        Assert(disabledContext.Tools!.All(tool => tool.Name != "run_skill_script"), "禁用脚本时不应暴露 run_skill_script");
+        Assert(disabledContext.Instructions!.Contains("skills.enableScripts=false", StringComparison.Ordinal),
+            "禁用脚本时系统提示必须说明原因，避免模型误判为工具缺失");
+    }
+
+    /// <summary>planner 种子：plan 模式不再静态裁掉工具，切到 execute 后可恢复写/命令/脚本能力。</summary>
+    private static Task TestPlannerCapabilitySeedAsync()
+    {
+        AgentConfigEntity planner = PlatformAgentSeed.Create().Single(agent => agent.Id == "planner");
+        var options = new JsonSerializerOptions
+        {
+            PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
+            PropertyNameCaseInsensitive = true,
+        };
+        ToolSelectionSettings tools = JsonSerializer.Deserialize<ToolSelectionSettings>(planner.ToolsJson ?? "{}", options)
+                                       ?? new ToolSelectionSettings();
+        SkillSelectionSettings skills = JsonSerializer.Deserialize<SkillSelectionSettings>(planner.SkillsJson ?? "{}", options)
+                                        ?? new SkillSelectionSettings();
+        Assert(tools.Include.Count == 0 && tools.Exclude.Count == 0 && tools.ExcludeCategories.Count == 0,
+            $"planner 不应静态裁剪工具：{planner.ToolsJson}");
+        Assert(skills.EnableScripts is null, $"planner 应继承全局脚本开关，实际 enableScripts={skills.EnableScripts}");
+        Assert(skills.Mode == "all", $"planner 应可见全部技能或按需绑定，实际 mode={skills.Mode}");
+        return Task.CompletedTask;
+    }
 }
