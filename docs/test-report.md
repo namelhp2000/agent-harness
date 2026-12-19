@@ -5098,3 +5098,78 @@ C8 暴露并修复了一个真实不一致：MCP 服务器未置 `isError` 只�
 - 沙箱仅覆盖 `run_command` 与 `run_skill_script`；MCP 服务器是长驻 JSON-RPC 进程，走独立生命周期，不在本契约内。
 - 运行预算默认 600s，但只在模型调用/工具批次之间检查，不中断在途工具；长工具仍受 120s 单工具超时约束。
 - 本轮在线验证仍使用 Mock 模型，未覆盖真实模型的流式分片与限流。
+
+## 73. 方案 C（事件溯源会话 + 管理端沙箱配置）：六轮验证（2026-12-19，HEAD `cd82225` 之后）
+
+设计见 [architecture.md](architecture.md) §30、[harness-benchmark.md](harness-benchmark.md) 方案 C 落地记录。
+
+### 73.0 环境与命令
+
+| 项 | 值 |
+| --- | --- |
+| 宿主 | `HARNESS_MODEL_PROVIDER=mock`，`http://127.0.0.1:5170`，SQLite `.harness/harness.db`，schema v20 |
+| 构建 | `dotnet build AgentHarness.sln` → **0 警告 / 0 错误** |
+| 单测 | `dotnet test tests/AgentHarness.Core.Tests` → **36/36**（新增 5 项事件溯源） |
+| 离线自测 | `--self-test` → **115/115** |
+| 在线方案 C 六轮 | `scripts/audit/harness-event-rounds.py` → **66/66**（3 功能轮 + 3 边界轮） |
+| 执行契约回归 | `scripts/audit/harness-contract-rounds.py` → **57/57** |
+| 前端 | `npm run build`（`vue-tsc -b && vite build`）通过，产物已同步 `wwwroot` |
+
+### 73.1 新增单测（`SessionEventTests`）
+
+| 用例 | 断言 |
+| --- | --- |
+| 序号与冲突 | 首次追加 seq=1；期望序号过期返回 `Conflict + ActualSeq`，不写入 |
+| 重复提交幂等 | 相同 `IdempotencyKey` 返回 `Duplicates=1`，事件数不变 |
+| 快照 + 事件回放 | 快照 1 条 + 后续 2 条消息事件重建出 3 条历史，`Applied=2` |
+| 损坏事件 | 非法 JSON 被跳过（`Skipped=1`），前后正常事件仍生效并产生告警 |
+| 未知事件 | 不参与重建、计入 `Skipped`，不产生告警（向前兼容） |
+| 沙箱工厂 | `process` 可创建；未注册的 `custom` 返回 null；`process` 始终在可用列表 |
+
+### 73.2 三轮功能验证（在线，每轮 18 个断言）
+
+每轮覆盖：SSE 兼容（`run_start/run_complete/done`）、用户/助手消息事件、序号单调与统计一致、
+快照回放、工具 `tool_call/tool_result` 事件、审批 `approval` 事件、压缩
+（`compaction` 或 `history_replaced`）、压缩后可回放、检查点查询与回退（`restore` 事件）、
+事件回放消息数与投影一致、迁移两次均成功且事件数不变、沙箱读取/非法路径/非法限额/
+危险配置二次确认/热生效/恢复默认。
+
+结果：**R1 18/18、R2 18/18、R3 18/18**（合计 54/54）。
+
+### 73.3 三轮边界验证（在线）
+
+| 轮次 | 覆盖 | 结果 |
+| --- | --- | --- |
+| A 并发同会话 | 3 个并发 SSE 写同一会话、事件序号严格递增无重复、`lastSeq` 与最大序号一致、重复回填不产生重复事件 | 4/4 |
+| B 损坏事件 | 直接向 `ah_session_events` 注入非法 JSON：回放的 `skipped≥1` 且带告警；会话详情仍可读 | 2/2 |
+| C 超大/断流/非法限额 | 16 万字符输入后事件可读无损坏、断流后会话可读且可回放、stdout 过小/最大超时小于默认/未注册自定义实现均被拒绝、非法配置不污染生效值 | 6/6 |
+
+合计 12/12；加上功能轮共 **66/66**。
+
+### 73.4 真实重启恢复
+
+1. 运行六轮脚本后停止宿主并以同配置启动；
+2. 取会话 `fe5335c237a7`：`GET /api/sessions/{id}.messageCount = 6`；
+3. `GET /api/admin/session-events/{id}`：最近快照 `seq=13`（reason=`checkpoint`）+ 1 条后续事件，
+   回放 `messageCount=6、skipped=0`，与投影一致；
+4. `POST /api/admin/session-events/migrate`：`scanned=79、migrated=0、skipped=79、failed=0`，重复执行仍为 0 迁移。
+
+### 73.5 界面回归
+
+管理端「系统维护 → 工具沙箱」实测（截图提交在 `screenshots/`）：
+
+- 展示实现、工作区根目录、环境变量白名单、stdout/stderr 上限、默认/最大超时与来源标记；
+- 保存后提示「沙箱配置已保存并热生效」；数据库表清单出现 `ah_session_events` / `ah_session_snapshots`；
+- 危险配置（仓库外根目录）首次保存返回确认提示，输入 `SANDBOX` 后成功；
+- 恢复默认后根目录回到仓库 `workspace`。
+
+截图：[plan-c-sandbox-config.png](../screenshots/plan-c-sandbox-config.png)、
+[plan-c-sandbox-saved.png](../screenshots/plan-c-sandbox-saved.png)。
+
+### 73.6 仍存在的限制
+
+1. 事件与投影并存，存储量增加；尚无按事件保留期清理（删除会话会一并删除事件/快照）。
+2. 工具/审批事件只做审计，不参与历史重建；强一致工具时间线仍依赖 `StateBag` 投影。
+3. 默认沙箱仍是进程级约束；自定义实现只提供注册点，本仓库未内置容器实现。
+4. 有运行中会话时保存沙箱配置会应用失败并回滚（与既有配置重载规则一致）。
+5. 单会话 payload 损坏无法自动修复，迁移会告警并跳过；事件回放可兜底读取。

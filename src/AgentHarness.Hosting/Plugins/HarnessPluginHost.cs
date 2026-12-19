@@ -1,8 +1,10 @@
 using System.Reflection;
 using System.Runtime.Loader;
+using AgentHarness.Abstractions.Tools;
 using AgentHarness.Core.Diagnostics;
 using AgentHarness.Core.Mcp;
 using AgentHarness.Core.Skills;
+using AgentHarness.Core.Tools;
 
 namespace AgentHarness.Hosting;
 
@@ -42,6 +44,10 @@ public sealed class HarnessPluginContext
     public void RegisterModelProvider(IModelProviderFactory factory) => ModelProviderRegistry.Register(factory);
 
     public void RegisterToolPlugin(IToolPlugin plugin) => ToolPluginRegistry.Register(plugin);
+
+    /// <summary>注册自定义工具沙箱实现；配置 tools.sandbox.implementation=custom + customProvider=name 后生效。</summary>
+    public void RegisterToolSandbox(string name, Func<ToolSandboxContext, IToolSandbox> factory)
+        => ToolSandboxRegistry.Register(name, factory);
 
     public void RegisterMcpTransport(IMcpTransportFactory factory) => McpTransportRegistry.Register(factory);
 

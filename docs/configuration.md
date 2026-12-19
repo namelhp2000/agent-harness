@@ -328,6 +328,24 @@ dotnet run --project src/AgentHarness.Cli -- --prompt "你好"
 | `enabled` | `true` | 时间工具开关 |
 | `defaultTimezone` | `""` | IANA 时区，如 `Asia/Shanghai` |
 
+### `tools.sandbox`
+
+进程级受控沙箱（命令/技能脚本共用）。管理端「系统维护 → 工具沙箱」修改的值写入数据库
+`ah_meta`（key=`tools.sandbox`），优先级高于 appsettings；保存前校验路径与限额，保存后热生效。
+
+| 字段 | 默认值 | 说明 |
+| --- | --- | --- |
+| `implementation` | `process` | `process`（内置进程级）/ `custom`（插件注册的实现） |
+| `customProvider` | `""` | `implementation=custom` 时的注册名；未注册会被校验拒绝 |
+| `workspaceRoot` | `""` | 沙箱根目录；空表示沿用 `tools.workspaceRoot`。仓库外路径属于危险配置，需二次确认 |
+| `environmentWhitelist` | `[]` | 允许继承的环境变量；空表示内置白名单。含 KEY/TOKEN/SECRET/PASSWORD 等属于危险配置 |
+| `maxStdoutChars` / `maxStderrChars` | `200000` | 输出上限（1024-10000000） |
+| `defaultTimeoutSeconds` | `60` | 请求未指定超时时的默认值（1-3600） |
+| `maxTimeoutSeconds` | `600` | 单次执行最长超时，不能小于默认值 |
+
+危险配置（仓库外根目录 / 敏感环境变量 / 超大限额 / 自定义实现）保存时要求
+`confirm=true` 且 `confirmText=SANDBOX`；保存后热重载失败会自动回滚数据库值。
+
 ## 6. 技能 `skills`
 
 | 字段 | 默认值 | 说明 |
@@ -403,6 +421,8 @@ inline (0) > imported (1) > external (2) > builtin (3) > mcp (4) > class (5)
 | `directory` | `.harness/sessions` | 文件存储目录（仅 `store=file` 使用） |
 | `autoSave` | `true` | 运行结束后保存 |
 | `checkpointEachStep` | `true` | 每个模型/工具步骤后落盘（数据库或文件均支持，崩溃恢复） |
+| `enableEventSourcing` | `true` | 追加式会话事件（仅 `store=database`）：事件 + 快照，支持重启/断流/回退后重放；关闭时仅按投影 payload 读写 |
+| `eventSnapshotEvery` | `50` | 每新增多少条事件写一次快照（5-500）；历史被压缩/整体替换时立即写快照 |
 
 ### `database`
 
@@ -414,9 +434,9 @@ inline (0) > imported (1) > external (2) > builtin (3) > mcp (4) > class (5)
 | `autoMigrate` | `true` | 启动时 CodeFirst 建库建表 |
 | `seedFromConfig` | `true` | 首次启动把 appsettings 中的智能体/工具/MCP/技能/审批规则写入数据库 |
 
-数据库表共 21 张：配置（`ah_agents`、`ah_models`、`ah_tools`、`ah_mcp_servers`、`ah_skills`、`ah_approval_rules`、`ah_sessions`、`ah_meta`）、
+数据库表共 23 张：配置（`ah_agents`、`ah_models`、`ah_tools`、`ah_mcp_servers`、`ah_skills`、`ah_approval_rules`、`ah_sessions`、`ah_session_events`、`ah_session_snapshots`、`ah_meta`）、
 认证/RBAC（`ah_users`、`ah_roles`、`ah_user_roles`、`ah_role_permissions`、`ah_menus`、`ah_role_menus`、`ah_user_menus`、`ah_role_parents`、`ah_auth_sessions`、`ah_auth_audit`、`ah_password_history`）、
-日志（`ah_error_logs`、`ah_operation_logs`）。完整字段见 [data-dictionary.md](data-dictionary.md)，schema 版本 v10。
+日志（`ah_error_logs`、`ah_operation_logs`）。完整字段见 [data-dictionary.md](data-dictionary.md)，schema 版本 v20。
 
 种子数据已改为分层声明式文件，按 `seed.profile` 选择 core/platform/content/demo；详见第 21 节。
 

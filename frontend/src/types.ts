@@ -646,6 +646,28 @@ export interface AdminDatabase {
   tables: { table: string; entity: string; count: number }[]
 }
 
+export interface SandboxConfigView {
+  implementation: string
+  customProvider: string
+  workspaceRoot: string
+  effectiveRoot: string
+  environmentWhitelist: string[]
+  maxStdoutChars: number
+  maxStderrChars: number
+  defaultTimeoutSeconds: number
+  maxTimeoutSeconds: number
+  availableImplementations: string[]
+  dangerous: boolean
+}
+
+export interface AdminSandbox {
+  enabled: boolean
+  source: 'database' | 'appsettings'
+  config: SandboxConfigView
+  implementations: string[]
+  defaults: Record<string, unknown>
+}
+
 export interface MutationResult {
   ok: boolean
   saved: boolean

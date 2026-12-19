@@ -107,7 +107,8 @@ public static class AgentSessionSerializer
         return session;
     }
 
-    private static Dictionary<string, object?> SerializeMessage(ChatMessage message)
+    /// <summary>把单条消息序列化为与会话 payload 相同的结构（事件溯源复用，避免两套格式）。</summary>
+    public static Dictionary<string, object?> SerializeMessage(ChatMessage message)
     {
         var contents = new List<object?>();
         foreach (AIContent content in message.Contents)
@@ -155,7 +156,8 @@ public static class AgentSessionSerializer
         };
     }
 
-    private static ChatMessage? DeserializeMessage(JsonElement element)
+    /// <summary>从与会话 payload 相同的消息结构还原单条消息；无法识别的内容会被跳过。</summary>
+    public static ChatMessage? DeserializeMessage(JsonElement element)
     {
         if (element.ValueKind != JsonValueKind.Object)
         {

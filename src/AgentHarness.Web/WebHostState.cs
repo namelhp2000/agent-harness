@@ -55,6 +55,7 @@ public sealed class WebHostState : IAsyncDisposable
     private readonly ConcurrentDictionary<string, string> _toolCategories = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, MetaDto> _metaByAgent = new(StringComparer.OrdinalIgnoreCase);
     private readonly HarnessDatabase? _database;
+    private readonly ISessionEventStore? _events;
     private readonly ApprovalRuleRepository? _ruleRepository;
     private readonly McpServerHost _mcpHost;
     private Dictionary<string, AgentRuntimeEntry> _entries = new(StringComparer.OrdinalIgnoreCase);
@@ -68,6 +69,7 @@ public sealed class WebHostState : IAsyncDisposable
         Dictionary<string, AgentRuntimeEntry> entries,
         AgentRuntimeEntry defaultEntry,
         IAgentSessionStore store,
+        ISessionEventStore? events,
         ApprovalBroker approvals,
         ElicitationBroker elicitations,
         HarnessDatabase? database,
@@ -88,12 +90,13 @@ public sealed class WebHostState : IAsyncDisposable
         this.Logger = logger;
         this.Plugins = plugins;
         this._database = database;
+        this._events = events;
         this._backgroundAgents = backgroundAgents;
         this._mcpHost = mcpHost ?? new McpServerHost(logger);
         this._ruleRepository = database is null ? null : new ApprovalRuleRepository(database);
         this.Approvals = approvals;
         this.Elicitations = elicitations;
-        this.Sessions = new SessionManager(store, config, repoRoot);
+        this.Sessions = new SessionManager(store, config, repoRoot, events);
         this.ConfigReload = new ConfigReloadService(this);
         this.Dicts = new DictionaryService(database, logger);
         this.Params = new SystemParameterService(database, SecretProtector.Create(repoRoot), logger);
@@ -152,6 +155,12 @@ public sealed class WebHostState : IAsyncDisposable
     public AgentRuntimeEntry DefaultEntry => this._defaultEntry;
 
     public HarnessDatabase? Database => this._database;
+
+    /// <summary>会话事件存储（数据库未启用时为 null）。</summary>
+    public ISessionEventStore? Events => this._events;
+
+    /// <summary>上次旧会话事件回填报告（启动时执行，可重复执行且幂等）。</summary>
+    public SessionEventMigrationReport? EventMigration { get; private set; }
 
     /// <summary>字典服务（登录用户读取 + 管理端维护，带缓存失效）。</summary>
     public DictionaryService Dicts { get; }
@@ -325,13 +334,15 @@ public sealed class WebHostState : IAsyncDisposable
             await WebRuntimeComposer.BuildEntriesAsync(config, logger, backgroundAgents, mcpHost, cancellationToken).ConfigureAwait(false);
         entries = built;
 
-        IAgentSessionStore store = HarnessRuntimeBuilder.CreateSessionStore(config, database);
+        ISessionEventStore? eventStore = database is null ? null : new SqlSugarSessionEventStore(database);
+        IAgentSessionStore store = HarnessRuntimeBuilder.CreateSessionStore(config, database, eventStore);
         var state = new WebHostState(
             config,
             repoRoot,
             entries,
             defaultEntry,
             store,
+            eventStore,
             approvals,
             elicitations,
             database,
@@ -345,6 +356,38 @@ public sealed class WebHostState : IAsyncDisposable
         // 历史明文敏感参数就地加密（幂等）；密钥来自环境变量或 .harness/param-secret.key。
         await state.Params.EnsureEncryptedAsync(cancellationToken).ConfigureAwait(false);
         return state;
+    }
+
+    /// <summary>
+    /// 旧会话事件回填（幂等）：把 ah_sessions 的 payload 写成初始快照事件；已有事件的会话跳过。
+    /// 单行损坏只告警，不阻塞启动。
+    /// </summary>
+    public async Task<SessionEventMigrationReport?> MigrateSessionEventsAsync(CancellationToken cancellationToken = default)
+    {
+        if (this._database is null || this._events is null || !this.Config.Sessions.EnableEventSourcing)
+        {
+            return null;
+        }
+
+        try
+        {
+            this.EventMigration = await SessionEventMigration
+                .RunAsync(this._database, this._events, message => this.Logger.Info("sessions", message), cancellationToken)
+                .ConfigureAwait(false);
+            if (this.EventMigration.Failed > 0)
+            {
+                this.Logger.Warn(
+                    "sessions",
+                    $"会话事件回填有 {this.EventMigration.Failed} 个会话失败：" +
+                    string.Join("；", this.EventMigration.Warnings.Take(3)));
+            }
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            this.Logger.Warn("sessions", "会话事件回填失败，已跳过（旧投影仍可读取）：" + ex.Message);
+        }
+
+        return this.EventMigration;
     }
 
     /// <summary>

@@ -570,6 +570,40 @@ public sealed class ToolsSettings
 
     /// <summary>生效的文件沙箱根目录（兼容旧字段）。</summary>
     public string WorkspaceRoot { get; set; } = "workspace";
+
+    /// <summary>工具沙箱（进程级受控实现或插件提供的自定义实现）。</summary>
+    public SandboxSettings Sandbox { get; set; } = new();
+}
+
+/// <summary>
+/// 工具沙箱配置：默认值与历史行为一致（工作区根目录、进程沙箱、200k 输出、60s 默认超时）。
+/// 该配置可在管理端「系统维护 → 沙箱」修改，保存前校验，保存后热生效。
+/// </summary>
+public sealed class SandboxSettings
+{
+    /// <summary>process（内置进程级）| custom（插件注册的自定义实现）。</summary>
+    public string Implementation { get; set; } = "process";
+
+    /// <summary>自定义实现的注册名；implementation=process 时忽略。</summary>
+    public string CustomProvider { get; set; } = "";
+
+    /// <summary>沙箱根目录；为空表示沿用 tools.workspaceRoot。</summary>
+    public string WorkspaceRoot { get; set; } = "";
+
+    /// <summary>可继承的环境变量白名单；为空表示使用内置白名单。</summary>
+    public List<string> EnvironmentWhitelist { get; set; } = [];
+
+    public int MaxStdoutChars { get; set; } = 200_000;
+
+    public int MaxStderrChars { get; set; } = 200_000;
+
+    public int DefaultTimeoutSeconds { get; set; } = 60;
+
+    public int MaxTimeoutSeconds { get; set; } = 600;
+
+    /// <summary>解析出生效根目录（空则回退 tools.workspaceRoot）。</summary>
+    public string ResolveRoot(string toolsWorkspaceRoot)
+        => string.IsNullOrWhiteSpace(this.WorkspaceRoot) ? toolsWorkspaceRoot : this.WorkspaceRoot;
 }
 
 public sealed class FileToolSettings
@@ -722,6 +756,15 @@ public sealed class SessionsSettings
     /// 默认 false：检测到外部修改就跳过该文件并在结果中报告冲突。
     /// </summary>
     public bool RollbackOverwriteExternal { get; set; }
+
+    /// <summary>
+    /// 是否启用事件溯源（仅 database 会话存储生效）：追加式事件 + 快照，支持重启/断流/回退后重放。
+    /// 关闭时保持旧行为（仅投影 payload）。
+    /// </summary>
+    public bool EnableEventSourcing { get; set; } = true;
+
+    /// <summary>每新增多少条事件写一次快照（5-500）；历史被替换时立即写快照。</summary>
+    public int EventSnapshotEvery { get; set; } = 50;
 }
 
 public sealed class ApprovalSettings
@@ -1676,6 +1719,10 @@ public static class ConfigLoader
     internal static void ResolvePaths(HarnessConfig config, string repoRoot)
     {
         config.Tools.WorkspaceRoot = Absolute(repoRoot, config.Tools.WorkspaceRoot);
+        if (!string.IsNullOrWhiteSpace(config.Tools.Sandbox.WorkspaceRoot))
+        {
+            config.Tools.Sandbox.WorkspaceRoot = Absolute(repoRoot, config.Tools.Sandbox.WorkspaceRoot);
+        }
         config.Memory.Directory = Absolute(repoRoot, config.Memory.Directory);
         config.Sessions.Directory = Absolute(repoRoot, config.Sessions.Directory);
         config.Telemetry.JournalPath = Absolute(repoRoot, config.Telemetry.JournalPath);
@@ -2258,6 +2305,11 @@ public static class ConfigValidator
         {
             result.Errors.Add("sessions.maxSnapshotBytes 需在 0-16777216 之间（0 表示禁用文件快照）。");
         }
+
+        if (sessions.EventSnapshotEvery is < 5 or > 500)
+        {
+            result.Errors.Add("sessions.eventSnapshotEvery 需在 5-500 之间。");
+        }
     }
 
     private static void ValidateBackgroundAgents(HarnessConfig config, ConfigValidationResult result)
@@ -2465,6 +2517,48 @@ public static class ConfigValidator
         if (tools.File.MaxReadBytes < 1024)
         {
             result.Errors.Add("tools.file.maxReadBytes 必须 >= 1024。");
+        }
+
+        SandboxSettings sandbox = tools.Sandbox;
+        if (sandbox.Implementation.Trim().ToLowerInvariant() is not ("process" or "custom"))
+        {
+            result.Errors.Add($"tools.sandbox.implementation 非法：'{sandbox.Implementation}'（可选 process / custom）。");
+        }
+        else if (string.Equals(sandbox.Implementation, "custom", StringComparison.OrdinalIgnoreCase) &&
+                 (string.IsNullOrWhiteSpace(sandbox.CustomProvider) ||
+                  !AgentHarness.Core.Tools.ToolSandboxRegistry.IsRegistered(sandbox.CustomProvider)))
+        {
+            result.Errors.Add(
+                $"tools.sandbox.customProvider 未注册：'{sandbox.CustomProvider}'（可用实现：{string.Join(" / ", AgentHarness.Core.Tools.ToolSandboxRegistry.Names)}）。");
+        }
+
+        if (sandbox.MaxStdoutChars is < 1024 or > 10_000_000)
+        {
+            result.Errors.Add("tools.sandbox.maxStdoutChars 需在 1024-10000000 之间。");
+        }
+
+        if (sandbox.MaxStderrChars is < 1024 or > 10_000_000)
+        {
+            result.Errors.Add("tools.sandbox.maxStderrChars 需在 1024-10000000 之间。");
+        }
+
+        if (sandbox.DefaultTimeoutSeconds is < 1 or > 3600)
+        {
+            result.Errors.Add("tools.sandbox.defaultTimeoutSeconds 需在 1-3600 之间。");
+        }
+
+        if (sandbox.MaxTimeoutSeconds is < 1 or > 3600)
+        {
+            result.Errors.Add("tools.sandbox.maxTimeoutSeconds 需在 1-3600 之间。");
+        }
+        else if (sandbox.MaxTimeoutSeconds < sandbox.DefaultTimeoutSeconds)
+        {
+            result.Errors.Add("tools.sandbox.maxTimeoutSeconds 不能小于 defaultTimeoutSeconds。");
+        }
+
+        if (!string.IsNullOrWhiteSpace(sandbox.WorkspaceRoot) && !Directory.Exists(sandbox.WorkspaceRoot))
+        {
+            result.Errors.Add($"tools.sandbox.workspaceRoot 不存在或不可访问：'{sandbox.WorkspaceRoot}'。");
         }
     }
 

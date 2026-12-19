@@ -171,17 +171,19 @@ Abstractions: AIAgent / AgentEvent / ChatMessage / AITool / ApprovalRules
 - 后续触发条件：需要强隔离（多租户、不可信技能包）时实现容器沙箱；
   需要按租户限速/计费时新增中间件，而不是继续堆在 `ToolInvoker`。
 
-### 方案 C：事件溯源会话（长期）
+### 方案 C：事件溯源会话（已落地，2026-12-19）
 
 参照 dsh「model-visible means logged」：会话历史由 append-only 事件推导，
 压缩/回退/分叉都从日志重放。
 
 - 收益：重启恢复、审计、分叉、回放天然一致；`SessionHistoryRepair` 这类补丁可以消失。
 - 代价：需要会话格式版本与迁移链、写入协调器；与现有 `ChatHistory` 快照存储并存期较长。
-- 触发条件：需要「会话分叉 / 精确回放 / 跨进程续跑」之一时再启动。
+- 本轮落地：`ah_session_events` + `ah_session_snapshots`（schema v20）、增量消息事件、
+  工具/审批/压缩/检查点/回退事件、快照 + 事件回放、幂等迁移、管理端沙箱配置；
+  保持 `/api/sessions*`、SSE 与会话列表契约不变。详见 §8。
 
-**推荐路线**：A（已落地）→ B（按触发条件）→ C（按需求）。不做整体重写，保持
-`AIAgent` / `AgentEvent` / `ChatMessage` / `SessionEntry` 现有契约与数据兼容。
+**推荐路线**：A（已落地）→ B（已落地）→ C（已落地：会话事件与沙箱配置）。
+不做整体重写，保持 `AIAgent` / `AgentEvent` / `ChatMessage` / `SessionEntry` 现有契约与数据兼容。
 
 ---
 
@@ -243,3 +245,60 @@ deepseek-harness：
 - `packages/core/tools/src/pipeline.ts`（取消语义与结果归一化）
 - `.agents/notes/archived/architecture/2026-06-11-structured-error-taxonomy.md`
 - `.agents/notes/archived/architecture/2026-06-11-runtime-arg-validation.md`
+
+## 8. 方案 C 落地记录：事件溯源会话 + 管理端沙箱配置（2026-12-19）
+
+### 8.1 事件契约
+
+追加表 `ah_session_events`（`SessionId, Seq, Type, PayloadJson, IdempotencyKey, Actor, CreatedAt`），
+快照表 `ah_session_snapshots`（`SessionId, Seq, MessageCount, Reason, PayloadJson, CreatedAt`），
+schema v20。`Seq` 单会话单调、`(SessionId, Seq)` 唯一；期望序号不一致返回冲突。
+
+| 事件 | 载荷要点 | 用途 |
+| --- | --- | --- |
+| `user_message` / `assistant_message` | `{ message: 会话消息结构 }` | 历史重建 |
+| `snapshot` | 完整会话 payload | 迁移初始事件/状态基线 |
+| `tool_call` / `tool_result` | callId、工具名、类别、status、errorCode、耗时、截断 | 审计与回放观察 |
+| `approval` | callId/工具名、requested/approved/denied | 审批审计 |
+| `compaction` / `history_replaced` | 前后条数、原因、token | 压缩与整体替换审计 |
+| `checkpoint` / `restore` | checkpointId、原因、条数、文件数 | 回退链路 |
+| `run_completed` | 迭代、工具数、耗时、预算、timedOut | 运行统计 |
+| `session_created` / `session_migrated` | 生命周期 | 迁移标记 |
+
+回放：最近快照（`Seq`）+ 其后事件；损坏/未知事件跳过并告警，最多 20 条。
+读取仍优先投影 `ah_sessions.PayloadJson`，投影缺失/损坏才回放，保证旧接口零改动。
+
+### 8.2 迁移方案（幂等）
+
+1. 启动时 `SessionEventMigration` 扫描 `ah_sessions`；
+2. 已有事件 → 跳过；
+3. 无事件且 payload 可解析 → 写 `snapshot` 事件（`migrate:{id}:snapshot`）+ 同序号快照；
+4. 损坏 payload → 记失败与告警，不阻塞其他会话；
+5. 可重复执行：事件总数不变（脚本断言），也可由 `POST /api/admin/session-events/migrate` 手动重跑。
+
+### 8.3 并发与一致性
+
+同会话写入由 `SessionEntry.EventGate` 串行化，`(SessionId, Seq)` 唯一索引兜底；
+冲突时按 `ActualSeq` 重同步并重试一次；消息事件带 `msg:{index}:{hash}` 幂等键；
+历史收缩/回退追加 `history_replaced` 并立即写快照。
+
+### 8.4 管理端沙箱配置
+
+`tools.sandbox`（`ah_meta` 覆盖 appsettings）+ `GET/PUT /api/admin/sandbox`：
+实现（process/custom）、工作区根目录、环境变量白名单、stdout/stderr 上限、默认/最大超时；
+保存前校验路径与限额，危险项要求 `confirm=true` + `confirmText=SANDBOX`，
+保存后热重载，失败回滚数据库旧值并再次热重载；操作日志由请求中间件记录。
+插件通过 `HarnessPluginContext.RegisterToolSandbox` 注册自定义实现。
+
+### 8.5 验证结果
+
+- 构建 0 警告 / 0 错误；单测 36/36；离线自测 115/115；执行契约回归 57/57；
+- 方案 C 在线六轮 66/66（3 功能轮 + 并发/损坏/超大 3 边界轮）；
+- 重启后同会话投影 6 条 = 回放 6 条；迁移二次执行 0 迁移、0 失败；
+- 截图：`screenshots/plan-c-sandbox-config.png`、`screenshots/plan-c-sandbox-saved.png`。
+
+### 8.6 与开源对照的结论
+
+本方案对齐 dsh 的「会话日志即可回放」与 hermes 的「持久化检查点」思路，但刻意保留投影：
+旧消费方、旧数据与文件/内存存储无需迁移即可继续工作；事件日志是恢复与审计的兜底，
+而不是唯一读路径。强隔离（容器沙箱）与会话分叉仍不作为本轮目标。

@@ -24,7 +24,7 @@ public sealed record TransactionProbeResult(bool RolledBack, bool Committed, int
 /// </summary>
 public sealed class HarnessDatabase : IDisposable
 {
-    public const int SchemaVersion = 19;
+    public const int SchemaVersion = 20;
 
     private static readonly Regex PasswordPattern = new(
         @"(?i)\b(password|pwd)\s*=\s*[^;]*",
@@ -154,6 +154,8 @@ public sealed class HarnessDatabase : IDisposable
             typeof(McpServerConfigEntity),
             typeof(SkillConfigEntity),
             typeof(SessionEntity),
+            typeof(SessionEventEntity),
+            typeof(SessionSnapshotEntity),
             typeof(ApprovalRuleEntity),
             typeof(MetaEntity),
             typeof(UserEntity),
@@ -262,6 +264,12 @@ public sealed class HarnessDatabase : IDisposable
         if (previousVersion < 19)
         {
             this.Log?.Invoke("数据库已升级到 schema v19：MCP 服务器支持说明/禁用原因（旧行保持为空）。");
+        }
+
+        // v20：事件溯源会话表（事件 + 快照）上线；旧会话由启动迁移幂等回填为初始快照事件。
+        if (previousVersion < 20)
+        {
+            this.Log?.Invoke("数据库已升级到 schema v20：会话事件/快照表已就绪，旧会话将在启动时幂等回填。");
         }
 
         this.SetMeta("schema.version", SchemaVersion.ToString());
@@ -775,6 +783,8 @@ public sealed class HarnessDatabase : IDisposable
             new("ah_mcp_servers", "MCP 服务器", await this._db.Queryable<McpServerConfigEntity>().CountAsync()),
             new("ah_skills", "技能", await this._db.Queryable<SkillConfigEntity>().CountAsync()),
             new("ah_sessions", "会话", await this._db.Queryable<SessionEntity>().CountAsync()),
+            new("ah_session_events", "会话事件", await this._db.Queryable<SessionEventEntity>().CountAsync()),
+            new("ah_session_snapshots", "会话快照", await this._db.Queryable<SessionSnapshotEntity>().CountAsync()),
             new("ah_approval_rules", "审批规则", await this._db.Queryable<ApprovalRuleEntity>().CountAsync()),
             new("ah_users", "用户", await this._db.Queryable<UserEntity>().CountAsync()),
             new("ah_roles", "角色", await this._db.Queryable<RoleEntity>().CountAsync()),

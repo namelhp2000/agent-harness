@@ -1484,3 +1484,101 @@ Task<ToolSandboxResult> ExecuteAsync(ToolSandboxRequest request, CancellationTok
 - `600`：单轮最长 10 分钟，超时在两次模型调用/工具批次之间收尾，保留历史与检查点，`run_complete.timedOut=true`；
 - `0`：不限制（长任务/评测场景可显式关闭）；
 - 预算不会中断在途工具；在途工具仍受 `toolTimeoutSeconds`（默认 120s）约束。
+
+## 30. 事件溯源会话与管理端沙箱配置（2026-12-19，方案 C）
+
+### 30.1 目标与边界
+
+方案 C 只解决「会话历史的事实来源」和「沙箱配置可运营」，不重写 `AIAgent` / `AgentEvent` /
+`ChatMessage` / `SessionEntry`。现有 `/api/sessions*`、`/api/chat` SSE 与会话列表契约保持不变；
+文件 / 内存存储仍走旧投影模式，事件溯源仅在 `sessions.store=database` 且
+`sessions.enableEventSourcing=true`（默认）时启用。
+
+### 30.2 事件模型（`ah_session_events`）
+
+| 列 | 说明 |
+| --- | --- |
+| `SessionId` | 会话 ID；与 `Seq` 组成唯一索引 |
+| `Seq` | 会话内单调序号，从 1 开始；写入时按期望序号做冲突检测 |
+| `Type` | 事件类型，见下表 |
+| `PayloadJson` | 统一 JSON；消息事件为 `{ "message": 会话消息结构 }` |
+| `IdempotencyKey` | 幂等键（同会话内查重）；消息事件形如 `msg:{index}:{hash}` |
+| `Actor` | 写入者：`web` / `migration` 等 |
+| `CreatedAt` | 写入时间 |
+
+事件类型是稳定契约（`SessionEventTypes`）：
+
+| 类型 | 参与历史重建 | 说明 |
+| --- | --- | --- |
+| `user_message` / `assistant_message` | 是 | 消息追加；payload 复用 `AgentSessionSerializer.SerializeMessage` |
+| `snapshot` | 是 | 完整会话 payload（迁移初始事件/显式快照事件） |
+| `tool_call` / `tool_result` | 否 | 工具名、类别、状态、错误码、耗时、截断信息 |
+| `approval` | 否 | `requested` / `approved` / `denied` |
+| `compaction` / `history_replaced` | 否 | 压缩或历史整体替换（正文以当时快照为准） |
+| `restore` | 否 | 检查点回退 |
+| `checkpoint` | 否 | 步骤检查点（ID、原因、条数、文件数） |
+| `run_completed` | 否 | 迭代数、工具数、耗时、预算、是否超时 |
+| `session_created` / `session_migrated` | 否 | 生命周期/迁移标记 |
+
+### 30.3 快照与回放（`ah_session_snapshots`）
+
+- 快照 = 覆盖到 `Seq`（含）的完整会话 payload；`(SessionId, Seq)` 唯一；
+- 写入策略：首次保存、历史被压缩/整体替换、每 `eventSnapshotEvery`（默认 50）条事件、
+  检查点与回退时立即写；快照只在会话非空时写；
+- 读取顺序：优先读 `ah_sessions.PayloadJson`（投影）；投影缺失或 JSON 损坏时，
+  读取最近快照 + 其后事件，由 `SessionEventProjector.Rebuild` 重建；
+- 损坏/未知事件只跳过并告警（最多 20 条），不影响其余事件与会话可读性；
+- 回放不依赖进程内状态：重启后同一会话的 `messageCount` 与投影一致（验证脚本断言）。
+
+### 30.4 并发与一致性
+
+| 场景 | 机制 |
+| --- | --- |
+| 同会话并发写 | `SessionEntry.EventGate` 串行化事件追加；`(SessionId, Seq)` 唯一索引兜底 |
+| 期望序号冲突 | `AppendAsync(expectedSeq)` 返回 `Conflict + ActualSeq`；调用方重同步后重试一次 |
+| 重复提交 | `IdempotencyKey` 查重，重复草稿计入 `Duplicates` 不落库 |
+| 消息增量 | `LastEventMessageCount` 记录已写事件的历史条数；只追加新消息 |
+| 历史收缩/回退 | 追加 `history_replaced`，并立即写快照（避免事件日志无法重建） |
+| 事件表故障 | 保存主流程不回滚；事件下次保存补写（幂等键防重复） |
+
+### 30.5 旧数据迁移
+
+`SessionEventMigration` 在启动时执行，也可通过 `POST /api/admin/session-events/migrate` 重跑：
+
+1. 扫描 `ah_sessions`；
+2. 已有事件的会话直接跳过（幂等）；
+3. 无事件且 payload 可解析的会话，追加 `snapshot` 事件（幂等键 `migrate:{sessionId}:snapshot`）
+   并写同序号快照行；
+4. payload 损坏的会话记失败 + 告警，不阻塞其余会话；
+5. 重复执行不会产生重复事件（验证脚本断言事件总数不变）。
+
+### 30.6 管理端沙箱配置
+
+- 存储：`ah_meta` key=`tools.sandbox`，与 appsettings 的 `tools.sandbox` 同构；
+  `DatabaseConfigStore.ApplyAsync` 在工具配置之后覆盖生效值；
+- 接口：`GET/PUT /api/admin/sandbox`、`POST /api/admin/sandbox/reset`；
+  读复用 `tools.view`，写复用 `tools.edit`（与工具配置同源，不新增权限码漂移）；
+- 校验：实现名（process/custom）、自定义实现是否注册、根目录存在且为目录、
+  环境变量名格式与数量、输出/超时范围、最大超时 ≥ 默认超时；
+- 危险配置：仓库外根目录、敏感环境变量（KEY/TOKEN/SECRET/PASSWORD…）、
+  输出 > 1,000,000、默认超时 > 600s、最大超时 > 1800s、自定义实现；
+  保存要求 `confirm=true` + `confirmText=SANDBOX`；
+- 生效：保存后调用 `ConfigReloadService.ApplyEffectiveAsync` 重建运行时（无需重启进程）；
+  应用失败时恢复数据库旧值并再次热重载，返回 `rolledBack=true`；
+- 操作日志：`PUT /api/admin/sandbox` 由请求日志中间件自动落库（操作者、路径、结果）。
+- 插件扩展：`HarnessPluginContext.RegisterToolSandbox(name, factory)` 注册自定义实现；
+  `ToolSandboxRegistry` 拒绝覆盖内置 `process`。
+
+### 30.7 可观测与诊断
+
+`GET /api/admin/session-events/{sessionId}?afterSeq=&limit=` 返回统计、快照摘要、事件预览
+与回放摘要（`messageCount/applied/skipped/warnings`），权限复用 `system.audit`；
+回填写接口复用 `system.reseed`。会话事件表与快照表也出现在 `/api/admin/database` 状态里。
+
+### 30.8 已知限制
+
+1. 事件正文（消息/工具结果）与现有投影并存，存储量约为旧模式 1.5-2 倍；清理策略仍按会话删除。
+2. `tool_call` / `approval` 等审计事件不参与历史重建；强一致的工具时间线仍以投影 `StateBag` 为准。
+3. 自定义沙箱仅提供注册点，本仓库未内置容器实现；默认仍是进程级约束，不是 OS 级隔离。
+4. 沙箱配置热生效要求当前没有运行中的会话（与既有配置重载规则一致），运行中保存会返回失败。
+5. 迁移以会话为单位；单会话 payload 损坏无法自动修复，只能保留告警并跳过该会话。

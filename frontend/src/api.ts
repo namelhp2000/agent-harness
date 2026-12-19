@@ -1,6 +1,7 @@
 import type {
   AdminAgent, AdminDatabase, AdminMcp, AdminModel, AdminModelProvider, AdminPlugins, AdminRole, AdminSkill, AdminTool,
   AdminUser, AgentProfile, AgentSkillBinding, AuthAuditEntry, AuthLoginSession, AuthMe, AuthSession, BackgroundTask,
+  AdminSandbox,
   MenuCatalogResponse,
   MenuNode, Meta, MutationResult, McpTestResult, McpImportPreview, ModelTestResult, NotificationItem, NotificationPage, AnnouncementInput, PermissionDef, RolePreview,
   SessionDetail, SessionSummary, SkillBindingMigration,
@@ -484,7 +485,19 @@ export const api = {
     request<{ deleted: boolean; key: string }>(
       `/api/admin/sys-params/${encodeURIComponent(key)}`, { method: 'DELETE' }),
 
-  adminDatabase: () => request<AdminDatabase>('/api/admin/database'),  adminAudit: (params?: { category?: string; userId?: string; action?: string; limit?: number }) => {
+  adminDatabase: () => request<AdminDatabase>('/api/admin/database'),
+  sandbox: () => request<AdminSandbox>('/api/admin/sandbox'),
+  updateSandbox: (body: unknown) => request<any>('/api/admin/sandbox', put(body)),
+  resetSandbox: () => request<any>('/api/admin/sandbox/reset', { method: 'POST' }),
+  sessionEvents: (sessionId: string, params?: { afterSeq?: number; limit?: number }) => {
+    const query = new URLSearchParams()
+    if (params?.afterSeq !== undefined) query.set('afterSeq', String(params.afterSeq))
+    if (params?.limit) query.set('limit', String(params.limit))
+    const suffix = query.toString() ? `?${query.toString()}` : ''
+    return request<any>(`/api/admin/session-events/${encodeURIComponent(sessionId)}${suffix}`)
+  },
+  migrateSessionEvents: () => request<any>('/api/admin/session-events/migrate', { method: 'POST' }),
+  adminAudit: (params?: { category?: string; userId?: string; action?: string; limit?: number }) => {
     const query = new URLSearchParams()
     if (params?.category) query.set('category', params.category)
     if (params?.userId) query.set('userId', params.userId)

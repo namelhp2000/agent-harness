@@ -99,6 +99,8 @@ try
 {
     state = await WebHostState.CreateAsync(config, repoRoot, logger, database, pluginHost, CancellationToken.None);
     await state.MigrateSkillBindingsAsync(repoRoot, CancellationToken.None);
+    // 事件溯源：旧会话幂等回填为初始快照事件（已迁移的会话直接跳过）。
+    await state.MigrateSessionEventsAsync(CancellationToken.None);
 }
 catch (Exception ex)
 {
@@ -618,9 +620,21 @@ app.MapPost("/api/chat", async (HttpContext context, ChatRequest request, Cancel
 
         // 采集运行统计与工具元数据：只观察事件，不改变 SSE 输出；结束后写入会话 StateBag。
         var recorder = new ChatRunRecorder(state.ResolveToolCategory);
-        IAgentEventSink runSink = state.JournalSink is null
-            ? new CompositeEventSink(recorder, sink)
-            : new CompositeEventSink(recorder, sink, state.JournalSink);
+        List<IAgentEventSink> sinks = [recorder, sink];
+        if (state.JournalSink is not null)
+        {
+            sinks.Add(state.JournalSink);
+        }
+
+        if (state.Sessions.EventSourcingEnabled)
+        {
+            // 工具调用/结果、审批、压缩与运行结束写入会话事件表（保存时统一落库）。
+            sinks.Add(new SessionEventSink(
+                draft => state.Sessions.EnqueueEvent(entry, draft),
+                state.ResolveToolCategory));
+        }
+
+        IAgentEventSink runSink = new CompositeEventSink([.. sinks]);
 
         Task writerTask = SseWriter.WriteAsync(context.Response, sink.Reader, cancellationToken);
         if (matchedCommand is not null)

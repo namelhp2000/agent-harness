@@ -39,6 +39,8 @@ public static class DatabaseConfigStore
         await ApplyAgentsAsync(database, config).ConfigureAwait(false);
         await ApplyModelsAsync(database, config, repoRoot).ConfigureAwait(false);
         await ApplyToolsAsync(database, config).ConfigureAwait(false);
+        // 沙箱覆盖放在工具配置之后：数据库里没有覆盖时保留 appsettings 的 tools.sandbox。
+        await SandboxConfigStore.ApplyAsync(database, config, repoRoot).ConfigureAwait(false);
         await ApplyMcpAsync(database, config, repoRoot).ConfigureAwait(false);
         await ApplySkillsAsync(database, config, repoRoot).ConfigureAwait(false);
     }

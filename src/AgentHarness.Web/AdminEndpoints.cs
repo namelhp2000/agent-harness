@@ -37,6 +37,8 @@ public static partial class AdminApi
         MapMcp(app, state);
         MapSkills(app, state);
         MapDatabase(app, state);
+        MapSandbox(app, state);
+        MapSessionEvents(app, state);
 
         ModelAdminApi.Map(app, state);
     }

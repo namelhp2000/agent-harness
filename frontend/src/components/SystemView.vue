@@ -1,9 +1,9 @@
 <script setup lang="ts">
-import { computed, onMounted, ref, watch } from 'vue'
+import { computed, onMounted, reactive, ref, watch } from 'vue'
 import { ElMessage, ElMessageBox, ElDialog } from 'element-plus'
 import { api, ApiError } from '../api'
 import { can } from '../auth'
-import type { AdminDatabase, AdminPlugins, AuthAuditEntry } from '../types'
+import type { AdminDatabase, AdminPlugins, AdminSandbox, AuthAuditEntry } from '../types'
 import PermissionButton from './PermissionButton.vue'
 
 const props = defineProps<{ modelValue: boolean; inline?: boolean }>()
@@ -19,6 +19,17 @@ const auditLoading = ref(false)
 const auditCategory = ref('')
 const auditAction = ref('')
 const seed = ref<SeedStatus | null>(null)
+const sandbox = ref<AdminSandbox | null>(null)
+const sandboxForm = reactive({
+  implementation: 'process',
+  customProvider: '',
+  workspaceRoot: '',
+  environmentWhitelist: '',
+  maxStdoutChars: 200000,
+  maxStderrChars: 200000,
+  defaultTimeoutSeconds: 60,
+  maxTimeoutSeconds: 600,
+})
 
 interface SeedCategory {
   name: string
@@ -61,10 +72,14 @@ onMounted(() => { if (props.inline) void load() })
 async function load() {
   loading.value = true
   try {
-    const [db, plugin, seedStatus] = await Promise.allSettled([api.adminDatabase(), api.adminPlugins(), api.seedStatus()])
+    const [db, plugin, seedStatus, sandboxStatus] = await Promise.allSettled([
+      api.adminDatabase(), api.adminPlugins(), api.seedStatus(), api.sandbox(),
+    ])
     database.value = db.status === 'fulfilled' ? db.value : null
     plugins.value = plugin.status === 'fulfilled' ? plugin.value : null
     seed.value = seedStatus.status === 'fulfilled' ? seedStatus.value : null
+    sandbox.value = sandboxStatus.status === 'fulfilled' ? sandboxStatus.value : null
+    if (sandbox.value) fillSandboxForm(sandbox.value)
     if (can('system.audit')) await loadAudit()
   } finally {
     loading.value = false
@@ -141,6 +156,74 @@ async function run(action: 'probe' | 'reload') {
     acting.value = ''
   }
 }
+function fillSandboxForm(value: AdminSandbox) {
+  sandboxForm.implementation = value.config.implementation
+  sandboxForm.customProvider = value.config.customProvider
+  sandboxForm.workspaceRoot = value.config.workspaceRoot
+  sandboxForm.environmentWhitelist = value.config.environmentWhitelist.join('\n')
+  sandboxForm.maxStdoutChars = value.config.maxStdoutChars
+  sandboxForm.maxStderrChars = value.config.maxStderrChars
+  sandboxForm.defaultTimeoutSeconds = value.config.defaultTimeoutSeconds
+  sandboxForm.maxTimeoutSeconds = value.config.maxTimeoutSeconds
+}
+
+async function saveSandbox(confirmText?: string) {
+  acting.value = 'sandbox'
+  try {
+    const result = await api.updateSandbox({
+      implementation: sandboxForm.implementation,
+      customProvider: sandboxForm.customProvider,
+      workspaceRoot: sandboxForm.workspaceRoot,
+      environmentWhitelist: sandboxForm.environmentWhitelist
+        .split(/[\n,]/)
+        .map((item) => item.trim())
+        .filter((item) => item.length > 0),
+      maxStdoutChars: sandboxForm.maxStdoutChars,
+      maxStderrChars: sandboxForm.maxStderrChars,
+      defaultTimeoutSeconds: sandboxForm.defaultTimeoutSeconds,
+      maxTimeoutSeconds: sandboxForm.maxTimeoutSeconds,
+      confirm: Boolean(confirmText),
+      confirmText: confirmText || null,
+    })
+    ElMessage.success(result.message || '沙箱配置已保存并热生效')
+    await load()
+  } catch (error) {
+    if (error instanceof ApiError && (error.code === 'confirm_required' || error.code === 'confirm_text_required')) {
+      try {
+        const { value } = await ElMessageBox.prompt(
+          '该沙箱配置属于危险变更（仓库外根目录 / 敏感环境变量 / 超大限额 / 自定义实现）。请输入 SANDBOX 确认。',
+          '危险配置二次确认',
+          { inputPattern: /^SANDBOX$/i, inputErrorMessage: '请输入 SANDBOX' },
+        )
+        if (value) await saveSandbox(value)
+      } catch {
+        // 用户取消确认：保持原配置。
+      }
+    } else {
+      ElMessage.error(error instanceof ApiError || error instanceof Error ? error.message : String(error))
+    }
+  } finally {
+    acting.value = ''
+  }
+}
+
+async function resetSandbox() {
+  try {
+    await ElMessageBox.confirm('恢复为 appsettings 中的沙箱默认值（删除数据库覆盖），是否继续？', '恢复默认沙箱', {
+      type: 'warning',
+    })
+    acting.value = 'sandbox-reset'
+    const result = await api.resetSandbox()
+    ElMessage.success(result.applied === false ? '已恢复默认，但运行期应用失败' : '沙箱配置已恢复默认')
+    await load()
+  } catch (error) {
+    if (error !== 'cancel' && error !== 'close') {
+      ElMessage.error(error instanceof ApiError || error instanceof Error ? error.message : String(error))
+    }
+  } finally {
+    acting.value = ''
+  }
+}
 </script>
 
 <template>
@@ -204,6 +287,77 @@ async function run(action: 'probe' | 'reload') {
       </el-table>
       <el-alert v-else type="info" :closable="false" show-icon title="尚无种子执行记录；启动或点击“补齐种子”后会生成。" class="config-alert" />
     </template>
+
+    <div class="admin-toolbar" style="margin-top: 14px">
+      <div>
+        <b>工具沙箱</b>
+        <span class="admin-sub">
+          进程级受控实现或插件注册的自定义实现；保存前校验路径与限额，保存后热生效并记录操作日志。
+        </span>
+      </div>
+      <div class="toolbar-actions">
+        <el-tag size="small" effect="plain" :type="sandbox?.source === 'database' ? 'warning' : 'info'">
+          {{ sandbox?.source === 'database' ? '数据库覆盖' : 'appsettings 默认' }}
+        </el-tag>
+        <PermissionButton code="tools.edit" type="primary" :loading="acting === 'sandbox'" @click="saveSandbox()">
+          保存沙箱配置
+        </PermissionButton>
+        <PermissionButton code="tools.edit" plain :loading="acting === 'sandbox-reset'" @click="resetSandbox">
+          恢复默认
+        </PermissionButton>
+      </div>
+    </div>
+
+    <el-alert
+      v-if="sandbox?.config.dangerous"
+      type="warning"
+      :closable="false"
+      show-icon
+      title="当前配置属于危险变更：保存时需要二次确认（confirmText=SANDBOX）。"
+      class="config-alert"
+    />
+
+    <el-form v-if="sandbox" label-width="150px" size="small" class="sandbox-form">
+      <el-form-item label="沙箱实现">
+        <el-select v-model="sandboxForm.implementation" :disabled="!can('tools.edit')" style="width: 220px">
+          <el-option
+            v-for="name in sandbox.config.availableImplementations"
+            :key="name"
+            :label="name === 'process' ? 'process（进程级受控）' : name + '（自定义）'"
+            :value="name"
+          />
+        </el-select>
+        <span class="admin-sub">默认 process；自定义实现需插件注册后才会出现在这里。</span>
+      </el-form-item>
+      <el-form-item v-if="sandboxForm.implementation === 'custom'" label="自定义实现名">
+        <el-input v-model="sandboxForm.customProvider" :disabled="!can('tools.edit')" style="width: 320px" />
+      </el-form-item>
+      <el-form-item label="工作区根目录">
+        <el-input v-model="sandboxForm.workspaceRoot" :disabled="!can('tools.edit')" style="width: 420px" />
+        <span class="admin-sub">仓库外路径属于危险配置，需要二次确认。</span>
+      </el-form-item>
+      <el-form-item label="环境变量白名单">
+        <el-input
+          v-model="sandboxForm.environmentWhitelist"
+          type="textarea"
+          :rows="3"
+          :disabled="!can('tools.edit')"
+          placeholder="每行一个变量名；留空使用内置白名单"
+        />
+      </el-form-item>
+      <el-form-item label="stdout / stderr 上限">
+        <el-input-number v-model="sandboxForm.maxStdoutChars" :min="1024" :max="10000000" :step="1024" :disabled="!can('tools.edit')" />
+        <span class="admin-sub" style="margin: 0 8px">/</span>
+        <el-input-number v-model="sandboxForm.maxStderrChars" :min="1024" :max="10000000" :step="1024" :disabled="!can('tools.edit')" />
+        <span class="admin-sub">字符</span>
+      </el-form-item>
+      <el-form-item label="默认 / 最大超时">
+        <el-input-number v-model="sandboxForm.defaultTimeoutSeconds" :min="1" :max="3600" :disabled="!can('tools.edit')" />
+        <span class="admin-sub" style="margin: 0 8px">/</span>
+        <el-input-number v-model="sandboxForm.maxTimeoutSeconds" :min="1" :max="3600" :disabled="!can('tools.edit')" />
+        <span class="admin-sub">秒</span>
+      </el-form-item>
+    </el-form>
 
     <el-table v-if="database?.enabled" :data="database.tables" size="small" class="config-table" style="margin-top: 12px">
       <el-table-column prop="table" label="表" min-width="180" />

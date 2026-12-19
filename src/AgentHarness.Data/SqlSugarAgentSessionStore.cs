@@ -10,8 +10,13 @@ namespace AgentHarness.Data;
 public sealed class SqlSugarAgentSessionStore : IAgentSessionStore
 {
     private readonly HarnessDatabase _database;
+    private readonly ISessionEventStore? _events;
 
-    public SqlSugarAgentSessionStore(HarnessDatabase database) => this._database = database;
+    public SqlSugarAgentSessionStore(HarnessDatabase database, ISessionEventStore? events = null)
+    {
+        this._database = database;
+        this._events = events;
+    }
 
     public async Task SaveAsync(AgentSession session, CancellationToken cancellationToken = default)
     {
@@ -52,9 +57,14 @@ public sealed class SqlSugarAgentSessionStore : IAgentSessionStore
             .FirstAsync()
             .ConfigureAwait(false);
 
-        if (entity is null || string.IsNullOrWhiteSpace(entity.PayloadJson))
+        if (entity is null)
         {
-            return null;
+            return await this.LoadFromEventsAsync(sessionId, cancellationToken).ConfigureAwait(false);
+        }
+
+        if (string.IsNullOrWhiteSpace(entity.PayloadJson))
+        {
+            return await this.LoadFromEventsAsync(sessionId, cancellationToken).ConfigureAwait(false);
         }
 
         try
@@ -63,6 +73,36 @@ public sealed class SqlSugarAgentSessionStore : IAgentSessionStore
             return AgentSessionSerializer.Deserialize(document.RootElement);
         }
         catch (JsonException)
+        {
+            // 投影（payload）损坏时用事件回放兜底，不让单个坏行导致会话不可读。
+            return await this.LoadFromEventsAsync(sessionId, cancellationToken).ConfigureAwait(false);
+        }
+    }
+
+    /// <summary>最近快照 + 后续事件重建会话；没有事件时返回 null。</summary>
+    private async Task<AgentSession?> LoadFromEventsAsync(string sessionId, CancellationToken cancellationToken)
+    {
+        if (this._events is null)
+        {
+            return null;
+        }
+
+        try
+        {
+            SessionSnapshotRecord? snapshot = await this._events.ReadLatestSnapshotAsync(sessionId, cancellationToken)
+                .ConfigureAwait(false);
+            IReadOnlyList<SessionEventRecord> events = await this._events
+                .ReadAsync(sessionId, snapshot?.Seq ?? 0, 10_000, cancellationToken)
+                .ConfigureAwait(false);
+            if (snapshot is null && events.Count == 0)
+            {
+                return null;
+            }
+
+            SessionReplayResult replay = SessionEventProjector.Rebuild(sessionId, snapshot, events);
+            return replay.Session;
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
         {
             return null;
         }
@@ -91,6 +131,11 @@ public sealed class SqlSugarAgentSessionStore : IAgentSessionStore
             .Where(x => x.SessionId == sessionId)
             .ExecuteCommandAsync()
             .ConfigureAwait(false);
+        if (this._events is not null)
+        {
+            await this._events.DeleteAsync(sessionId, cancellationToken).ConfigureAwait(false);
+        }
+
         return affected > 0;
     }
 

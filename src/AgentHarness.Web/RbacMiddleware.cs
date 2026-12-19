@@ -208,6 +208,18 @@ public static class RbacMiddleware
         }
 
         // ---------------- 配置中心：读=页面码，写=按钮码 ----------------
+        if (value.StartsWith("/api/admin/sandbox", StringComparison.OrdinalIgnoreCase))
+        {
+            // 沙箱属于工具配置：查看/编辑分别复用 tools.view / tools.edit，避免额外权限码漂移。
+            return read ? Any("tools.view") : Any("tools.edit");
+        }
+
+        if (value.StartsWith("/api/admin/session-events", StringComparison.OrdinalIgnoreCase))
+        {
+            // 事件回放属于审计；回填/迁移写库，复用 system.reseed。
+            return post ? Any("system.reseed") : Any("system.audit");
+        }
+
         if (value.StartsWith("/api/admin/agents", StringComparison.OrdinalIgnoreCase))
         {
             if (read)

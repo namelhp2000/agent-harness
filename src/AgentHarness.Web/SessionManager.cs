@@ -30,6 +30,26 @@ public sealed class SessionEntry
     /// <summary>运行中插话队列（由 ChatClientAgent 每轮轮询消费）。</summary>
     public ConcurrentQueue<ChatMessage> Injections { get; } = new();
 
+    /// <summary>事件写入串行化：与运行 Gate 分开，避免保存事件时阻塞回答反问。</summary>
+    public SemaphoreSlim EventGate { get; } = new(1, 1);
+
+    /// <summary>待写入的事件（工具/审批等审计事件，由 <see cref="SessionEventSink"/> 入队）。</summary>
+    public List<SessionEventDraft> PendingEvents { get; } = [];
+
+    public object PendingLock { get; } = new();
+
+    /// <summary>已写入的最后事件序号；保存时据此检测序号冲突。</summary>
+    public long LastEventSeq { get; set; }
+
+    /// <summary>已写入事件的历史条数，用于增量生成消息事件。</summary>
+    public int LastEventMessageCount { get; set; }
+
+    /// <summary>是否已写过快照（进程内缓存，避免每次保存都查库）。</summary>
+    public bool HasEventSnapshot { get; set; }
+
+    /// <summary>事件游标是否已初始化（进程内只做一次）。</summary>
+    public bool EventInitialized { get; set; }
+
     public bool IsRunning => this.Gate.CurrentCount == 0;
 
     public bool EnqueueInjection(string text, int maxQueued)
@@ -77,15 +97,27 @@ public sealed class SessionManager : IAsyncDisposable
 
     private readonly ConcurrentDictionary<string, SessionEntry> _entries = new(StringComparer.Ordinal);
     private readonly IAgentSessionStore _store;
+    private readonly ISessionEventStore? _events;
     private readonly string _repoRoot;
     private HarnessConfig _config;
 
-    public SessionManager(IAgentSessionStore store, HarnessConfig config, string repoRoot = ".")
+    public SessionManager(
+        IAgentSessionStore store,
+        HarnessConfig config,
+        string repoRoot = ".",
+        ISessionEventStore? events = null)
     {
         this._store = store;
         this._config = config;
         this._repoRoot = Path.GetFullPath(repoRoot);
+        this._events = events;
     }
+
+    /// <summary>事件存储（数据库未启用时为 null）。</summary>
+    public ISessionEventStore? Events => this._events;
+
+    /// <summary>事件溯源是否生效（需要数据库事件存储 + sessions.enableEventSourcing）。</summary>
+    public bool EventSourcingEnabled => this._events is not null && this._config.Sessions.EnableEventSourcing;
 
     /// <summary>配置热重载后同步会话开关（自动保存 / 持久化），无需重启进程。</summary>
     public void UpdateConfig(HarnessConfig config) => this._config = config;
@@ -110,7 +142,9 @@ public sealed class SessionManager : IAsyncDisposable
             return null;
         }
 
-        return this._entries.GetOrAdd(sessionId, _ => new SessionEntry(loaded));
+        SessionEntry entry = this._entries.GetOrAdd(sessionId, _ => new SessionEntry(loaded));
+        await this.EnsureEventsInitializedAsync(entry, cancellationToken).ConfigureAwait(false);
+        return entry;
     }
 
     public async Task<SessionEntry> GetOrCreateAsync(string? sessionId, CancellationToken cancellationToken)
@@ -125,7 +159,9 @@ public sealed class SessionManager : IAsyncDisposable
             ? await this._store.LoadAsync(id, cancellationToken).ConfigureAwait(false)
             : null) ?? new AgentSession { SessionId = id };
 
-        return this._entries.GetOrAdd(id, _ => new SessionEntry(session));
+        SessionEntry entry = this._entries.GetOrAdd(id, _ => new SessionEntry(session));
+        await this.EnsureEventsInitializedAsync(entry, cancellationToken).ConfigureAwait(false);
+        return entry;
     }
 
     public async Task<IReadOnlyList<SessionListItemDto>> ListAsync(CancellationToken cancellationToken)
@@ -185,6 +221,7 @@ public sealed class SessionManager : IAsyncDisposable
         if (this._config.Sessions.Enabled && this._config.Sessions.AutoSave)
         {
             await this._store.SaveAsync(entry.Session, cancellationToken).ConfigureAwait(false);
+            await this.RecordEventsAsync(entry, cancellationToken).ConfigureAwait(false);
         }
     }
 
@@ -271,6 +308,25 @@ public sealed class SessionManager : IAsyncDisposable
             await this.WriteCheckpointFilesAsync(entry.Session.SessionId, last.Id, last.Files, cancellationToken)
                 .ConfigureAwait(false);
         }
+
+        string checkpointId = merged ? entry.Checkpoints[^1].Id : snapshot.Id;
+        await this.AppendEventAsync(
+                entry,
+                new SessionEventDraft(
+                    SessionEventTypes.Checkpoint,
+                    JsonSerializer.Serialize(
+                        new Dictionary<string, object?>
+                        {
+                            ["checkpointId"] = checkpointId,
+                            ["reason"] = reason,
+                            ["messageCount"] = entry.Session.ChatHistory.Count,
+                            ["fileCount"] = snapshot.Files.Count,
+                        },
+                        AgentJson.Options),
+                    "checkpoint:" + checkpointId),
+                "checkpoint",
+                cancellationToken)
+            .ConfigureAwait(false);
     }
 
     /// <summary>列出会话检查点（内存优先；进程重启后从磁盘恢复列表）。</summary>
@@ -367,6 +423,21 @@ public sealed class SessionManager : IAsyncDisposable
         entry.Session.StateBag.LoadFrom(snapshot.StateBag.ToJson());
         entry.Session.UpdatedAt = DateTimeOffset.UtcNow;
         await this.SaveAsync(entry, cancellationToken).ConfigureAwait(false);
+        await this.AppendEventAsync(
+                entry,
+                new SessionEventDraft(
+                    SessionEventTypes.Restore,
+                    JsonSerializer.Serialize(
+                        new Dictionary<string, object?>
+                        {
+                            ["checkpointId"] = checkpointId,
+                            ["messageCount"] = entry.Session.ChatHistory.Count,
+                        },
+                        AgentJson.Options),
+                    $"restore:{checkpointId}:{DateTimeOffset.UtcNow.Ticks}"),
+                "restore",
+                cancellationToken)
+            .ConfigureAwait(false);
 
         return this._config.Sessions.FileSnapshots
             ? await this.RestoreFilesAsync(files, cancellationToken).ConfigureAwait(false)
@@ -688,6 +759,224 @@ public sealed class SessionManager : IAsyncDisposable
 
     private static string Serialize(AgentSession session)
         => JsonSerializer.Serialize(AgentSessionSerializer.Serialize(session), AgentJson.Indented);
+
+    /// <summary>
+    /// 初始化事件游标：读取最后序号、是否存在快照，并把当前历史条数作为增量起点。
+    /// 事件表不可用时静默降级（会话仍按投影正常读写）。
+    /// </summary>
+    private async Task EnsureEventsInitializedAsync(SessionEntry entry, CancellationToken cancellationToken)
+    {
+        if (!this.EventSourcingEnabled || entry.EventInitialized)
+        {
+            return;
+        }
+
+        await entry.EventGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            if (entry.EventInitialized)
+            {
+                return;
+            }
+
+            string sessionId = entry.Session.SessionId;
+            entry.LastEventSeq = await this._events!.GetLastSeqAsync(sessionId, cancellationToken).ConfigureAwait(false);
+            entry.HasEventSnapshot = await this._events.ReadLatestSnapshotAsync(sessionId, cancellationToken)
+                .ConfigureAwait(false) is not null;
+            entry.LastEventMessageCount = entry.Session.ChatHistory.Count;
+            entry.EventInitialized = true;
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            // 事件存储故障不应阻断会话读取；下次保存时再尝试。
+        }
+        finally
+        {
+            entry.EventGate.Release();
+        }
+    }
+
+    /// <summary>把一次运行产生的工具/审批等审计事件放入待写队列（由下一次保存统一落库）。</summary>
+    public void EnqueueEvent(SessionEntry entry, SessionEventDraft draft)
+    {
+        if (!this.EventSourcingEnabled)
+        {
+            return;
+        }
+
+        lock (entry.PendingLock)
+        {
+            // 防失控：超长运行最多保留 2000 条审计事件，超出丢弃并保留最后一条计数提示。
+            if (entry.PendingEvents.Count >= 2000)
+            {
+                return;
+            }
+
+            entry.PendingEvents.Add(draft);
+        }
+    }
+
+    /// <summary>
+    /// 把新增消息、历史替换与待写审计事件追加到事件表；按需写快照。
+    /// 序号冲突时重同步一次（幂等键保证重试不产生重复事件），失败则把事件放回队列。
+    /// </summary>
+    private async Task RecordEventsAsync(SessionEntry entry, CancellationToken cancellationToken)
+    {
+        if (!this.EventSourcingEnabled)
+        {
+            return;
+        }
+
+        await entry.EventGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            int count = entry.Session.ChatHistory.Count;
+            var drafts = new List<SessionEventDraft>();
+            lock (entry.PendingLock)
+            {
+                drafts.AddRange(entry.PendingEvents);
+                entry.PendingEvents.Clear();
+            }
+
+            bool replaced = count < entry.LastEventMessageCount;
+            if (replaced)
+            {
+                drafts.Add(new SessionEventDraft(
+                    SessionEventTypes.HistoryReplaced,
+                    SessionEventPayloads.StateChange(entry.LastEventMessageCount, count, "history_shrunk"),
+                    $"replace:{entry.LastEventSeq}:{count}"));
+            }
+            else
+            {
+                for (int index = entry.LastEventMessageCount; index < count; index++)
+                {
+                    ChatMessage message = entry.Session.ChatHistory[index];
+                    drafts.Add(new SessionEventDraft(
+                        message.Role == ChatRole.User
+                            ? SessionEventTypes.UserMessage
+                            : SessionEventTypes.AssistantMessage,
+                        SessionEventPayloads.Message(message),
+                        SessionEventPayloads.MessageKey(index, message)));
+                }
+            }
+
+            if (drafts.Count == 0)
+            {
+                return;
+            }
+
+            SessionEventAppendResult result = await this._events!
+                .AppendAsync(entry.Session.SessionId, entry.LastEventSeq, drafts, "web", cancellationToken)
+                .ConfigureAwait(false);
+            if (!result.Ok && result.Conflict)
+            {
+                // 其他进程/连接已写入：以实际序号为准重试一次。
+                entry.LastEventSeq = result.ActualSeq ?? result.LastSeq;
+                result = await this._events
+                    .AppendAsync(entry.Session.SessionId, entry.LastEventSeq, drafts, "web", cancellationToken)
+                    .ConfigureAwait(false);
+            }
+
+            if (!result.Ok)
+            {
+                lock (entry.PendingLock)
+                {
+                    entry.PendingEvents.InsertRange(0, drafts);
+                }
+
+                return;
+            }
+
+            entry.LastEventSeq = result.LastSeq;
+            entry.LastEventMessageCount = count;
+
+            int threshold = Math.Max(5, this._config.Sessions.EventSnapshotEvery);
+            if (!entry.HasEventSnapshot || replaced || result.Appended >= threshold)
+            {
+                await this.SaveEventSnapshotAsync(entry, replaced ? "replace" : "auto", cancellationToken)
+                    .ConfigureAwait(false);
+            }
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            // 事件落库失败不影响会话主流程；下次保存会补写（幂等键防重复）。
+        }
+        finally
+        {
+            entry.EventGate.Release();
+        }
+    }
+
+    /// <summary>追加一条审计事件（检查点/回滚），并可选写快照。</summary>
+    private async Task AppendEventAsync(
+        SessionEntry entry,
+        SessionEventDraft draft,
+        string? snapshotReason,
+        CancellationToken cancellationToken)
+    {
+        if (!this.EventSourcingEnabled)
+        {
+            return;
+        }
+
+        await entry.EventGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            SessionEventAppendResult result = await this._events!
+                .AppendAsync(entry.Session.SessionId, entry.LastEventSeq, [draft], "web", cancellationToken)
+                .ConfigureAwait(false);
+            if (!result.Ok && result.Conflict)
+            {
+                entry.LastEventSeq = result.ActualSeq ?? result.LastSeq;
+                result = await this._events
+                    .AppendAsync(entry.Session.SessionId, entry.LastEventSeq, [draft], "web", cancellationToken)
+                    .ConfigureAwait(false);
+            }
+
+            if (!result.Ok)
+            {
+                return;
+            }
+
+            entry.LastEventSeq = result.LastSeq;
+            entry.LastEventMessageCount = entry.Session.ChatHistory.Count;
+            if (!string.IsNullOrWhiteSpace(snapshotReason))
+            {
+                await this.SaveEventSnapshotAsync(entry, snapshotReason, cancellationToken).ConfigureAwait(false);
+            }
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            // 审计事件失败不影响主流程。
+        }
+        finally
+        {
+            entry.EventGate.Release();
+        }
+    }
+
+    private async Task SaveEventSnapshotAsync(SessionEntry entry, string reason, CancellationToken cancellationToken)
+    {
+        if (!this.EventSourcingEnabled)
+        {
+            return;
+        }
+
+        if (entry.Session.ChatHistory.Count == 0)
+        {
+            return;
+        }
+
+        await this._events!.SaveSnapshotAsync(
+                entry.Session.SessionId,
+                entry.LastEventSeq,
+                Serialize(entry.Session),
+                entry.Session.ChatHistory.Count,
+                reason,
+                cancellationToken)
+            .ConfigureAwait(false);
+        entry.HasEventSnapshot = true;
+    }
 
     public async Task<bool> DeleteAsync(string sessionId, CancellationToken cancellationToken)
     {

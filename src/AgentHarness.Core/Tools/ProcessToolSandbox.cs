@@ -16,14 +16,20 @@ public sealed class ProcessToolSandboxOptions
     /// <summary>单次执行允许的最长超时，防止调用方传入无限等待。</summary>
     public TimeSpan MaxTimeout { get; init; } = TimeSpan.FromSeconds(600);
 
-    /// <summary>stdout/stderr 各自默认保留的字符数。</summary>
+    /// <summary>stdout/stderr 各自默认保留的字符数（旧字段；未单独配置时两者共用）。</summary>
     public int MaxOutputChars { get; init; } = 200_000;
+
+    /// <summary>stdout 上限；0 表示沿用 <see cref="MaxOutputChars"/>。</summary>
+    public int MaxStdoutChars { get; init; }
+
+    /// <summary>stderr 上限；0 表示沿用 <see cref="MaxOutputChars"/>。</summary>
+    public int MaxStderrChars { get; init; }
 
     /// <summary>
     /// 唯一允许继承的父进程环境变量。刻意不继承全部环境，避免 API Key、数据库口令等
     /// 通过子进程输出或崩溃转储泄漏给模型。
     /// </summary>
-    public HashSet<string> EnvironmentWhitelist { get; } = new(StringComparer.OrdinalIgnoreCase)
+    public HashSet<string> EnvironmentWhitelist { get; init; } = new(StringComparer.OrdinalIgnoreCase)
     {
         "PATH",
         "HOME",
@@ -129,6 +135,12 @@ public sealed class ProcessToolSandbox : IToolSandbox
         }
 
         int maxChars = request.MaxOutputChars > 0 ? request.MaxOutputChars : this._options.MaxOutputChars;
+        int maxStdout = request.MaxOutputChars > 0
+            ? request.MaxOutputChars
+            : this._options.MaxStdoutChars > 0 ? this._options.MaxStdoutChars : maxChars;
+        int maxStderr = request.MaxOutputChars > 0
+            ? request.MaxOutputChars
+            : this._options.MaxStderrChars > 0 ? this._options.MaxStderrChars : maxChars;
 
         var startInfo = new ProcessStartInfo
         {
@@ -182,8 +194,8 @@ public sealed class ProcessToolSandbox : IToolSandbox
             startInfo.ArgumentList.Add(argument);
         }
 
-        var stdout = new CappedOutput(maxChars);
-        var stderr = new CappedOutput(maxChars);
+        var stdout = new CappedOutput(maxStdout);
+        var stderr = new CappedOutput(maxStderr);
 
         try
         {

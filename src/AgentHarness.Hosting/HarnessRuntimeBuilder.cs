@@ -8,6 +8,7 @@ using AgentHarness.Core.Hooks;
 using AgentHarness.Core.Providers;
 using AgentHarness.Core.Sessions;
 using AgentHarness.Core.Skills;
+using AgentHarness.Core.Tools;
 using AgentHarness.Data;
 
 namespace AgentHarness.Hosting;
@@ -120,6 +121,12 @@ public static class HarnessRuntimeBuilder
         options.CompactionPipeline.AddRange(config.Compaction.Pipeline);
         options.HttpAllowedHosts.AddRange(config.Tools.Http.AllowedHosts);
         options.SkillPaths.AddRange(profile.SkillPaths);
+
+        // 工具沙箱：命令/脚本类工具共用同一实例；custom 未注册时留空，
+        // 由配置校验阻断保存（运行时沙箱中间件会拒绝必须沙箱的工具，不会静默降级）。
+        SandboxSettings sandbox = config.Tools.Sandbox;
+        ToolSandboxContext sandboxContext = BuildSandboxContext(config, sandbox);
+        options.Sandbox = ToolSandboxRegistry.Create(sandbox.Implementation, sandbox.CustomProvider, sandboxContext);
         // 仓库内置技能根目录：配置里名为 skills 的目录（宿主不依赖当前工作目录判断）。
         options.BuiltinSkillRoots.AddRange(config.Skills.Paths
             .Where(path => !string.IsNullOrWhiteSpace(path) &&
@@ -203,6 +210,22 @@ public static class HarnessRuntimeBuilder
         }));
 
         return options;
+    }
+
+    /// <summary>把配置翻译为沙箱创建参数；根目录未单独配置时沿用 tools.workspaceRoot。</summary>
+    public static ToolSandboxContext BuildSandboxContext(HarnessConfig config, SandboxSettings? sandbox = null)
+    {
+        sandbox ??= config.Tools.Sandbox;
+        string root = sandbox.ResolveRoot(config.Tools.WorkspaceRoot);
+        return new ToolSandboxContext(
+            root,
+            sandbox.EnvironmentWhitelist.Count > 0
+                ? sandbox.EnvironmentWhitelist.ToList()
+                : new ProcessToolSandboxOptions { RootDirectory = root }.EnvironmentWhitelist.ToList(),
+            Math.Max(1, sandbox.MaxStdoutChars),
+            Math.Max(1, sandbox.MaxStderrChars),
+            TimeSpan.FromSeconds(Math.Clamp(sandbox.DefaultTimeoutSeconds, 1, 3600)),
+            TimeSpan.FromSeconds(Math.Clamp(sandbox.MaxTimeoutSeconds, 1, 3600)));
     }
 
     /// <summary>把配置规则翻译成运行期规则；为空时由 Core 使用内置规则。</summary>
@@ -333,7 +356,10 @@ public static class HarnessRuntimeBuilder
         return tool => first(tool) && second(tool);
     }
 
-    public static IAgentSessionStore CreateSessionStore(HarnessConfig config, HarnessDatabase? database)
+    public static IAgentSessionStore CreateSessionStore(
+        HarnessConfig config,
+        HarnessDatabase? database,
+        ISessionEventStore? events = null)
     {
         if (!config.Sessions.Enabled || config.Sessions.Store.Equals("memory", StringComparison.OrdinalIgnoreCase))
         {
@@ -345,7 +371,7 @@ public static class HarnessRuntimeBuilder
                              config.Sessions.Store.Equals("sqlite", StringComparison.OrdinalIgnoreCase);
         if (wantsDatabase && database is not null)
         {
-            return new SqlSugarAgentSessionStore(database);
+            return new SqlSugarAgentSessionStore(database, events);
         }
 
         return new FileAgentSessionStore(config.Sessions.Directory);
