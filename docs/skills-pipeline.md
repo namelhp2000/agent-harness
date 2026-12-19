@@ -399,3 +399,44 @@ appsettings 中的智能体无法在页面修改，删除结果会返回告警�
 - 同一技能目录内的嵌套技能会被一并删除，删除前确认框与返回值会列出数量。
 - 外部目录技能永不物理删除，避免误删用户数据；需要清理时请在磁盘操作。
 - 导出为内存打包，超大技能受 200 MB / 10000 文件限制。
+
+## 12. 技能输出编码：UTF-8 端到端（2026-12-19）
+
+### 12.1 故障现象
+
+`run_skill_script` 调用 `web-search` 后，返回 JSON 中的中文标题/摘要出现“锛/銆/鈥”等典型乱码，
+英文与 URL 正常；模型把原因误判为查询词编码，改写纯 ASCII 查询也无法恢复。
+
+“锛/銆/鈥”是 UTF-8 字节被按 GBK/CP936 解释的特征，说明乱码发生在读取或解码阶段，
+不是模型生成，也不是查询词本身。
+
+### 12.2 根因（两段同时存在）
+
+1. **父进程读取子进程 stdout 的编码未固定**：`SkillScriptRunner` 使用
+   `RedirectStandardOutput` 但没有设置 `StandardOutputEncoding`。Linux 默认 UTF-8 正常，
+   Windows 中文环境默认按控制台代码页（cp936）解码，于是 Python 写出的 UTF-8 字节被当成 GBK。
+2. **Python 子进程 stdout 编码未固定**：Windows 下 `sys.stdout` 默认 cp936，
+   中文会按 GBK 写出（emoji 还会直接 `UnicodeEncodeError`），与父进程的 UTF-8 读取再次错位。
+3. **响应解码的 charset 不可靠**：`fetch_text` 直接信任 `Content-Type` 的 charset；
+   Bing 等站点存在“声明 gb2312、正文实际 UTF-8”的情况，按 GBK 解码会产生整段乱码。
+4. **超长输出截断按 UTF-16 下标切分**：可能切在 emoji 的代理对中间，产生非法字符串，
+   序列化/渲染时丢字或变成替换字符。
+
+### 12.3 修复
+
+| 层 | 修复 |
+| --- | --- |
+| 搜索脚本 | 新增 `decode_body`：BOM → 响应头 charset → HTML meta → UTF-8 → GB18030 依次尝试；GB 头但正文是 UTF-8 时用“乱码字占比”纠正；非法字节统一 `errors="replace"` |
+| 查询参数 | 继续使用 `urllib.parse.urlencode`，始终按 UTF-8 百分号编码，不依赖系统代码页 |
+| Python stdout | `configure_utf8_stdio()` 在入口强制 `sys.stdout/stderr.reconfigure(encoding="utf-8", errors="replace")` |
+| .NET 进程 | `StandardOutputEncoding` / `StandardErrorEncoding` 固定为 UTF-8（不抛异常、非法字节替换）；子进程环境强制 `PYTHONIOENCODING=utf-8`、`PYTHONUTF8=1` |
+| 截断 | 新增 `TextTruncation.Truncate`：截断点落在代理对中间时回退一个字符；技能输出、`ToolInvoker` 结果上限、模型上下文裁剪统一使用 |
+| JSON / SSE | 保持 `application/json` 与 `text/event-stream; charset=utf-8`；前端 `TextDecoder()` 默认 UTF-8，无二次解码 |
+| 前端 | 不新增解码逻辑；工具卡直接渲染后端字符串，验证中文与 emoji 原样显示 |
+
+### 12.4 兼容与约束
+
+- 技能脚本的输出契约统一为 UTF-8；若脚本来自旧环境且写出 GBK，非法字节会变成 `�`，不会整段乱码。
+- 快速失败与超时策略未改：仍是单次调用、整体 deadline 与源码级超时。
+- Windows 上 `cmd` / 原生工具输出 GBK 不在技能链路内（技能脚本由解释器直接执行）。
+- 响应头声明 GB 且正文也是 GB 时仍按 GB18030 解码；只有“声明 GB、正文可严格 UTF-8 且 GB 解读出现乱码字”才切换到 UTF-8。

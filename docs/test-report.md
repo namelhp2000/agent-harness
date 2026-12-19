@@ -4618,3 +4618,78 @@ Gitee Agent Harness、北京 天气预报。
 - 无版本元数据的技能，导出文件名使用导出日期（`name-yyyymmdd.zip`）。
 - MCP 测试连接会真实拉起一次 stdio 进程或 HTTP 会话，受 `timeoutSeconds` 限制；失败原因来自服务端进程输出。
 - 已有库中 operator/viewer 若曾大幅裁剪过权限，升级后不会自动补 `skills.export`，需管理员在角色管理中勾选。
+
+## 67. 技能输出乱码：UTF-8 端到端修复（2026-12-19，起点 HEAD `05562d3`）
+
+### 67.1 根因定位
+
+| 段 | 结论 |
+| --- | --- |
+| 模型生成 | 无关。乱码字为“锛/銆/鈥”，是 UTF-8 字节被 GBK 解释的特征；模型改写 ASCII 查询无效也印证与查询无关 |
+| 搜索脚本解码 | 存在风险：`fetch_text` 无条件信任响应头 charset。Bing 存在“声明 gb2312、正文 UTF-8”，会整段乱码 |
+| Python stdout | 缺陷：Windows 默认 cp936 写 stdout，emoji 还会 `UnicodeEncodeError` |
+| .NET 读取 | **主因**：`SkillScriptRunner` 未设置 `StandardOutputEncoding`，Windows 下按 cp936 解码 Python 的 UTF-8 输出 |
+| JSON / SSE | 正常：`text/event-stream; charset=utf-8`，JSON 序列化不会产生乱码 |
+| 前端 | 正常：`new TextDecoder()` 默认 UTF-8，渲染无二次解码 |
+| 截断 | 缺陷：按 UTF-16 下标截断可能切断 emoji 代理对 |
+
+### 67.2 修复内容
+
+- `skills/web-search/scripts/search.py`：新增 `decode_body`（BOM / 头 / meta / UTF-8 / GB18030 兜底与乱码字纠正）、
+  `configure_utf8_stdio()`；入口强制 stdout/stderr 为 UTF-8；版本升到 2.3.1。
+- `SkillScriptRunner`：`StandardOutputEncoding/StandardErrorEncoding = UTF-8`，子进程环境设置
+  `PYTHONIOENCODING=utf-8`、`PYTHONUTF8=1`；输出上限改用安全截断。
+- 新增 `TextTruncation.Truncate`，`ToolInvoker` 结果上限与 `ChatClientAgent` 上下文裁剪复用，
+  截断不再切断代理对。
+- 前端无改动（已确认无二次解码）。
+
+### 67.3 三轮验证
+
+#### R1 · 脚本与响应源（15/15）
+
+`python3 -m unittest discover -s tests`：解析、去重、非法查询、断网、SSRF + 新增 8 项编码用例：
+
+| 用例 | 结果 |
+| --- | --- |
+| UTF-8 正文 + `charset=gb2312` | 中文正常，无“锛/銆” |
+| GBK 正文 + `charset=gbk` / 无头 / meta 声明 | 中文正常 |
+| GBK 正文 + `charset=utf-8` | 严格失败后 GB18030 兜底，中文正常 |
+| 非法字节 | 保留正常片段并出现 `�`，不整段乱码 |
+| HTML 实体与 emoji 解析 | `A & B 😀` 原样保留 |
+| 中文/emoji 查询编码 | 固定为 UTF-8 百分号编码 |
+| `PYTHONIOENCODING=cp936` 子进程 | 脚本仍输出合法 UTF-8 中文 |
+| 本地 HTTP 三种响应头 | 与上表一致，验证真实 `fetch_text` |
+
+真实网络：中文查询、混合 + emoji 查询均返回合法 UTF-8 JSON，`mojibake=False`。
+
+#### R2 · .NET 进程与自测（103/103）
+
+- 新增自测“技能脚本编码：UTF-8 / cp936 模拟 / emoji / 截断”：
+  - 模拟 Windows 代码页（`PYTHONIOENCODING=cp936`）后运行探针脚本，输出仍含
+    “中文标题：OpenAI 发布新模型”与 😀，且 `sys.stdout.encoding=utf-8`；
+  - 断言无“锛/銆”乱码；
+  - `TruncateSafe` 在代理对中间截断时回退，不产生孤立代理字符。
+- `dotnet run --project src/AgentHarness.Cli -- --self-test`：103/103 通过。
+- 构建：0 警告 0 错误。
+
+#### R3 · 真实 web-search 全链路 + UI（14/14 + 8/8）
+
+- 临时探针技能经 Mock 对话触发 `run_skill_script`，工具卡展示：
+  中文标题正常、emoji 未丢失、`stdout encoding=utf-8`、无乱码；暗色与 390 窄屏正常，控制台 0 错误。
+- 探针改为调用真实 `web-search/scripts/search.py`（中文查询）后重跑：
+  工具卡返回真实 JSON，中文字段正常、无“锛/銆/�”、英文结果回归，控制台 0 错误。
+- 验证后删除探针技能并重启，技能列表恢复为 `web-search`（2.3.1）、`workspace-inspector`、
+  `release-notes`、`answer-format`、`demo-mcp-skill`。
+
+### 67.4 截图
+
+`screenshots/encoding-chat-light-1440.png`、`encoding-chat-dark-1440.png`、`encoding-chat-390.png`、
+`encoding-live-websearch.png`。
+
+### 67.5 限制
+
+- 统一契约是“技能脚本输出 UTF-8”；第三方脚本若坚持写 GBK，非法字节会变成 `�`（不整段乱码），
+  需脚本自身改用 UTF-8。
+- `decode_body` 对“声明 GB 且正文也确实是 GB”的页面保持 GB18030；
+  仅在 GB 解读出现明显乱码字且 UTF-8 严格解码成功时切换，极端混合页面仍可能需人工指定编码。
+- 搜索质量仍受 Bing 结果与网络影响，本次只修编码，不改检索与排序策略。

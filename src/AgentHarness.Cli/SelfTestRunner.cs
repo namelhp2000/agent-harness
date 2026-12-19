@@ -59,6 +59,7 @@ internal static partial class SelfTestRunner
             await RunTestAsync("审批允许：写文件成功落盘", () => TestApprovalApproveAsync(workRoot, logger));
             await RunTestAsync("路径安全：阻止逃逸工作区", () => TestPathEscapeAsync(workRoot, logger));
             await RunTestAsync("技能：渐进披露 + 资源读取 + 脚本执行", () => TestSkillsAsync(repoRoot, logger));
+            await RunTestAsync("技能脚本编码：UTF-8 / cp936 模拟 / emoji / 截断", () => TestSkillScriptEncodingAsync(workRoot, logger));
             await RunTestAsync("MCP：连接 / 工具 / 资源 / 提示词", () => TestMcpAsync(repoRoot, logger));
             await RunTestAsync("MCP 工具接入 Agent 循环", () => TestMcpInAgentAsync(repoRoot, workRoot, logger));
             await RunTestAsync("会话持久化：历史与待办状态恢复", () => TestSessionPersistenceAsync(workRoot, logger));

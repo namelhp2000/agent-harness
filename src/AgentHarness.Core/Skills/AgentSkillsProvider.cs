@@ -269,7 +269,7 @@ public sealed class AgentSkillsProvider : AIContextProvider
     }
 
     private static string Truncate(string value, int maxChars)
-        => value.Length <= maxChars ? value : value[..maxChars] + "\n...[内容已截断]";
+        => SkillScriptRunner.TruncateSafe(value, maxChars, "\n...[内容已截断]");
 
     private string ResolveSkillPath(AgentSkill skill, string relativePath)
     {
@@ -295,6 +295,15 @@ public sealed class SkillScriptRunner
 {
     /// <summary>stdout/stderr 各自最多保留的字符数，防止脚本刷屏把内存打满。</summary>
     private const int MaxCapturedChars = 200_000;
+
+    /// <summary>返回给模型的正文上限。</summary>
+    private const int MaxResultChars = 20_000;
+
+    /// <summary>
+    /// 统一的子进程输出编码：强制 UTF-8，避免 Windows 下按 cp936 解码 Python 的 UTF-8 输出。
+    /// throwOnInvalidBytes=false 保证个别非法字节被替换为 U+FFFD，而不是异常或整段丢失。
+    /// </summary>
+    private static readonly Encoding Utf8 = new UTF8Encoding(encoderShouldEmitUTF8Identifier: false, throwOnInvalidBytes: false);
 
     private readonly bool _enabled;
     private readonly TimeSpan _timeout;
@@ -323,7 +332,15 @@ public sealed class SkillScriptRunner
             RedirectStandardError = true,
             UseShellExecute = false,
             CreateNoWindow = true,
+            StandardOutputEncoding = Utf8,
+            StandardErrorEncoding = Utf8,
         };
+
+        // 解释器侧也要固定为 UTF-8：Windows 默认按代码页（cp936）写 stdout，
+        // 即使父进程按 UTF-8 读取也会整段乱码；emoji 还会直接 UnicodeEncodeError。
+        startInfo.Environment["PYTHONIOENCODING"] = "utf-8";
+        startInfo.Environment["PYTHONUTF8"] = "1";
+        startInfo.Environment["PYTHONLEGACYWINDOWSFSENCODING"] = "0";
 
         if (!string.IsNullOrEmpty(prefixArgs))
         {
@@ -368,7 +385,7 @@ public sealed class SkillScriptRunner
                 ? $"\n...[输出超过 {MaxCapturedChars} 字符已截断]"
                 : string.Empty;
             string body = $"exit_code={process.ExitCode}\n--- stdout ---\n{stdout.Text}\n--- stderr ---\n{stderr.Text}{suffix}";
-            string output = body.Length > 20000 ? body[..20000] + "\n...[输出已截断]" : body;
+            string output = TruncateSafe(body, MaxResultChars, "\n...[输出已截断]");
             this._logger.Debug("skills", $"脚本 {Path.GetFileName(scriptPath)} 执行完成：exit={process.ExitCode}");
             return process.ExitCode == 0
                 ? output
@@ -423,13 +440,29 @@ public sealed class SkillScriptRunner
                     return;
                 }
 
-                this._builder.AppendLine(line.Length <= remaining ? line : line[..remaining]);
+                this._builder.AppendLine(line.Length <= remaining ? line : line[..SafeCut(line, remaining)]);
                 if (this._builder.Length >= MaxCapturedChars)
                 {
                     this.Truncated = true;
                 }
             }
         }
+    }
+
+    /// <summary>按字符数截断，但不切断代理对（emoji 等），避免产生非法 UTF-16 让 JSON 序列化失败。</summary>
+    public static string TruncateSafe(string value, int maxChars, string suffix = "")
+        => Text.TextTruncation.Truncate(value, maxChars, suffix);
+
+    private static int SafeCut(string value, int maxChars)
+    {
+        int cut = Math.Min(maxChars, value.Length);
+        if (cut > 0 && cut < value.Length &&
+            char.IsHighSurrogate(value[cut - 1]) && char.IsLowSurrogate(value[cut]))
+        {
+            cut--;
+        }
+
+        return cut;
     }
 
     private void TryKill(Process process)

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Fast web search skill (v2.3.0).
+"""Fast web search skill (v2.3.1).
 
 设计目标：
 - 单次调用、默认 6 秒整体超时；
@@ -36,6 +36,13 @@ MAX_LIMIT = 8
 DEFAULT_TIMEOUT = 6.0
 MAX_SNIPPET = 220
 TRACKING_PARAMS = ("utm_", "gclid", "spm", "ref", "source", "from")
+# 仅用于识别“UTF-8 字节被当作 GBK 解码”的典型残留字，避免整段结果变成乱码。
+MOJIBAKE_MARKERS = (
+    "锛", "銆", "鈥", "鍜", "鏂", "鐨", "涓", "鎴", "鏄", "妯", "鍙", "璁", "缁", "鐢",
+    "鍦", "瀵", "娆", "闂", "鍔", "寮", "鎵", "浠", "杩", "鏃", "鍚", "绋", "鐐", "閿",
+    "鎶", "鏈", "鏅", "鍗", "銉", "銊", "銇", "锝", "锟",
+)
+GB_ALIASES = {"gb2312", "gbk", "gb18030", "x-gbk", "cp936", "ms936", "windows-936"}
 TECH_HINTS = {
     "api", "sdk", "github", "python", "java", "javascript", "typescript", "rust", "go",
     "docker", "kubernetes", "llm", "agent", "framework", "library", "package", "repo",
@@ -161,6 +168,92 @@ def needs_backup(results: list[Result], query: str) -> bool:
     return not any(token in host for token in tokens)
 
 
+def _sniff_charset(content_type: str | None, raw: bytes) -> str:
+    """从响应头或 HTML meta 中取 charset；取不到返回空串。"""
+    if content_type:
+        match = re.search(r"charset\s*=\s*[\"']?([\w.:-]+)", content_type, re.I)
+        if match:
+            return match.group(1).strip().lower()
+    head = raw[:4096].decode("ascii", "ignore")
+    match = re.search(r"<meta[^>]+charset\s*=\s*[\"']?([\w.:-]+)", head, re.I)
+    return match.group(1).strip().lower() if match else ""
+
+
+def _decode_strict(raw: bytes, charset: str) -> str | None:
+    """严格解码；失败返回 None，交给下一种候选编码。"""
+    codec = "gb18030" if charset in GB_ALIASES else charset
+    try:
+        text = raw.decode(codec)
+    except (LookupError, UnicodeDecodeError):
+        return None
+    return text[1:] if text.startswith("\ufeff") else text
+
+
+def _mojibake_score(text: str) -> float:
+    """乱码字占比：正常的 UTF-8 中文页面几乎不会出现这些组合。"""
+    if not text:
+        return 0.0
+    cjk = sum(1 for ch in text if "\u4e00" <= ch <= "\u9fff")
+    if cjk < 8:
+        return 0.0
+    bad = sum(text.count(marker) for marker in MOJIBAKE_MARKERS)
+    return bad / cjk
+
+
+def decode_body(raw: bytes, content_type: str | None = None) -> str:
+    """按 BOM / 响应头 / meta / 内容自动选择编码，任何非法字节都替换为 U+FFFD。
+
+    重点处理两种真实故障：
+    1. 响应头声明 gb2312，但正文其实是 UTF-8（Bing 等站点常见），直接按 GBK 解码会得到
+       “锛/銆/鈥”这类整段乱码；此时用 UTF-8 严格解码并通过乱码字占比反向确认。
+    2. 既没有响应头也没有 meta 的老站点，先试 UTF-8，再退回 gb18030，最后 UTF-8 replace。
+    """
+    if not raw:
+        return ""
+    if raw.startswith(b"\xef\xbb\xbf"):
+        raw = raw[3:]
+
+    declared = _sniff_charset(content_type, raw)
+    if declared in GB_ALIASES:
+        gb_text = _decode_strict(raw, "gb18030")
+        utf8_text = _decode_strict(raw, "utf-8")
+        if gb_text is None:
+            text = utf8_text if utf8_text is not None else raw.decode("gb18030", errors="replace")
+        elif utf8_text is not None and _mojibake_score(gb_text) >= 0.15 \
+                and _mojibake_score(utf8_text) < _mojibake_score(gb_text):
+            text = utf8_text
+        else:
+            text = gb_text
+    elif declared.startswith("utf"):
+        text = _decode_strict(raw, "utf-8")
+        if text is None:
+            # 响应头写 UTF-8、正文其实是 GBK 的站点同样存在，严格解码失败时按 GB18030 兜底。
+            text = _decode_strict(raw, "gb18030")
+        if text is None:
+            text = raw.decode("utf-8", errors="replace")
+    else:
+        text = None
+        if declared:
+            text = _decode_strict(raw, declared)
+        if text is None:
+            text = _decode_strict(raw, "utf-8")
+        if text is None:
+            text = _decode_strict(raw, "gb18030")
+        if text is None:
+            text = raw.decode("utf-8", errors="replace")
+    return text.lstrip("\ufeff")
+
+
+def configure_utf8_stdio() -> None:
+    """Windows 默认 stdout 是 cp936；强制 UTF-8，避免中文/emoji 被父进程按 UTF-8 读取时乱码。"""
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            if stream is not None and hasattr(stream, "reconfigure"):
+                stream.reconfigure(encoding="utf-8", errors="replace")
+        except (AttributeError, ValueError, OSError):
+            pass
+
+
 def fetch_text(url: str, timeout: float, headers: dict[str, str] | None = None) -> tuple[int, str]:
     request = urllib.request.Request(url, headers={
         "User-Agent": USER_AGENT,
@@ -169,8 +262,8 @@ def fetch_text(url: str, timeout: float, headers: dict[str, str] | None = None) 
         **(headers or {}),
     })
     with urllib.request.urlopen(request, timeout=max(0.5, timeout)) as response:
-        charset = response.headers.get_content_charset() or "utf-8"
-        return response.status, response.read(800_000).decode(charset, errors="replace")
+        raw = response.read(800_000)
+        return response.status, decode_body(raw, response.headers.get("Content-Type"))
 
 
 def parse_bing(page: str, source: str) -> list[Result]:
@@ -353,6 +446,7 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
+    configure_utf8_stdio()
     try:
         sys.exit(main())
     except KeyboardInterrupt:

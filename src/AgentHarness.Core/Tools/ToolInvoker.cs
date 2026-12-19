@@ -213,8 +213,11 @@ public sealed class ToolInvoker
                 bool truncated = false;
                 if (text.Length > this._options.MaxResultChars)
                 {
-                    text = text[..this._options.MaxResultChars] +
-                           $"\n\n...[结果被截断，原始长度 {text.Length} 字符；如需完整内容请缩小查询范围]";
+                    // 截断不能切断 emoji 等代理对，否则 JSON 序列化会出现非法字符。
+                    text = Text.TextTruncation.Truncate(
+                        text,
+                        this._options.MaxResultChars,
+                        $"\n\n...[结果被截断，原始长度 {text.Length} 字符；如需完整内容请缩小查询范围]");
                     truncated = true;
                 }
 

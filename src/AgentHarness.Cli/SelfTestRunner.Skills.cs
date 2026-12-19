@@ -106,6 +106,91 @@ internal static partial class SelfTestRunner
     }
 
     /// <summary>
+    /// 技能脚本编码：子进程强制 UTF-8 + Windows 代码页模拟。
+    /// 在没有修复时，PYTHONIOENCODING=cp936 会让 Python 输出 GBK 字节，父进程按 UTF-8 读取即乱码。
+    /// </summary>
+    private static async Task TestSkillScriptEncodingAsync(string workRoot, IHarnessLogger logger)
+    {
+        string directory = Path.Combine(workRoot, "encoding-skill");
+        Directory.CreateDirectory(Path.Combine(directory, "scripts"));
+        File.WriteAllText(Path.Combine(directory, "SKILL.md"),
+            "---\nname: encoding-probe\ndescription: 编码验证\n---\n\n# encoding probe\n", Encoding.UTF8);
+        string script = Path.Combine(directory, "scripts", "probe.py");
+        File.WriteAllText(script, """
+            import json, sys
+            print(json.dumps({
+                "encoding": getattr(sys.stdout, "encoding", ""),
+                "title": "中文标题：OpenAI 发布新模型",
+                "snippet": "摘要：UTF-8 与 emoji 😀 验证",
+            }, ensure_ascii=False))
+            """, new UTF8Encoding(false));
+
+        var skill = new AgentSkill
+        {
+            Name = "encoding-probe",
+            Description = "编码验证",
+            Body = string.Empty,
+            DirectoryPath = directory,
+            SkillFilePath = Path.Combine(directory, "SKILL.md"),
+            SourceType = "directory",
+            Origin = "builtin",
+        };
+        skill.Scripts.Add("scripts/probe.py");
+
+        string? originalIoEncoding = Environment.GetEnvironmentVariable("PYTHONIOENCODING");
+        string? originalUtf8 = Environment.GetEnvironmentVariable("PYTHONUTF8");
+        try
+        {
+            // 模拟 Windows 中文代码页：子进程默认 stdout 会变成 cp936。
+            Environment.SetEnvironmentVariable("PYTHONIOENCODING", "cp936");
+            Environment.SetEnvironmentVariable("PYTHONUTF8", "0");
+            var runner = new SkillScriptRunner(true, TimeSpan.FromSeconds(30), logger);
+            string output = await runner.RunAsync(skill, script, string.Empty);
+            Assert(output.Contains("exit_code=0", StringComparison.Ordinal), $"编码探针应成功执行：{output}");
+            Assert(output.Contains("中文标题：OpenAI 发布新模型", StringComparison.Ordinal),
+                $"中文输出不应乱码：{output}");
+            Assert(output.Contains("😀", StringComparison.Ordinal), $"emoji 不应丢失：{output}");
+            Assert(output.Contains("\"encoding\": \"utf-8\"", StringComparison.OrdinalIgnoreCase),
+                $"Python stdout 应被强制为 UTF-8：{output}");
+            Assert(!output.Contains("锛", StringComparison.Ordinal) &&
+                   !output.Contains("銆", StringComparison.Ordinal), $"不应出现 GBK 乱码残留：{output}");
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable("PYTHONIOENCODING", originalIoEncoding);
+            Environment.SetEnvironmentVariable("PYTHONUTF8", originalUtf8);
+        }
+
+        // 截断不能切断代理对，否则 JSON 序列化会出现非法 UTF-16。
+        string sample = new string('a', 9) + "😀" + "tail";
+        string truncated = SkillScriptRunner.TruncateSafe(sample, 10, "...");
+        Assert(truncated == new string('a', 9) + "...", $"截断应避开代理对：{truncated}");
+        Assert(!HasLoneSurrogate(truncated), "截断结果不应包含孤立代理字符");
+
+        static bool HasLoneSurrogate(string value)
+        {
+            for (int index = 0; index < value.Length; index++)
+            {
+                if (char.IsHighSurrogate(value[index]))
+                {
+                    if (index + 1 >= value.Length || !char.IsLowSurrogate(value[index + 1]))
+                    {
+                        return true;
+                    }
+
+                    index++;
+                }
+                else if (char.IsLowSurrogate(value[index]))
+                {
+                    return true;
+                }
+            }
+
+            return false;
+        }
+    }
+
+    /// <summary>
     /// 绑定模型与系统工具：旧 include/exclude 的迁移映射、显式清单语义，
     /// 以及“技能工具不受普通工具白名单误关”的运行时保证。
     /// </summary>

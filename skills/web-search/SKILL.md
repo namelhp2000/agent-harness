@@ -3,12 +3,12 @@ name: web-search
 description: 一次调用完成联网搜索，返回去重排序后的标题/链接/摘要。需要最新信息、事实核查或资料检索时使用；拿到 JSON 后直接回答，不要重复调用。
 license: MIT
 metadata:
-  version: "2.3.0"
+  version: "2.3.1"
   language: python
   entry: scripts/search.py
 ---
 
-# 联网搜索（Web Search v2.3）
+# 联网搜索（Web Search v2.3.1）
 
 ## 性能契约（重要）
 
