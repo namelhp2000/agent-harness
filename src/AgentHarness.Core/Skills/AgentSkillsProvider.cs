@@ -4,6 +4,7 @@ using System.Text.Json;
 using AgentHarness.Abstractions.Agent;
 using AgentHarness.Abstractions.Chat;
 using AgentHarness.Abstractions.Tools;
+using AgentHarness.Core.Tools;
 using AgentHarness.Core.Diagnostics;
 
 namespace AgentHarness.Core.Skills;
@@ -17,6 +18,9 @@ public sealed class AgentSkillsProviderOptions
     public int MaxSkillBodyChars { get; set; } = 24000;
 
     public TimeSpan ScriptTimeout { get; set; } = TimeSpan.FromSeconds(60);
+
+    /// <summary>脚本执行沙箱；为空时按技能目录创建默认进程沙箱。</summary>
+    public IToolSandbox? Sandbox { get; set; }
 }
 
 /// <summary>
@@ -56,7 +60,11 @@ public sealed class AgentSkillsProvider : AIContextProvider
         this._source = source ?? throw new ArgumentNullException(nameof(source));
         this._options = options ?? new AgentSkillsProviderOptions();
         this._logger = logger ?? new ConsoleHarnessLogger();
-        this._scriptRunner = new SkillScriptRunner(this._options.EnableScripts, this._options.ScriptTimeout, logger);
+        this._scriptRunner = new SkillScriptRunner(
+            this._options.EnableScripts,
+            this._options.ScriptTimeout,
+            logger,
+            this._options.Sandbox);
     }
 
     public IReadOnlyList<AgentSkill> Skills => this._source.Skills;
@@ -99,7 +107,8 @@ public sealed class AgentSkillsProvider : AIContextProvider
                 "运行技能自带的脚本（如 scripts/check.sh），可传入命令行参数。",
                 requiresApproval: this._options.RequireApprovalForScripts,
                 category: ToolCategory,
-                isSystem: true));
+                isSystem: true,
+                requiresSandbox: true));
         }
 
         var sb = new StringBuilder();
@@ -299,21 +308,22 @@ public sealed class SkillScriptRunner
     /// <summary>返回给模型的正文上限。</summary>
     private const int MaxResultChars = 20_000;
 
-    /// <summary>
-    /// 统一的子进程输出编码：强制 UTF-8，避免 Windows 下按 cp936 解码 Python 的 UTF-8 输出。
-    /// throwOnInvalidBytes=false 保证个别非法字节被替换为 U+FFFD，而不是异常或整段丢失。
-    /// </summary>
-    private static readonly Encoding Utf8 = new UTF8Encoding(encoderShouldEmitUTF8Identifier: false, throwOnInvalidBytes: false);
-
     private readonly bool _enabled;
     private readonly TimeSpan _timeout;
     private readonly IHarnessLogger _logger;
+    private readonly IToolSandbox? _sandbox;
 
-    public SkillScriptRunner(bool enabled, TimeSpan? timeout = null, IHarnessLogger? logger = null)
+    public SkillScriptRunner(
+        bool enabled,
+        TimeSpan? timeout = null,
+        IHarnessLogger? logger = null,
+        IToolSandbox? sandbox = null)
     {
         this._enabled = enabled;
         this._timeout = timeout ?? TimeSpan.FromSeconds(60);
         this._logger = logger ?? new ConsoleHarnessLogger();
+        // 未注入时按技能目录创建默认进程沙箱：技能脚本与命令工具走同一契约。
+        this._sandbox = sandbox;
     }
 
     public async Task<string> RunAsync(AgentSkill skill, string scriptPath, string arguments = "")
@@ -324,163 +334,71 @@ public sealed class SkillScriptRunner
         }
 
         (string fileName, string prefixArgs) = GetInterpreter(scriptPath);
-        var startInfo = new ProcessStartInfo
+        var scriptArguments = new List<string>();
+        if (!string.IsNullOrEmpty(prefixArgs))
         {
-            FileName = fileName,
-            WorkingDirectory = skill.DirectoryPath,
-            RedirectStandardOutput = true,
-            RedirectStandardError = true,
-            UseShellExecute = false,
-            CreateNoWindow = true,
-            StandardOutputEncoding = Utf8,
-            StandardErrorEncoding = Utf8,
-        };
+            scriptArguments.Add(prefixArgs);
+        }
+
+        scriptArguments.Add(scriptPath);
+        scriptArguments.AddRange(SplitArguments(arguments));
+
+        IToolSandbox sandbox = this._sandbox ?? new ProcessToolSandbox(new ProcessToolSandboxOptions
+        {
+            RootDirectory = skill.DirectoryPath,
+            DefaultTimeout = this._timeout,
+            MaxOutputChars = MaxCapturedChars,
+        });
 
         // 解释器侧也要固定为 UTF-8：Windows 默认按代码页（cp936）写 stdout，
         // 即使父进程按 UTF-8 读取也会整段乱码；emoji 还会直接 UnicodeEncodeError。
-        startInfo.Environment["PYTHONIOENCODING"] = "utf-8";
-        startInfo.Environment["PYTHONUTF8"] = "1";
-        startInfo.Environment["PYTHONLEGACYWINDOWSFSENCODING"] = "0";
-
-        if (!string.IsNullOrEmpty(prefixArgs))
+        var environment = new Dictionary<string, string?>(StringComparer.OrdinalIgnoreCase)
         {
-            startInfo.ArgumentList.Add(prefixArgs);
+            ["PYTHONIOENCODING"] = "utf-8",
+            ["PYTHONUTF8"] = "1",
+            ["PYTHONLEGACYWINDOWSFSENCODING"] = "0",
+        };
+
+        ToolSandboxResult result = await sandbox.ExecuteAsync(new ToolSandboxRequest
+        {
+            Executable = fileName,
+            Arguments = scriptArguments,
+            WorkingDirectory = skill.DirectoryPath,
+            Environment = environment,
+            Timeout = this._timeout,
+            MaxOutputChars = MaxCapturedChars,
+            Purpose = "skill-script",
+        }).ConfigureAwait(false);
+
+        if (result.FailureKind == ToolSandboxFailure.LaunchFailed)
+        {
+            return $"错误：无法启动脚本解释器 {fileName}：{result.Failure}";
         }
 
-        startInfo.ArgumentList.Add(scriptPath);
-        foreach (string part in SplitArguments(arguments))
+        if (result.FailureKind == ToolSandboxFailure.PathEscape)
         {
-            startInfo.ArgumentList.Add(part);
+            return "错误：" + result.Failure;
         }
 
-        var stdout = new OutputCapture();
-        var stderr = new OutputCapture();
-
-        try
+        if (result.TimedOut)
         {
-            using var process = new Process { StartInfo = startInfo };
-            process.OutputDataReceived += (_, e) => stdout.Append(e.Data);
-            process.ErrorDataReceived += (_, e) => stderr.Append(e.Data);
-
-            process.Start();
-            process.BeginOutputReadLine();
-            process.BeginErrorReadLine();
-
-            using var cts = new CancellationTokenSource(this._timeout);
-            try
-            {
-                await process.WaitForExitAsync(cts.Token).ConfigureAwait(false);
-            }
-            catch (OperationCanceledException)
-            {
-                // WaitForExitAsync 取消不会结束子进程；必须显式杀掉整棵进程树，避免超时后脚本继续联网/写盘。
-                TryKill(process);
-                return $"错误：脚本执行超时（{this._timeout.TotalSeconds:0}s），已终止进程。\nstdout:\n{stdout.Text}";
-            }
-
-            // 异步输出事件可能在 WaitForExitAsync 返回后才排空，再同步等待一次保证尾部输出完整。
-            process.WaitForExit();
-
-            string suffix = stdout.Truncated || stderr.Truncated
-                ? $"\n...[输出超过 {MaxCapturedChars} 字符已截断]"
-                : string.Empty;
-            string body = $"exit_code={process.ExitCode}\n--- stdout ---\n{stdout.Text}\n--- stderr ---\n{stderr.Text}{suffix}";
-            string output = TruncateSafe(body, MaxResultChars, "\n...[输出已截断]");
-            this._logger.Debug("skills", $"脚本 {Path.GetFileName(scriptPath)} 执行完成：exit={process.ExitCode}");
-            return process.ExitCode == 0
-                ? output
-                : $"错误：脚本退出码 {process.ExitCode}。\n{output}";
-        }
-        catch (OperationCanceledException)
-        {
-            return $"错误：脚本执行超时（{this._timeout.TotalSeconds:0}s）。\nstdout:\n{stdout.Text}";
-        }
-        catch (Exception ex) when (ex is System.ComponentModel.Win32Exception or InvalidOperationException)
-        {
-            return $"错误：无法启动脚本解释器 {fileName}：{ex.Message}";
-        }
-    }
-
-    /// <summary>带上限的输出收集器：行回调可能并发，统一加锁并限制累计字符数。</summary>
-    private sealed class OutputCapture
-    {
-        private readonly StringBuilder _builder = new();
-
-        public bool Truncated { get; private set; }
-
-        public string Text
-        {
-            get
-            {
-                lock (this._builder)
-                {
-                    return this._builder.ToString();
-                }
-            }
+            return $"错误：脚本执行超时（{this._timeout.TotalSeconds:0}s），已终止进程。\nstdout:\n{result.StdOut}";
         }
 
-        public void Append(string? line)
-        {
-            if (line is null)
-            {
-                return;
-            }
-
-            lock (this._builder)
-            {
-                if (this.Truncated)
-                {
-                    return;
-                }
-
-                int remaining = MaxCapturedChars - this._builder.Length;
-                if (remaining <= 0)
-                {
-                    this.Truncated = true;
-                    return;
-                }
-
-                this._builder.AppendLine(line.Length <= remaining ? line : line[..SafeCut(line, remaining)]);
-                if (this._builder.Length >= MaxCapturedChars)
-                {
-                    this.Truncated = true;
-                }
-            }
-        }
+        string suffix = result.OutputTruncated
+            ? $"\n...[输出超过 {MaxCapturedChars} 字符已截断]"
+            : string.Empty;
+        string body = $"exit_code={result.ExitCode}\n--- stdout ---\n{result.StdOut}\n--- stderr ---\n{result.StdErr}{suffix}";
+        string output = TruncateSafe(body, MaxResultChars, "\n...[输出已截断]");
+        this._logger.Debug("skills", $"脚本 {Path.GetFileName(scriptPath)} 执行完成：exit={result.ExitCode}");
+        return result.ExitCode == 0
+            ? output
+            : $"错误：脚本退出码 {result.ExitCode}。\n{output}";
     }
 
     /// <summary>按字符数截断，但不切断代理对（emoji 等），避免产生非法 UTF-16 让 JSON 序列化失败。</summary>
     public static string TruncateSafe(string value, int maxChars, string suffix = "")
         => Text.TextTruncation.Truncate(value, maxChars, suffix);
-
-    private static int SafeCut(string value, int maxChars)
-    {
-        int cut = Math.Min(maxChars, value.Length);
-        if (cut > 0 && cut < value.Length &&
-            char.IsHighSurrogate(value[cut - 1]) && char.IsLowSurrogate(value[cut]))
-        {
-            cut--;
-        }
-
-        return cut;
-    }
-
-    private void TryKill(Process process)
-    {
-        try
-        {
-            if (!process.HasExited)
-            {
-                process.Kill(entireProcessTree: true);
-            }
-
-            process.WaitForExit(2000);
-        }
-        catch (Exception ex) when (ex is InvalidOperationException or NotSupportedException or System.ComponentModel.Win32Exception)
-        {
-            this._logger.Warn("skills", $"终止超时脚本进程失败：{ex.Message}");
-        }
-    }
 
     private static (string FileName, string PrefixArgs) GetInterpreter(string scriptPath)
     {

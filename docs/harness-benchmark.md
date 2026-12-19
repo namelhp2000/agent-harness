@@ -125,10 +125,11 @@ Abstractions: AIAgent / AgentEvent / ChatMessage / AITool / ApprovalRules
 | G1 | 工具结果靠文本约定 | 6 处错误分支各自拼中文前缀，SSE/统计/审计只能 `StartsWith("错误：")` 判断 | 可维护性、可扩展（新增消费者要解析文案） | 已统一为 `Status + ErrorCode`，文本保持不变 |
 | G2 | 拒绝没有完整事件 | 审批拒绝不发 `tool_start/tool_end`，由 SSE 与 `ChatRunRecorder` 各自合成「denied 卡片」 | 可维护性（同一事实两处实现，容易漂移） | 已统一为 invoker 发卡片，两处合成逻辑删除 |
 | G3 | 取消不等待在途工具 | 并行批次 `Task.WhenAll` 直接抛 `OCE`，其余任务仍可能在后台写事件/会话 | 质量（取消后的状态不确定） | 已补「先结算再抛出」，与 dsh 的 quiescence 语义对齐 |
-| G4 | 无运行级墙钟预算 | 只有迭代数与工具次数上限；单轮可被多次慢调用拖长 | 质量/可用性 | 已补 `MaxRunDuration`（协作式，默认关闭） |
+| G4 | 无运行级墙钟预算 | 只有迭代数与工具次数上限；单轮可被多次慢调用拖长 | 质量/可用性 | 已补 `MaxRunDuration`（协作式，默认 600s，可配 0 关闭） |
 | G5 | 估算口径分散 | 历史 `chars/3`，指令 `chars/3`，工具 `chars/4`；中文被低估约 2 倍 | 质量（压缩触发偏晚） | 已统一 `TokenEstimator`（ASCII 4、CJK 1.5，含消息开销） |
 | G6 | 预算不可解释 | `run_complete` 只给总占用；`model_request` 只有条数 | 可观测性 | 已补消息/指令/工具三段明细 + 压缩前后 token 与原因 |
-| G7 | 测试接缝单一 | 所有断言挤在 CLI 自测；Core 无法被独立单测 | 可维护性 | 已新增 `tests/AgentHarness.Core.Tests`（14 项契约测试） |
+| G7 | 测试接缝单一 | 所有断言挤在 CLI 自测；Core 无法被独立单测 | 可维护性 | 已新增 `tests/AgentHarness.Core.Tests`（契约 + 管道 + 沙箱） |
+| G8 | 进程执行无统一边界 | `run_command` 手工拼 `bash -lc "…"` 引号，技能脚本另写一套 `Process.Start`；子进程继承全部环境变量 | 安全、可维护 | 已抽 `IToolSandbox` + 默认 `ProcessToolSandbox`，两条链路共用 |
 
 ### 3.3 语义级缺陷（本轮顺带修复）
 
@@ -149,15 +150,26 @@ Abstractions: AIAgent / AgentEvent / ChatMessage / AITool / ApprovalRules
 - 代价：`ToolInvoker` 仍是「一个方法管所有阶段」，新增阶段（如沙箱）仍需改它。
 - 适用：当前阶段——先把事实定义清楚，再谈结构。
 
-### 方案 B：工具管道化（下一步建议）
+### 方案 B：工具管道化 + 可插拔沙箱（已落地，2026-12-19）
 
 参照 dsh 的 `tools/pre-execute → execute → post-execute` 瀑布与 hermes 的阶段拆分，
-把 `ToolInvoker` 拆成可注册的管线：审批、hook、快照、沙箱、截断、结果投影各自成为
-`IToolMiddleware`，由 `ToolInvoker` 负责编排。
+`ToolInvoker` 现在只做编排，执行链拆成 7 个有序 `IToolMiddleware`：
 
-- 收益：新增横切能力不再改主流程；插件可注册中间件。
-- 代价：中间件顺序本身成为契约，需要顺序表 + 回归用例；一次改动跨 Core/Hosting/插件三层。
-- 触发条件：出现第二个「需要审批前后干预」的能力（例如沙箱、速率限制、计费）。
+`validation(100) → policy(200) → approval(300) → snapshot(400) → sandbox(450) → execution(500) → projection(600)`
+
+- 落地内容：
+  - 统一事件发射器 `ToolCallEmitter`：短路与执行路径都保证 start/end 成对；
+  - `IToolSandbox` + 默认 `ProcessToolSandbox`：工作目录/符号链接约束、环境变量白名单、
+    参数数组直传（禁止 shell 拼接）、超时杀进程树、输出上限；
+    `run_command` 与 `run_skill_script` 改为同一契约的消费者；
+  - 新增稳定错误码 `SANDBOX_VIOLATION`、`SANDBOX_UNAVAILABLE`，SSE `tool_end.errorCode` 同步；
+  - `runTimeoutSeconds` 默认 `600`，协作式收尾（不中断在途工具）。
+- 收益：新增横切能力（限速、计费、脱敏）不再改主流程；中间件可替换、可单测；
+  进程执行有统一安全边界，且边界可随部署环境替换。
+- 代价/风险：中间件顺序成为契约（已由顺序单测守护）；默认沙箱只是进程级约束，
+  不是容器/OS 隔离，不能阻止被批准命令访问网络或读取运行用户可读文件。
+- 后续触发条件：需要强隔离（多租户、不可信技能包）时实现容器沙箱；
+  需要按租户限速/计费时新增中间件，而不是继续堆在 `ToolInvoker`。
 
 ### 方案 C：事件溯源会话（长期）
 

@@ -38,6 +38,12 @@ public enum ToolCallStatus
 
     /// <summary>调用方取消；不写入工具结果（会话由历史修复兜底）。</summary>
     Cancelled = 10,
+
+    /// <summary>沙箱拒绝执行（工作目录越界、符号链接逃逸、禁止的进程等）。</summary>
+    SandboxViolation = 11,
+
+    /// <summary>工具声明必须经沙箱执行，但宿主没有提供 <see cref="IToolSandbox"/> 实现。</summary>
+    SandboxUnavailable = 12,
 }
 
 /// <summary>稳定的机器可读错误码：与 <see cref="ToolCallStatus"/> 一一对应，可安全用于日志聚合与前端分支。</summary>
@@ -55,6 +61,12 @@ public static class ToolErrorCodes
     public const string HookAborted = "HOOK_ABORTED";
     public const string Cancelled = "CANCELLED";
 
+    /// <summary>沙箱拒绝执行（路径越界 / 符号链接逃逸 / 启动被禁止）。</summary>
+    public const string SandboxViolation = "SANDBOX_VIOLATION";
+
+    /// <summary>工具需要沙箱但宿主未提供实现。</summary>
+    public const string SandboxUnavailable = "SANDBOX_UNAVAILABLE";
+
     /// <summary>状态对应的错误码；成功返回 <see cref="None"/>。</summary>
     public static string ForStatus(ToolCallStatus status) => status switch
     {
@@ -68,6 +80,8 @@ public static class ToolErrorCodes
         ToolCallStatus.LimitExceeded => ToolCallLimit,
         ToolCallStatus.HookAborted => HookAborted,
         ToolCallStatus.Cancelled => Cancelled,
+        ToolCallStatus.SandboxViolation => SandboxViolation,
+        ToolCallStatus.SandboxUnavailable => SandboxUnavailable,
         _ => ToolError,
     };
 

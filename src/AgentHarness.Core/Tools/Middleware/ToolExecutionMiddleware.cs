@@ -1,0 +1,138 @@
+using System.Diagnostics;
+using System.Text.Json;
+using AgentHarness.Abstractions.Agent;
+using AgentHarness.Abstractions.Chat;
+using AgentHarness.Abstractions.Tools;
+using AgentHarness.Core.Diagnostics;
+
+namespace AgentHarness.Core.Tools.Middleware;
+
+/// <summary>
+/// 执行阶段：负责 tool_start / tool_completed 事件、超时、重试与异常到错误码的映射。
+/// 只有这里会真正驱动下游（投影 → 沙箱 → 工具函数），因此事件成对性只需在此保证一次。
+/// </summary>
+public sealed class ToolExecutionMiddleware : IToolMiddleware
+{
+    public string Name => "execution";
+
+    public int Order => ToolMiddlewareOrder.Execution;
+
+    public async Task<FunctionResultContent> InvokeAsync(
+        ToolExecutionContext context,
+        ToolMiddlewareDelegate next,
+        CancellationToken cancellationToken)
+    {
+        AITool? tool = context.Tool;
+        if (tool is null)
+        {
+            return await next(context).ConfigureAwait(false);
+        }
+
+        ToolCallEmitter.EnsureStarted(context);
+
+        int maxAttempts = tool.IsParallelSafe && !tool.RequiresApproval
+            ? Math.Max(1, context.Options.MaxRetries + 1)
+            : 1;
+
+        // 反问工具本身要等待用户，不能套用普通工具的短超时（默认 120s）：
+        // 否则用户思考超过 2 分钟就会被工具超时打断，运行继续、卡片却还挂着。
+        TimeSpan executionTimeout = context.Options.Timeout;
+        if (string.Equals(tool.Category, "elicitation", StringComparison.OrdinalIgnoreCase) &&
+            context.RunOptions?.Elicitation is { IsActive: true } elicitation)
+        {
+            executionTimeout = TimeSpan.FromSeconds(Math.Clamp(elicitation.TimeoutSeconds, 5, 3600) + 30);
+        }
+
+        for (int attempt = 1; ; attempt++)
+        {
+            using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            timeoutCts.CancelAfter(executionTimeout);
+            // 终端与下游中间件只能拿到 context，令牌放在这里传递。
+            context.CancellationToken = timeoutCts.Token;
+
+            try
+            {
+                await next(context).ConfigureAwait(false);
+                string text = context.ResultText ?? string.Empty;
+                context.Activity?.SetTag("harness.tool.attempts", attempt);
+                if (ToolErrorCodes.IsFailure(context.Status))
+                {
+                    context.Activity?.SetStatus(ActivityStatusCode.Error, "tool error text");
+                    context.Logger.Warn(
+                        "tool",
+                        $"工具 {tool.Name} 返回错误（{context.Elapsed.TotalMilliseconds:0}ms）：{ToolCallEmitter.Preview(text)}");
+                }
+                else
+                {
+                    context.Logger.Debug(
+                        "tool",
+                        $"工具 {tool.Name} 成功，耗时 {context.Elapsed.TotalMilliseconds:0}ms，输出 {context.ResultChars} 字符" +
+                        (context.Truncated ? "（已截断）" : string.Empty));
+                }
+
+                return ToolCallEmitter.Complete(
+                    context,
+                    context.Status,
+                    text,
+                    attempt,
+                    context.Truncated);
+            }
+            catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+            {
+                if (attempt < maxAttempts)
+                {
+                    context.Logger.Warn("tool", $"工具 {tool.Name} 第 {attempt} 次执行超时，准备重试。");
+                    await Task.Delay(TimeSpan.FromMilliseconds(100 * attempt), cancellationToken).ConfigureAwait(false);
+                    continue;
+                }
+
+                string message = $"错误：工具 '{tool.Name}' 执行超时（{executionTimeout.TotalSeconds:0}s）。";
+                context.Activity?.SetTag("harness.tool.error", "timeout");
+                context.Logger.Warn("tool", message);
+                return ToolCallEmitter.Complete(context, ToolCallStatus.TimedOut, message, attempt, truncated: false);
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                // 调用方取消（客户端断开/停机）必须向上传播，不能伪装成工具错误继续对话。
+                throw;
+            }
+            catch (Exception ex)
+            {
+                Exception actual = ex is System.Reflection.TargetInvocationException { InnerException: not null } tie
+                    ? tie.InnerException!
+                    : ex;
+                if (attempt < maxAttempts && IsRetryable(actual))
+                {
+                    context.Logger.Warn(
+                        "tool",
+                        $"工具 {tool.Name} 第 {attempt} 次执行失败（{actual.GetType().Name}），准备重试：{actual.Message}");
+                    await Task.Delay(TimeSpan.FromMilliseconds(100 * attempt), cancellationToken).ConfigureAwait(false);
+                    continue;
+                }
+
+                // 参数缺失/类型不匹配由 AIFunctionFactory 抛 ArgumentException：这类错误模型可以自行修正，
+                // 单独归类为 InvalidArguments，避免和工具内部异常混在一起。
+                bool invalidArgs = actual is ArgumentException or JsonException;
+                ToolCallStatus status = invalidArgs ? ToolCallStatus.InvalidArguments : ToolCallStatus.Failed;
+                string message = invalidArgs
+                    ? $"错误：工具 '{tool.Name}' 参数校验失败：{actual.Message} 请按工具 schema 修正参数后重试。"
+                    : $"错误：工具 '{tool.Name}' 执行失败（{actual.GetType().Name}）：{actual.Message}";
+
+                if (invalidArgs)
+                {
+                    context.Activity?.SetTag("harness.tool.error", "invalid_arguments");
+                }
+                else
+                {
+                    context.Activity?.SetTag("harness.tool.error", actual.GetType().Name);
+                }
+
+                context.Logger.Warn("tool", message, actual);
+                return ToolCallEmitter.Complete(context, status, message, attempt, truncated: false);
+            }
+        }
+    }
+
+    private static bool IsRetryable(Exception exception)
+        => exception is TimeoutException or IOException or HttpRequestException;
+}

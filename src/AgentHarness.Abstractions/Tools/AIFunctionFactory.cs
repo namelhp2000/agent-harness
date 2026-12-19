@@ -27,7 +27,8 @@ public static class AIFunctionFactory
         bool requiresApproval = false,
         string category = "general",
         bool parallelSafe = false,
-        bool isSystem = false)
+        bool isSystem = false,
+        bool requiresSandbox = false)
     {
         ArgumentNullException.ThrowIfNull(method);
         MethodInfo methodInfo = method.Method;
@@ -45,7 +46,8 @@ public static class AIFunctionFactory
             requiresApproval,
             category,
             parallelSafe,
-            isSystem);
+            isSystem,
+            requiresSandbox);
     }
 
     private static object? InvokeCore(

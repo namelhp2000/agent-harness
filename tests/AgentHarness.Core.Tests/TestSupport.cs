@@ -2,6 +2,7 @@ using System.Text.Json;
 using AgentHarness.Abstractions.Agent;
 using AgentHarness.Abstractions.Chat;
 using AgentHarness.Abstractions.Tools;
+using AgentHarness.Core.Diagnostics;
 
 namespace AgentHarness.Core.Tests;
 
@@ -86,6 +87,16 @@ internal sealed class RecordingSink : IAgentEventSink
 
     public IReadOnlyList<T> OfType<T>()
         where T : AgentEvent => this.Events.OfType<T>().ToList();
+}
+
+/// <summary>静默日志：避免契约测试向 stderr 打印预期内的错误日志。</summary>
+internal sealed class SilentLogger : IHarnessLogger
+{
+    public bool IsEnabled(HarnessLogLevel level) => false;
+
+    public void Log(HarnessLogLevel level, string category, string message, Exception? exception = null)
+    {
+    }
 }
 
 /// <summary>测试用工具集与辅助方法。</summary>

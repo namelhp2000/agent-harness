@@ -52,7 +52,11 @@ internal static partial class SelfTestRunner
         Assert(tools.All(t => t.IsSystem), "技能工具应标记为系统工具（不进入用户工具清单）");
         Assert(context.Instructions?.Contains(skill.Name, StringComparison.Ordinal) == true, "指令中应广告技能名");
 
-        var invoker = new ToolInvoker(logger, new ToolInvokerOptions());
+        var invoker = new ToolInvoker(logger, new ToolInvokerOptions
+        {
+            // 技能脚本声明必须在沙箱中执行：宿主测试需像生产一样提供沙箱实例。
+            Sandbox = new ProcessToolSandbox(new ProcessToolSandboxOptions { RootDirectory = skill.DirectoryPath }),
+        });
         var approval = new PolicyToolApprovalPolicy(ApprovalMode.ApproveAll);
 
         FunctionResultContent loaded = await invoker.InvokeAsync(
@@ -674,6 +678,7 @@ internal static partial class SelfTestRunner
         var approvedInvoker = new ToolInvoker(logger, new ToolInvokerOptions
         {
             ApprovalPolicy = new PolicyToolApprovalPolicy(ApprovalMode.ApproveAll),
+            Sandbox = new ProcessToolSandbox(new ProcessToolSandboxOptions { RootDirectory = skill.DirectoryPath }),
         });
         FunctionResultContent approved = await approvedInvoker
             .InvokeAsync(call, context.Tools!.ToList(), session, NullAgentEventSink.Instance)
@@ -750,7 +755,14 @@ internal static partial class SelfTestRunner
         Assert(tools.Any(tool => tool.Name == "run_skill_script"), "启用脚本时应暴露 run_skill_script");
         Assert(context.Instructions!.Contains("skills.enableScripts=false") == false, "启用脚本时不应出现禁用提示");
 
-        var invoker = new ToolInvoker(logger, new ToolInvokerOptions());
+        var invoker = new ToolInvoker(logger, new ToolInvokerOptions
+        {
+            Sandbox = new ProcessToolSandbox(new ProcessToolSandboxOptions
+            {
+                RootDirectory = skill.DirectoryPath,
+                DefaultTimeout = TimeSpan.FromSeconds(1),
+            }),
+        });
         var approval = new PolicyToolApprovalPolicy(ApprovalMode.ApproveAll);
 
         async Task<FunctionResultContent> RunAsync(string script, string arguments = "")

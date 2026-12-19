@@ -41,7 +41,7 @@ public sealed class FileSystemTools
     public FileSystemTools(string rootDirectory, FileSystemToolsOptions options, IHarnessLogger? logger = null)
     {
         this._root = Path.GetFullPath(rootDirectory);
-        this._resolvedRoot = ResolveFinalPath(this._root);
+        this._resolvedRoot = WorkspacePathGuard.ResolveFinalPath(this._root);
         this._options = options ?? new FileSystemToolsOptions();
         this._logger = logger ?? new ConsoleHarnessLogger();
         Directory.CreateDirectory(this._root);
@@ -448,83 +448,7 @@ public sealed class FileSystemTools
 
     /// <summary>解析并校验路径，确保不逃逸工作区（含符号链接指向的外部路径）。</summary>
     private string Resolve(string path)
-    {
-        if (string.IsNullOrWhiteSpace(path))
-        {
-            path = ".";
-        }
-
-        string combined = Path.IsPathRooted(path) ? path : Path.Combine(this._root, path);
-        string full = Path.GetFullPath(combined);
-
-        if (!IsInside(full, this._root))
-        {
-            throw new UnauthorizedAccessException($"拒绝访问工作区之外的路径：{path}");
-        }
-
-        // 符号链接可能把工作区内的路径指向外部，必须解析真实目标后再校验一次。
-        if (!IsInside(ResolveFinalPath(full), this._resolvedRoot))
-        {
-            throw new UnauthorizedAccessException($"拒绝访问工作区之外的路径（符号链接）：{path}");
-        }
-
-        return full;
-    }
-
-    private static bool IsInside(string path, string root)
-    {
-        string rootWithSeparator = root.EndsWith(Path.DirectorySeparatorChar)
-            ? root
-            : root + Path.DirectorySeparatorChar;
-
-        return string.Equals(path, root, StringComparison.Ordinal) ||
-               path.StartsWith(rootWithSeparator, StringComparison.Ordinal);
-    }
-
-    /// <summary>逐段解析符号链接；不存在的叶子节点按现有父目录解析（用于写入新文件）。</summary>
-    private static string ResolveFinalPath(string path)
-    {
-        var segments = new Stack<string>();
-        string current = path;
-        while (true)
-        {
-            string? parent = Path.GetDirectoryName(current);
-            if (parent is null || string.Equals(parent, current, StringComparison.Ordinal))
-            {
-                break;
-            }
-
-            segments.Push(Path.GetFileName(current));
-            current = parent;
-        }
-
-        string resolved = current;
-        while (segments.Count > 0)
-        {
-            resolved = ResolveLink(Path.Combine(resolved, segments.Pop()));
-        }
-
-        return resolved;
-    }
-
-    private static string ResolveLink(string path)
-    {
-        try
-        {
-            FileSystemInfo info = Directory.Exists(path) ? new DirectoryInfo(path) : new FileInfo(path);
-            if (!info.Exists)
-            {
-                return path;
-            }
-
-            FileSystemInfo? target = info.ResolveLinkTarget(returnFinalTarget: true);
-            return target is null ? path : Path.GetFullPath(target.FullName);
-        }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-        {
-            return path;
-        }
-    }
+        => WorkspacePathGuard.Resolve(this._root, this._resolvedRoot, path);
 
     /// <summary>
     /// 安全遍历：跳过符号链接目录（避免逃逸与环）与忽略目录（.git/node_modules 等），

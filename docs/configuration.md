@@ -197,7 +197,8 @@ dotnet run --project src/AgentHarness.Cli -- --prompt "你好"
 | `maxToolCalls` | int | `40` | 单轮最多工具调用 |
 | `maxToolResultChars` | int | `32000` | 单条工具结果截断 |
 | `toolTimeoutSeconds` | int | `120` | 单次工具执行超时 |
-| `runTimeoutSeconds` | int | `0` | 单轮运行墙钟预算；`0` 表示不限制。超时后在两次模型调用之间协作式收尾（保留历史与检查点），并发 `WarningEvent` 与 `run_complete.timedOut=true` |
+| `runTimeoutSeconds` | int | `600` | 单轮运行墙钟预算；`0` 表示不限制。超时后在两次模型调用/工具批次之间协作式收尾（保留历史与检查点），发 `WarningEvent` 且 `run_complete.timedOut=true`；不会中断在途工具（在途工具受 `toolTimeoutSeconds` 约束） |
+
 | `maxParallelToolCalls` | int | `1` | 只读工具同批最大并行度（1-16）；1 保持串行 |
 | `toolMaxRetries` | int | `0` | 只读且并行安全工具的瞬时失败重试次数（0-3） |
 | `temperature` | double? | `0.3` | 模型温度 |
@@ -212,6 +213,10 @@ dotnet run --project src/AgentHarness.Cli -- --prompt "你好"
 | `tools` | object | `{}` | 工具选择，见下 |
 | `skills` | object | `{}` | 技能选择，见下 |
 | `mcpServers` | string[] | `[]` | 可用 MCP 服务器；空表示全部启用项；`["none"]` 表示完全不加载 MCP |
+
+工具沙箱（`IToolSandbox`）不是环境变量开关：默认 `ProcessToolSandbox` 由代码装配，
+宿主可在 `HarnessOptions.Sandbox` 注入自定义实现（容器 / bubblewrap 等）。
+`run_command` 与 `run_skill_script` 都通过该契约执行；缺少实现时后者会被拒绝（`SANDBOX_UNAVAILABLE`）。
 
 ### 工具选择 `agent.tools` / `agents.<id>.tools`
 
@@ -259,7 +264,7 @@ dotnet run --project src/AgentHarness.Cli -- --prompt "你好"
     "maxToolCalls": 20,
     "maxToolResultChars": 16000,
     "toolTimeoutSeconds": 60,
-    "runTimeoutSeconds": 0,
+    "runTimeoutSeconds": 600,
     "temperature": 0.2,
     "maxOutputTokens": 2000,
     "compactionTokenBudget": 32000,

@@ -5028,3 +5028,73 @@ C8 暴露并修复了一个真实不一致：MCP 服务器未置 `isError` 只�
   高并行度下的文件竞争未做压力验证。
 - `conda`/Windows 平台分支、真实 MCP 远程 HTTP 服务器与真实技能包市场未在六轮中重复验证
   （沿用 §70 结论）。
+
+## 72. 方案 B（工具管道化 + 沙箱）：六轮验证（2026-12-19，HEAD `13c9feb` 之后）
+
+设计见 [architecture.md](architecture.md) §29、[harness-benchmark.md](harness-benchmark.md) 方案 B。
+
+### 72.0 环境与命令
+
+| 项 | 值 |
+| --- | --- |
+| 宿主 | `HARNESS_MODEL_PROVIDER=mock`，`http://127.0.0.1:5170`，SQLite `.harness/harness.db` |
+| 构建 | `dotnet build AgentHarness.sln` → **0 警告 / 0 错误** |
+| 单测 | `dotnet test tests/AgentHarness.Core.Tests` → **31/31**（新增 17 项：管道顺序/短路/守卫 + 沙箱安全） |
+| 离线自测 | `--self-test` → **115/115**（技能脚本改走沙箱后全绿） |
+| 在线六轮 | `scripts/audit/harness-contract-rounds.py` → **57/57** |
+
+### 72.1 新增单测覆盖
+
+| 用例 | 断言 |
+| --- | --- |
+| 管道顺序 | 注册顺序打乱后仍按 `Order` 执行：first → second → third → terminal |
+| 短路 | 200 阶段返回后，300 与 terminal 均未执行 |
+| 默认顺序 | `validation, policy, approval, snapshot, sandbox, execution, projection` |
+| 未知工具 | 不触发审批、不进入执行；`UNKNOWN_TOOL` |
+| 审批拒绝 | 沙箱调用 0 次、函数调用 0 次；`APPROVAL_DENIED` |
+| 必须沙箱但缺失 | `SANDBOX_UNAVAILABLE`，函数不执行 |
+| 沙箱注入 | 工具可从 `arguments.Services` 取到同一个 `IToolSandbox` 实例 |
+| 并发 | 20 个并发调用产生 20 组 start/end，全部 `OK` |
+| 沙箱路径逃逸 | `../` 与「符号链接指向根外」均返回 `PathEscape` |
+| 环境隔离 | 父进程 `HARNESS_TEST_SECRET` 不出现在子进程（输出 `missing`） |
+| 禁止 shell 拼接 | `/bin/echo "a; echo pwned $(id)"` 原样输出，无 `uid=` |
+| 超时清理 | `sleep 30` + 200ms 超时：`TimedOut=true`，5s 内返回 |
+| 输出上限 | 5000 行输出在 200 字符上限处截断并置 `OutputTruncated` |
+| 取消传播 | 取消 30s 进程：抛 `OperationCanceledException` |
+| 并发独立性 | 8 个并发 `/bin/echo` 各自拿到自己的输出 |
+| 工作目录不存在 | `PathEscape` 而非启动失败异常 |
+
+### 72.2 三轮功能验证（在线，连续 3 次）
+
+每轮 13 个断言：对话、预算字段、状态计数、工具执行、审批通过、审批拒绝唯一卡片、
+技能装配、MCP 工具清单、子智能体派发、任务查询、会话历史、检查点、拒绝不重复。
+结果：**R1 13/13、R2 13/13、R3 13/13**。
+
+### 72.3 三轮边界验证（在线）
+
+| 轮次 | 覆盖 | 结果 |
+| --- | --- | --- |
+| A 输入边界 | 空消息、纯空白、`../escape` 会话、8000 句超长输入、超长后预算可见 | 5/5 |
+| B 并发/取消 | 3 并发会话隔离、350ms 断流、断流后可读、断流后可续 | 5/5 |
+| C 畸形/超大 | MCP 空工具名/未知服务器/畸形参数、技能路径穿越、不存在档案、20 万字符输入、8 万字符 MCP 输出截断 | 8/8 |
+
+### 72.4 真实重启恢复
+
+1. 新建会话 `7b1c41835f6d`（4 条历史）；
+2. 停止宿主进程并以同配置启动；
+3. `GET /api/sessions/7b1c41835f6d` 仍返回 4 条；
+4. 续聊「重启后继续」→ `run_start.historyCount=6`，
+   `model_request` 带 `estimatedTokens=4420 / contextBudget=48000`，运行正常完成。
+
+### 72.5 界面回归
+
+管道重构后浏览器实测：批准卡片 1 张（`成功 1`、写入 44 字符）；拒绝卡片 1 张
+（`拒绝 1`、「审批被拒绝，工具未执行。」），无重复卡片。
+截图：`screenshots/harness-contract-tool-approved.jpg`、`screenshots/harness-contract-tool-denied.jpg`。
+
+### 72.6 限制
+
+- 默认沙箱是**进程级**约束，不是容器/OS 隔离；被批准的命令仍可访问网络与运行用户可读文件。
+- 沙箱仅覆盖 `run_command` 与 `run_skill_script`；MCP 服务器是长驻 JSON-RPC 进程，走独立生命周期，不在本契约内。
+- 运行预算默认 600s，但只在模型调用/工具批次之间检查，不中断在途工具；长工具仍受 120s 单工具超时约束。
+- 本轮在线验证仍使用 Mock 模型，未覆盖真实模型的流式分片与限流。

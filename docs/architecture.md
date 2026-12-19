@@ -1407,5 +1407,80 @@ SSE 对应字段：`model_request.estimatedTokens/contextBudget/messageTokens/in
 新增能力的落点：
 
 - 新的工具失败原因：加 `ToolCallStatus` 成员 + `ToolErrorCodes` 映射 + 一条契约测试。
-- 新的横切工具能力：优先挂在 `ToolInvoker` 的 `Reject/Fail/CompleteAsync` 之一，避免每个调用点各写一套。
+- 新的横切工具能力：实现 `IToolMiddleware` 并登记 `ToolMiddlewareOrder` 区间（见 §29.1），不要改回 `ToolInvoker` 主流程。
 - 新的预算来源：只改 `MeasureRequest` 与 `TokenEstimator`，不要在策略里各自估算。
+
+## 29. 工具执行管道化与可插拔沙箱（2026-12-19，方案 B）
+
+### 29.1 管道形状
+
+`ToolInvoker` 不再是「一个方法里写完全部逻辑」，而是按顺序执行 `IToolMiddleware` 的洋葱模型。
+顺序是契约，定义在 `ToolMiddlewareOrder`；注册顺序无关，构造时按 `Order` 排序：
+
+| 顺序 | 中间件 | 职责 | 短路后的状态 |
+| --- | --- | --- | --- |
+| 100 | `ToolValidationMiddleware` | 工具查找、参数解析、服务注入、`path` 提取 | `UNKNOWN_TOOL` / `NOT_INVOKABLE` |
+| 200 | `ToolPolicyMiddleware` | plan / readonly 模式拒绝副作用工具 | `MODE_RESTRICTED` |
+| 300 | `ToolApprovalMiddleware` | `approval_required` / `approval_decided`，拒绝即收尾 | `APPROVAL_DENIED` |
+| 400 | `ToolSnapshotMiddleware` | `pre_tool` hook、写前快照；返回后写后快照 + `post_tool` | `HOOK_ABORTED` |
+| 450 | `ToolSandboxMiddleware` | 注入 `IToolSandbox`，守卫 `RequiresSandbox` 工具 | `SANDBOX_UNAVAILABLE` |
+| 500 | `ToolExecutionMiddleware` | `tool_start` / `tool_end`、超时、重试、异常→错误码 | `TIMEOUT` / `INVALID_ARGS` / `TOOL_ERROR` |
+| 600 | `ToolResultProjectionMiddleware` | 原始返回值格式化、按上限截断、「错误：」文本分类 | 不短路（只决定成败） |
+
+必须遵守的不变量：
+
+1. **事件成对**：`ToolCallEmitter` 是唯一发事件的地方；短路路径补发 start+end，执行路径保证只有一张 end 卡片。
+2. **沙箱守卫在执行之前**：缺少沙箱时不会先发 start 再补一张 end，也不会把拒绝算成「执行失败」。
+3. **投影只负责文本**：重试时每次重新投影；模型可见文本与历史版本逐字一致。
+4. **中间件可替换**：`new ToolInvoker(logger, options, middlewares)` 可注入自定义管道；
+   默认列表见 `ToolInvoker.CreateDefaultMiddlewares`。
+
+扩展点：新增横切能力（限速、计费、脱敏、审计）实现 `IToolMiddleware` 并选择 `Order`
+区间即可；新增失败原因加 `ToolCallStatus` + `ToolErrorCodes` + 一条契约测试。
+
+### 29.2 沙箱契约
+
+`IToolSandbox`（`Abstractions/Tools/IToolSandbox.cs`）是进程执行的唯一入口：
+
+```csharp
+Task<ToolSandboxResult> ExecuteAsync(ToolSandboxRequest request, CancellationToken ct);
+```
+
+`ProcessToolSandbox`（默认实现）保证：
+
+| 约束 | 实现方式 |
+| --- | --- |
+| 工作目录不逃逸 | `WorkspacePathGuard`（与文件工具共用）：`GetFullPath` + 根目录前缀 + 逐段解析符号链接真实目标 |
+| 禁止 shell 拼接 | 参数走 `ProcessStartInfo.ArgumentList`；`a; rm -rf /` 只是普通参数 |
+| 环境变量不泄漏 | 清空后按白名单重建（PATH/HOME/LANG/TZ/SystemRoot…），只叠加调用方显式声明的变量 |
+| 超时清理 | 链接 CTS + `Kill(entireProcessTree: true)`；调用方取消同样先杀树再抛 `OperationCanceledException` |
+| 输出上限 | stdout/stderr 各自 20 万字符硬上限，超出置 `OutputTruncated` |
+| 可插拔 | 宿主实现 `IToolSandbox` 并在 `HarnessOptions.Sandbox` 注入；命令工具与技能脚本都只依赖接口 |
+
+消费者：`ShellTools`（`run_command`）、`SkillScriptRunner`（`run_skill_script`）。
+两者不再各自 `Process.Start`；技能脚本按技能目录创建默认沙箱，命令工具按工作区创建。
+
+**边界如实说明**：默认实现是「进程级受控执行」，不是容器 / namespace / seccomp 级隔离。
+它能防路径逃逸、环境泄漏、命令拼接与孤儿进程，但无法阻止被批准的命令访问网络、
+读取运行用户可读的其它文件。需要强隔离时替换 `IToolSandbox`（容器、bubblewrap、Windows Job Object 等），
+上层管道与错误码无需改动。
+
+### 29.3 对外错误码契约
+
+`tool_end.errorCode` 是稳定字符串，新增两项：
+
+| 状态 | `errorCode` | 含义 |
+| --- | --- | --- |
+| `SandboxViolation` | `SANDBOX_VIOLATION` | 沙箱拒绝执行（路径越界、符号链接逃逸、启动被禁止） |
+| `SandboxUnavailable` | `SANDBOX_UNAVAILABLE` | 工具声明必须沙箱执行，但宿主未提供实现 |
+
+兼容性：旧消费方仍可按 `isError` + `result` 文本工作；新消费方可按 `status` / `errorCode` 分支。
+枚举值只追加不重排（`Succeeded=0` 起），SSE 与 REST 使用同一映射（`ToolErrorCodes.ForStatus`）。
+
+### 29.4 运行预算默认值
+
+`config.agents.runTimeoutSeconds` 默认由 `0` 调整为 `600`，仍可配置：
+
+- `600`：单轮最长 10 分钟，超时在两次模型调用/工具批次之间收尾，保留历史与检查点，`run_complete.timedOut=true`；
+- `0`：不限制（长任务/评测场景可显式关闭）；
+- 预算不会中断在途工具；在途工具仍受 `toolTimeoutSeconds`（默认 120s）约束。

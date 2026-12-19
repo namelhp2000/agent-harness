@@ -30,6 +30,12 @@ public abstract class AITool
     /// </summary>
     public virtual bool IsParallelSafe => false;
 
+    /// <summary>
+    /// 工具是否必须经 <see cref="IToolSandbox"/> 契约执行（命令、脚本等会启动子进程的工具）。
+    /// 为 true 时运行时在缺少沙箱实现的情况下拒绝执行，而不是退化成不受控的 Process.Start。
+    /// </summary>
+    public virtual bool RequiresSandbox => false;
+
     public override string ToString() => this.Name;
 }
 
@@ -66,7 +72,8 @@ public sealed class AIFunction : AITool
         bool requiresApproval = false,
         string category = "general",
         bool parallelSafe = false,
-        bool isSystem = false)
+        bool isSystem = false,
+        bool requiresSandbox = false)
     {
         this.Name = name;
         this.Description = description;
@@ -75,6 +82,7 @@ public sealed class AIFunction : AITool
         this.Category = category;
         this.IsParallelSafe = parallelSafe;
         this.IsSystem = isSystem;
+        this.RequiresSandbox = requiresSandbox;
         this._invoker = invoker;
     }
 
@@ -89,6 +97,8 @@ public sealed class AIFunction : AITool
     public override bool IsParallelSafe { get; }
 
     public override bool IsSystem { get; }
+
+    public override bool RequiresSandbox { get; }
 
     public JsonElement JsonSchemaValue { get; }
 

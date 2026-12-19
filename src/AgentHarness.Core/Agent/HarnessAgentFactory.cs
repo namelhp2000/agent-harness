@@ -170,6 +170,9 @@ public sealed class HarnessOptions
 
     public bool RequireApprovalForSkillScripts { get; set; } = true;
 
+    /// <summary>工具沙箱实现；为空时按工作区/技能目录创建默认进程沙箱。</summary>
+    public IToolSandbox? Sandbox { get; set; }
+
     public int MaxSkillBodyChars { get; set; } = 24000;
 
     public TimeSpan SkillScriptTimeout { get; set; } = TimeSpan.FromSeconds(60);
@@ -347,6 +350,12 @@ public static class HarnessAgentFactory
 
         // 2. 静态工具
         var tools = new List<AITool>();
+        // 命令/脚本类工具共用的沙箱实例：默认是工作区受限的进程沙箱，宿主可通过 HarnessOptions.Sandbox 替换。
+        IToolSandbox sandbox = options.Sandbox ?? new ProcessToolSandbox(new ProcessToolSandboxOptions
+        {
+            RootDirectory = options.WorkspaceRoot,
+            MaxOutputChars = Math.Max(options.ShellMaxOutputChars, options.MaxToolResultChars),
+        });
 
         if (options.EnableFileTools)
         {
@@ -391,7 +400,7 @@ public static class HarnessAgentFactory
             }
 
             shellOptions.AllowedCommands.AddRange(options.ShellAllowedCommands);
-            var shellTools = new ShellTools(options.WorkspaceRoot, shellOptions, logger);
+            var shellTools = new ShellTools(options.WorkspaceRoot, shellOptions, logger, sandbox);
             tools.AddRange(shellTools.CreateTools());
         }
 
@@ -548,6 +557,7 @@ public static class HarnessAgentFactory
                         RequireApprovalForScripts = options.RequireApprovalForSkillScripts,
                         MaxSkillBodyChars = options.MaxSkillBodyChars,
                         ScriptTimeout = options.SkillScriptTimeout,
+                        Sandbox = options.Sandbox,
                     },
                     logger));
             }
@@ -589,6 +599,7 @@ public static class HarnessAgentFactory
             ToolFilter = options.ToolFilter,
             MaxParallelToolCalls = options.MaxParallelToolCalls,
             ToolMaxRetries = options.ToolMaxRetries,
+            Sandbox = sandbox,
             EnableMessageInjection = options.EnableMessageInjection,
             InitialMode = options.InitialMode,
             Hooks = options.Hooks.Enabled ? new HookRunner(options.Hooks, logger) : null,

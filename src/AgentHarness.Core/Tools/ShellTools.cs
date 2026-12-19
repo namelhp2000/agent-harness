@@ -1,5 +1,3 @@
-using System.Diagnostics;
-using System.Text;
 using AgentHarness.Abstractions.Tools;
 using AgentHarness.Core.Diagnostics;
 
@@ -38,12 +36,24 @@ public sealed class ShellTools
     private readonly string _root;
     private readonly ShellToolsOptions _options;
     private readonly IHarnessLogger _logger;
+    private readonly IToolSandbox _sandbox;
 
-    public ShellTools(string rootDirectory, ShellToolsOptions? options = null, IHarnessLogger? logger = null)
+    public ShellTools(
+        string rootDirectory,
+        ShellToolsOptions? options = null,
+        IHarnessLogger? logger = null,
+        IToolSandbox? sandbox = null)
     {
         this._root = Path.GetFullPath(rootDirectory);
         this._options = options ?? new ShellToolsOptions();
         this._logger = logger ?? new ConsoleHarnessLogger();
+        // 命令类工具与技能脚本共用同一沙箱契约；宿主可注入更强隔离的实现替换默认进程沙箱。
+        this._sandbox = sandbox ?? new ProcessToolSandbox(new ProcessToolSandboxOptions
+        {
+            RootDirectory = this._root,
+            DefaultTimeout = this._options.Timeout,
+            MaxOutputChars = this._options.MaxOutputChars,
+        });
     }
 
     public IReadOnlyList<AITool> CreateTools()
@@ -60,7 +70,8 @@ public sealed class ShellTools
                 "run_command",
                 "在工作区根目录执行 shell 命令并返回 stdout/stderr。仅在确有必要时使用。",
                 requiresApproval: true,
-                category: "shell"),
+                category: "shell",
+                requiresSandbox: true),
         ];
     }
 
@@ -89,48 +100,33 @@ public sealed class ShellTools
         TimeSpan timeout = timeoutSeconds > 0 ? TimeSpan.FromSeconds(timeoutSeconds) : this._options.Timeout;
         this._logger.Info("shell", $"执行命令：{command}（超时 {timeout.TotalSeconds:0}s）");
 
-        var startInfo = new ProcessStartInfo
+        ToolSandboxResult result = await this._sandbox.ExecuteAsync(new ToolSandboxRequest
         {
-            FileName = OperatingSystem.IsWindows() ? "cmd.exe" : "/bin/bash",
-            Arguments = OperatingSystem.IsWindows() ? $"/c {command}" : $"-lc \"{command.Replace("\"", "\\\"")}\"",
+            Executable = OperatingSystem.IsWindows() ? "cmd.exe" : "/bin/bash",
+            // 命令整体作为单个参数传给 shell，不再手工拼接/转义命令行字符串。
+            Arguments = OperatingSystem.IsWindows() ? ["/c", command] : ["-lc", command],
             WorkingDirectory = this._root,
-            RedirectStandardOutput = true,
-            RedirectStandardError = true,
-            UseShellExecute = false,
-            CreateNoWindow = true,
-        };
+            Timeout = timeout,
+            MaxOutputChars = this._options.MaxOutputChars,
+            Purpose = "shell",
+        }).ConfigureAwait(false);
 
-        using var process = new Process { StartInfo = startInfo };
-        var stdout = new StringBuilder();
-        var stderr = new StringBuilder();
-        process.OutputDataReceived += (_, e) => { if (e.Data is not null) { lock (stdout) { stdout.AppendLine(e.Data); } } };
-        process.ErrorDataReceived += (_, e) => { if (e.Data is not null) { lock (stderr) { stderr.AppendLine(e.Data); } } };
-
-        process.Start();
-        process.BeginOutputReadLine();
-        process.BeginErrorReadLine();
-
-        using var cts = new CancellationTokenSource(timeout);
-        try
+        if (result.FailureKind == ToolSandboxFailure.PathEscape)
         {
-            await process.WaitForExitAsync(cts.Token).ConfigureAwait(false);
-        }
-        catch (OperationCanceledException)
-        {
-            try
-            {
-                process.Kill(entireProcessTree: true);
-            }
-            catch (InvalidOperationException)
-            {
-                // 进程已退出。
-            }
-
-            return $"错误：命令执行超时（{timeout.TotalSeconds:0}s）已被终止。\n部分输出：\n{this.Truncate(stdout + stderr.ToString())}";
+            return "错误：" + result.Failure;
         }
 
-        string output = this.Truncate($"exit_code={process.ExitCode}\n--- stdout ---\n{stdout}\n--- stderr ---\n{stderr}");
-        return output;
+        if (result.FailureKind == ToolSandboxFailure.LaunchFailed)
+        {
+            return "错误：无法执行命令：" + result.Failure;
+        }
+
+        if (result.TimedOut)
+        {
+            return $"错误：命令执行超时（{timeout.TotalSeconds:0}s）已被终止。\n部分输出：\n{this.Truncate(result.StdOut + result.StdErr)}";
+        }
+
+        return this.Truncate($"exit_code={result.ExitCode}\n--- stdout ---\n{result.StdOut}\n--- stderr ---\n{result.StdErr}");
     }
 
     private string Truncate(string text)

@@ -47,6 +47,9 @@ public sealed class ChatClientAgentOptions
     /// <summary>只读工具的重试次数。</summary>
     public int ToolMaxRetries { get; set; }
 
+    /// <summary>工具沙箱实现；为空时命令/脚本类工具使用各自的默认进程沙箱。</summary>
+    public IToolSandbox? Sandbox { get; set; }
+
     /// <summary>是否启用历史压缩。</summary>
     public bool EnableCompaction { get; set; } = true;
 
@@ -122,6 +125,7 @@ public sealed class ChatClientAgent : AIAgent
             ApprovalPolicy = this._options.ApprovalPolicy,
             Hooks = this._options.Hooks,
             FileChangeTracker = this._options.FileChangeTracker,
+            Sandbox = this._options.Sandbox,
         });
         ValidateProviderStateKeys(this._options.ContextProviders);
 
