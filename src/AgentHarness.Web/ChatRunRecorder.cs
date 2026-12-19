@@ -179,6 +179,19 @@ public static class ChatRunStore
     public static IReadOnlyList<RunStatsRecord> GetRuns(AgentSession session)
         => session.StateBag.GetValue<List<RunStatsRecord>>(RunsKey) ?? [];
 
+    /// <summary>
+    /// 消息级重放（历史截断到 <paramref name="historyCount"/>）后，丢弃锚点落在被删除区间里的运行统计，
+    /// 否则旧轮次的迭代/耗时卡片会挂到新的历史末尾，看起来像本轮数据。
+    /// </summary>
+    public static void TrimAfter(AgentSession session, int historyCount)
+    {
+        List<RunStatsRecord> runs = session.StateBag.GetValue<List<RunStatsRecord>>(RunsKey) ?? [];
+        if (runs.RemoveAll(run => run.Anchor > historyCount) > 0)
+        {
+            session.StateBag.SetValue(RunsKey, runs);
+        }
+    }
+
     public static IReadOnlyDictionary<string, ToolMetaRecord> GetToolMeta(AgentSession session)
         => session.StateBag.GetValue<Dictionary<string, ToolMetaRecord>>(ToolsKey) ??
            new Dictionary<string, ToolMetaRecord>(StringComparer.Ordinal);

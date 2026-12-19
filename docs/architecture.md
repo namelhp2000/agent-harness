@@ -1850,3 +1850,52 @@ dotnet build AgentHarness.sln    # 再复制到 bin/.../wwwroot
 - SSE 事件名/字段、`/api/sessions`、`/api/approvals`、`/api/chat` 请求体均未变；
 - 主题（`html.dark` + CSS 变量）与 `web.chat.*` 开关行为未变；
 - 工具卡参数/结果、spill 徽标与 `read_tool_result` 语义未变。
+
+## 35. 对话页性能与重放：增量渲染、窗口化、消息级重试（2026-12-19，起点 HEAD `09f1f0c`）
+
+本轮不改 SSE 协议与存储结构，只在三条链路上补齐能力：Markdown 渲染成本、长历史首屏成本、消息级重放。
+
+### 35.1 增量 Markdown 渲染（`frontend/src/markdown.ts`）
+
+- `MarkdownStreamState` 按消息实例持有（`MarkdownView.vue` 每个组件一份），字段：`text / scanPos / fence / prevBlank / boundary / prefixHtml / prefixLength / tailText / tailHtml / renders`。
+- `advance()` 只在完整行上推进行级扫描：维护代码围栏（``` / ~~~，含长度比较），记录“空行之后、围栏已闭合”的位置为候选切分点。
+- 切分点还要求下一行能独立成块：行首为空格/Tab、`- * + > |`、`数字.`/`数字)` 的行一律不切，避免列表编号重排、表格断列、引用续行丢失。
+- 稳定前缀一次性渲染后缓存为 HTML；后续每个分片只重解析 `text.slice(prefixLength)`，尾部文本未变化时直接复用（滚动等重渲染几乎零成本）。
+- 文本不满足 `startsWith`（切会话/编辑/回退）时 `resetState` 回退整段渲染；文本 < 1800 字符也走整段渲染，避免无意义切分。
+- 指标：`markdownMetrics{renders, full, incremental, tailReuse}` 挂在 `globalThis.__ahMarkdown`，另有 `__ahMarkdownFullRender / __ahMarkdownIncrementalRender / __ahMarkdownNewState` 供 e2e 做等价性与耗时对比（只读诊断，不参与业务）。
+- 等价性由 e2e 断言：同一文本 60 个前缀序列，增量渲染与整段渲染的最终 HTML（空白归一化后）完全一致。
+
+### 35.2 长历史窗口化（`App.vue`）
+
+- `timelineGroups` 仍在完整时间线上分组（连续工具仍是同组），`visibleGroups` 只渲染最近 `RENDER_WINDOW=80` 组；`hiddenGroups>0` 时正文顶部出现“加载更早的 N 段”。
+- “加载更早”先记录 `scrollHeight`，`nextTick` 后按增量回补 `scrollTop`，阅读位置不跳。
+- 切换/新建/回退/消息级重放都会把窗口重置回 80 组。
+- 效果：520 条历史首屏 ~2xx ms、2100 条 ~2xx ms，首屏只渲染 ~70 条消息；`/api/sessions/{id}` 仍返回全量（兼容旧消费方），窗口化只发生在前端渲染层。
+
+### 35.3 消息级重放（`POST /api/sessions/{id}/rewind`）
+
+- `TimelineItemDto` 新增可选 `Index`：历史回放时用户消息带上其在 `ChatHistory` 中的下标（实时流式消息为空）。
+- `POST /api/sessions/{id}/rewind { historyIndex }`：
+  1. 校验会话 ID、访问权、非运行中（`409`），拿 `Gate`；
+  2. 校验下标在范围内且目标消息 `Role=User`，否则 `400`；
+  3. `ChatHistory.RemoveRange(index, count-index)`；`ChatRunStore.TrimAfter` 丢弃锚点越界的运行统计；`TrimElicitationLog` 丢弃越界的问答审计（否则旧“已回答”气泡会回插到新历史末尾）；
+  4. 保存会话并返回完整 `SessionDetail`。
+- 前端在历史用户消息上提供“从此处重试”（仅 `!running` 且有 `index`），二次确认后调用 rewind、用该消息文本重发，形成“从某条消息重跑”的语义（不是分支树，旧分支不保留）。
+- 工作区文件不回退（与检查点回退解耦），提示文案已写明。
+
+### 35.4 断流终态补齐（`App.vue`）
+
+- 新增 `runSettled`：`finishRun` 置 true；`send()` / `resumeAfterElicitation()` 的 `finally` 在 `runSettled=false` 时补一次终态——
+  把仍在 `running` 的工具卡标为 `cancelled`、写“连接中断，本轮已中止（可重试）”错误 note、生成 `status=error` 的运行统计。
+- 此前 SSE 被中断（无 `run_complete/error/cancelled`）时工具卡会永久停在“运行中”，本轮修复后 e2e 断言 `runningCards=0`、无审批弹窗、有可重试入口。
+
+### 35.5 展示层细节
+
+- 工具组收起态在 `失败/拒绝` 计数后直接点名工具（最多 2 个 + “等 N 个”）。
+- 会话标题两行截断 + 原文 `title`；≤360px 隐藏顶栏账号名（保留 `aria-label`），320px 无横向溢出。
+- 消息区 `role=region` + `tabindex=0` + `aria-busy`，并新增 `.sr-only` 的 `role=status aria-live=polite` 播报运行状态（不逐分片朗读）。
+
+### 35.6 不变与回滚
+
+- 未改 `/api/chat` SSE 事件与字段、工具结果结构、spill、主题变量、RBAC；唯一接口新增是 `rewind`（新增路由，旧客户端不调用即无影响）。
+- 回滚粒度：`markdown.ts`+`MarkdownView.vue`（渲染）、`App.vue` 的 `RENDER_WINDOW`（窗口化）、`App.vue` 的 `retryFromMessage`+`api.rewindSession`+`Program.cs` 的 rewind 路由（重放），三者互不依赖。

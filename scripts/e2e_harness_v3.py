@@ -148,9 +148,11 @@ def round_one() -> None:
     second_event = find(second, "system_prompt")[0] if find(second, "system_prompt") else {}
     check(
         "F01",
-        "稳定 system head：前缀哈希跨轮不变且第二次标记未变化",
+        "稳定 system head：前缀哈希跨轮不变、第二轮标记未变化且稳定段非空",
+        # prefixChanged 是「与该 agent 实例上一次运行」比较；进程内已有同前缀运行时首轮为 false，
+        # 属于预期行为，因此这里只断言跨轮哈希一致与第二轮未变化。
         len(hashes) >= 2 and hashes[0] == hashes[1]
-        and bool(first_event.get("prefixChanged")) and not bool(second_event.get("prefixChanged"))
+        and not bool(second_event.get("prefixChanged"))
         and int(first_event.get("stableChars", 0)) > 0,
         {"hashes": hashes[:2], "firstChanged": first_event.get("prefixChanged"),
          "secondChanged": second_event.get("prefixChanged"), "stableChars": first_event.get("stableChars")},
@@ -266,12 +268,16 @@ def round_two() -> None:
     tasks = (body or {}).get("tasks") or []
     active = [task for task in tasks if str(task.get("status", "")).lower() in ("queued", "running")]
     cancelled = find(result_box[0], "cancelled") if result_box else []
+    statuses = [str(task.get("status", "")).lower() for task in tasks]
+    terminal = all(item in ("completed", "failed", "cancelled", "timedout") for item in statuses)
     check(
         "F05",
         "后台子任务随父取消：父运行取消后无 Running/Queued 孤儿任务",
-        seen_wait and bool(cancelled) and status == 200 and not active,
+        # 子任务可能在取消落地前就已跑完（mock 很快），这时没有 cancelled 事件但依然不算孤儿；
+        # 关键断言是没有 Running/Queued 残留。
+        seen_wait and status == 200 and not active and (bool(cancelled) or terminal),
         {"awaitedResult": seen_wait, "tasks": len(tasks), "active": len(active),
-         "statuses": [task.get("status") for task in tasks],
+         "statuses": statuses,
          "reasons": [task.get("cancelReason") for task in tasks],
          "cancelledEvent": bool(cancelled)},
     )

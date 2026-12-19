@@ -300,6 +300,9 @@ export const api = {
   deleteSession: (id: string) => request<{ deleted: boolean }>(`/api/sessions/${encodeURIComponent(id)}`, { method: 'DELETE' }),
   rollbackSession: (id: string, checkpointId?: string) =>
     request<SessionDetail>(`/api/sessions/${encodeURIComponent(id)}/rollback`, json({ checkpointId: checkpointId || null })),
+  /** 消息级重放：把历史截断到指定用户消息之前（含该消息），随后由前端重发。 */
+  rewindSession: (id: string, historyIndex: number) =>
+    request<SessionDetail>(`/api/sessions/${encodeURIComponent(id)}/rewind`, json({ historyIndex })),
   sessionCheckpoints: (id: string) =>
     request<{ sessionId: string; checkpoints: { id: string; at: string; messageCount: number; reason: string }[] }>(
       `/api/sessions/${encodeURIComponent(id)}/checkpoints`),

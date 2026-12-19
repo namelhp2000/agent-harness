@@ -43,6 +43,15 @@ const nameSummary = computed(() => {
   return names.length <= 2 ? names.join('、') : `${names.slice(0, 2).join('、')} 等 ${names.length} 个`
 })
 
+/** 收起态只显示“失败 1”看不出是哪个工具；把失败/拒绝的工具名直接带进组头。 */
+const failSummary = computed(() => {
+  const names = props.items
+    .filter((item) => item.status === 'error' || item.status === 'denied')
+    .map((item) => (item.name || '未知工具').trim())
+  const unique = names.filter((name, index) => names.indexOf(name) === index)
+  return unique.slice(0, 2).join('、') + (unique.length > 2 ? ` 等 ${unique.length} 个` : '')
+})
+
 const visibleItems = computed(() => {
   if (open.value) return props.items
   return props.items.filter((item) => item.status !== 'done' || item.denied)
@@ -82,6 +91,7 @@ function isDiff(item: TimelineItem) {
       <span v-if="deniedCount" class="tool-group-state denied">拒绝 {{ deniedCount }}</span>
       <span v-if="cancelledCount" class="tool-group-state muted">取消 {{ cancelledCount }}</span>
       <span v-if="runningCount" class="tool-group-state running">运行中 {{ runningCount }}</span>
+      <span v-if="failSummary && !open" class="tool-group-fail">{{ failSummary }}</span>
       <span class="top-spacer" />
       <span class="tool-group-hint">{{ hintText }}</span>
       <el-icon><component :is="open ? ArrowDown : ArrowRight" /></el-icon>

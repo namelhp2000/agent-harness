@@ -438,6 +438,60 @@ app.MapPatch("/api/sessions/{sessionId}", async (string sessionId, RenameRequest
     return Results.Ok(BuildSessionDetail(entry));
 });
 
+// 消息级重放：把历史截断到指定用户消息之前（含该消息），前端随后重发该消息。
+// 只裁剪历史与运行统计锚点，不触碰工作区文件；与检查点回退互不影响。
+app.MapPost("/api/sessions/{sessionId}/rewind", async (string sessionId, RewindRequest request, HttpContext context, CancellationToken cancellationToken) =>
+{
+    if (!SessionManager.IsValidId(sessionId))
+    {
+        return Results.BadRequest(new { error = "非法的会话 ID。" });
+    }
+
+    SessionEntry? entry = await state.Sessions.FindAsync(sessionId, cancellationToken);
+    if (entry is null)
+    {
+        return Results.NotFound(new { error = "会话不存在。" });
+    }
+
+    if (!CanAccessSession(context, entry))
+    {
+        return Results.Json(new { error = "无权操作其他用户的会话。" }, statusCode: 403);
+    }
+
+    if (entry.IsRunning)
+    {
+        return Results.Conflict(new { error = "会话正在运行，请先停止本轮运行再重放。" });
+    }
+
+    await entry.Gate.WaitAsync(cancellationToken);
+    try
+    {
+        int index = request.HistoryIndex;
+        if (index < 0 || index >= entry.Session.ChatHistory.Count)
+        {
+            return Results.BadRequest(new { error = "历史下标越界，会话可能已变更，请刷新后重试。" });
+        }
+
+        ChatMessage? target = entry.Session.ChatHistory[index];
+        if (target is null || target.Role != ChatRole.User)
+        {
+            return Results.BadRequest(new { error = "只能从用户消息处重放本轮。" });
+        }
+
+        int removed = entry.Session.ChatHistory.Count - index;
+        entry.Session.ChatHistory.RemoveRange(index, removed);
+        ChatRunStore.TrimAfter(entry.Session, index);
+        TrimElicitationLog(entry, index);
+        entry.Session.UpdatedAt = DateTimeOffset.UtcNow;
+        await state.Sessions.SaveAsync(entry, cancellationToken);
+        return Results.Ok(BuildSessionDetail(entry));
+    }
+    finally
+    {
+        entry.Gate.Release();
+    }
+});
+
 app.MapDelete("/api/sessions/{sessionId}", async (string sessionId, HttpContext context, CancellationToken cancellationToken) =>
 {
     if (!SessionManager.IsValidId(sessionId))
@@ -1660,6 +1714,25 @@ static PendingElicitationState? ReadPendingElicitation(SessionEntry entry)
 
     entry.Session.StateBag.Remove(ElicitationBroker.PendingStateKey);
     return null;
+}
+
+/// <summary>
+/// 消息级重放裁剪历史后，丢弃挂在被删除区间之后的问答审计记录，
+/// 否则旧的「已回答」气泡会在新历史末尾回插，看起来像本轮回答。
+/// </summary>
+static void TrimElicitationLog(SessionEntry entry, int historyCount)
+{
+    List<ElicitationLogEntry>? log = entry.Session.StateBag
+        .GetValue<List<ElicitationLogEntry>>(ElicitationBroker.LogStateKey);
+    if (log is null)
+    {
+        return;
+    }
+
+    if (log.RemoveAll(item => item.Anchor > historyCount) > 0)
+    {
+        entry.Session.StateBag.SetValue(ElicitationBroker.LogStateKey, log);
+    }
 }
 
 /// <summary>

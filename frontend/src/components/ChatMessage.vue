@@ -10,9 +10,14 @@ const props = defineProps<{
   showReasoning: boolean
   /** 本轮仍在流式输出的最后一条消息：思考区自动展开。 */
   live: boolean
+  /** 是否允许「从此处重试」（历史回放的用户消息、且当前没有运行）。 */
+  canRetry?: boolean
 }>()
 
-const emit = defineEmits<{ (e: 'toggle-reasoning'): void }>()
+const emit = defineEmits<{
+  (e: 'toggle-reasoning'): void
+  (e: 'retry'): void
+}>()
 
 const isUser = computed(() => props.item.type === 'user')
 const reasoningOpen = computed(() => Boolean(props.item.reasoning) && !props.item.reasoningCollapsed)
@@ -88,6 +93,10 @@ function formatBytes(bytes?: number | null) {
         <button type="button" class="msg-action" :aria-label="copied ? '已复制消息' : '复制消息'" @click="copyMessage">
           {{ copied ? '已复制' : '复制' }}
         </button>
+        <button
+          v-if="isUser && canRetry" type="button" class="msg-action msg-retry"
+          aria-label="从此处重试：删除此消息之后的历史并重新发送" @click="emit('retry')"
+        >从此处重试</button>
       </div>
     </div>
   </div>

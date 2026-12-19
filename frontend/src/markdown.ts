@@ -99,3 +99,167 @@ export function renderMarkdown(text: string): string {
     return `<p>${md.utils.escapeHtml(text)}</p>`
   }
 }
+
+// ---------------- 增量渲染 ----------------
+// 流式正文每个分片都会触发一次渲染。整段重解析 + 高亮的成本随消息长度线性增长，
+// 上万字的回复会明显掉帧。这里把正文切成「稳定前缀 + 未稳定尾部」：
+// 只在确认安全的位置（空行且围栏已闭合、下一行不是列表/引用/表格/缩进续行）切分，
+// 稳定前缀缓存成 HTML，每个分片只重解析尾部，渲染结果与整段渲染一致。
+
+/** 低于该长度不做切分：整段渲染本来就很快，切分反而增加复杂度。 */
+const SPLIT_MIN_LENGTH = 1800
+
+const FENCE_OPEN = /^ {0,3}(`{3,}|~{3,})/
+
+export interface MarkdownStreamState {
+  text: string
+  /** 已扫描到的位置（始终位于行首，尾部半行留到下一次扫描） */
+  scanPos: number
+  /** 当前打开的代码围栏标记（如 ```），未打开为 null */
+  fence: string | null
+  prevBlank: boolean
+  /** 最近一个安全切分点（尾部起点） */
+  boundary: number
+  prefixHtml: string
+  prefixLength: number
+  tailText: string
+  tailHtml: string
+  renders: number
+}
+
+export function createMarkdownStreamState(): MarkdownStreamState {
+  return {
+    text: '',
+    scanPos: 0,
+    fence: null,
+    prevBlank: true,
+    boundary: 0,
+    prefixHtml: '',
+    prefixLength: 0,
+    tailText: '',
+    tailHtml: '',
+    renders: 0,
+  }
+}
+
+function resetState(state: MarkdownStreamState): void {
+  state.text = ''
+  state.scanPos = 0
+  state.fence = null
+  state.prevBlank = true
+  state.boundary = 0
+  state.prefixHtml = ''
+  state.prefixLength = 0
+  state.tailText = ''
+  state.tailHtml = ''
+  state.renders = 0
+}
+
+/**
+ * 切分点后的一行必须能独立成块：列表项、引用、表格、缩进续行一旦被切开，
+ * 编号会重排、表格会断列，所以这些行首一律不作为切分点。
+ */
+function isSafeStart(line: string): boolean {
+  if (!line) return false
+  const first = line[0]
+  if (first === ' ' || first === '\t') return false
+  if ('-*+>|'.includes(first)) return false
+  if (/^\d{1,9}[.)]\s/.test(line)) return false
+  return true
+}
+
+/** 推进行级扫描：只在完整行上更新围栏状态与切分点。 */
+function advance(state: MarkdownStreamState, text: string): void {
+  let pos = state.scanPos
+  while (pos < text.length) {
+    const newline = text.indexOf('\n', pos)
+    if (newline < 0) break
+    const lineStart = pos
+    const line = text.slice(lineStart, newline)
+    pos = newline + 1
+    const marker = FENCE_OPEN.exec(line)?.[1] || ''
+    if (state.fence) {
+      if (marker && marker[0] === state.fence[0] && marker.length >= state.fence.length &&
+          line.trim().length === marker.length) {
+        state.fence = null
+      }
+    } else if (marker) {
+      state.fence = marker
+    } else if (state.prevBlank && isSafeStart(line)) {
+      state.boundary = lineStart
+    }
+    state.prevBlank = line.trim().length === 0
+  }
+  state.scanPos = pos
+}
+
+/** 渲染指标：用于验证「增量渲染确实减少了整段重解析」，也便于排查掉帧。 */
+export interface MarkdownMetrics {
+  renders: number
+  full: number
+  incremental: number
+  tailReuse: number
+}
+
+export const markdownMetrics: MarkdownMetrics = { renders: 0, full: 0, incremental: 0, tailReuse: 0 }
+if (typeof globalThis !== 'undefined') {
+  // 诊断入口：e2e 用它读取渲染次数，并对比「整段渲染 vs 增量渲染」的实际耗时。
+  const diagnostics = globalThis as unknown as {
+    __ahMarkdown?: MarkdownMetrics
+    __ahMarkdownFullRender?: (text: string) => string
+    __ahMarkdownIncrementalRender?: (state: MarkdownStreamState, text: string) => string
+    __ahMarkdownNewState?: () => MarkdownStreamState
+  }
+  diagnostics.__ahMarkdown = markdownMetrics
+  diagnostics.__ahMarkdownFullRender = renderMarkdown
+  diagnostics.__ahMarkdownIncrementalRender = renderMarkdownIncremental
+  diagnostics.__ahMarkdownNewState = createMarkdownStreamState
+}
+
+/**
+ * 增量渲染一条流式消息：文本只追加时复用稳定前缀 HTML，仅重解析尾部。
+ * 文本被替换（切换会话/编辑）时自动退回整段渲染。
+ */
+export function renderMarkdownIncremental(state: MarkdownStreamState, text: string): string {
+  markdownMetrics.renders += 1
+  if (!text) {
+    resetState(state)
+    return ''
+  }
+  if (!text.startsWith(state.text)) {
+    resetState(state)
+  }
+
+  state.text = text
+  const firstRender = state.renders === 0
+  state.renders += 1
+  advance(state, text)
+
+  if (text.length < SPLIT_MIN_LENGTH || state.boundary === 0) {
+    markdownMetrics.full += 1
+    state.prefixHtml = ''
+    state.prefixLength = 0
+    state.tailText = ''
+    state.tailHtml = ''
+    return renderMarkdown(text)
+  }
+
+  // 首次切分：把已稳定前缀一次性渲染并缓存；之后只在边界前移时追加新稳定段。
+  if (state.boundary > state.prefixLength) {
+    const chunk = text.slice(state.prefixLength, state.boundary)
+    state.prefixHtml = state.prefixLength === 0 && firstRender
+      ? renderMarkdown(chunk)
+      : state.prefixHtml + renderMarkdown(chunk)
+    state.prefixLength = state.boundary
+  }
+
+  const tail = text.slice(state.prefixLength)
+  if (tail !== state.tailText) {
+    state.tailHtml = renderMarkdown(tail)
+    state.tailText = tail
+    markdownMetrics.incremental += 1
+  } else {
+    markdownMetrics.tailReuse += 1
+  }
+  return state.prefixHtml + state.tailHtml
+}

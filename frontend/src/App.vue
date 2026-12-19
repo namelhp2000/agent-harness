@@ -100,6 +100,8 @@ let abortController: AbortController | null = null
 let sequence = 0
 let runStartedAt = 0
 let liveRunId: string | null = null
+/** 本轮是否已经收到终态事件；SSE 被中断时用于补齐终态，避免工具卡永远停在“运行中”。 */
+let runSettled = false
 const nowId = (prefix: string) => `${prefix}-${Date.now()}-${sequence++}`
 
 /** 审批卡片：本轮运行中才展示，避免取消/断流后残留的审批请求继续弹窗。 */
@@ -189,6 +191,25 @@ const timelineGroups = computed<TimelineGroup[]>(() => {
   return groups
 })
 
+/**
+ * 长历史只渲染最近一段（默认 80 组），避免上千条消息一次性生成 Markdown/高亮。
+ * 分组在完整时间线上计算，窗口按组切分，不会把一组工具调用撕成两半。
+ */
+const RENDER_WINDOW = 80
+const renderWindow = ref(RENDER_WINDOW)
+const hiddenGroups = computed(() => Math.max(0, timelineGroups.value.length - renderWindow.value))
+const visibleGroups = computed(() =>
+  (hiddenGroups.value ? timelineGroups.value.slice(hiddenGroups.value) : timelineGroups.value))
+
+/** 展开更早历史：先记录滚动高度，插入后回补 scrollTop，阅读位置不跳。 */
+async function showOlderGroups() {
+  const element = chatScroll.value
+  const previousHeight = element?.scrollHeight || 0
+  renderWindow.value += RENDER_WINDOW
+  await nextTick()
+  if (element) element.scrollTop += element.scrollHeight - previousHeight
+}
+
 function formatDurationMs(ms?: number) {
   if (!ms) return '0 ms'
   return ms >= 1000 ? `${(ms / 1000).toFixed(2)} s` : `${Math.round(ms)} ms`
@@ -202,6 +223,14 @@ function runStatusText(run: RunStats) {
 function isLiveItem(item: TimelineItem) {
   return running.value && timeline.value[timeline.value.length - 1]?.id === item.id
 }
+
+/** 读屏播报：只在运行状态变化时更新，避免每个分片都触发一次朗读。 */
+const liveAnnouncement = computed(() => {
+  if (activeApproval.value) return '有工具调用等待审批'
+  if (activeElicitation.value) return '需要你补充信息'
+  if (running.value) return `正在生成回复，已调用工具 ${stats.value.toolCalls} 次`
+  return timeline.value.length ? '本轮运行已完成' : ''
+})
 
 const agentName = computed(() => meta.value?.agentName || currentAgent.value)
 
@@ -591,6 +620,7 @@ async function newSession() {
     const detail = await api.createSession()
     session.value = detail
     timeline.value = []
+    renderWindow.value = RENDER_WINDOW
     elicitationQueue.value = []
     elicitDrafts.value = {}
     elicitationError.value = ''
@@ -612,6 +642,7 @@ async function openSession(id: string) {
     const detail = await api.session(id)
     session.value = detail
     timeline.value = detail.items.map(mapTimeline)
+    renderWindow.value = RENDER_WINDOW
     liveRunId = null
     restoreElicitation(detail)
     sidebarOpen.value = false
@@ -652,6 +683,7 @@ function mapTimeline(item: SessionDetail['items'][number], index: number): Timel
     // 历史恢复默认收起思考过程，避免刷屏；实时流式时展开。
     reasoningCollapsed: Boolean(item.reasoning),
     images: item.images && item.images.length ? item.images : undefined,
+    index: item.index == null ? undefined : Number(item.index),
   }
 }
 
@@ -845,6 +877,7 @@ async function send() {
   timeline.value.push({ id: nowId('user'), type: 'user', text: message, images: images.length ? images : undefined })
   assistantDraft = null
   liveRunId = null
+  runSettled = false
   runStartedAt = Date.now()
   running.value = true
   autoScroll.value = true
@@ -875,6 +908,13 @@ async function send() {
     assistantDraft = null
     // 流已结束：晚到的挂起事件（取消/断流竞争）不再展示。
     clearPendingInteractions()
+    // SSE 被中断（没有 run_complete/error/cancelled）：主动补齐终态，
+    // 否则工具卡会一直显示“运行中”，用户也看不到可重试的提示。
+    if (!runSettled) {
+      markRunningToolsCancelled()
+      addNote('连接中断，本轮已中止（可重试）。', 'error')
+      finishRun('error', '连接中断')
+    }
     await refreshSessions()
     await refreshBackgroundTasks()
     void panelRef.value?.refreshCheckpoints()
@@ -886,6 +926,36 @@ function retryLast() {
   if (running.value || !retryText.value) return
   input.value = retryText.value
   void send()
+}
+
+/**
+ * 消息级重放：把历史截断到该用户消息之前（含该消息），再重发这条消息。
+ * 只对历史回放的消息可用（实时消息没有服务端历史下标）。
+ */
+async function retryFromMessage(item: TimelineItem) {
+  if (running.value || !session.value || item.index == null || !item.text) return
+  try {
+    await ElMessageBox.confirm(
+      '将删除这条消息及其之后的全部历史（工作区文件不回退），然后重新发送这条消息。是否继续？',
+      '从此处重试',
+      { type: 'warning', confirmButtonText: '重试', cancelButtonText: '取消' },
+    )
+  } catch {
+    return
+  }
+  try {
+    const detail = await api.rewindSession(session.value.sessionId, item.index)
+    session.value = detail
+    timeline.value = detail.items.map(mapTimeline)
+    renderWindow.value = RENDER_WINDOW
+    liveRunId = null
+    clearPendingInteractions()
+    await refreshSessions()
+    input.value = item.text
+    await send()
+  } catch (error) {
+    fail(error)
+  }
 }
 
 function stop() {
@@ -920,6 +990,8 @@ function clearPendingInteractions() {
 
 /** 汇总本轮统计并写入时间线；同一轮重复调用（run_complete/error）会更新同一张卡片。 */
 function finishRun(status: string, error?: string) {
+  // 本轮已有终态：SSE 收尾时不再重复补断流提示。
+  runSettled = true
   // 本轮结束：清掉挂起的审批/反问，避免取消或失败后弹窗残留。
   clearPendingInteractions()
   // 本轮结束：思考过程回到一行细条，正文只保留结论。
@@ -1564,6 +1636,7 @@ async function resumeAfterElicitation(elicitationId: string) {
   running.value = true
   assistantDraft = null
   liveRunId = null
+  runSettled = false
   runStartedAt = Date.now()
   stats.value = { iterations: 0, toolCalls: 0, durationMs: 0, input: 0, output: 0, contextTokens: 0, contextBudget: 0 }
   abortController = new AbortController()
@@ -1591,6 +1664,11 @@ async function resumeAfterElicitation(elicitationId: string) {
     assistantDraft = null
     // 流已结束：晚到的挂起事件（取消/断流竞争）不再展示。
     clearPendingInteractions()
+    if (!runSettled) {
+      markRunningToolsCancelled()
+      addNote('连接中断，本轮已中止（可重试）。', 'error')
+      finishRun('error', '连接中断')
+    }
     await refreshSessions()
     await refreshBackgroundTasks()
   }
@@ -1796,7 +1874,10 @@ function fail(error: unknown) {
           />
         </el-badge>
         <el-dropdown trigger="click" @command="onUserCommand">
-          <el-button size="small" :icon="User">{{ auth.user?.displayName || auth.user?.username || '账号' }}</el-button>
+          <el-button
+            size="small" :icon="User"
+            :aria-label="`账号菜单：${auth.user?.displayName || auth.user?.username || '账号'}`"
+          ><span class="user-name-label">{{ auth.user?.displayName || auth.user?.username || '账号' }}</span></el-button>
           <template #dropdown>
             <el-dropdown-menu>
               <el-dropdown-item v-if="can('profile')" command="profile">个人中心</el-dropdown-item>
@@ -1963,8 +2044,9 @@ function fail(error: unknown) {
 
         <div
           ref="chatScroll" class="chat-scroll" role="region" aria-label="对话消息流"
-          tabindex="0" @scroll="onScroll"
+          tabindex="0" :aria-busy="running" @scroll="onScroll"
         >
+          <p class="sr-only" role="status" aria-live="polite">{{ liveAnnouncement }}</p>
           <div class="chat-column">
             <div v-if="!timeline.length" class="empty-state">
               <el-icon :size="42" color="var(--accent)"><MagicStick /></el-icon>
@@ -1988,7 +2070,12 @@ function fail(error: unknown) {
               </div>
             </div>
 
-            <template v-for="group in timelineGroups" :key="group.id">
+            <button
+              v-if="hiddenGroups" type="button" class="load-older"
+              @click="showOlderGroups"
+            >加载更早的 {{ Math.min(hiddenGroups, RENDER_WINDOW) }} 段（剩余 {{ hiddenGroups }} 段）</button>
+
+            <template v-for="group in visibleGroups" :key="group.id">
               <ToolTimeline
                 v-if="group.kind === 'tools'"
                 :items="group.items || []"
@@ -1999,7 +2086,9 @@ function fail(error: unknown) {
                   v-if="group.item.type === 'user' || group.item.type === 'assistant'"
                   :item="group.item" :show-reasoning="showReasoning"
                   :live="isLiveItem(group.item)"
+                  :can-retry="!running && group.item.type === 'user' && group.item.index != null"
                   @toggle-reasoning="toggleReasoning(group.item)"
+                  @retry="retryFromMessage(group.item)"
                 />
                 <button
                   v-else-if="group.item.type === 'run' && group.item.run && chatUi.showRunStats"

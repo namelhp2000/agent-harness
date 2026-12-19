@@ -96,6 +96,9 @@ public sealed record TimelineItemDto(
 
     /// <summary>type=run 时的单轮运行统计。</summary>
     public RunStatsDto? Run { get; init; }
+
+    /// <summary>用户消息在会话历史中的下标；该轮重放（rewind）时回传，实时流式消息为空。</summary>
+    public int? Index { get; init; }
 }
 
 /// <summary>单轮运行统计（流式结束时实时下发，结束后随会话持久化）。</summary>
@@ -253,6 +256,9 @@ public sealed record PendingApprovalDto(string CallId, string ToolName, string C
 /// <summary>会话回退请求：CheckpointId 为空时回退到最近一个检查点。</summary>
 public sealed record RollbackRequest(string? CheckpointId);
 
+/// <summary>消息级重放请求：把历史截断到该用户消息之前（含该消息），随后可重新发送。</summary>
+public sealed record RewindRequest(int HistoryIndex);
+
 /// <summary>把会话历史转换成前端时间线。</summary>
 public static class TimelineBuilder
 {
@@ -295,7 +301,9 @@ public static class TimelineBuilder
             switch (message.Role)
             {
                 case ChatRole.User when !string.IsNullOrWhiteSpace(message.Text) || message.HasImages:
-                    items.Add(WithMeta(new TimelineItemDto("user", Text: message.Text, Images: MapImages(message)), toolMeta));
+                    items.Add(WithMeta(
+                        new TimelineItemDto("user", Text: message.Text, Images: MapImages(message)) { Index = i },
+                        toolMeta));
                     break;
 
                 case ChatRole.Assistant:

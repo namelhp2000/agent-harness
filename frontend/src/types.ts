@@ -189,6 +189,8 @@ export interface TimelineItem {
   /** type=run 时的单轮运行统计 */
   run?: RunStats
   noteKind?: 'info' | 'warning' | 'error' | 'success'
+  /** 用户消息在会话历史中的下标；仅历史回放时有值，用于「从此处重试」 */
+  index?: number
 }
 
 /** 时间线分组：连续的工具调用合并为一组，其余按条渲染。 */
@@ -227,6 +229,8 @@ export interface SessionDetail {
     status?: string | null
     denied?: boolean | null
     run?: RunStats | null
+    /** 用户消息在会话历史中的下标（历史回放时下发，用于消息级重放） */
+    index?: number | null
   }[]
   /** 刷新/重开后仍在等待回答的问题 */
   pendingElicitation?: {

@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue'
-import { renderMarkdown } from '../markdown'
+import { createMarkdownStreamState, renderMarkdownIncremental } from '../markdown'
 
 const props = withDefaults(defineProps<{
   text: string
@@ -14,7 +14,9 @@ const props = withDefaults(defineProps<{
 })
 
 const expanded = ref(false)
-const html = computed(() => renderMarkdown(props.text || ''))
+// 每条消息一份增量渲染状态：流式追加时复用稳定前缀，只重解析尾部。
+const streamState = createMarkdownStreamState()
+const html = computed(() => renderMarkdownIncremental(streamState, props.text || ''))
 const foldable = computed(() => props.collapsible && (props.text || '').length > props.threshold)
 
 /** 代码块复制：事件委托，避免为每个代码块单独绑定。 */

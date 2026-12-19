@@ -162,3 +162,77 @@
 2. 未实现消息流增量渲染（仍整段重渲染 Markdown），超长会话的渲染成本高于 deepseek-harness 的增量方案。
 3. 重试是“重发上一条输入”，不是从任意消息分支重放；需要后端幂等/分支语义才能做消息级 retry。
 4. 会话标题两行截断在极窄屏（<360px）仍可能显示 3 行以上，属可接受的降级。
+
+## 10. 独立复审（2026-12-19，起点 HEAD `09f1f0c`）
+
+上一轮结论（“本系统缺的是信息层级与终态一致性”）本轮不沿用，重新按**可观察行为**逐项对照两家开源实现，并对本系统给出“已有 / 部分 / 缺失”判定。证据来源：本仓库源码，以及只读副本 `/workspace/oss-hermes-agent`、`/workspace/oss-deepseek-harness`。
+
+### 10.1 逐项判定表
+
+| # | 维度 | 本系统判定 | 本系统证据 | 开源对照证据 |
+| --- | --- | --- | --- | --- |
+| 1 | 流式与增量渲染 | **部分 → 已有（本轮补齐）** | `markdown.ts:110-262` 稳定前缀缓存 + 仅重解析尾部；`MarkdownView.vue:18-19` 每条消息一份状态；指标 `markdownMetrics` | hermes `ui-tui/src/components/streamingMarkdown.tsx:87-123`（`advanceScan` 只提交稳定 block）；deepseek `ui-primitives/.../markdown/incremental.ts:2-15,149-162` |
+| 2 | 思考折叠 | **已有** | `ChatMessage.vue` 胶囊：运行点 + “思考过程 · N 字” + 箭头，`aria-expanded`，结束自动收起 | hermes `thinking.tsx:410-440`（Chevron + count + open）；deepseek `AssistantMarkdown.tsx:57-109`（ReasoningRow） |
+| 3 | 工具行/组状态 | **已有** | `ToolTimeline.vue` 五态计数（running/done/error/cancelled/denied）+ 工具名摘要 + 失败工具名（`ToolTimeline.vue:47,94`）+ ≥100ms 才显示耗时 | deepseek `ui-tool/.../ToolRow.tsx:149-163,171-239`（preparing/running/error/stopped + summary）；hermes `liveProgress.ts` 合并行 |
+| 4 | 审批与反问 | **部分** | 审批：四按钮 + 超时倒计时 + 队列数，无键盘快捷键、无“拒绝并说明”；反问：多题/逐题校验/提交中/失败重试/原位回插/超时 | hermes `prompts.tsx:72-117,119-210`（Esc/数字键/Enter/↑↓/`v` 分页）；deepseek `ApprovalCard.tsx:18-64`（answered/waiting/composing） |
+| 5 | 代码块复制 | **已有** | `markdown.ts` fence 渲染器带语言标签 + `data-copy`；`MarkdownView.vue` 事件委托复制并回写“已复制” | deepseek `CodeBlock.tsx:131-243`（复制 + 视口内才高亮 `useViewportHighlighting`） |
+| 6 | 表格滚动 | **已有** | `markdown.ts` `table_open` 包 `.table-wrap`；`styles.css` 表格 `min-width:420px` + 容器 `overflow-x:auto` | deepseek `MarkdownText.module.css:206-236`（`.tableScroll` + hover/focus 显隐滚动条） |
+| 7 | 滚动跟随 | **已有** | `onScroll` 距底 <80px 才自动跟随；`scheduleScroll` 上翻时只累计“新内容”+ 右下“回到底部” | deepseek `use-chat-scroll.ts:70-108`（followTail + 用户交互打断） |
+| 8 | 错误与重试 | **已有（本轮扩展）** | 错误 note + “重试本轮”；新增**消息级重放**“从此处重试”（`App.vue:935`、`Program.cs:443`）；断流补齐终态 | deepseek `MessageItem.tsx:74-159`（模型级自动重试 + 倒计时 + 失败码文案），未找到用户级消息重放；hermes 无实现证据 |
+| 9 | 会话切换 | **已有** | 分组（今天/昨天/近7天/更早）+ 搜索 + 重命名 + 删除 + 空态 + 两行截断 tooltip | hermes `web/src/components/ChatSessionList.tsx:98-179,251-295`（仅切换/新建，重命名在 Sessions 页）；deepseek 未找到会话列表组件 |
+| 10 | 输入区 | **已有** | 图片/粘贴、插话、斜杠命令（↑↓/Enter/Esc）、停止、发送中态；模型/智能体切换在顶栏与右侧面板 | hermes `prompts.tsx` 的 steer/queue；deepseek 输入区 steering |
+| 11 | 窄屏 | **已有** | 320/390/768/1024/1440 全程无横向溢出；≤720 抽屉；≤360 隐藏顶栏账号名 | deepseek CSS 断点；hermes Web 是 TUI 内嵌，天然单一视口 |
+| 12 | 键盘可达性 | **部分** | 消息区 `tabindex=0`、按钮均有可读名、Enter/Shift+Enter/Esc、命令菜单 ↑↓ | hermes 审批键盘完整；deepseek 无统一快捷键说明 |
+| 13 | 读屏标签 | **部分 → 已有（本轮补齐）** | `role=region` + `aria-label` + `aria-busy` + `.sr-only role=status aria-live=polite`（`App.vue:2049`） | deepseek 聊天区 aria-busy/role=status；hermes Web 仅 App/AuthWidget 有 aria-live |
+| 14 | reduced motion | **已有** | 唯一持续动画 `.reasoning-dot` 在 `prefers-reduced-motion` 下 `animation:none` | deepseek 多个 `*.module.css` 的 `prefers-reduced-motion`；hermes 仅 ProfilesPage/可选技能，聊天 UI 未覆盖 |
+| 15 | 长历史性能 | **部分 → 已有（分页窗口）** | 默认只渲染最近 80 组，“加载更早”保持滚动位置；520 条 ~240ms、2100 条 ~250ms | hermes TUI `appLayout.tsx:245-295` 真虚拟滚动；deepseek 仅 TurnNavigator 虚拟化，消息未虚拟化 |
+| 16 | 消息级重试/分支 | **部分（本轮新增重放，无分支树）** | rewind 截断 + 重发；旧分支不保留、文件不回退 | 两家均未提供用户级“从某条消息重跑/分支” |
+
+结论修正：上一轮“只缺信息层级”的判断**不完整**。真实缺口是三点：①增量渲染（长回复每分片整段重解析）；②长历史首屏全量渲染；③断流时工具卡缺少终态。三者本轮已补，审批键盘与分支树仍缺。
+
+### 10.2 上一轮 7 个修复的独立回归
+
+| 修复 | 复核方式 | 结果 |
+| --- | --- | --- |
+| 取消后残留 | 反问挂起时点停止（U14/U15）；断流 mock（B23-B25） | 通过：无反问卡、无审批弹窗、工具卡无“运行中” |
+| 工具组上下文 | 收起态断言工具名与成功数（U03）；失败样本点名（B16） | 通过 |
+| 标题截断 | 计算样式断言 `-webkit-line-clamp:2` + `title` 原文（B33） | 通过 |
+| 窄屏表格 | `.table-wrap` 内 `scrollWidth/clientWidth` + 表格宽 ≥420（U24） | 通过 |
+| 重试入口 | 拦截 `/api/chat` 失败 → `.note-retry`（U42/U43）；断流（B25） | 通过 |
+| 静态资源 | 构建顺序 `npm run build` → `dotnet build`，e2e 全量跑新 bundle | 通过（架构文档 34.3） |
+| 回到底部 | 上翻出现按钮、点击回贴底（U12/U13） | 通过 |
+| 刷新/回放/切换后仍成立 | 刷新后按标题检索回放（U41）、快速切换无脚本错误（U27）、会话切换后标题更新（U11） | 通过 |
+
+### 10.3 本轮改动（低风险、可回滚）
+
+1. **增量 Markdown 渲染**：`markdown.ts` 新增 `MarkdownStreamState` / `renderMarkdownIncremental`，切分点要求“空行 + 围栏闭合 + 下一行可独立成块”，渲染结果与整段渲染 HTML 一致（e2e B20 断言 identical）。
+2. **长历史窗口化**：`App.vue:198-209` `RENDER_WINDOW=80` + “加载更早”，回补滚动位置；不改接口。
+3. **消息级重放**：`TimelineItemDto.Index`（`ApiModels.cs:101`）+ `POST /api/sessions/{id}/rewind`（`Program.cs:443`）+ `ChatRunStore.TrimAfter`（`ChatRunRecorder.cs:186`）+ 前端“从此处重试”（`App.vue:935`）。
+4. **断流终态补齐**：`runSettled` 标记，流结束未收到终态时把工具卡标 cancelled、写“连接中断…可重试”、生成 error 运行统计（`App.vue:913,1667`）。
+5. **失败工具名进组头**：收起态直接点名失败/拒绝工具（`ToolTimeline.vue:47,94`）。
+6. **320px 溢出修复**：≤360px 隐藏顶栏账号名（保留 `aria-label`），顶栏按钮收紧。
+7. **读屏播报**：`.sr-only` 的 `role=status aria-live=polite` 播报“等待审批/需要补充信息/运行中/已完成”，不逐分片朗读；消息区补 `aria-busy`。
+8. **测试资产**：新增 `scripts/e2e_chat_ui_audit.py`（31 项边界+深挖）、`scripts/seed_chat_history.py`（注入 520/2100 条长历史）。
+
+### 10.4 深挖项结论
+
+| 项 | 结论 |
+| --- | --- |
+| 增量 vs 整段 | 3883 字文本 60 个前缀：整段 4-6ms，增量 1-2ms（约 3 倍），HTML 一致；流式 5181 字 242 次渲染中 `full=206`（前半段未达阈值）+ `incremental=36` |
+| 消息级重试/分支 | 重放已实现（截断+重发，确认框说明不可回退文件）；**分支树未实现**（需要历史树存储与切换 UI，方案见 10.5） |
+| 长历史 | 520 条 237-258ms、2100 条 234-301ms；首屏 67-70 条消息、DOM 4559 节点；全量接口 2100 条约 684KB |
+| 真实流式分片 | 用 SSE 分片 mock（含代码块/表格）验证滚动跟随、代码块结构、表格容器；增量在尾部增长时保持稳定前缀 |
+| 200% 缩放 | 640×450 + dsf=2 等效 200%：`scrollWidth 696 ≤ 2×640+4`，输入区 14px 可读 |
+| 宽度矩阵 | 320/390/768/1024/1440 均 `scrollWidth == innerWidth` |
+| 键盘全流程 | Shift+Enter 不发送、Enter 发送、`/` 命令菜单、Esc 关闭、消息区可聚焦 |
+| 亮/暗对比度 | 各测 7 处：最差 4.8:1（亮）/6.4:1（暗），均 ≥3:1 |
+| 断流重连终态 | 工具卡不残留“运行中”、审批弹窗清理、错误可重试（B23-B25） |
+
+### 10.5 仍缺失项与取舍（未擅自大改）
+
+1. **审批键盘快捷键（高风险不建议直上）**：hermes 用数字键/Enter/Esc 直接决定工具执行。对“会写文件/执行命令”的审批，误触 Enter 等于放行；方案是数字键仅高亮、仍需 Enter 二次确认 + 可配置开关，需产品确认后再做。
+2. **分支树/编辑重发（中风险）**：需要历史树（`parentId`）与分支切换 UI，存储与回放语义都要改；当前“从此处重试”是不可逆截断，已在确认框写明。
+3. **真虚拟滚动（中风险）**：hermes TUI 用 spacer + 测量实现虚拟滚动；浏览器端要处理动态高度测量与滚动锚定，当前窗口化已把首屏压在 ~250ms，暂不引入。
+4. **代码块视口内高亮（低风险，未做）**：deepseek 用 `useViewportHighlighting` 避免离屏代码块 tokenize；当前长历史窗口化后离屏代码块很少，收益有限，列为后续。
+5. **模型/智能体切换进输入区（低风险）**：当前在顶栏与右侧面板，符合现网使用习惯，未搬动。
+6. **真实模型与远程 MCP**：无凭据，未验证真实分片节奏与第三方延迟。

@@ -402,3 +402,22 @@ python3 scripts/e2e_full_chain.py --base http://localhost:5170
 - 修复 7 个问题（取消后卡片残留、审批重现、工具组无上下文、标题截断、窄屏表格、无重试入口、静态资源构建顺序）。
 
 **回滚**：仅前端表现层与事件消费改动，还原提交即回到原界面；SSE/接口/主题/RBAC 未变。
+
+## 2026-12-19 · 对话页独立复审：增量渲染、长历史窗口化、消息级重放、断流终态（起点 `09f1f0c`）
+
+**背景**：上一轮结论未沿用，重新对照 hermes-agent / deepseek-harness 的可观察行为逐项判定，并回归上一轮 7 项修复。判定表见 `docs/chat-ui-ia.md` 第 10 节。
+
+**改动**：
+1. `frontend/src/markdown.ts`：新增 `MarkdownStreamState` 与 `renderMarkdownIncremental`，稳定前缀缓存、只重解析尾部；切分点要求“空行 + 围栏闭合 + 下一行可独立成块”；`markdownMetrics` + 全局诊断钩子供 e2e 做等价/耗时对比。
+2. `App.vue`：长历史默认只渲染最近 80 组 + “加载更早”（回补 `scrollTop`）；`runSettled` 在流中断时补齐终态（工具卡 cancelled、错误 note、error 统计）；`retryFromMessage` 消息级重放；`.sr-only` 运行状态播报、消息区 `aria-busy`。
+3. `ApiModels.cs` / `Program.cs` / `ChatRunRecorder.cs`：`TimelineItemDto.Index`、`POST /api/sessions/{id}/rewind`、`TrimAfter` 与问答审计锚点裁剪。
+4. `ToolTimeline.vue`：收起态点名失败/拒绝工具；`styles.css`：320px 顶栏收敛、`.load-older`/`.msg-retry`/`.sr-only`。
+5. 测试：新增 `scripts/e2e_chat_ui_audit.py`（31 项）与 `scripts/seed_chat_history.py`；修正 `e2e_harness_v3.py` F01/F05 的过严断言（语义见 test-report 78.5）。
+
+**验证**：
+- 构建 0 警告 0 错误（`npm run build` + `dotnet build`，注意 WebRootPath 在 bin 下）。
+- UI 三轮：15/15、12/12 + audit 31/31、10/10；harness `e2e_harness_v3.py` 三轮各 3/3。
+- 性能：520 条 237–258ms、2100 条 234–301ms（首屏 ~70 条消息）；增量渲染 3883 字 60 前缀 4–6ms → 1–2ms，HTML 一致。
+- 截图：`docs/screenshots/chat-ui-audit-*.png`（390/zoom200/long520/long2100/incremental/disconnect/light/dark/retry）。
+
+**回滚**：三块改动互相独立（渲染 / 窗口化 / 重放），可分别还原；SSE、工具结果、spill、主题、RBAC 未变，新增 rewind 路由对旧客户端无影响。
