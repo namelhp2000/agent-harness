@@ -43,7 +43,13 @@ public sealed record ApprovalDecisionRequest(bool Approved, string? Scope);
 
 public sealed record ApprovalModeRequest(string Mode);
 
-public sealed record ApprovalRuleRequest(string? Tool, string? Category, string Decision);
+public sealed record ApprovalRuleRequest(
+    string? Tool,
+    string? Category,
+    string Decision,
+    string? Scope = null,
+    string? ScopeId = null,
+    DateTimeOffset? ExpiresAt = null);
 
 public sealed record RenameRequest(string? Title);
 
@@ -169,7 +175,15 @@ public sealed record AgentProfileDto(
     string Mode,
     bool IsDefault);
 
-public sealed record ApprovalRuleDto(string? Tool, string? Category, string Decision);
+public sealed record ApprovalRuleDto(
+    string? Tool,
+    string? Category,
+    string Decision,
+    string? Scope = "global",
+    string? ScopeId = null,
+    DateTimeOffset? ExpiresAt = null,
+    string? CreatedBy = null,
+    long Id = 0);
 
 public sealed record MetaDto(
     string Title,

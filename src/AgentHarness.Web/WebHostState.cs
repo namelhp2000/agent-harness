@@ -327,7 +327,11 @@ public sealed class WebHostState : IAsyncDisposable
                 (agentId, _) => Task.FromResult(WebRuntimeComposer.ResolveBackgroundAgent(entries, config.DefaultAgent, agentId)),
                 WebRuntimeComposer.BuildBackgroundOptions(config),
                 logger,
-                () => approvals);
+                () => approvals,
+                database is null ? null : new BackgroundTaskRepository(database));
+
+            // 加载历史任务：排队/运行中的任务标记为中断，避免重启后“消失”。
+            await backgroundAgents.LoadPersistedAsync(cancellationToken).ConfigureAwait(false);
         }
 
         (Dictionary<string, AgentRuntimeEntry> built, AgentRuntimeEntry defaultEntry) =
@@ -467,7 +471,10 @@ public sealed class WebHostState : IAsyncDisposable
                         (agentId, _) => Task.FromResult(WebRuntimeComposer.ResolveBackgroundAgent(newEntries, config.DefaultAgent, agentId)),
                         WebRuntimeComposer.BuildBackgroundOptions(config),
                         this.Logger,
-                        () => this.Approvals);
+                        () => this.Approvals,
+                        this._database is null ? null : new BackgroundTaskRepository(this._database));
+
+                    await newBackground.LoadPersistedAsync(cancellationToken).ConfigureAwait(false);
                 }
 
                 (entries, defaultEntry) = await WebRuntimeComposer
@@ -821,7 +828,15 @@ public sealed class WebHostState : IAsyncDisposable
 
     private IReadOnlyList<ApprovalRuleDto> DescribeRules()
         => this.Approvals.Rules.Rules
-            .Select(rule => new ApprovalRuleDto(rule.ToolPattern, rule.Category, rule.DecisionName))
+            .Select(rule => new ApprovalRuleDto(
+                rule.ToolPattern,
+                rule.Category,
+                rule.DecisionName,
+                rule.EffectiveScope,
+                rule.ScopeId,
+                rule.ExpiresAt,
+                rule.CreatedBy,
+                rule.Id))
             .ToList();
 
     public SkillDetailDto? FindSkill(string name, string? agentId)
@@ -1057,30 +1072,64 @@ public sealed class WebHostState : IAsyncDisposable
         };
     }
 
-    /// <summary>记住“总是允许/拒绝”：写数据库（启用时），否则写规则文件。</summary>
-    public async Task RememberRuleAsync(string toolName, bool allow, CancellationToken cancellationToken = default)
+    /// <summary>
+    /// 记住一次“总是允许/拒绝”。默认落到会话作用域并带 24h 过期；
+    /// agent 作用域需显式指定，global 仅允许带审批管理权限的调用方使用。
+    /// </summary>
+    public async Task<long> RememberRuleAsync(
+        string toolName,
+        bool allow,
+        string? scopeKind = null,
+        string? scopeId = null,
+        TimeSpan? ttl = null,
+        string? createdBy = null,
+        CancellationToken cancellationToken = default)
     {
-        this.Approvals.Rules.Add(new ApprovalRule(toolName, null, allow));
+        string scope = ApprovalScopes.Normalize(scopeKind);
+        DateTimeOffset expiresAt = DateTimeOffset.UtcNow.Add(ttl ?? TimeSpan.FromHours(24));
+        ApprovalRule rule = new(toolName, null, allow, scope, scope == ApprovalScopes.Global ? null : scopeId, expiresAt, createdBy);
+        long id = 0;
         if (this._ruleRepository is not null)
         {
-            await this._ruleRepository.AddAsync(toolName, null, allow).ConfigureAwait(false);
-            return;
+            id = await this._ruleRepository.AddAsync(toolName, null, allow, scope, rule.ScopeId, expiresAt, createdBy)
+                .ConfigureAwait(false);
         }
 
-        ApprovalRuleStore.Save(this.Config, this.Approvals.Rules);
+        this.Approvals.Rules.Add(id > 0 ? rule with { Id = id } : rule);
+        if (this._ruleRepository is null)
+        {
+            ApprovalRuleStore.Save(this.Config, this.Approvals.Rules);
+        }
+
+        return id;
     }
 
-    public async Task<bool> AddRuleAsync(string? tool, string? category, bool allow, CancellationToken cancellationToken = default)
+    public async Task<long> AddRuleAsync(
+        string? tool,
+        string? category,
+        bool allow,
+        string? scopeKind = null,
+        string? scopeId = null,
+        DateTimeOffset? expiresAt = null,
+        string? createdBy = null,
+        CancellationToken cancellationToken = default)
     {
-        this.Approvals.Rules.Add(new ApprovalRule(tool, category, allow));
+        string scope = ApprovalScopes.Normalize(scopeKind);
+        ApprovalRule rule = new(tool, category, allow, scope, scope == ApprovalScopes.Global ? null : scopeId, expiresAt, createdBy);
+        long id = 0;
         if (this._ruleRepository is not null)
         {
-            await this._ruleRepository.AddAsync(tool, category, allow).ConfigureAwait(false);
-            return true;
+            id = await this._ruleRepository.AddAsync(tool, category, allow, scope, rule.ScopeId, expiresAt, createdBy)
+                .ConfigureAwait(false);
         }
 
-        ApprovalRuleStore.Save(this.Config, this.Approvals.Rules);
-        return true;
+        this.Approvals.Rules.Add(id > 0 ? rule with { Id = id } : rule);
+        if (this._ruleRepository is null)
+        {
+            ApprovalRuleStore.Save(this.Config, this.Approvals.Rules);
+        }
+
+        return id;
     }
 
     public async Task<bool> RemoveRuleAsync(string? tool, string? category, string? decision, CancellationToken cancellationToken = default)
@@ -1104,6 +1153,28 @@ public sealed class WebHostState : IAsyncDisposable
         }
 
         return true;
+    }
+
+    /// <summary>按数据库 ID 撤销规则；文件模式返回 false，调用方改用 tool/category 删除。</summary>
+    public async Task<bool> RemoveRuleByIdAsync(long id, CancellationToken cancellationToken = default)
+    {
+        if (id <= 0)
+        {
+            return false;
+        }
+
+        bool removed = this.Approvals.Rules.RemoveById(id);
+        if (this._ruleRepository is not null)
+        {
+            removed |= await this._ruleRepository.RemoveByIdAsync(id).ConfigureAwait(false);
+        }
+
+        if (removed && this._ruleRepository is null)
+        {
+            ApprovalRuleStore.Save(this.Config, this.Approvals.Rules);
+        }
+
+        return removed;
     }
 
     private async Task<McpServerInfoDto> DescribeMcpAsync(McpToolset toolset, AgentRuntimeEntry entry, CancellationToken cancellationToken)

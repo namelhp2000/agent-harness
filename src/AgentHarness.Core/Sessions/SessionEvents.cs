@@ -119,6 +119,12 @@ public interface ISessionEventStore
 
     Task<SessionEventStats> GetStatsAsync(string sessionId, CancellationToken cancellationToken = default);
 
+    /// <summary>
+    /// 回滚后截断：删除 Seq 大于 <paramref name="seq"/> 的事件与快照，
+    /// 使后续事件/检查点不再参与恢复，也不能再次回滚到“未来”状态。
+    /// </summary>
+    Task<int> TruncateAfterAsync(string sessionId, long seq, CancellationToken cancellationToken = default);
+
     Task DeleteAsync(string sessionId, CancellationToken cancellationToken = default);
 }
 
@@ -419,6 +425,25 @@ public sealed class InMemorySessionEventStore : ISessionEventStore
                 rows.Count == 0 ? null : rows[^1].At,
                 rows.GroupBy(row => row.Type, StringComparer.Ordinal)
                     .ToDictionary(group => group.Key, group => group.Count(), StringComparer.Ordinal)));
+        }
+    }
+
+    public Task<int> TruncateAfterAsync(string sessionId, long seq, CancellationToken cancellationToken = default)
+    {
+        lock (this._events)
+        {
+            int removed = 0;
+            if (this._events.TryGetValue(sessionId, out List<SessionEventRecord>? rows))
+            {
+                removed = rows.RemoveAll(row => row.Seq > seq);
+            }
+
+            if (this._snapshots.TryGetValue(sessionId, out SessionSnapshotRecord? snapshot) && snapshot.Seq > seq)
+            {
+                this._snapshots.Remove(sessionId);
+            }
+
+            return Task.FromResult(removed);
         }
     }
 

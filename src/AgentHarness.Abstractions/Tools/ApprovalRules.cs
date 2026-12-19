@@ -1,9 +1,59 @@
 namespace AgentHarness.Abstractions.Tools;
 
-/// <summary>一条审批规则：按工具名或类别匹配，明确允许或拒绝。</summary>
-public sealed record ApprovalRule(string? ToolPattern, string? Category, bool Allow)
+/// <summary>审批规则作用域：global（管理员显式配置）、agent（按智能体）、session（按会话）。</summary>
+public static class ApprovalScopes
+{
+    public const string Global = "global";
+    public const string Agent = "agent";
+    public const string Session = "session";
+
+    public static string Normalize(string? scope)
+        => scope?.Trim().ToLowerInvariant() switch
+        {
+            Agent => Agent,
+            Session => Session,
+            _ => Global,
+        };
+}
+
+/// <summary>
+/// 一条审批规则：按工具名或类别匹配，明确允许或拒绝。
+/// 运行时“总是允许/拒绝”默认落到会话作用域并带过期时间，避免一次点击永久全局放行；
+/// global 仅用于管理员显式配置或带审批管理权限的显式操作。
+/// </summary>
+public sealed record ApprovalRule(
+    string? ToolPattern,
+    string? Category,
+    bool Allow,
+    string? ScopeKind = null,
+    string? ScopeId = null,
+    DateTimeOffset? ExpiresAt = null,
+    string? CreatedBy = null,
+    long Id = 0)
 {
     public string DecisionName => this.Allow ? "allow" : "deny";
+
+    public string EffectiveScope => ApprovalScopes.Normalize(this.ScopeKind);
+
+    public bool IsExpired(DateTimeOffset now) => this.ExpiresAt is { } expiresAt && expiresAt <= now;
+
+    /// <summary>作用域匹配：global 命中所有；agent/session 需要对应的标识一致。</summary>
+    public bool MatchesScope(string? sessionId, string? agentId, DateTimeOffset now)
+    {
+        if (this.IsExpired(now))
+        {
+            return false;
+        }
+
+        return this.EffectiveScope switch
+        {
+            ApprovalScopes.Session => !string.IsNullOrWhiteSpace(this.ScopeId) &&
+                                      string.Equals(this.ScopeId, sessionId, StringComparison.Ordinal),
+            ApprovalScopes.Agent => !string.IsNullOrWhiteSpace(this.ScopeId) &&
+                                    string.Equals(this.ScopeId, agentId, StringComparison.Ordinal),
+            _ => true,
+        };
+    }
 }
 
 /// <summary>
@@ -33,7 +83,9 @@ public sealed class ApprovalRuleSet
         bool duplicate = this._rules.Any(existing =>
             string.Equals(existing.ToolPattern, rule.ToolPattern, StringComparison.OrdinalIgnoreCase) &&
             string.Equals(existing.Category, rule.Category, StringComparison.OrdinalIgnoreCase) &&
-            existing.Allow == rule.Allow);
+            existing.Allow == rule.Allow &&
+            string.Equals(existing.EffectiveScope, rule.EffectiveScope, StringComparison.OrdinalIgnoreCase) &&
+            string.Equals(existing.ScopeId, rule.ScopeId, StringComparison.Ordinal));
         if (!duplicate)
         {
             this._rules.Add(rule);
@@ -50,18 +102,27 @@ public sealed class ApprovalRuleSet
             string.Equals(rule.Category, category, StringComparison.OrdinalIgnoreCase) &&
             (allow is null || rule.Allow == allow)) > 0;
 
+    public bool RemoveById(long id)
+        => id > 0 && this._rules.RemoveAll(rule => rule.Id == id) > 0;
+
     public void Clear() => this._rules.Clear();
 
     /// <summary>计算规则结论；没有规则命中时返回 null（交给审批模式）。</summary>
-    public ToolApprovalDecision? Evaluate(AITool tool)
+    public ToolApprovalDecision? Evaluate(
+        AITool tool,
+        string? sessionId = null,
+        string? agentId = null,
+        DateTimeOffset? now = null)
     {
+        DateTimeOffset at = now ?? DateTimeOffset.UtcNow;
+
         // 拒绝规则优先，避免“允许 *”意外覆盖显式拒绝。
-        if (this._rules.Any(rule => !rule.Allow && Matches(rule, tool)))
+        if (this._rules.Any(rule => !rule.Allow && Matches(rule, tool, sessionId, agentId, at)))
         {
             return ToolApprovalDecision.Deny;
         }
 
-        if (this._rules.Any(rule => rule.Allow && Matches(rule, tool)))
+        if (this._rules.Any(rule => rule.Allow && Matches(rule, tool, sessionId, agentId, at)))
         {
             return ToolApprovalDecision.Approve;
         }
@@ -69,12 +130,28 @@ public sealed class ApprovalRuleSet
         return null;
     }
 
-    public bool HasRuleFor(AITool tool) => this._rules.Any(rule => Matches(rule, tool));
+    public bool HasRuleFor(
+        AITool tool,
+        string? sessionId = null,
+        string? agentId = null,
+        DateTimeOffset? now = null)
+        => this._rules.Any(rule => Matches(rule, tool, sessionId, agentId, now ?? DateTimeOffset.UtcNow));
 
-    public bool HasRuleFor(string toolName, string? category)
+    public bool HasRuleFor(
+        string toolName,
+        string? category,
+        string? sessionId = null,
+        string? agentId = null,
+        DateTimeOffset? now = null)
     {
+        DateTimeOffset at = now ?? DateTimeOffset.UtcNow;
         return this._rules.Any(rule =>
         {
+            if (!rule.MatchesScope(sessionId, agentId, at))
+            {
+                return false;
+            }
+
             if (!string.IsNullOrWhiteSpace(rule.Category) &&
                 !string.Equals(rule.Category, category, StringComparison.OrdinalIgnoreCase))
             {
@@ -90,8 +167,18 @@ public sealed class ApprovalRuleSet
         });
     }
 
-    public static bool Matches(ApprovalRule rule, AITool tool)
+    public static bool Matches(
+        ApprovalRule rule,
+        AITool tool,
+        string? sessionId = null,
+        string? agentId = null,
+        DateTimeOffset? now = null)
     {
+        if (!rule.MatchesScope(sessionId, agentId, now ?? DateTimeOffset.UtcNow))
+        {
+            return false;
+        }
+
         if (!string.IsNullOrWhiteSpace(rule.Category) &&
             !string.Equals(rule.Category, tool.Category, StringComparison.OrdinalIgnoreCase))
         {

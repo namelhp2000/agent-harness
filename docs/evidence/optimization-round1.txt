@@ -1,0 +1,16 @@
+PASS A00 管理员登录 :: admin
+PASS A01 创建受限用户（无审批管理权限） :: {'role': 200, 'viewer': 200, 'approver': 200}
+PASS C01 规则查看：管理员 200 且含作用域字段，普通用户 403 :: {'admin': 200, 'viewer': 403, 'fields': {'tool': 'read_file', 'category': None, 'decision': 'allow', 'scope': 'global', 'scopeId': None, 'expiresAt': None, 'createdBy': None, 'id': 0}}
+PASS C02 本会话总是允许：审批一次并记住会话规则 :: {'decision': {'accepted': True, 'callId': 'call_ad1e94b2', 'approved': True, 'remembered': True, 'scope': 'session', 'ruleId': 8}, 'tool': [{'callId': 'call_ad1e94b2', 'name': 'write_file', 'category': 'file', 'isError': False, 'denied': False, 'status': 'Succeeded', 'errorCode': 'OK', 'attempts': 1, 'truncated': False, 'resultChars': 25, 'preview': '已写入 mock-demo.txt（44 字符）。', 'result': '已写入 mock-demo.txt（44 字符）。', 'durationMs': 24.8}]}
+PASS C03 会话规则可查看：scope/scopeId/24h 过期 :: {'tool': 'write_file', 'category': None, 'decision': 'allow', 'scope': 'session', 'scopeId': '59c2d352dcc2', 'expiresAt': '2026-12-20T08:58:19.6269109+00:00', 'createdBy': 'admin', 'id': 8}
+PASS C04 会话规则不跨会话：另一会话仍弹审批 :: {'prompts': 1}
+PASS C05 同会话命中规则：不再弹审批且工具成功 :: {'prompts': 0}
+PASS C06 撤销会话规则：列表移除且重新弹审批 :: {'revoke': 200, 'prompts': 1}
+PASS C07 智能体作用域：规则记录 agent 且同档案另一会话免审批 :: {'rule': {'tool': 'write_file', 'category': None, 'decision': 'allow', 'scope': 'agent', 'scopeId': 'default', 'expiresAt': '2026-12-20T08:58:20.366778+00:00', 'createdBy': 'admin', 'id': 9}, 'prompts': 0}
+PASS C08 撤销智能体规则后同档案会话重新弹审批 :: {'prompts': 1}
+PASS C09 全局作用域负向：无 approval.rules 的审批用户 403 :: {'probe': {'prompts': 1, 'status': 403, 'body': {'error': '全局审批规则需要 approval.rules 权限。'}}}
+PASS C10 规则管理权限边界：普通审批用户 POST/DELETE 403 :: {'post': 403, 'delete': 403}
+PASS C11 规则参数校验：缺工具/缺 scopeId/非法 decision 均 400 :: {'missing_tool': 400, 'missing_scope': 400, 'bad_decision': 400}
+PASS C12 审批规则审计：创建与撤销均落库 :: [('approval', 'rule.revoke'), ('approval', 'rule.create'), ('approval', 'rule.revoke'), ('approval', 'rule.create')]
+
+SUMMARY 14/14 (100.0%)

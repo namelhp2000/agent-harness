@@ -5,7 +5,14 @@ using AgentHarness.Abstractions.Chat;
 namespace AgentHarness.Core.Agent;
 
 /// <summary>压缩结果。</summary>
-public sealed record CompactionOutcome(int RemovedMessages, int RemainingMessages, bool Summarized);
+public sealed record CompactionOutcome(int RemovedMessages, int RemainingMessages, bool Summarized)
+{
+    /// <summary>
+    /// 本次压缩计算出的目标 token 上限：始终不高于配置预算。
+    /// 实际保留量可能因 MinRetainedMessages 下限而高于目标，但目标本身不会高于预算。
+    /// </summary>
+    public int TargetTokens { get; init; }
+}
 
 /// <summary>历史压缩策略（对应 agent-framework 的 CompactionStrategy 系列）。</summary>
 public interface ICompactionStrategy
@@ -100,7 +107,10 @@ public sealed class PipelineCompactionStrategy : ICompactionStrategy
             summarized |= outcome.Summarized;
         }
 
-        return new CompactionOutcome(removed, session.ChatHistory.Count, summarized);
+        return new CompactionOutcome(removed, session.ChatHistory.Count, summarized)
+        {
+            TargetTokens = preferences.TokenBudget,
+        };
     }
 }
 
@@ -174,7 +184,10 @@ public sealed class SlidingWindowCompactionStrategy : ICompactionStrategy
         return Task.FromResult(new CompactionOutcome(
             removed,
             session.ChatHistory.Count,
-            Summarized: false));
+            Summarized: false)
+        {
+            TargetTokens = preferences.TokenBudget,
+        });
     }
 }
 
@@ -222,7 +235,10 @@ public sealed class ToolResultCompactionStrategy : ICompactionStrategy
         return Task.FromResult(new CompactionOutcome(
             removed,
             session.ChatHistory.Count,
-            Summarized: false));
+            Summarized: false)
+        {
+            TargetTokens = preferences.TokenBudget,
+        });
     }
 }
 
@@ -250,9 +266,9 @@ public sealed class SummarizingCompactionStrategy : ICompactionStrategy
         }
 
         // 目标压到预算的 50%，避免每轮都触发摘要。
-        // 下限取 200 而不是固定的 1000：预算本身可能小于 1000（例如小窗口本地模型），
-        // 固定下限会让目标值高于预算，压缩后仍然超预算、下一轮立刻再压缩。
-        int target = Math.Max(200, budget / 2);
+        // 严格保证 target <= budget：预算可能被管理端调到很小，固定下限会让目标高于预算，
+        // 压缩后仍超预算、下一轮立即再次压缩（抖动/死循环）。
+        int target = budget <= 2 ? budget : Math.Max(1, Math.Min(budget / 2, budget - 1));
         var removedMessages = new List<ChatMessage>();
         int removed = CompactionHelper.RemoveOldest(
             session,
@@ -303,7 +319,10 @@ public sealed class SummarizingCompactionStrategy : ICompactionStrategy
 
         session.ChatHistory.Insert(0, ChatMessage.System($"## 历史对话摘要（自动生成）\n{summary}"));
 
-        return new CompactionOutcome(removed, session.ChatHistory.Count, summarized);
+        return new CompactionOutcome(removed, session.ChatHistory.Count, summarized)
+        {
+            TargetTokens = target,
+        };
     }
 }
 
@@ -319,8 +338,12 @@ internal static class CompactionHelper
     {
         int target = (int)(targetTokens * stopAtRatio);
         int removed = 0;
+        // 防御性上限：每轮至少移除一条，正常不会触发；避免自定义 token 估算异常造成死循环。
+        int guard = session.ChatHistory.Count + 1;
 
-        while (session.EstimateTokenCount() > target && session.ChatHistory.Count > minRetained)
+        while (session.EstimateTokenCount() > target &&
+               session.ChatHistory.Count > minRetained &&
+               guard-- > 0)
         {
             ChatMessage first = session.ChatHistory[0];
             session.ChatHistory.RemoveAt(0);

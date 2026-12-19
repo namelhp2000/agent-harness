@@ -18,6 +18,9 @@ public enum BackgroundTaskStatus
     Failed,
     Cancelled,
     TimedOut,
+
+    /// <summary>进程重启时仍未结束的任务；持久化状态标记为中断，避免“消失”。</summary>
+    Interrupted,
 }
 
 /// <summary>后台任务状态（JSON 使用小写字符串，便于前端与工具结果直接消费）。</summary>
@@ -132,6 +135,19 @@ public interface IBackgroundAgentHost
 }
 
 /// <summary>
+/// 后台任务持久化：落库任务状态（排队/运行/完成/失败/中断），
+/// 进程重启后仍可查询；运行中的任务在启动时标记为 Interrupted。
+/// </summary>
+public interface IBackgroundTaskStore
+{
+    Task<IReadOnlyList<BackgroundTaskInfo>> LoadAsync(CancellationToken cancellationToken = default);
+
+    Task SaveAsync(BackgroundTaskInfo info, CancellationToken cancellationToken = default);
+
+    Task DeleteAsync(string id, CancellationToken cancellationToken = default);
+}
+
+/// <summary>
 /// 后台智能体管理器（对应 agent-framework 的 BackgroundAgentsProvider 语义）：
 /// 父智能体派生子任务 → 后台并发执行 → 状态查询 → 结果回读 → 取消，
 /// 并受并发、超时、深度与“每个会话任务数”限制。
@@ -144,7 +160,9 @@ public sealed class BackgroundAgentManager : IBackgroundAgentHost, IAsyncDisposa
     private readonly BackgroundAgentOptions _options;
     private readonly IHarnessLogger _logger;
     private readonly Func<IToolApprovalPolicy?>? _approvalProvider;
+    private readonly IBackgroundTaskStore? _store;
     private readonly ConcurrentDictionary<string, BackgroundTaskState> _tasks = new(StringComparer.OrdinalIgnoreCase);
+    private readonly ConcurrentDictionary<string, BackgroundTaskInfo> _persisted = new(StringComparer.OrdinalIgnoreCase);
     private readonly SemaphoreSlim _gate;
     private readonly CancellationTokenSource _disposeCts = new();
     private int _counter;
@@ -154,21 +172,87 @@ public sealed class BackgroundAgentManager : IBackgroundAgentHost, IAsyncDisposa
         Func<string?, CancellationToken, Task<AIAgent>> agentResolver,
         BackgroundAgentOptions? options = null,
         IHarnessLogger? logger = null,
-        Func<IToolApprovalPolicy?>? approvalProvider = null)
+        Func<IToolApprovalPolicy?>? approvalProvider = null,
+        IBackgroundTaskStore? store = null)
     {
         this._agentResolver = agentResolver ?? throw new ArgumentNullException(nameof(agentResolver));
         this._options = options ?? new BackgroundAgentOptions();
         this._logger = logger ?? new ConsoleHarnessLogger();
         this._approvalProvider = approvalProvider;
+        this._store = store;
         this._gate = new SemaphoreSlim(Math.Max(1, this._options.MaxConcurrent), Math.Max(1, this._options.MaxConcurrent));
     }
 
     public BackgroundAgentOptions Options => this._options;
 
+    /// <summary>启动时加载持久化任务；仍处于排队/运行的任务标记为中断，并保留结果/错误供查询。</summary>
+    public async Task LoadPersistedAsync(CancellationToken cancellationToken = default)
+    {
+        if (this._store is null)
+        {
+            return;
+        }
+
+        IReadOnlyList<BackgroundTaskInfo> rows = await this._store.LoadAsync(cancellationToken).ConfigureAwait(false);
+        int maxId = 0;
+        foreach (BackgroundTaskInfo row in rows)
+        {
+            if (row.Status is BackgroundTaskStatus.Queued or BackgroundTaskStatus.Running)
+            {
+                row.Status = BackgroundTaskStatus.Interrupted;
+                row.CompletedAt = DateTimeOffset.UtcNow;
+                row.Error = string.IsNullOrWhiteSpace(row.Error)
+                    ? "服务重启，任务已中断；可查看已有输出或重新派生。"
+                    : row.Error;
+                await this._store.SaveAsync(row, cancellationToken).ConfigureAwait(false);
+            }
+
+            this._persisted[row.Id] = row;
+            string numeric = row.Id.StartsWith("bg-", StringComparison.OrdinalIgnoreCase) ? row.Id[3..] : string.Empty;
+            if (int.TryParse(numeric, out int value))
+            {
+                maxId = Math.Max(maxId, value);
+            }
+        }
+
+        if (maxId > 0)
+        {
+            this._counter = Math.Max(this._counter, maxId);
+        }
+    }
+
+    private async Task PersistAsync(BackgroundTaskInfo info, CancellationToken cancellationToken = default)
+    {
+        if (this._store is null)
+        {
+            return;
+        }
+
+        try
+        {
+            await this._store.SaveAsync(info.Snapshot(), cancellationToken).ConfigureAwait(false);
+            this._persisted[info.Id] = info.Snapshot();
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            this._logger.Warn("background", $"后台任务 {info.Id} 状态持久化失败：{ex.Message}");
+        }
+    }
+
+    private void PersistInBackground(BackgroundTaskInfo info)
+    {
+        if (this._store is null)
+        {
+            return;
+        }
+
+        _ = Task.Run(() => this.PersistAsync(info), CancellationToken.None);
+    }
+
     /// <summary>当前执行链条的深度（根智能体为 0）。</summary>
     public static int CurrentDepth => Depth.Value;
 
-    public Task<BackgroundTaskInfo> SpawnAsync(BackgroundTaskRequest request, CancellationToken cancellationToken = default)
+    public async Task<BackgroundTaskInfo> SpawnAsync(BackgroundTaskRequest request, CancellationToken cancellationToken = default)
     {
         ObjectDisposedException.ThrowIf(this._disposed, this);
         if (!this._options.Enabled)
@@ -229,28 +313,53 @@ public sealed class BackgroundAgentManager : IBackgroundAgentHost, IAsyncDisposa
 
         var state = new BackgroundTaskState(info, cts, this.ResolveApprovalPolicy());
         this._tasks[id] = state;
+        // 先落“排队”状态，保证进程在任务启动前退出也能在重启后看到并标记中断。
+        await this.PersistAsync(info, cancellationToken).ConfigureAwait(false);
         state.RunTask = Task.Run(() => this.RunAsync(state), CancellationToken.None);
         this._logger.Info("background", $"已派生后台任务 {id}（深度 {childDepth}）：{info.Title}");
 
-        return Task.FromResult(info.Snapshot());
+        return info.Snapshot();
     }
 
     public IReadOnlyList<BackgroundTaskInfo> List(string? ownerSessionId = null)
-        => this._tasks.Values
+    {
+        Dictionary<string, BackgroundTaskInfo> merged = new(StringComparer.OrdinalIgnoreCase);
+        foreach (BackgroundTaskState task in this._tasks.Values)
+        {
+            merged[task.Info.Id] = task.Snapshot();
+        }
+
+        foreach ((string id, BackgroundTaskInfo info) in this._persisted)
+        {
+            merged.TryAdd(id, info.Snapshot());
+        }
+
+        return merged.Values
             .Where(task => ownerSessionId is null ||
-                           string.Equals(task.Info.OwnerSessionId, ownerSessionId, StringComparison.Ordinal))
-            .OrderByDescending(task => task.Info.CreatedAt)
+                           string.Equals(task.OwnerSessionId, ownerSessionId, StringComparison.Ordinal))
+            .OrderByDescending(task => task.CreatedAt)
             .Select(task => task.Snapshot())
             .ToList();
+    }
 
     public BackgroundTaskInfo? Get(string id)
-        => this._tasks.TryGetValue(id ?? string.Empty, out BackgroundTaskState? state) ? state.Snapshot() : null;
+    {
+        if (this._tasks.TryGetValue(id ?? string.Empty, out BackgroundTaskState? state))
+        {
+            return state.Snapshot();
+        }
+
+        return this._persisted.TryGetValue(id ?? string.Empty, out BackgroundTaskInfo? info)
+            ? info.Snapshot()
+            : null;
+    }
 
     public Task<BackgroundTaskInfo?> CancelAsync(string id)
     {
-        if (!this._tasks.TryGetValue(id ?? string.Empty, out BackgroundTaskState? state))
+        string key = id ?? string.Empty;
+        if (!this._tasks.TryGetValue(key, out BackgroundTaskState? state))
         {
-            return Task.FromResult<BackgroundTaskInfo?>(null);
+            return Task.FromResult(this.Get(key));
         }
 
         if (state.Info.Status is BackgroundTaskStatus.Queued or BackgroundTaskStatus.Running)
@@ -264,9 +373,10 @@ public sealed class BackgroundAgentManager : IBackgroundAgentHost, IAsyncDisposa
 
     public async Task<BackgroundTaskInfo?> WaitAsync(string id, TimeSpan timeout, CancellationToken cancellationToken = default)
     {
-        if (!this._tasks.TryGetValue(id ?? string.Empty, out BackgroundTaskState? state))
+        string key = id ?? string.Empty;
+        if (!this._tasks.TryGetValue(key, out BackgroundTaskState? state))
         {
-            return null;
+            return this.Get(key);
         }
 
         try
@@ -290,7 +400,7 @@ public sealed class BackgroundAgentManager : IBackgroundAgentHost, IAsyncDisposa
         }
         catch (OperationCanceledException)
         {
-            this.Complete(state, state.CancelledByUser ? BackgroundTaskStatus.Cancelled : BackgroundTaskStatus.TimedOut);
+            await this.CompleteAsync(state, state.CancelledByUser ? BackgroundTaskStatus.Cancelled : BackgroundTaskStatus.TimedOut);
             return;
         }
 
@@ -298,10 +408,12 @@ public sealed class BackgroundAgentManager : IBackgroundAgentHost, IAsyncDisposa
         {
             info.Status = BackgroundTaskStatus.Running;
             info.StartedAt = DateTimeOffset.UtcNow;
+            await this.PersistAsync(info, state.Cts.Token).ConfigureAwait(false);
 
             AIAgent agent = await this._agentResolver(info.AgentId, state.Cts.Token).ConfigureAwait(false);
             AgentSession session = await agent.CreateSessionAsync(state.Cts.Token).ConfigureAwait(false);
             info.ChildSessionId = session.SessionId;
+            await this.PersistAsync(info, state.Cts.Token).ConfigureAwait(false);
 
             var runOptions = new AgentRunOptions
             {
@@ -341,7 +453,7 @@ public sealed class BackgroundAgentManager : IBackgroundAgentHost, IAsyncDisposa
             }
 
             info.Result = Truncate(text, this._options.MaxResultChars);
-            this.Complete(state, BackgroundTaskStatus.Completed);
+            await this.CompleteAsync(state, BackgroundTaskStatus.Completed);
         }
         catch (OperationCanceledException)
         {
@@ -350,12 +462,12 @@ public sealed class BackgroundAgentManager : IBackgroundAgentHost, IAsyncDisposa
                 : this._disposeCts.IsCancellationRequested
                     ? BackgroundTaskStatus.Cancelled
                     : BackgroundTaskStatus.TimedOut;
-            this.Complete(state, status);
+            await this.CompleteAsync(state, status);
         }
         catch (Exception ex)
         {
             info.Error = ex.Message;
-            this.Complete(state, BackgroundTaskStatus.Failed);
+            await this.CompleteAsync(state, BackgroundTaskStatus.Failed);
             this._logger.Warn("background", $"后台任务 {state.Info.Id} 失败：{ex.Message}");
         }
         finally
@@ -365,7 +477,7 @@ public sealed class BackgroundAgentManager : IBackgroundAgentHost, IAsyncDisposa
         }
     }
 
-    private void Complete(BackgroundTaskState state, BackgroundTaskStatus status)
+    private async Task CompleteAsync(BackgroundTaskState state, BackgroundTaskStatus status)
     {
         BackgroundTaskInfo info = state.Info;
         info.Status = status;
@@ -385,6 +497,7 @@ public sealed class BackgroundAgentManager : IBackgroundAgentHost, IAsyncDisposa
             $"后台任务 {info.Id} 结束：{status}，耗时 {info.DurationMs}ms" +
             (status == BackgroundTaskStatus.Completed ? $"，结果 {info.Result?.Length ?? 0} 字符" : $"（{info.Error}）"));
 
+        await this.PersistAsync(info, CancellationToken.None).ConfigureAwait(false);
         state.Completion.TrySetResult(true);
         state.Cts.Dispose();
     }
@@ -414,18 +527,25 @@ public sealed class BackgroundAgentManager : IBackgroundAgentHost, IAsyncDisposa
             return;
         }
 
-        List<BackgroundTaskState> finished = this._tasks.Values
-            .Where(task => task.Info.Status is BackgroundTaskStatus.Completed
+        List<BackgroundTaskInfo> finished = this.List()
+            .Where(task => task.Status is BackgroundTaskStatus.Completed
                 or BackgroundTaskStatus.Failed
                 or BackgroundTaskStatus.Cancelled
-                or BackgroundTaskStatus.TimedOut)
-            .OrderBy(task => task.Info.CompletedAt)
+                or BackgroundTaskStatus.TimedOut
+                or BackgroundTaskStatus.Interrupted)
+            .OrderBy(task => task.CompletedAt)
             .ToList();
 
         int excess = finished.Count - this._options.MaxRetainedTasks;
         for (int i = 0; i < excess; i++)
         {
-            this._tasks.TryRemove(finished[i].Info.Id, out _);
+            string id = finished[i].Id;
+            this._tasks.TryRemove(id, out _);
+            this._persisted.TryRemove(id, out _);
+            if (this._store is not null)
+            {
+                _ = Task.Run(() => this._store.DeleteAsync(id), CancellationToken.None);
+            }
         }
     }
 

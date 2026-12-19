@@ -73,6 +73,10 @@ public static class ApprovalRuleStore
                 Tool = rule.ToolPattern,
                 Category = rule.Category,
                 Decision = rule.Allow ? "allow" : "deny",
+                ScopeKind = rule.EffectiveScope,
+                ScopeId = rule.ScopeId,
+                ExpiresAt = rule.ExpiresAt,
+                CreatedBy = rule.CreatedBy,
             })
             .ToList();
 
@@ -86,9 +90,17 @@ public static class ApprovalRuleStore
         File.WriteAllText(config.Approval.RulesPath, json);
     }
 
-    public static void Remember(HarnessConfig config, ApprovalRuleSet rules, string toolPattern, bool allow)
+    public static void Remember(
+        HarnessConfig config,
+        ApprovalRuleSet rules,
+        string toolPattern,
+        bool allow,
+        string? scopeKind = null,
+        string? scopeId = null,
+        DateTimeOffset? expiresAt = null,
+        string? createdBy = null)
     {
-        rules.Add(new ApprovalRule(toolPattern, null, allow));
+        rules.Add(new ApprovalRule(toolPattern, null, allow, scopeKind, scopeId, expiresAt, createdBy));
         Save(config, rules);
     }
 
@@ -98,6 +110,10 @@ public static class ApprovalRuleStore
         set.Add(new ApprovalRule(
             string.IsNullOrWhiteSpace(rule.Tool) ? null : rule.Tool,
             string.IsNullOrWhiteSpace(rule.Category) ? null : rule.Category,
-            allow));
+            allow,
+            rule.ScopeKind,
+            rule.ScopeId,
+            rule.ExpiresAt,
+            rule.CreatedBy));
     }
 }

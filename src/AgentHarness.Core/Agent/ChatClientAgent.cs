@@ -1070,6 +1070,7 @@ public sealed class ChatClientAgent : AIAgent
                 Reason = reason,
                 BeforeTokens = beforeTokens,
                 AfterTokens = session.EstimateTokenCount(),
+                TargetTokens = outcome.TargetTokens,
             });
             this._logger.Info(
                 "compaction",

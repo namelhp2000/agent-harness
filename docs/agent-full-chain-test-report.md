@@ -242,3 +242,81 @@ REPLAY_COMPLETED {"messageCount": 8, "items": 8}
 - 第一轮 40/46，定位 4 类高等级缺陷并全部修复。
 - 第二轮 46/46（100%），第三轮回归 46/46（100%）；重启回放、UI 关键路径通过。
 - 无阻塞性问题、无高频异常、无已知逻辑漏洞；残留项集中在未验证环境与可优化设计，已在第 9/10 节明确。
+
+---
+
+# 第二轮优化复测（五项残留风险）
+
+## 12. 五项判定
+
+| 项 | 判定 | 结论摘要 |
+|---|---|---|
+| 1. 审批“总是允许”粒度过粗 | **已优化** | 规则改为 global/agent/session 三作用域，默认会话 24h；global 与规则管理接口需 `approval.rules`；规则可查看/按 ID 撤销；创建/撤销写审计；移除进程内会话放行集合，撤销立即生效 |
+| 2. 压缩下限可能超预算 | **已优化** | 摘要目标严格 `<=budget`（小预算不再取 1000 下限）；移除循环有守卫；事件新增 `targetTokens` 可直接断言 |
+| 3. 回滚不截断后续检查点 | **已优化** | 恢复前截断目标 Seq 之后的事件/快照，并删除后续检查点与文件；再次回滚“未来”检查点返回 404 |
+| 4. 后台任务仅内存态 | **已优化** | 新增 `ah_background_tasks`（schema v21），任务状态/结果/错误落库；启动加载并把运行中任务标记 `interrupted`；重启后 API 可见 |
+| 5. pending 消息被当回答 | **已优化** | 回答必须携带 elicitationId 且属于同一会话；普通消息会作废旧问题（写 dismissed 审计），旧 ID 回答 409；重复/跨会话回答 409 |
+
+## 13. 可复现命令
+
+```bash
+cd agent-harness
+export PATH=/workspace/.dotnet:$PATH DOTNET_ROOT=/workspace/.dotnet
+
+# 后端构建（0 警告 0 错误）
+dotnet build AgentHarness.sln --nologo
+
+# 单元测试（46 项，含本轮新增 10 项）
+dotnet test tests/AgentHarness.Core.Tests/AgentHarness.Core.Tests.csproj --nologo
+
+# 前端构建
+cd frontend && npm run build
+
+# 三轮真实启动验证（脚本会自行停止旧进程、用临时 SQLite 启动服务并编排重启）
+bash scripts/run_optimization_rounds.sh 1
+bash scripts/run_optimization_rounds.sh 2
+bash scripts/run_optimization_rounds.sh 3
+
+# 或一次跑完三轮
+bash scripts/run_optimization_rounds.sh all
+```
+
+服务环境（脚本内置）：`HARNESS_MODEL_PROVIDER=mock`、`HARNESS_CFG__Web__ApprovalTimeoutSeconds=8`、`HARNESS_CFG__Compaction__MinRetainedMessages=2`、临时 `HARNESS_DB_CONNECTION`。
+
+## 14. 三轮统计
+
+| 轮次 | 范围 | 结果 |
+|---|---|---|
+| 第一轮（功能） | `e2e_full_chain.py` 46 项 + `e2e_optimization_rounds.py --round 1` 14 项 | **60/60（100%）** |
+| 第二轮（边界） | `--round 2` 10 项 + 重启前 1 项 + 重启后 2 项 | **13/13（100%）** |
+| 第三轮（全量） | `e2e_full_chain.py` 46 项 + `--round 3` 28 项 + 重启前 1 项 + 重启后 2 项 | **77/77（100%）** |
+| 单元测试 | `AgentHarness.Core.Tests`（新增审批作用域/压缩/截断/后台持久化 10 项） | **46/46（100%）** |
+
+关键证据：
+
+- C02–C08：会话规则 id=8、`scope=session`、`scopeId=会话ID`；跨会话仍弹；同会话不再弹；按 ID 撤销后重新弹；agent 规则 `scopeId=default` 跨会话生效，撤销后恢复弹窗。
+- C09/C10：无 `approval.rules` 的审批用户提交 global 作用域返回 403；规则 POST/DELETE 403。
+- C12：审计同时存在 `approval/rule.create` 与 `approval/rule.revoke`。
+- C14：预算 1000，12 轮全部 `run_complete`；压缩事件 `targetTokens=1000`、`beforeTokens=1193→afterTokens=1152`。
+- C15/C16：回滚到中间检查点后 future id 返回 404；连续 6 次回滚消息数单调下降，最终文件被删除。
+- C17/C18：断流后普通消息得到正常回复，`pendingElicitation=null`，旧问题回答 409；重复回答 `[200,409]`，跨会话 409。
+- D01–D03：重启前后 `bg-0001/bg-0002` 均可见且结果保留；模拟崩溃的 `bg-0002` 变为 `interrupted`，`error=服务重启，任务已中断…`。
+
+## 15. 证据文件
+
+- `docs/evidence/optimization-build-backend.txt`（0 警告 0 错误）
+- `docs/evidence/optimization-build-frontend.txt`
+- `docs/evidence/optimization-unit-tests.txt`（46/46）
+- `docs/evidence/optimization-round1-fullchain.txt`、`optimization-round1.txt`
+- `docs/evidence/optimization-round2.txt`、`optimization-restart2-before.txt`、`optimization-restart2-after.txt`
+- `docs/evidence/optimization-round3-fullchain.txt`、`optimization-round3.txt`、`optimization-restart3-before.txt`、`optimization-restart3-after.txt`
+- 截图：`docs/screenshots/09-chat-overview-final.png`（登录后工作台，schema v21）、`10-chat-page-final.png`（对话工作台）、`11-approval-scope-final.png`（审批弹窗显示“本会话总是拒绝/本会话总是允许”）
+
+## 16. 仍存在的限制
+
+1. 离线 Mock 模型：真实 Provider 的流式/工具调用/推理格式差异未覆盖（沿用 R1）。
+2. 压缩保留下限：`targetTokens` 不高于预算，但 `minRetainedMessages` 是硬下限；Mock 回复很长时 2 条保留仍约 1152 tokens > 1000，属设计取舍，不再出现“目标 > 预算”或死循环。
+3. 审批规则自助撤销：普通用户通过卡片写入的会话规则默认 24h 过期；规则列表/撤销接口需 `approval.rules`，普通用户没有自助撤销页（管理员可撤销）。
+4. 历史规则迁移：v21 把旧审批规则回填为 global（无过期），旧版本误点的“总是允许”需管理员显式撤销。
+5. 后台任务：优雅停机记为 `cancelled`；只有异常退出留下的 `running` 行会在下次启动标记 `interrupted`。
+6. 未覆盖真实第三方 MCP、OS 级容器沙箱、HTTPS/反代、高并发压测（沿用第 9 节）。

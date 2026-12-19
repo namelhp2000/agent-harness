@@ -2,6 +2,7 @@ using System.Security.Cryptography;
 using System.Text;
 using AgentHarness.Abstractions.Agent;
 using AgentHarness.Abstractions.Chat;
+using AgentHarness.Abstractions.Tools;
 using AgentHarness.Core.Agent;
 using AgentHarness.Core.Commands;
 using AgentHarness.Core.Diagnostics;
@@ -642,6 +643,24 @@ app.MapPost("/api/chat", async (HttpContext context, ChatRequest request, Cancel
 
     try
     {
+        // 普通消息不得被当作反问回答：新消息只作废旧问题（记录 superseded 审计），
+        // 回答仍必须走 /api/sessions/{id}/elicitations/{eid} 并携带问题 ID。
+        if (!resumeElicitation)
+        {
+            await entry.StateGate.WaitAsync(cancellationToken);
+            try
+            {
+                if (SupersedePendingElicitation(entry))
+                {
+                    await state.Sessions.SaveAsync(entry, cancellationToken).ConfigureAwait(false);
+                }
+            }
+            finally
+            {
+                entry.StateGate.Release();
+            }
+        }
+
         HarnessConfig current = state.Config;
         context.Response.StatusCode = StatusCodes.Status200OK;
         context.Response.ContentType = "text/event-stream; charset=utf-8";
@@ -650,10 +669,12 @@ app.MapPost("/api/chat", async (HttpContext context, ChatRequest request, Cancel
         context.Features.Get<IHttpResponseBodyFeature>()?.DisableBuffering();
 
         string sessionId = entry.Session.SessionId;
+        // 记录本轮档案，供审批规则按“工具 + 智能体”作用域匹配；随会话快照持久化。
+        entry.Session.StateBag.SetValue(ApprovalBroker.AgentStateKey, entryAgent.Profile.Id);
         var sink = new SseEventSink(
             state.ResolveToolCategory,
             current.Web.ApprovalTimeoutSeconds,
-            (toolName, category) => state.Approvals.ShouldPrompt(sessionId, toolName, category),
+            (toolName, category) => state.Approvals.ShouldPrompt(sessionId, toolName, category, entryAgent.Profile.Id),
             entryAgent.Profile.ShowReasoning);
 
         // 采集运行统计与工具元数据：只观察事件，不改变 SSE 输出；结束后写入会话 StateBag。
@@ -1084,21 +1105,64 @@ app.MapPost("/api/approvals/{callId}", async (string callId, ApprovalDecisionReq
     {
         return Results.Json(new { error = "无权处理其他用户会话的审批。" }, statusCode: 403);
     }
-    bool accepted = state.Approvals.Decide(callId, request.Approved, request.Scope);
 
-    // scope=always：把“总是允许/总是拒绝”写入数据库（启用时）或规则文件。
-    bool remember = string.Equals(request.Scope, "always", StringComparison.OrdinalIgnoreCase);
-    if (accepted && remember && pending is not null)
+    string requestedScope = (request.Scope ?? "once").Trim().ToLowerInvariant();
+    string effectiveScope = requestedScope switch
     {
-        await state.RememberRuleAsync(pending.ToolName, request.Approved);
+        "session" or "always" => ApprovalScopes.Session,
+        "agent" => ApprovalScopes.Agent,
+        "global" => ApprovalScopes.Global,
+        _ => "once",
+    };
+    if (effectiveScope == ApprovalScopes.Global && !HasPermission(context, "approval.rules"))
+    {
+        return Results.Json(new { error = "全局审批规则需要 approval.rules 权限。" }, statusCode: 403);
     }
+    if (effectiveScope is ApprovalScopes.Session or ApprovalScopes.Agent &&
+        pending is not null &&
+        string.IsNullOrWhiteSpace(effectiveScope == ApprovalScopes.Session ? pending.SessionId : pending.AgentId))
+    {
+        return Results.BadRequest(new { error = "当前审批缺少会话或智能体标识，无法记住作用域规则。" });
+    }
+
+    // 先落作用域规则再唤醒等待槽：同一轮后续工具调用立即命中规则，不会因写入竞态再弹一次卡片。
+    bool remember = effectiveScope != "once";
+    long ruleId = 0;
+    if (remember && pending is not null)
+    {
+        string? scopeId = effectiveScope switch
+        {
+            ApprovalScopes.Session => pending.SessionId,
+            ApprovalScopes.Agent => pending.AgentId,
+            _ => null,
+        };
+        AuthActor actor = ActorFor(context);
+        ruleId = await state.RememberRuleAsync(
+            pending.ToolName,
+            request.Approved,
+            effectiveScope,
+            scopeId,
+            TimeSpan.FromHours(24),
+            actor.Name).ConfigureAwait(false);
+        await auth.RecordAuditAsync(
+            "approval",
+            "rule.create",
+            actor,
+            "approval_rule",
+            ruleId.ToString(),
+            $"tool={pending.ToolName}; allow={request.Approved}; scope={effectiveScope}; scopeId={scopeId}").ConfigureAwait(false);
+    }
+
+    bool accepted = state.Approvals.Decide(callId, request.Approved);
 
     return Results.Ok(new
     {
         accepted,
         callId,
         approved = request.Approved,
-        remembered = remember,
+        remembered = remember && pending is not null,
+        scope = effectiveScope,
+        ruleId,
     });
 });
 
@@ -1112,21 +1176,42 @@ app.MapPost("/api/approval-mode", (ApprovalModeRequest request) =>
     return Results.Ok(new { mode = state.Approvals.ModeName });
 });
 
-app.MapGet("/api/approval-rules", () => Results.Ok(new
+app.MapGet("/api/approval-rules", (HttpContext context) =>
+{
+    // 规则列表包含 global/agent 作用域，属于审批管理能力，避免普通用户查看或推断他人放行范围。
+    if (!HasPermission(context, "approval.rules"))
+    {
+        return Results.Json(new { error = "查看审批规则需要 approval.rules 权限。" }, statusCode: 403);
+    }
+
+    return Results.Ok(new
 {
     rules = state.Approvals.Rules.Rules.Select(rule => new ApprovalRuleDto(
         rule.ToolPattern,
         rule.Category,
-        rule.DecisionName)).ToList(),
+        rule.DecisionName,
+        rule.EffectiveScope,
+        rule.ScopeId,
+        rule.ExpiresAt,
+        rule.CreatedBy,
+        rule.Id)).ToList(),
     persisted = state.Config.Approval.PersistRules,
     storage = state.RuleRepository is null ? "file" : "database",
     path = state.RuleRepository is null && state.Config.Approval.PersistRules
         ? state.Config.Approval.RulesPath
         : null,
-}));
+});
+});
 
-app.MapPost("/api/approval-rules", async (ApprovalRuleRequest request) =>
+app.MapPost("/api/approval-rules", async (ApprovalRuleRequest request, HttpContext context) =>
 {
+    // 规则管理接口统一要求 approval.rules：否则调用方可以把放行规则写到任意会话/智能体上。
+    // 运行期“本会话总是允许”走审批回执接口，只作用于当前 pending 的会话，不受此限制。
+    if (!HasPermission(context, "approval.rules"))
+    {
+        return Results.Json(new { error = "管理审批规则需要 approval.rules 权限。" }, statusCode: 403);
+    }
+
     string? tool = string.IsNullOrWhiteSpace(request.Tool) ? null : request.Tool.Trim();
     string? category = string.IsNullOrWhiteSpace(request.Category) ? null : request.Category.Trim();
     if (tool is null && category is null)
@@ -1147,13 +1232,62 @@ app.MapPost("/api/approval-rules", async (ApprovalRuleRequest request) =>
             return Results.BadRequest(new { error = "decision 只能是 allow 或 deny。" });
     }
 
-    await state.AddRuleAsync(tool, category, allow);
-    return Results.Ok(new { added = true, storage = state.RuleRepository is null ? "file" : "database" });
+    string scope = ApprovalScopes.Normalize(request.Scope);
+    string? scopeId = string.IsNullOrWhiteSpace(request.ScopeId) ? null : request.ScopeId.Trim();
+    if (scope != ApprovalScopes.Global && string.IsNullOrWhiteSpace(scopeId))
+    {
+        return Results.BadRequest(new { error = "session/agent 作用域必须提供 scopeId。" });
+    }
+
+    DateTimeOffset expiresAt = request.ExpiresAt ?? DateTimeOffset.UtcNow.AddHours(24);
+    DateTimeOffset maxExpiry = DateTimeOffset.UtcNow.AddDays(30);
+    if (expiresAt > maxExpiry)
+    {
+        expiresAt = maxExpiry;
+    }
+
+    AuthActor actor = ActorFor(context);
+    long id = await state.AddRuleAsync(tool, category, allow, scope, scopeId, expiresAt, actor.Name)
+        .ConfigureAwait(false);
+    await auth.RecordAuditAsync(
+        "approval",
+        "rule.create",
+        actor,
+        "approval_rule",
+        id.ToString(),
+        $"tool={tool}; category={category}; allow={allow}; scope={scope}; scopeId={scopeId}; expires={expiresAt:O}")
+        .ConfigureAwait(false);
+    return Results.Ok(new { added = true, id, scope, expiresAt, storage = state.RuleRepository is null ? "file" : "database" });
 });
 
-app.MapDelete("/api/approval-rules", async (string? tool, string? category, string? decision) =>
+app.MapDelete("/api/approval-rules", async (long? id, string? tool, string? category, string? decision, HttpContext context) =>
 {
-    bool removed = await state.RemoveRuleAsync(tool, category, decision);
+    if (!HasPermission(context, "approval.rules"))
+    {
+        return Results.Json(new { error = "撤销审批规则需要 approval.rules 权限。" }, statusCode: 403);
+    }
+
+    bool removed;
+    if (id is > 0)
+    {
+        removed = await state.RemoveRuleByIdAsync(id.Value).ConfigureAwait(false);
+    }
+    else
+    {
+        removed = await state.RemoveRuleAsync(tool, category, decision).ConfigureAwait(false);
+    }
+
+    if (removed)
+    {
+        await auth.RecordAuditAsync(
+            "approval",
+            "rule.revoke",
+            ActorFor(context),
+            "approval_rule",
+            id?.ToString() ?? tool ?? category,
+            $"tool={tool}; category={category}; decision={decision}").ConfigureAwait(false);
+    }
+
     return removed ? Results.Ok(new { removed }) : Results.NotFound(new { error = "未找到匹配规则。" });
 });
 
@@ -1467,6 +1601,31 @@ static PendingElicitationState? ReadPendingElicitation(SessionEntry entry)
     return null;
 }
 
+/// <summary>
+/// 普通消息开头即作废遗留的待回答问题：卡片随会话详情消失，旧 elicitationId 回答返回 409。
+/// 返回是否确实清除了记录（调用方据此决定是否落盘）。
+/// </summary>
+static bool SupersedePendingElicitation(SessionEntry entry)
+{
+    PendingElicitationState? pending = ReadPendingElicitation(entry);
+    if (pending is null)
+    {
+        return false;
+    }
+
+    entry.Session.StateBag.Remove(ElicitationBroker.PendingStateKey);
+    ElicitationBroker.AppendLog(entry.Session, new ElicitationLogEntry(
+        pending.Id,
+        pending.Source,
+        "dismissed",
+        DateTimeOffset.UtcNow,
+        pending.Title,
+        pending.ToRequest().EffectiveQuestions(),
+        [],
+        "用户发送了新的普通消息，该问题已作废（回答必须携带 elicitationId）。"));
+    return true;
+}
+
 // ---------------- 会话数据范围（all / self） ----------------
 
 static bool SeesAllSessions(HttpContext context)
@@ -1475,6 +1634,22 @@ static bool SeesAllSessions(HttpContext context)
     return principal is null ||
            principal.IsAutomation ||
            string.Equals(principal.User.DataScope, "all", StringComparison.OrdinalIgnoreCase);
+}
+
+static bool HasPermission(HttpContext context, string permission)
+{
+    AuthPrincipal? principal = context.GetPrincipal();
+    return principal is not null &&
+           (principal.IsAutomation ||
+            principal.User.Permissions.Contains(permission, StringComparer.OrdinalIgnoreCase));
+}
+
+static AuthActor ActorFor(HttpContext context)
+{
+    AuthPrincipal? principal = context.GetPrincipal();
+    return principal is null
+        ? AuthActor.Unknown
+        : new AuthActor(principal.User.Id, principal.User.Username);
 }
 
 static bool CanAccessSession(HttpContext context, SessionEntry entry)

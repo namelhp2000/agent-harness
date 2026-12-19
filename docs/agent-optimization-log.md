@@ -182,3 +182,72 @@ python3 scripts/e2e_full_chain.py --base http://localhost:5170
 - `scripts/e2e_full_chain.py`
 
 推送后以 `git ls-remote` 校验的 main SHA 为准。
+
+---
+
+# 第二轮：五项残留风险闭环（2026-12-19）
+
+## P5. 审批“总是允许”改为作用域规则（已优化）
+
+**问题**：会话“总是允许”同时写入全局 DB 规则且无过期；进程内还保留会话放行集合，撤销不生效；规则列表无作用域/过期信息，普通用户可管理全局规则。
+
+**修改**：
+
+- `ApprovalRules.cs`：新增 `ApprovalScopes`（global/agent/session）、`ApprovalRule.ScopeKind/ScopeId/ExpiresAt/CreatedBy/Id`、`MatchesScope/IsExpired/EffectiveScope`、`RemoveById`；`Evaluate/HasRuleFor` 按会话/智能体/过期过滤，deny 优先。
+- `ApprovalBroker.cs`：`ShouldPrompt/EvaluateAsync` 使用作用域规则；删除 `_autoApproveSessions` 与 `Decide(scope)`，避免“撤销后仍被内存放行”。
+- `Program.cs`：审批回执支持 once/session/agent/global；默认 24h；global 需 `approval.rules`；规则 GET/POST/DELETE 统一鉴权；创建/撤销写 `approval/rule.create|revoke` 审计；先写规则再唤醒等待槽，避免同轮二次弹窗。
+- `ApprovalRuleRepository/ApprovalRuleStore/WebHostState`：新增作用域/过期/创建人映射与按 ID 撤销；`AddAsync` 返回真实自增 ID（`ExecuteReturnIdentityAsync`）。
+- 前端 `App.vue`：按钮文案改为“本会话总是拒绝/本会话总是允许”。
+
+**验证**：C02–C13（session/agent/global、过期、撤销、403、审计、参数校验）全部通过。
+
+**残留**：普通用户无“我的规则”自助撤销页；旧数据回填为 global，需管理员撤销。
+
+## P6. 压缩目标严格不高于预算（已优化）
+
+**修改**：
+
+- `Compaction.cs`：摘要目标 `budget<=2?budget:Max(1,Min(budget/2,budget-1))`，移除 `Max(1000,budget/2)` 类下限；`RemoveOldest` 增加移除次数守卫，避免零进度死循环。
+- `CompactionOutcome/CompactionEvent`：新增 `TargetTokens`，SSE `compaction` 事件输出 `targetTokens`，让“目标<=预算”可直接观测。
+
+**验证**：单测预算 200/300/500/800/1999 均满足 `target<=budget` 且压缩后不超预算；预算 1 的滑窗 200 条消息 5s 内终止。C14 预算 1000、12 轮全部收尾，`targetTokens=1000`。
+
+**残留**：`minRetainedMessages` 是硬下限，保留消息自身超预算时实际 token 会高于预算（设计取舍）。
+
+## P7. 回滚截断后续检查点与事件（已优化）
+
+**修改**：
+
+- `SessionEvents.cs`/`SqlSugarSessionEventStore.cs`：新增 `TruncateAfterAsync`，删除目标 Seq 之后的会话事件与快照。
+- `SessionManager.cs`：新增 `FindCheckpointEventSeqAsync`；恢复前截断事件、移除目标之后的检查点并删除其文件、重置 `LastEventSeq/LastEventMessageCount/EventInitialized/HasEventSnapshot`。
+
+**验证**：C15 回滚到中间检查点后，回滚“未来”检查点 404；C16 连续回滚历史单调缩短，最终文件删除；单测验证截断后可继续追加且旧快照失效。
+
+## P8. 后台任务持久化（已优化）
+
+**修改**：
+
+- `Entities.cs`：新增 `BackgroundTaskEntity`（`ah_background_tasks`）。
+- `HarnessDatabase.cs`：schema v21，注册建表；`BackfillVersion21` 回填旧审批规则作用域。
+- `BackgroundTaskRepository.cs`：upsert 任务状态/结果/错误/时间。
+- `BackgroundAgents.cs`：新增 `IBackgroundTaskStore`、`Interrupted` 状态；派生先落库 `queued`，运行/完成/失败/取消持续持久化；启动 `LoadPersistedAsync` 把 `queued/running` 改为 `interrupted` 并保留错误说明；列表/查询/取消/等待合并持久化任务；计数器从历史 ID 续接。
+- `WebHostState.cs`：创建管理器时注入仓储并在启动/热重载时加载历史任务。
+
+**验证**：D01–D03 重启后任务仍可查询、完成结果保留；模拟崩溃的 running 行变为 interrupted。单测覆盖 fake store 的加载/续号/完成态跨管理器。
+
+## P9. 反问回答归属与普通消息隔离（已优化）
+
+**修改**：
+
+- `Program.cs`：普通 `/api/chat` 不再读取/消费 pending；新增 `SupersedePendingElicitation`，新普通消息会清空遗留 pending 并记录 `dismissed` 审计；回答仍只接受 `/api/sessions/{id}/elicitations/{eid}`，校验会话归属与问题 ID。
+- 重复回答、跨会话回答均 409；断流后旧 elicitationId 回答 409。
+
+**验证**：C17/C18 通过；全链路 B13–B19 反问/续跑/多题仍通过。
+
+## 验收与证据
+
+- 后端构建 0 警告 0 错误；前端构建通过；单元测试 46/46。
+- 第一轮 60/60，第二轮 13/13，第三轮 77/77。
+- 证据：`docs/evidence/optimization-*.txt`；截图 `docs/screenshots/09-chat-overview-final.png`、`10-chat-page-final.png`、`11-approval-scope-final.png`。
+- 可复现命令：`bash scripts/run_optimization_rounds.sh all`（或分别执行 1/2/3）。
+

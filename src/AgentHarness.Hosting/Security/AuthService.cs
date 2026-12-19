@@ -1436,6 +1436,16 @@ public sealed class AuthService
         => name.Length is >= 3 and <= 32 &&
            name.All(character => char.IsLetterOrDigit(character) || character is '_' or '.' or '-');
 
+    /// <summary>供非用户管理模块（如审批规则）写入审计记录。</summary>
+    public Task RecordAuditAsync(
+        string category,
+        string action,
+        AuthActor actor,
+        string? targetType,
+        string? targetId,
+        string? detail)
+        => this.AuditAsync(category, action, true, null, actor.Name, actor, targetType, targetId, detail);
+
     private static bool IsValidRoleName(string name)
         => name.Length is >= 2 and <= 32 &&
            name.All(character => char.IsAsciiLetterOrDigit(character) || character is '_' or '-');

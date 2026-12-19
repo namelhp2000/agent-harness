@@ -1,0 +1,11 @@
+# unit tests 2026-12-19T17:31:26+08:00
+  正在确定要还原的项目…
+  所有项目均是最新的，无法还原。
+  AgentHarness.Abstractions -> /workspace/agent-harness/src/AgentHarness.Abstractions/bin/Debug/net11.0/AgentHarness.Abstractions.dll
+  AgentHarness.Core -> /workspace/agent-harness/src/AgentHarness.Core/bin/Debug/net11.0/AgentHarness.Core.dll
+  AgentHarness.Core.Tests -> /workspace/agent-harness/tests/AgentHarness.Core.Tests/bin/Debug/net11.0/AgentHarness.Core.Tests.dll
+/workspace/agent-harness/tests/AgentHarness.Core.Tests/bin/Debug/net11.0/AgentHarness.Core.Tests.dll (.NETCoreApp,Version=v11.0)的测试运行
+总共 1 个测试文件与指定模式相匹配。
+
+已通过! - 失败:     0，通过:    46，已跳过:     0，总计:    46，持续时间: 549 ms - AgentHarness.Core.Tests.dll (net11.0)
+VSTEST_ARTIFACTS_DIRECTORY environment variable was not found, falling back to a user-private temporary directory. This is most likely caused by an outdated Microsoft.NET.Test.Sdk package reference in the test project.

@@ -2235,8 +2235,8 @@ function fail(error: unknown) {
       </template>
       <template #footer>
         <el-button :disabled="!can('chat.approve')" @click="decideApproval(false, false)">拒绝</el-button>
-        <el-button :disabled="!can('chat.approve')" @click="decideApproval(false, true)">总是拒绝</el-button>
-        <el-button :disabled="!can('chat.approve')" @click="decideApproval(true, true)">总是允许</el-button>
+        <el-button :disabled="!can('chat.approve')" @click="decideApproval(false, true)">本会话总是拒绝</el-button>
+        <el-button :disabled="!can('chat.approve')" @click="decideApproval(true, true)">本会话总是允许</el-button>
         <el-button type="primary" :disabled="!can('chat.approve')" @click="decideApproval(true, false)">允许</el-button>
       </template>
     </el-dialog>

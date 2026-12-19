@@ -150,6 +150,9 @@ public sealed record CompactionEvent(int RemovedMessages, int RemainingMessages)
 
     /// <summary>压缩后估算 token。</summary>
     public int AfterTokens { get; init; }
+
+    /// <summary>本次压缩的目标 token 上限（不高于配置预算），用于解释“压缩到多少”。</summary>
+    public int TargetTokens { get; init; }
 }
 
 /// <summary>运行中注入的用户/系统消息（对应 MessageInjectingChatClient）。</summary>

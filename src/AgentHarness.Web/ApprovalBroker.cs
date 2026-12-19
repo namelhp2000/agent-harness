@@ -7,7 +7,7 @@ namespace AgentHarness.Web;
 /// <summary>等待用户审批的工具调用。</summary>
 public sealed class PendingApproval
 {
-    public PendingApproval(string callId, string toolName, string category, string argumentsJson, string? sessionId, int timeoutSeconds, string? ownerUserId = null)
+    public PendingApproval(string callId, string toolName, string category, string argumentsJson, string? sessionId, int timeoutSeconds, string? ownerUserId = null, string? agentId = null)
     {
         this.CallId = callId;
         this.ToolName = toolName;
@@ -16,6 +16,7 @@ public sealed class PendingApproval
         this.SessionId = sessionId;
         this.TimeoutSeconds = timeoutSeconds;
         this.OwnerUserId = ownerUserId;
+        this.AgentId = agentId;
         this.CreatedAt = DateTimeOffset.UtcNow;
     }
 
@@ -31,6 +32,9 @@ public sealed class PendingApproval
 
     /// <summary>会话所有者（web_owner）；用于审批的跨用户隔离。</summary>
     public string? OwnerUserId { get; }
+
+    /// <summary>发起本次运行的智能体档案 ID；用于按智能体作用域的审批规则。</summary>
+    public string? AgentId { get; }
 
     public int TimeoutSeconds { get; }
 
@@ -49,13 +53,17 @@ public sealed class PendingApproval
 /// </summary>
 public sealed class ApprovalBroker : IToolApprovalPolicy
 {
+    /// <summary>当前运行使用的智能体档案 ID（会话 StateBag 键），供审批规则作用域匹配。</summary>
+    public const string AgentStateKey = "web_agent";
+
     private readonly object _gate = new();
     private readonly Dictionary<string, PendingApproval> _pending = new(StringComparer.Ordinal);
     private readonly Dictionary<string, bool> _earlyDecisions = new(StringComparer.Ordinal);
-    private readonly HashSet<string> _autoApproveSessions = new(StringComparer.Ordinal);
     private int _timeoutSeconds;
     private ApprovalMode _mode;
-    private readonly ApprovalRuleSet _rules;    public ApprovalBroker(ApprovalMode mode, int timeoutSeconds, ApprovalRuleSet? rules = null)
+    private readonly ApprovalRuleSet _rules;
+
+    public ApprovalBroker(ApprovalMode mode, int timeoutSeconds, ApprovalRuleSet? rules = null)
     {
         this._mode = mode;
         this._timeoutSeconds = Math.Clamp(timeoutSeconds, 5, 3600);
@@ -131,22 +139,21 @@ public sealed class ApprovalBroker : IToolApprovalPolicy
     }
 
     /// <summary>当前模式下，该会话 / 工具调用是否真的需要弹窗确认。</summary>
-    public bool ShouldPrompt(string? sessionId, string? toolName = null, string? category = null)
+    public bool ShouldPrompt(string? sessionId, string? toolName = null, string? category = null, string? agentId = null)
     {
         if (this._mode != ApprovalMode.ReadOnly)
         {
             return false;
         }
 
-        if (toolName is not null && this._rules.HasRuleFor(toolName, category))
+        if (toolName is not null && this._rules.HasRuleFor(toolName, category, sessionId, agentId))
         {
             return false;
         }
 
-        lock (this._gate)
-        {
-            return sessionId is null || !this._autoApproveSessions.Contains(sessionId);
-        }
+        // 持久化作用域规则是唯一的“自动放行”来源：可查看、可撤销、默认 24h 过期；
+        // 不再维护进程内会话集合，避免撤销规则后仍然被内存状态放行。
+        return true;
     }
 
     public bool TryGetPending(string callId, out PendingApproval? pending)
@@ -172,7 +179,9 @@ public sealed class ApprovalBroker : IToolApprovalPolicy
             return ToolApprovalDecision.Approve;
         }
 
-        ToolApprovalDecision? ruleDecision = this._rules.Evaluate(request.Tool);
+        string? sessionId = request.Session?.SessionId;
+        string? agentId = request.Session?.StateBag.GetValue<string>(AgentStateKey);
+        ToolApprovalDecision? ruleDecision = this._rules.Evaluate(request.Tool, sessionId, agentId);
         if (ruleDecision is not null)
         {
             return ruleDecision.Value;
@@ -188,16 +197,10 @@ public sealed class ApprovalBroker : IToolApprovalPolicy
             return ToolApprovalDecision.Deny;
         }
 
-        string? sessionId = request.Session?.SessionId;
         PendingApproval pending;
 
         lock (this._gate)
         {
-            if (sessionId is not null && this._autoApproveSessions.Contains(sessionId))
-            {
-                return ToolApprovalDecision.Approve;
-            }
-
             if (this._earlyDecisions.Remove(request.CallId, out bool early))
             {
                 return early ? ToolApprovalDecision.Approve : ToolApprovalDecision.Deny;
@@ -210,7 +213,8 @@ public sealed class ApprovalBroker : IToolApprovalPolicy
                 request.ArgumentsJson,
                 sessionId,
                 this._timeoutSeconds,
-                request.Session?.StateBag.GetValue<string>("web_owner"));
+                request.Session?.StateBag.GetValue<string>("web_owner"),
+                agentId);
             this._pending[request.CallId] = pending;
         }
 
@@ -234,30 +238,22 @@ public sealed class ApprovalBroker : IToolApprovalPolicy
         }
     }
 
-    /// <summary>浏览器回执。返回该 callId 是否被接受（可能先于等待槽到达）。</summary>
-    public bool Decide(string callId, bool approved, string? scope)
+    /// <summary>
+    /// 浏览器回执。返回该 callId 是否被接受（可能先于等待槽到达）。
+    /// 会话/智能体/全局作用域由宿主写入可撤销的规则表，进程内不再保留“总是允许”状态。
+    /// </summary>
+    public bool Decide(string callId, bool approved)
     {
         PendingApproval? pending;
-        string? sessionId = null;
-        bool remember = approved && string.Equals(scope, "session", StringComparison.OrdinalIgnoreCase);
 
         lock (this._gate)
         {
-            if (this._pending.TryGetValue(callId, out pending))
-            {
-                sessionId = pending.SessionId;
-            }
-            else
+            if (!this._pending.TryGetValue(callId, out pending))
             {
                 // 用户点击早于等待槽注册：记下决定，EvaluateAsync 会立即消费。
                 this._earlyDecisions[callId] = approved;
                 PruneEarlyDecisions();
                 return true;
-            }
-
-            if (remember && sessionId is not null)
-            {
-                this._autoApproveSessions.Add(sessionId);
             }
         }
 
@@ -471,6 +467,7 @@ public sealed class SseEventSink : IAgentEventSink
             reason = e.Reason,
             beforeTokens = e.BeforeTokens,
             afterTokens = e.AfterTokens,
+            targetTokens = e.TargetTokens,
         }),
         WarningEvent e => new SseMessage("warning", new { message = e.Message }),
         RunCompletedEvent e => new SseMessage("run_complete", new

@@ -459,6 +459,35 @@ public sealed class SessionManager : IAsyncDisposable
             return null;
         }
 
+        // 回滚是“时间线裁剪”而不是新增分支：先把目标检查点之后的事件/快照全部截断，
+        // 再移除后续检查点及其文件。否则用户可以再次回滚到“未来”状态，历史与文件会错乱。
+        long? checkpointSeq = await this.FindCheckpointEventSeqAsync(entry.Session.SessionId, checkpointId, cancellationToken)
+            .ConfigureAwait(false);
+        if (this._events is not null && checkpointSeq is { } cutoff)
+        {
+            await this._events.TruncateAfterAsync(entry.Session.SessionId, cutoff, cancellationToken).ConfigureAwait(false);
+            entry.LastEventSeq = cutoff;
+            entry.LastEventMessageCount = snapshot.ChatHistory.Count;
+            entry.EventInitialized = true;
+            entry.HasEventSnapshot = true;
+        }
+
+        List<SessionCheckpointRecord> stale = [];
+        lock (entry.Checkpoints)
+        {
+            int index = entry.Checkpoints.FindIndex(item => item.Id == checkpointId);
+            if (index >= 0 && index < entry.Checkpoints.Count - 1)
+            {
+                stale = entry.Checkpoints.Skip(index + 1).ToList();
+                entry.Checkpoints.RemoveRange(index + 1, entry.Checkpoints.Count - index - 1);
+            }
+        }
+
+        foreach (SessionCheckpointRecord record in stale)
+        {
+            this.DeleteCheckpointFile(entry.Session.SessionId, record.Id);
+        }
+
         entry.Session.ChatHistory.Clear();
         foreach (ChatMessage message in snapshot.ChatHistory)
         {
@@ -488,6 +517,58 @@ public sealed class SessionManager : IAsyncDisposable
         return this._config.Sessions.FileSnapshots
             ? await this.RestoreFilesAsync(files, cancellationToken).ConfigureAwait(false)
             : new FileRestoreOutcome(0, 0, []);
+    }
+
+    /// <summary>找到检查点事件对应的 Seq；用于回滚时精确截断之后的事件与快照。</summary>
+    private async Task<long?> FindCheckpointEventSeqAsync(
+        string sessionId,
+        string checkpointId,
+        CancellationToken cancellationToken)
+    {
+        if (this._events is null)
+        {
+            return null;
+        }
+
+        long after = 0;
+        while (true)
+        {
+            IReadOnlyList<SessionEventRecord> rows = await this._events
+                .ReadAsync(sessionId, after, 500, cancellationToken)
+                .ConfigureAwait(false);
+            if (rows.Count == 0)
+            {
+                return null;
+            }
+
+            foreach (SessionEventRecord row in rows)
+            {
+                if (!string.Equals(row.Type, SessionEventTypes.Checkpoint, StringComparison.Ordinal))
+                {
+                    continue;
+                }
+
+                try
+                {
+                    using JsonDocument document = JsonDocument.Parse(row.PayloadJson);
+                    if (document.RootElement.TryGetProperty("checkpointId", out JsonElement value) &&
+                        string.Equals(value.GetString(), checkpointId, StringComparison.Ordinal))
+                    {
+                        return row.Seq;
+                    }
+                }
+                catch (JsonException)
+                {
+                    // 损坏的审计事件不影响回滚，继续扫描。
+                }
+            }
+
+            after = rows[^1].Seq;
+            if (rows.Count < 500)
+            {
+                return null;
+            }
+        }
     }
 
     private async Task<FileRestoreOutcome> RestoreFilesAsync(

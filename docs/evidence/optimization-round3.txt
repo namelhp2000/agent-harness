@@ -1,0 +1,30 @@
+PASS A00 管理员登录 :: admin
+PASS A01 创建受限用户（无审批管理权限） :: {'role': 200, 'viewer': 200, 'approver': 200}
+PASS C01 规则查看：管理员 200 且含作用域字段，普通用户 403 :: {'admin': 200, 'viewer': 403, 'fields': {'tool': 'read_file', 'category': None, 'decision': 'allow', 'scope': 'global', 'scopeId': None, 'expiresAt': None, 'createdBy': None, 'id': 0}}
+PASS C02 本会话总是允许：审批一次并记住会话规则 :: {'decision': {'accepted': True, 'callId': 'call_8af6e745', 'approved': True, 'remembered': True, 'scope': 'session', 'ruleId': 8}, 'tool': [{'callId': 'call_8af6e745', 'name': 'write_file', 'category': 'file', 'isError': False, 'denied': False, 'status': 'Succeeded', 'errorCode': 'OK', 'attempts': 1, 'truncated': False, 'resultChars': 25, 'preview': '已写入 mock-demo.txt（44 字符）。', 'result': '已写入 mock-demo.txt（44 字符）。', 'durationMs': 25.5}]}
+PASS C03 会话规则可查看：scope/scopeId/24h 过期 :: {'tool': 'write_file', 'category': None, 'decision': 'allow', 'scope': 'session', 'scopeId': 'dfbd5adc69e3', 'expiresAt': '2026-12-20T09:23:13.3258478+00:00', 'createdBy': 'admin', 'id': 8}
+PASS C04 会话规则不跨会话：另一会话仍弹审批 :: {'prompts': 1}
+PASS C05 同会话命中规则：不再弹审批且工具成功 :: {'prompts': 0}
+PASS C06 撤销会话规则：列表移除且重新弹审批 :: {'revoke': 200, 'prompts': 1}
+PASS C07 智能体作用域：规则记录 agent 且同档案另一会话免审批 :: {'rule': {'tool': 'write_file', 'category': None, 'decision': 'allow', 'scope': 'agent', 'scopeId': 'default', 'expiresAt': '2026-12-20T09:23:14.1754739+00:00', 'createdBy': 'admin', 'id': 9}, 'prompts': 0}
+PASS C08 撤销智能体规则后同档案会话重新弹审批 :: {'prompts': 1}
+PASS C09 全局作用域负向：无 approval.rules 的审批用户 403 :: {'probe': {'prompts': 1, 'status': 403, 'body': {'error': '全局审批规则需要 approval.rules 权限。'}}}
+PASS C10 规则管理权限边界：普通审批用户 POST/DELETE 403 :: {'post': 403, 'delete': 403}
+PASS C11 规则参数校验：缺工具/缺 scopeId/非法 decision 均 400 :: {'missing_tool': 400, 'missing_scope': 400, 'bad_decision': 400}
+PASS C12 审批规则审计：创建与撤销均落库 :: [('approval', 'rule.revoke'), ('approval', 'rule.create'), ('approval', 'rule.revoke'), ('approval', 'rule.create')]
+PASS C14 小预算压缩：targetTokens<=1000、实际有缩减且 12 轮全部收尾 :: {'status': 200, 'compactions': [{'removedMessages': 1, 'remainingMessages': 2, 'reason': 'context_budget', 'beforeTokens': 1193, 'afterTokens': 1152, 'targetTokens': 1000}, {'removedMessages': 1, 'remainingMessages': 2, 'reason': 'run_end', 'beforeTokens': 2263, 'afterTokens': 1152, 'targetTokens': 1000}], 'elapsed': 0.9}
+PASS C15 连续回滚：恢复到中间检查点后“未来”检查点 404 :: {'rollback': 200, 'future': 404, 'remaining': ['639332689963428887', '639332689963189986', '639332689962850442', '639332689962682871', '639332689962439920', '639332689962068891', '639332689961900455', '639332689961593749']}
+PASS C16 连续多次回滚：历史单调缩短且最终删除工具新建文件 :: {'steps': 6, 'last': 3, 'file': False}
+PASS C17 断流后普通消息按消息处理，不作废为回答且旧问题回答 409 :: {'pending': None, 'answer': 409, 'reply': '（离线 Mock 模型）我收到了你的消息："这是普通消息，不是回答"\n\n当前可用工具（36 个）：\n  - list_directory: 列出工作区某个目录下的文件与子目录（相对路径，默认当前目录）。\n  - read_file: 读取工'}
+PASS C18 重复回答 409 且跨会话回答 409 :: {'duplicate': [200, 409], 'cross': 409}
+PASS C19 并发两轮对话均完成且历史完整 :: {'count': [4], 'runs': 2}
+PASS C20 全局规则仅管理员可建：默认 24h 且可撤销，普通用户 403 :: {'create': 200, 'scope': 'global', 'delete': 200, 'viewer': 403}
+PASS C21 普通用户回滚他人会话 403 :: 403
+PASS C22 登录态与当前用户信息 :: 200
+PASS C23 RBAC 抽检：匿名 401、普通用户配置中心 403 :: {'anon': 401, 'viewer': 403}
+PASS C24 通知分页契约 :: 200
+PASS C25 用户列表分页 :: {'status': 200, 'size': 2}
+PASS C26 前端静态资源与主题初始化脚本 :: {'index': 200, 'theme': 200}
+PASS C27 健康检查 :: {'status': 'ok', 'time': '2026-12-19T09:28:25.2667423+00:00', 'instance': 'team-10-4c2pt-26944', 'startedAt': '2026-12-19T09:22:35.6749251+00:00', 'startupMs': 2515, 'uptimeSeconds': 349, 'provider': 'openai', 'model': 'gpt-4o-mini', 'mock': True, 'approvalMode': 'readonly', 'profiles': ['default', 'coder', 'planner', 'researcher'], 'database': {'provider': 'sqlite', 'connection': 'Data Source=/tmp/harness-opt-172234.db;', 'sqlitePath': '/tmp/harness-opt-172234.db', 'schemaVersion': 21}}
+
+SUMMARY 28/28 (100.0%)

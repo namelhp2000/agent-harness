@@ -1,0 +1,48 @@
+PASS A01 管理员登录返回 JWT 与权限 :: 200
+PASS A02 错误密码被拒绝 :: 401
+PASS A03 无令牌访问业务接口 401 :: 401
+PASS A04 创建仅对话角色 :: 200
+PASS A05 创建受限用户 :: 200
+PASS A06 受限用户登录成功 :: 200
+PASS A07 受限用户访问配置中心 403 :: 403
+PASS A08 受限用户可读 meta :: 200
+PASS A09 创建会话 :: 200
+PASS A10 受限用户读取他人会话 403 :: 403
+PASS A11 受限用户会话列表可访问 :: 200
+PASS B01 正常对话完成（run_complete/done） :: ['run_start', 'model_request', 'tool_start', 'tool_end', 'model_request', 'delta', 'run_complete', 'done']
+PASS B02 MCP 工具调用成功 :: [{'callId': 'call_0273408f', 'name': 'demo__get_current_time', 'category': 'mcp', 'isError': False, 'denied': False, 'status': 'Succeeded', 'errorCode': 'OK', 'attempts': 1, 'truncated': False, 'resultChars': 47, 'preview': '2026-12-19 17:22:40 CST（Asia/Shanghai），Saturday', 'result': '2026-12-19 17:22:40 CST（Asia/Shanghai），Saturday', 'durationMs': 18.4}]
+PASS B03 SSE 增量输出 :: 1
+PASS B04 思考过程 reasoning_delta :: 1
+PASS B05 未知智能体 400 :: 400
+PASS B06 空消息 400 :: 400
+PASS B07 非法会话 ID 400 :: 400
+PASS B08 斜杠命令展开 :: [{'name': 'review', 'arguments': '检查登录模块', 'description': '审查当前改动或指定范围的风险'}]
+PASS B09 写文件触发审批并允许 :: {'prompt': True, 'status': 200}
+PASS B10 审批允许后工具成功 :: [{'callId': 'call_0392f5b7', 'name': 'write_file', 'category': 'file', 'isError': False, 'denied': False, 'status': 'Succeeded', 'errorCode': 'OK', 'attempts': 1, 'truncated': False, 'resultChars': 25, 'preview': '已写入 mock-demo.txt（44 字符）。', 'result': '已写入 mock-demo.txt（44 字符）。', 'durationMs': 21.3}]
+PASS B11 审批拒绝后工具未执行 :: [{'callId': 'call_b86a142f', 'name': 'write_file', 'category': 'file', 'isError': True, 'denied': True, 'status': 'Denied', 'errorCode': 'APPROVAL_DENIED', 'attempts': 0, 'truncated': False, 'resultChars': 47, 'preview': '审批被拒绝，工具未执行。', 'result': '错误：该工具调用需要用户审批，但被拒绝。请不要重复尝试，改为向用户说明需要授权或选择只读方案。', 'durationMs': 8.4}]
+PASS B12 审批超时自动拒绝且收尾 :: {'elapsed': 8.1, 'end': [{'callId': 'call_df4afbba', 'name': 'write_file', 'category': 'file', 'isError': True, 'denied': True, 'status': 'Denied', 'errorCode': 'APPROVAL_DENIED', 'attempts': 0, 'truncated': False, 'resultChars': 47, 'preview': '审批被拒绝，工具未执行。', 'result': '错误：该工具调用需要用户审批，但被拒绝。请不要重复尝试，改为向用户说明需要授权或选择只读方案。', 'durationMs': 7998.3}]}
+PASS B13 反问挂起并返回问题 ID :: elicit_41c4501a648b
+PASS B14 SSE 心跳持续发送（>=2 次） :: 3
+PASS B15 主动取消接口生效或运行已自行结束 :: {'status': 409, 'body': {'error': '会话当前没有运行中的任务。'}}
+PASS B16 断流后回答进入 resume 分支 :: {'accepted': True, 'live': False, 'dismissed': False, 'resume': True, 'sessionId': '4944332ebce5'}
+PASS B17 断流续跑完成并写入历史 :: ['run_start', 'model_request', 'delta', 'run_complete', 'done']
+PASS B18 续跑后 pending 清空、消息完整 :: {'mc': 4}
+PASS B19 多题反问逐题回答并完成 :: {'count': 4, 'status': 200}
+PASS B20 todo 工具执行 :: ['todos_add']
+PASS B21 技能渐进披露 list/load/read/script :: ['list_skills', 'load_skill', 'read_skill_resource', 'run_skill_script']
+PASS B22 技能脚本经审批后真实执行 :: [{'callId': 'call_7112b392', 'name': 'run_skill_script', 'category': 'skill', 'isError': False, 'denied': False, 'status': 'Succeeded', 'errorCode': 'OK', 'attempts': 1, 'truncated': False, 'resultChars': 457, 'preview': 'exit_code=0 --- stdout --- usage: search.py [-h] [--limit LIMIT] [--timeout TIMEOUT]                  [--source {auto,bing,github}] [--deep]                  [q…', 'result': 'exit_code=0\n--- stdout ---\nusage: search.py [-h] [--limit LIMIT] [--timeout TIMEOUT]\n                 [--source {auto,bing,github}] [--deep]\n                 [query ...]\n\nFast web search (Bing primary/backup)\n\npositional arguments:\n  query                 查询词；多个词会自动拼接\n\noptions:\n  -h, --help            show this help message and exit\n  --limit LIMIT\n  --timeout TIMEOUT\n  --source {auto,bing,github}\n  --deep                抓取前 2 条正文摘要（更慢）\n\n--- stderr ---\n', 'durationMs': 211.5}]
+PASS B23 后台子智能体派生与结果回读 :: ['background_spawn', 'background_result']
+PASS B24 后台任务 API 可见 :: 200
+PASS B25 检查点已生成 :: 3
+PASS B26 回滚缩短历史并删除工具新建文件 :: {'status': 200, 'mc': 3, 'before': 4}
+PASS B27 超预算触发上下文压缩 :: [{'removedMessages': 1, 'remainingMessages': 2, 'reason': 'context_budget', 'beforeTokens': 3782, 'afterTokens': 2495, 'targetTokens': 1000}, {'removedMessages': 1, 'remainingMessages': 2, 'reason': 'run_end', 'beforeTokens': 3703, 'afterTokens': 2495, 'targetTokens': 1000}]
+PASS B28 stdio MCP 进程被杀后自动重连 :: [{'callId': 'call_86547026', 'name': 'demo__get_current_time', 'category': 'mcp', 'isError': False, 'denied': False, 'status': 'Succeeded', 'errorCode': 'OK', 'attempts': 1, 'truncated': False, 'resultChars': 47, 'preview': '2026-12-19 17:23:10 CST（Asia/Shanghai），Saturday', 'result': '2026-12-19 17:23:10 CST（Asia/Shanghai），Saturday', 'durationMs': 93.3}]
+PASS B29 HTTP MCP 配置创建 :: 200
+PASS B30 HTTP MCP 连接与工具发现 :: {'status': 200, 'server': 'e2e-http-mcp', 'error': None}
+PASS B31 HTTP MCP 工具真实调用 :: ['httpdemo672159__get_current_time']
+PASS B32 HTTP MCP 配置删除 :: 200
+PASS B33 智能体档案配置 4 个 :: ['default', 'coder', 'planner', 'researcher']
+PASS B34 审计记录包含登录/角色/用户操作 :: ['login.success', 'user.create', 'role.create', 'login.failed', 'login.success']
+PASS B35 健康检查 :: {'status': 'ok', 'time': '2026-12-19T09:23:12.0716552+00:00', 'instance': 'team-10-4c2pt-26944', 'startedAt': '2026-12-19T09:22:35.6749251+00:00', 'startupMs': 2515, 'uptimeSeconds': 36, 'provider': 'openai', 'model': 'gpt-4o-mini', 'mock': True, 'approvalMode': 'readonly', 'profiles': ['default', 'coder', 'planner', 'researcher'], 'database': {'provider': 'sqlite', 'connection': 'Data Source=/tmp/harness-opt-172234.db;', 'sqlitePath': '/tmp/harness-opt-172234.db', 'schemaVersion': 21}}
+
+SUMMARY 46/46 (100.0%)

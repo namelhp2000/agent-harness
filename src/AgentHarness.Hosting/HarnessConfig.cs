@@ -799,6 +799,15 @@ public sealed class ApprovalRuleSettings
 
     /// <summary>allow | deny。</summary>
     public string Decision { get; set; } = "allow";
+
+    /// <summary>global | agent | session；静态配置默认 global。</summary>
+    public string? ScopeKind { get; set; }
+
+    public string? ScopeId { get; set; }
+
+    public DateTimeOffset? ExpiresAt { get; set; }
+
+    public string? CreatedBy { get; set; }
 }
 
 public sealed class CompactionSettings

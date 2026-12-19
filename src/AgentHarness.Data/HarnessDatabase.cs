@@ -24,7 +24,7 @@ public sealed record TransactionProbeResult(bool RolledBack, bool Committed, int
 /// </summary>
 public sealed class HarnessDatabase : IDisposable
 {
-    public const int SchemaVersion = 20;
+    public const int SchemaVersion = 21;
 
     private static readonly Regex PasswordPattern = new(
         @"(?i)\b(password|pwd)\s*=\s*[^;]*",
@@ -173,6 +173,7 @@ public sealed class HarnessDatabase : IDisposable
             typeof(OperationLogEntity),
             typeof(NotificationEntity),
             typeof(NotificationReadEntity),
+            typeof(BackgroundTaskEntity),
             typeof(DictTypeEntity),
             typeof(DictItemEntity),
             typeof(SystemParameterEntity));
@@ -270,6 +271,12 @@ public sealed class HarnessDatabase : IDisposable
         if (previousVersion < 20)
         {
             this.Log?.Invoke("数据库已升级到 schema v20：会话事件/快照表已就绪，旧会话将在启动时幂等回填。");
+        }
+
+        // v21：审批规则支持作用域（全局/智能体/会话）与过期时间；后台任务表上线，任务状态可跨重启查询。
+        if (previousVersion < 21)
+        {
+            this.BackfillVersion21();
         }
 
         this.SetMeta("schema.version", SchemaVersion.ToString());
@@ -752,6 +759,35 @@ public sealed class HarnessDatabase : IDisposable
         catch (Exception ex)
         {
             this.Warning = "schema v16 字典/参数菜单授权初始化失败：" + ex.Message;
+            this.Log?.Invoke(this.Warning);
+        }
+    }
+
+    /// <summary>
+    /// v21：审批规则新增作用域（global/agent/session）、过期时间与创建人；后台任务表上线。
+    /// CodeFirst 自动加列，历史规则的作用域需要显式回填为 global（否则按空值参与作用域匹配会被忽略）。
+    /// </summary>
+    private void BackfillVersion21()
+    {
+        try
+        {
+            if (this._db.DbMaintenance.IsAnyTable("ah_approval_rules", false))
+            {
+                int updated = this._db.Updateable<ApprovalRuleEntity>()
+                    .SetColumns(row => new ApprovalRuleEntity { ScopeKind = "global" })
+                    .Where(row => row.ScopeKind == null || row.ScopeKind == string.Empty)
+                    .ExecuteCommand();
+                if (updated > 0)
+                {
+                    this.Log?.Invoke($"schema v21：{updated} 条历史审批规则回填作用域为 global（永久生效，可按需撤销）。");
+                }
+            }
+
+            this.Log?.Invoke("数据库已升级到 schema v21：审批规则作用域/过期时间与后台任务持久化表已就绪。");
+        }
+        catch (Exception ex)
+        {
+            this.Warning = "schema v21 审批规则作用域回填失败：" + ex.Message;
             this.Log?.Invoke(this.Warning);
         }
     }

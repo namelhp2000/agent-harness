@@ -14,23 +14,53 @@ public sealed class ApprovalRuleRepository
 
     public Task<int> CountAsync() => this._database.Db.Queryable<ApprovalRuleEntity>().CountAsync();
 
-    public async Task AddAsync(string? tool, string? category, bool allow)
+    public async Task<long> AddAsync(
+        string? tool,
+        string? category,
+        bool allow,
+        string? scopeKind = null,
+        string? scopeId = null,
+        DateTimeOffset? expiresAt = null,
+        string? createdBy = null)
     {
         string decision = allow ? "allow" : "deny";
-        bool exists = await this._database.Db.Queryable<ApprovalRuleEntity>().AnyAsync(x =>
-            x.ToolPattern == tool && x.Category == category && x.Decision == decision).ConfigureAwait(false);
-        if (exists)
+        string scope = ApprovalScopes.Normalize(scopeKind);
+        string? normalizedScopeId = scope == ApprovalScopes.Global ? null : scopeId;
+        List<ApprovalRuleEntity> existing = await this._database.Db.Queryable<ApprovalRuleEntity>()
+            .Where(x => x.ToolPattern == tool && x.Category == category && x.Decision == decision &&
+                        (x.ScopeKind == null ? ApprovalScopes.Global : x.ScopeKind) == scope &&
+                        x.ScopeId == normalizedScopeId)
+            .ToListAsync().ConfigureAwait(false);
+        if (existing.Count > 0)
         {
-            return;
+            return existing[0].Id;
         }
 
-        await this._database.Db.Insertable(new ApprovalRuleEntity
+        var entity = new ApprovalRuleEntity
         {
             ToolPattern = tool,
             Category = category,
             Decision = decision,
+            ScopeKind = scope,
+            ScopeId = normalizedScopeId,
+            ExpiresAt = expiresAt?.UtcDateTime,
+            CreatedBy = createdBy,
             CreatedAt = DateTime.UtcNow,
-        }).ExecuteCommandAsync().ConfigureAwait(false);
+        };
+        entity.Id = await this._database.Db.Insertable(entity).ExecuteReturnIdentityAsync().ConfigureAwait(false);
+        return entity.Id;
+    }
+
+    public async Task<bool> RemoveByIdAsync(long id)
+    {
+        if (id <= 0)
+        {
+            return false;
+        }
+
+        return await this._database.Db.Deleteable<ApprovalRuleEntity>()
+            .Where(row => row.Id == id)
+            .ExecuteCommandAsync().ConfigureAwait(false) > 0;
     }
 
     public async Task<bool> RemoveAsync(string? tool, string? category, bool? allow)
@@ -61,6 +91,10 @@ public sealed class ApprovalRuleRepository
                 ToolPattern = rule.ToolPattern,
                 Category = rule.Category,
                 Decision = rule.Allow ? "allow" : "deny",
+                ScopeKind = rule.EffectiveScope,
+                ScopeId = rule.EffectiveScope == ApprovalScopes.Global ? null : rule.ScopeId,
+                ExpiresAt = rule.ExpiresAt?.UtcDateTime,
+                CreatedBy = rule.CreatedBy,
                 CreatedAt = DateTime.UtcNow,
             }).ToList();
 
@@ -73,6 +107,13 @@ public sealed class ApprovalRuleRepository
         });
 
     public static ApprovalRule ToRule(ApprovalRuleEntity entity)
-        => new(entity.ToolPattern, entity.Category,
-            !string.Equals(entity.Decision, "deny", StringComparison.OrdinalIgnoreCase));
+        => new(
+            entity.ToolPattern,
+            entity.Category,
+            !string.Equals(entity.Decision, "deny", StringComparison.OrdinalIgnoreCase),
+            entity.ScopeKind,
+            entity.ScopeId,
+            entity.ExpiresAt is { } expiresAt ? new DateTimeOffset(DateTime.SpecifyKind(expiresAt, DateTimeKind.Utc), TimeSpan.Zero) : null,
+            entity.CreatedBy,
+            entity.Id);
 }

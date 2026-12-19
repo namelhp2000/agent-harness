@@ -220,6 +220,23 @@ public sealed class SqlSugarSessionEventStore : ISessionEventStore
             counts.ToDictionary(item => item.Type, item => (int)item.Count, StringComparer.Ordinal));
     }
 
+    public async Task<int> TruncateAfterAsync(
+        string sessionId,
+        long seq,
+        CancellationToken cancellationToken = default)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        int removed = await this._database.Db.Deleteable<SessionEventEntity>()
+            .Where(row => row.SessionId == sessionId && row.Seq > seq)
+            .ExecuteCommandAsync()
+            .ConfigureAwait(false);
+        await this._database.Db.Deleteable<SessionSnapshotEntity>()
+            .Where(row => row.SessionId == sessionId && row.Seq > seq)
+            .ExecuteCommandAsync()
+            .ConfigureAwait(false);
+        return removed;
+    }
+
     public async Task DeleteAsync(string sessionId, CancellationToken cancellationToken = default)
     {
         cancellationToken.ThrowIfCancellationRequested();

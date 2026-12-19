@@ -399,6 +399,22 @@ public sealed class ApprovalRuleEntity
     [SugarColumn(ColumnName = nameof(Decision), Length = 16, DefaultValue = "'allow'", ColumnDescription = "allow/deny")]
     public string Decision { get; set; } = "allow";
 
+    /// <summary>作用域：global / agent / session；旧数据升级时回填为 global。</summary>
+    [SugarColumn(ColumnName = nameof(ScopeKind), Length = 16, DefaultValue = "'global'", IsNullable = true, ColumnDescription = "作用域：global/agent/session")]
+    public string? ScopeKind { get; set; }
+
+    /// <summary>作用域标识：agentId 或 sessionId；global 时为空。</summary>
+    [SugarColumn(ColumnName = nameof(ScopeId), Length = 64, IsNullable = true, ColumnDescription = "作用域标识：agentId/sessionId")]
+    public string? ScopeId { get; set; }
+
+    /// <summary>规则过期时间（UTC）；为空表示不过期（仅管理员显式配置）。</summary>
+    [SugarColumn(ColumnName = nameof(ExpiresAt), IsNullable = true, ColumnDescription = "过期时间（UTC）")]
+    public DateTime? ExpiresAt { get; set; }
+
+    /// <summary>创建人用户名，便于审计与撤销。</summary>
+    [SugarColumn(ColumnName = nameof(CreatedBy), Length = 64, IsNullable = true, ColumnDescription = "创建人")]
+    public string? CreatedBy { get; set; }
+
     /// <summary>系统内置审批规则：force 重置时还原，用户新增规则不受影响。</summary>
     [SugarColumn(ColumnName = nameof(IsSystem), DefaultValue = "0", ColumnDescription = "是否系统内置")]
     public bool IsSystem { get; set; }
@@ -409,6 +425,53 @@ public sealed class ApprovalRuleEntity
 
     [SugarColumn(ColumnName = nameof(CreatedAt), ColumnDescription = "创建时间（UTC，应用写入）")]
     public DateTime CreatedAt { get; set; } = DateTime.UtcNow;
+}
+
+/// <summary>后台子智能体任务：状态落库，进程重启后仍可查询；运行中的任务在启动时标记为 interrupted。</summary>
+[SugarTable("ah_background_tasks", "后台子智能体任务")]
+public sealed class BackgroundTaskEntity
+{
+    [SugarColumn(ColumnName = nameof(Id), Length = 64, IsPrimaryKey = true, ColumnDescription = "任务 ID（bg-0001）")]
+    public string Id { get; set; } = string.Empty;
+
+    [SugarColumn(ColumnName = nameof(Title), Length = 200, ColumnDescription = "任务标题")]
+    public string Title { get; set; } = string.Empty;
+
+    [SugarColumn(ColumnName = nameof(Prompt), ColumnDataType = "TEXT", ColumnDescription = "任务提示词")]
+    public string Prompt { get; set; } = string.Empty;
+
+    [SugarColumn(ColumnName = nameof(AgentId), Length = 64, IsNullable = true, ColumnDescription = "智能体档案 ID")]
+    public string? AgentId { get; set; }
+
+    [SugarColumn(ColumnName = nameof(OwnerSessionId), Length = 64, IsNullable = true, ColumnDescription = "父会话 ID")]
+    public string? OwnerSessionId { get; set; }
+
+    [SugarColumn(ColumnName = nameof(Status), Length = 24, ColumnDescription = "queued/running/completed/failed/cancelled/timedout/interrupted")]
+    public string Status { get; set; } = "queued";
+
+    [SugarColumn(ColumnName = nameof(ChildSessionId), Length = 64, IsNullable = true, ColumnDescription = "子会话 ID")]
+    public string? ChildSessionId { get; set; }
+
+    [SugarColumn(ColumnName = nameof(Result), ColumnDataType = "TEXT", IsNullable = true, ColumnDescription = "任务结果")]
+    public string? Result { get; set; }
+
+    [SugarColumn(ColumnName = nameof(Error), ColumnDataType = "TEXT", IsNullable = true, ColumnDescription = "错误信息")]
+    public string? Error { get; set; }
+
+    [SugarColumn(ColumnName = nameof(Depth), ColumnDescription = "派生深度")]
+    public int Depth { get; set; }
+
+    [SugarColumn(ColumnName = nameof(CreatedAt), ColumnDescription = "创建时间（UTC）")]
+    public DateTime CreatedAt { get; set; } = DateTime.UtcNow;
+
+    [SugarColumn(ColumnName = nameof(StartedAt), IsNullable = true, ColumnDescription = "开始时间（UTC）")]
+    public DateTime? StartedAt { get; set; }
+
+    [SugarColumn(ColumnName = nameof(CompletedAt), IsNullable = true, ColumnDescription = "完成时间（UTC）")]
+    public DateTime? CompletedAt { get; set; }
+
+    [SugarColumn(ColumnName = nameof(UpdatedAt), ColumnDescription = "更新时间（UTC）")]
+    public DateTime UpdatedAt { get; set; } = DateTime.UtcNow;
 }
 
 /// <summary>元数据表：schema 版本与各类配置的 seed 标记。</summary>

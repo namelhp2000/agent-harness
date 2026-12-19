@@ -495,12 +495,33 @@ Microsoft.Extensions.AI ChatClient（OpenAI 兼容 / Mock）
 | R14 | 低 | 审计未覆盖审批明细 | 增加审批审计事件 |
 
 > 本次修复已关闭：技能脚本沙箱误拒、SSE 心跳写循环异常、断流不取消/无取消接口、反问等待槽泄漏。详见优化日志。
+>
+> 第二轮复核已关闭 R3/R5/R6/R7/R9（审批作用域、压缩目标、回滚截断、后台持久化、pending 归属），证据与残留说明见第 5 节。
 
 ---
 
-## 5. 结论
+## 5. 第二轮优化复核（五项残留风险）
+
+| 项 | 判定 | 关键实现 | 运行证据 |
+|---|---|---|---|
+| 1. 审批“总是允许”过粗 | **已优化** | `ApprovalScopes` + 作用域/过期/创建人字段（`ApprovalRules.cs:4`、`:24`、`:41`）；`ShouldPrompt/EvaluateAsync` 按 会话/智能体 匹配（`ApprovalBroker.cs:142`、`:175`）；默认会话 24h，global 需 `approval.rules`（`Program.cs:1109`）；规则查看/新建/撤销均鉴权并审计（`Program.cs:1179`、`:1206`、`:1263`）；删除进程内“会话总是允许”集合，撤销后立即恢复弹窗（`ApprovalBroker.cs:245`） | C02–C13：session 规则不跨会话、agent 规则跨会话、撤销后重弹、global 403、审计 create/revoke |
+| 2. 压缩下限可能超预算 | **已优化（目标）** | 摘要目标改为 `budget<=2?budget:Max(1,Min(budget/2,budget-1))`（`Compaction.cs:271`）；`RemoveOldest` 增加移除上限守卫（`Compaction.cs:342`）；压缩事件新增 `targetTokens` 便于直接验证（`AgentEvents.cs:151`） | 单测 6 组小预算（200–1999）`target<=budget`；C14 预算 1000 时 12 轮全部收尾、`targetTokens=1000`、实际有缩减 |
+| 3. 回滚不截断后续检查点 | **已优化** | `ISessionEventStore.TruncateAfterAsync` 删除目标 Seq 之后的事件与快照（`SessionEvents.cs:126`、`SqlSugarSessionEventStore.cs:223`）；恢复前定位检查点 Seq、截断并移除后续检查点/文件、重置事件游标（`SessionManager.cs:464`–`:489`、`:523`） | C15：回滚到中间检查点后，对“未来”检查点回滚返回 404；C16：连续 6 次回滚历史单调缩短且最终删除工具新建文件 |
+| 4. 后台子任务仅内存态 | **已优化** | `BackgroundTaskEntity` 落库（`Entities.cs:432`），schema v21 建表与旧审批规则回填（`HarnessDatabase.cs:176`、`:770`）；`BackgroundTaskRepository` upsert；管理器启动加载并把 `queued/running` 标记为 `interrupted`（`BackgroundAgents.cs:189`）；派生/运行/完成均持久化（`:224`、`:255`）；Web 启动接入（`WebHostState.cs:331`、`:334`） | D01–D03：重启后 3 个历史任务仍可见、完成结果保留；模拟崩溃的 running 任务变为 `interrupted` 且带错误说明 |
+| 5. 断流 pending 被当回答 | **已优化** | 回答只接受 `/api/sessions/{id}/elicitations/{eid}`，并校验会话归属与问题 ID（`Program.cs:824`）；普通消息开头会作废旧问题并写 `dismissed` 审计，旧 ID 回答返回 409（`Program.cs:653`、`:1608`）；重复/跨会话回答 409 | C17：断流后普通消息正常回复，pending 清空，旧问题回答 409；C18：重复回答 `[200,409]`、跨会话 409 |
+
+### 5.1 设计边界与残留
+
+- **压缩**：`targetTokens` 保证不高于预算，但 `minRetainedMessages` 是硬下限；当保留下限自身超过预算时（Mock 回复很长，2 条约 1152 tokens > 1000），实际 token 仍会高于预算。这是“保留最近上下文”与“预算”的取舍，不再表现为目标大于预算或死循环。
+- **审批**：`approval.rules` 管理接口统一要求权限，普通用户通过审批卡片写入的会话规则默认 24h 过期；目前没有面向普通用户的“我的规则”自助撤销页，需要管理员撤销（或等待过期）。旧的数据库/文件规则在 v21 回填为 global，仍属永久规则，需管理员显式撤销。
+- **后台任务**：优雅停机时运行中任务记为 `cancelled`；只有进程异常退出（行仍为 `running`）才在下次启动标记 `interrupted`。
+- **反问**：普通消息会作废旧 pending，这是产品选择（用户已转向新问题），旧问题不能被“迟到回答”误用。
+
+---
+
+## 6. 结论
 
 - 14 个核心模块的入口、调用链、数据流、异常分支与边界已逐项梳理；关键路径均有文件与行号定位。
 - 系统整体采用“会话 Gate 串行 + 工具管道 + 事件扇出 + 快照/事件双持久化”的架构，扩展点清晰，默认安全边界（路径、审批、RBAC）完整。
-- 第一轮发现的 4 类真实缺陷均已修复并通过第二轮 46/46、第三轮 46/46；剩余风险集中在真实模型/第三方 MCP/OS 沙箱等未验证项，以及审批粒度、压缩策略、回滚分支等可优化点。
-- 建议按 R1/R2 建立外部环境专项回归，按 R3/R5/R6/R7 进入下一迭代。
+- 第一轮发现的 4 类真实缺陷均已修复；第二轮关闭 R3/R5/R6/R7/R9 五项残留风险；第三轮全量回归 77/77、单元测试 46/46。
+- 剩余风险集中在真实模型/第三方 MCP/OS 沙箱等未验证项，以及“保留条数下限导致实际 token 高于预算”的既有设计取舍。
