@@ -1,0 +1,157 @@
+{
+  "queries": [
+    {
+      "query": "AI news",
+      "exit": 0,
+      "stdout_bytes": 1703,
+      "stderr_bytes": 0,
+      "utf8_valid": true,
+      "json_parse": true,
+      "items": 5,
+      "max_snippet_chars": 140,
+      "urls": [
+        "https://www.artificialintelligence-news.com/",
+        "https://techcrunch.com/category/artificial-intelligence",
+        "https://aidaily.fyi/zh",
+        "https://aiweekly.co/",
+        "https://maomu.com/news"
+      ],
+      "sources": [
+        {
+          "name": "https://cn.bing.com",
+          "http_status": 200,
+          "elapsed_ms": 256,
+          "count": 9
+        }
+      ],
+      "conclusion": "原始 JSON 完整可解析"
+    },
+    {
+      "query": "北京 人工智能 最新进展",
+      "exit": 0,
+      "stdout_bytes": 1796,
+      "stderr_bytes": 0,
+      "utf8_valid": true,
+      "json_parse": true,
+      "items": 5,
+      "max_snippet_chars": 85,
+      "urls": [
+        "https://baike.baidu.com/item/%e5%8c%97%e4%ba%ac%e5%b8%82/126069",
+        "http://beijing.gov.cn/",
+        "https://www.beijing.gov.cn/renwen/bjgk",
+        "https://baike.baidu.com/item/%E5%8C%97%E4%BA%AC%E5%9F%8E/32288",
+        "https://map.baidu.com/"
+      ],
+      "sources": [
+        {
+          "name": "https://cn.bing.com",
+          "http_status": 200,
+          "elapsed_ms": 167,
+          "count": 9
+        },
+        {
+          "name": "https://www.bing.com",
+          "http_status": 200,
+          "elapsed_ms": 231,
+          "count": 9
+        }
+      ],
+      "conclusion": "原始 JSON 完整可解析"
+    },
+    {
+      "query": "OpenAI Agents SDK 教程",
+      "exit": 0,
+      "stdout_bytes": 1244,
+      "stderr_bytes": 0,
+      "utf8_valid": true,
+      "json_parse": true,
+      "items": 5,
+      "max_snippet_chars": 138,
+      "urls": [
+        "https://openai.smapply.org/",
+        "https://chatgpt.com/",
+        "https://baike.baidu.com/item/OpenAI/19758408",
+        "https://github.com/openai",
+        "https://chatgpt.com/auth/login"
+      ],
+      "sources": [
+        {
+          "name": "https://cn.bing.com",
+          "http_status": 200,
+          "elapsed_ms": 249,
+          "count": 10
+        }
+      ],
+      "conclusion": "原始 JSON 完整可解析"
+    }
+  ],
+  "synthetic_long": {
+    "chars": 10853,
+    "items": 12,
+    "max_snippet_chars": 400,
+    "legacy_cut_8000": {
+      "limit": 8000,
+      "cut_chars": 8000,
+      "json_parse": false,
+      "json_error": "Unterminated string starting at: line 1 column 7414 (char 7413)",
+      "tail": " 😀🚀，用于验证结构化截断。这是一段很长的摘要，包含中英文与 emoji 😀🚀，用于验证结构化截断。这是一段很长的摘要，",
+      "lost_chars": 2853
+    },
+    "legacy_cut_12000": {
+      "limit": 12000,
+      "cut_chars": 10853,
+      "json_parse": true,
+      "json_error": null,
+      "tail": "emoji 😀🚀，用于验证结构化截断。 #11\", \"source\": \"bing\", \"score\": 14.1}]}",
+      "lost_chars": 0
+    }
+  },
+  "fixed_preview": {
+    "truncated": true,
+    "isJson": true,
+    "parse": true,
+    "originalChars": 11345,
+    "keptChars": 1196,
+    "keptItems": 4,
+    "droppedItems": 8,
+    "error": null
+  },
+  "fixed_preview_text": "{\"query\":\"AI news\",\"count\":4,\"elapsed_ms\":180,\"sources\":[{\"name\":\"https://cn.bing.com\",\"http_status\":200,\"elapsed_ms\":256,\"count\":9}],\"results\":[{\"title\":\"第 0 条：AI 行业动态 \\uD83D\\uDE00 标题测试（超长标题）（超长标题）（超长标题）（超长标题）（超长标题）（超长标题）（超长标题）（超长标题）\",\"url\":\"https://example.com/news/0\",\"snippet\":\"这是一段很长的摘要，包含中英文与 emo…\",\"snippetTruncated\":true,\"source\":\"bing\",\"score\":3.1},{\"title\":\"第 1 条：AI 行业动态 \\uD83D\\uDE00 标题测试（超长标题）（超长标题）（超长标题）（超长标题）（超长标题）（超长标题）（超长标题）（超长标题）\",\"url\":\"https://example.com/news/1\",\"snippet\":\"这是一段很长的摘要，包含中英文与 emo…\",\"snippetTruncated\":true,\"source\":\"bing\",\"score\":4.1},{\"title\":\"第 2 条：AI 行业动态 \\uD83D\\uDE00 标题测试（超长标题）（超长标题）（超长标题）（超长标题）（超长标题）（超长标题）（超长标题）（超长标题）\",\"url\":\"https://example.com/news/2\",\"snippet\":\"这是一段很长的摘要，包含中英文与 emo…\",\"snippetTruncated\":true,\"source\":\"bing\",\"score\":5.1},{\"title\":\"第 3 条：AI 行业动态 \\uD83D\\uDE00 标题测试（超长标题）（超长标题）（超长标题）（超长标题）（超长标题）（超长标题）（超长标题）（超长标题）\",\"url\":\"https://example.com/news/3\",\"snippet\":\"这是一段很长的摘要，包含中英文与 emo…\",\"snippetTruncated\":true,\"source\":\"bing\",\"score\":6.1}],\"truncation\":{\"originalChars\":11345,\"keptChars\":856,\"keptItems\":4,\"droppedItems\":8,\"reason\":\"spill\",\"snippetChars\":20,\"spillId\":\"spill-repro123456\",\"recoverable\":true,\"readWith\":\"read_tool_result\"}}",
+  "legacy_cut": [
+    {
+      "limit": 8000,
+      "cut_chars": 1429,
+      "json_parse": true,
+      "json_error": null,
+      "tail": "全限制：从下一代 Opus 模型起，将屏 … 阅读更多\",\"source\":\"bing\",\"score\":5.7}]}\n",
+      "lost_chars": 0
+    },
+    {
+      "limit": 12000,
+      "cut_chars": 1429,
+      "json_parse": true,
+      "json_error": null,
+      "tail": "全限制：从下一代 Opus 模型起，将屏 … 阅读更多\",\"source\":\"bing\",\"score\":5.7}]}\n",
+      "lost_chars": 0
+    }
+  ],
+  "http_fetch": {
+    "url": "https://www.gnu.org/licenses/gpl-3.0.txt",
+    "status": 200,
+    "content_length_header": 35149,
+    "captured_chars": 35149,
+    "captured_bytes": 35149,
+    "legacy_8000": {
+      "kept_chars": 8000,
+      "lost_chars": 27149,
+      "tail": "ission to run the unmodified Program.  The output from running a\ncovered work is",
+      "complete_document": false
+    }
+  },
+  "conclusion": [
+    "web-search 脚本原始输出为合法 JSON；正常 5 条结果约 1.4KB，不会被 12k 阈值截断。",
+    "长 snippet / 多结果场景下，旧实现按 8000/12000 字符裸切会切断 JSON 字符串，导致不可解析、URL/snippet 丢失。",
+    "截图中的不可用内容来自 http_get 在工具层按 8000 字符裸切 HTML/RSS，投影层再按 spill 阈值判断时已是残缺文本，无法落盘、也无法按条目恢复。",
+    "本轮改为工具捕获 ≥ spill 阈值 + 结构化预览 + spillId 回读；fixed_preview 为真实 .NET 输出证据。"
+  ]
+}

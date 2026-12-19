@@ -109,6 +109,12 @@ public sealed class ToolExecutionContext
 
     public int ResultChars { get; set; }
 
+    /// <summary>截断后模型实际看到的字符数（未截断时等于 ResultChars）。</summary>
+    public int KeptChars { get; set; }
+
+    /// <summary>截断原因：spill / result_limit / tool_capture / compaction；未截断为 null。</summary>
+    public string? TruncationReason { get; set; }
+
     /// <summary>超长结果落盘后的引用标识（未落盘为 null），用于按标识回读。</summary>
     public string? SpillId { get; set; }
 

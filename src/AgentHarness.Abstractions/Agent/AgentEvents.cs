@@ -73,6 +73,12 @@ public sealed record ToolCallCompletedEvent(string CallId, string ToolName, bool
     /// <summary>截断前的结果字符数。</summary>
     public int ResultChars { get; init; }
 
+    /// <summary>截断后模型实际看到的字符数（未截断时等于 <see cref="ResultChars"/>）。</summary>
+    public int KeptChars { get; init; }
+
+    /// <summary>截断原因：spill / result_limit / tool_capture / compaction；未截断为 null。</summary>
+    public string? TruncationReason { get; init; }
+
     /// <summary>超长结果落盘引用标识（未落盘为 null），供前端/模型按标识回读。</summary>
     public string? SpillId { get; init; }
 }

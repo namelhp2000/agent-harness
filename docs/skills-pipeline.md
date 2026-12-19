@@ -440,3 +440,49 @@ appsettings 中的智能体无法在页面修改，删除结果会返回告警�
 - 快速失败与超时策略未改：仍是单次调用、整体 deadline 与源码级超时。
 - Windows 上 `cmd` / 原生工具输出 GBK 不在技能链路内（技能脚本由解释器直接执行）。
 - 响应头声明 GB 且正文也是 GB 时仍按 GB18030 解码；只有“声明 GB、正文可严格 UTF-8 且 GB 解读出现乱码字”才切换到 UTF-8。
+
+## 13. web-search / http_get 结果截断链路修复（2026-12-19）
+
+### 13.1 现象与定位结论
+
+用户反馈 web-search 检索结果“被截断、内容不完整/不可用”。按链路逐段复现后结论如下：
+
+| 段位 | 旧行为 | 是否截断 |
+| --- | --- | --- |
+| `skills/web-search/scripts/search.py` | 5 条结果约 1.4–1.8KB 合法 JSON | 否 |
+| `SkillScriptRunner` stdout | 20,000 字符上限，UTF-8 安全 | 正常检索不触发 |
+| `http_get` 工具层 | 按 `max_chars`（模型可传 8000）或默认 12,000 **裸切**，追加 `[内容已截断]` | **是（根因）** |
+| `ToolResultProjectionMiddleware` | spill 阈值 12,000；但收到的已是残缺文本，且长度 ≤ 12,000 时不会落盘 | 无法补救 |
+| `TextTruncation` | UTF-16 安全，但只按字符切，不识别 JSON | 截断后 JSON 不可解析 |
+| 模型上下文/压缩 | `PruneToolResults` 固定 500 字符裸切 | 压缩后再次不可解析 |
+| SSE/前端 | 展示截断文本，无 `keptChars/truncationReason`，无“可读取”提示 | 用户看到“截断但拿不到全文” |
+
+证据：`docs/validation/web-search-truncation.json`
+- 真实查询 `AI news` / `北京 人工智能 最新进展` 输出 1.6–1.8KB，`json_parse=true`，5 条 URL 完整；
+- 真实大页面 `rfc9110.txt` 502,960 字符，旧实现只保留 8,000/12,000 字符；
+- 构造 11,345 字符、12 条、400 字 snippet 的搜索 JSON，旧实现 8,000 字符处裸切后 `json_parse=false`。
+
+### 13.2 修复
+
+1. **统一预算**（`ToolOutputBudget`）：spill 启用时工具层捕获全文/高档位（http 全文、shell/技能 200k），
+   不再让工具层在投影前把结果切到阈值以下；`max_chars` 只作为预览偏好，不再造成不可恢复的丢失。
+2. **结构化截断**（`StructuredTruncation`）：
+   - web-search JSON 保留顶层 `query/count/sources`，`results` 按完整条目保留；
+   - URL/标题优先，snippet 按字段截断；放不下时先逐步收缩 snippet（200→20），最后才丢尾部条目；
+   - 无法解析时回退 UTF-16 安全截断；
+   - 统一输出 `truncation { originalChars, keptChars, keptItems, droppedItems, reason, snippetChars, spillId, recoverable, readWith }`。
+   - 技能脚本的 `exit_code/stdout/stderr` 信封会先定位 stdout 里的 JSON，再结构化截断并拼回信封。
+3. **spill 预览可解析**：预览本身是合法 JSON（或带明确元数据的文本），并标注“完整内容已落盘、可用
+   `read_tool_result` 读取”；完整原文（含 URL）在 `.harness/tool-results/spill-*.txt`。
+4. **压缩/溢出裁剪**改用结构化预览，压缩后仍是合法 JSON，`spillId` 保留。
+5. **沙箱环境**：`ProcessToolSandbox` 白名单补充 `HTTP_PROXY/HTTPS_PROXY/ALL_PROXY/NO_PROXY`
+   （非密钥），修复“本机脚本能联网、沙箱内超时”的隐蔽问题。
+6. **前端**：工具卡新增 `已截断` / `可读取` 轻量标记与“原始 N / 保留 M / spillId”提示，不改变旧字段渲染。
+7. **观测**：`ToolCallCompletedEvent` 追加 `KeptChars/TruncationReason`，SSE `tool_end` 与
+   `tool_result` 会话事件同步；投影层记录原长度、预览长度、spillId。
+
+### 13.3 兼容与限制
+
+- 小结果（未超阈值）输出与旧版本完全一致；未启用 spill 时退回原工具截断。
+- `http_get` 在 spill 启用时忽略 `max_chars` 的“硬截断”语义（仍接受参数），以保证全文可回读。
+- 工具层仍受 `MaxResponseBytes`（默认 2MB）与 spill 单条上限约束。

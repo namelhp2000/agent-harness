@@ -366,6 +366,8 @@ public sealed class SseEventSink : IAgentEventSink
             attempts = e.Attempts,
             truncated = e.Truncated,
             resultChars = e.ResultChars,
+            keptChars = e.KeptChars,
+            truncationReason = e.TruncationReason,
             spillId = e.SpillId,
             preview = e.ResultPreview,
             result = e.ResultText ?? e.ResultPreview,

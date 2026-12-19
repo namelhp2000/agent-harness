@@ -7,7 +7,20 @@ namespace AgentHarness.Core.Tools;
 
 public sealed class HttpToolsOptions
 {
+    /// <summary>工具层捕获上限（字符）；0 表示不按字符截断，仅受 <see cref="MaxResponseBytes"/> 约束。</summary>
     public int MaxChars { get; set; } = 12000;
+
+    /// <summary>
+    /// 捕获全文（仅受 <see cref="MaxResponseBytes"/> 约束）：spill 启用时由宿主开启，
+    /// 让完整内容进入投影层落盘，模型只看预览并按 spillId 回读。
+    /// </summary>
+    public bool CaptureFull { get; set; }
+
+    /// <summary>
+    /// 参数 max_chars 的下限：spill 启用时由宿主设为「spill 阈值 + 预览预算」，
+    /// 避免模型传入过小值导致结果在进入投影前被裸切、无法落盘。
+    /// </summary>
+    public int MinCaptureChars { get; set; }
 
     /// <summary>响应体读取上限，避免大文件占满内存。</summary>
     public long MaxResponseBytes { get; set; } = 2_000_000;
@@ -60,7 +73,7 @@ public sealed class HttpTools
         AIFunctionFactory.Create(
             this.HttpGet,
             "http_get",
-            "抓取一个 http/https 页面或接口，返回文本内容（自动截断）。仅用于读取公开资料。",
+            "抓取一个 http/https 页面或接口，返回文本内容；结果过长会自动落盘并返回结构化预览（可用 read_tool_result 读取完整内容）。仅用于读取公开资料。",
             requiresApproval: true,
             category: "network",
             parallelSafe: true),
@@ -73,7 +86,12 @@ public sealed class HttpTools
             return "错误：只支持 http/https 绝对地址。";
         }
 
-        int limit = maxChars > 0 ? maxChars : this._maxChars;
+        // 模型可传 max_chars 收缩返回量；spill 启用时捕获全文，由投影层负责预览与落盘。
+        int limit = this._options.CaptureFull
+            ? int.MaxValue
+            : maxChars > 0
+                ? Math.Max(maxChars, this._options.MinCaptureChars)
+                : this._maxChars;
         TimeSpan timeout = TimeSpan.FromSeconds(Math.Clamp(this._options.TimeoutSeconds, 1, 300));
         using var timeoutCts = new CancellationTokenSource(timeout);
         try
@@ -160,7 +178,17 @@ public sealed class HttpTools
         }
 
         string body = System.Text.Encoding.UTF8.GetString(buffer.ToArray());
-        string text = body.Length <= maxChars ? body : body[..maxChars] + "\n...[内容已截断]";
+        string text = body;
+        if (maxChars > 0 && body.Length > maxChars)
+        {
+            // UTF-16 安全截断：不切断代理对，并标注原长度/保留长度，避免“看起来完整其实不可用”。
+            text = AgentHarness.Core.Text.TextTruncation.Truncate(
+                body,
+                maxChars,
+                $"\n...[内容已截断：原始 {body.Length} 字符，保留 {maxChars} 字符；" +
+                "完整内容会在结果过长时自动落盘，可用 read_tool_result 读取]");
+        }
+
         if (truncated)
         {
             text += "\n...[响应体超过读取上限]";

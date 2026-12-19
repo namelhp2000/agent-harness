@@ -138,6 +138,21 @@ public sealed class MockChatClient : IChatClient
             return Task.FromResult(ToolCall(httpTool.Name, JsonSerializer.Serialize(new { url })));
         }
 
+        // 真实技能端到端演示：直接运行 web-search 脚本（离线 Mock 也能验证脚本 → spill → 模型回填链路）。
+        if (Contains(text, "网络搜索", "联网搜索", "web-search", "websearch") &&
+            FindTool(options, "run_skill_script") is AITool webSearchTool)
+        {
+            string query = Contains(text, "北京") ? "北京 人工智能 最新进展" : "AI 最新资讯";
+            return Task.FromResult(ToolCall(
+                webSearchTool.Name,
+                JsonSerializer.Serialize(new
+                {
+                    skill = "web-search",
+                    script = "scripts/search.py",
+                    arguments = $"\"{query}\" --limit 5 --timeout 8",
+                })));
+        }
+
         if (Contains(text, "时间", "几点", "time", "date", "日期"))
         {
             AITool? tool = FindTool(options, "time") ?? FindTool(options, "now");

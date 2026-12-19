@@ -50,6 +50,9 @@ public sealed class SessionEventSink : IAgentEventSink
                         ["attempts"] = completed.Attempts,
                         ["truncated"] = completed.Truncated,
                         ["resultChars"] = completed.ResultChars,
+                        ["keptChars"] = completed.KeptChars,
+                        ["truncationReason"] = completed.TruncationReason,
+                        ["spillId"] = completed.SpillId,
                         ["preview"] = Truncate(completed.ResultPreview, 2000),
                     })));
                 break;

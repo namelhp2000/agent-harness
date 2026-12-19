@@ -1323,10 +1323,7 @@ public sealed class ChatClientAgent : AIAgent
                 message.Contents[index] = new FunctionResultContent(
                     result.CallId,
                     result.Name,
-                    Text.TextTruncation.Truncate(
-                        result.Result,
-                        perResultChars,
-                        $"\n...[本次请求已截断，原始长度 {result.Result.Length} 字符]"),
+                    Text.StructuredTruncation.CompactPreview(result.Result, perResultChars, "request_trim"),
                     result.IsError);
                 trimmed++;
             }

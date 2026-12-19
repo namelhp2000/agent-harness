@@ -417,11 +417,15 @@ internal static class CompactionHelper
                     continue;
                 }
 
-                string preview = TextTruncation.Truncate(result.Result, 500);
+                // 结构化压缩：JSON（如 web-search 结果）保留完整条目与 spillId，避免裸切后不可解析。
+                string preview = StructuredTruncation.CompactPreview(
+                    result.Result,
+                    Math.Max(200, thresholdChars),
+                    "compaction");
                 message.Contents[i] = new FunctionResultContent(
                     result.CallId,
                     result.Name,
-                    $"{preview}\n...[工具结果已压缩，原始长度 {result.Result.Length} 字符]",
+                    preview,
                     result.IsError);
                 compacted++;
             }

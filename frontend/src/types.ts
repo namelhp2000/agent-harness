@@ -172,6 +172,16 @@ export interface TimelineItem {
   arguments?: string
   result?: string
   isError?: boolean
+  /** 结果是否被截断（结构化预览或 spill） */
+  truncated?: boolean
+  /** 截断前字符数 */
+  resultChars?: number
+  /** 截断后模型可见字符数 */
+  keptChars?: number
+  /** 截断原因：spill / result_limit / tool_capture / compaction */
+  truncationReason?: string
+  /** 落盘标识；存在时可用 read_tool_result 读取完整内容 */
+  spillId?: string
   durationMs?: number
   status?: 'running' | 'done' | 'error' | 'cancelled' | 'denied'
   /** 是否因审批被拒绝而跳过执行 */

@@ -18,7 +18,7 @@ public sealed class ToolResultSpillOptions
     public int ThresholdChars { get; set; } = 12000;
 
     /// <summary>模型可见的预览字符数。</summary>
-    public int PreviewChars { get; set; } = 1200;
+    public int PreviewChars { get; set; } = 2000;
 
     /// <summary>单个 spill 文件最多保留的字符数（超出截断并标注）。</summary>
     public int MaxPerFileChars { get; set; } = 1_000_000;

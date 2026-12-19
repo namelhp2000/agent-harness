@@ -1027,6 +1027,11 @@ function handleEvent(event: string, data: Record<string, any>) {
         item.denied = denied
         item.category = data.category || item.category
         item.durationMs = data.durationMs
+        item.truncated = Boolean(data.truncated)
+        item.resultChars = data.resultChars == null ? undefined : Number(data.resultChars)
+        item.keptChars = data.keptChars == null ? undefined : Number(data.keptChars)
+        item.truncationReason = data.truncationReason || undefined
+        item.spillId = data.spillId || undefined
       } else {
         // 审批被拒绝时后端只发 tool_end（没有 tool_start），这里补一张结果卡片。
         timeline.value.push({
@@ -1041,6 +1046,11 @@ function handleEvent(event: string, data: Record<string, any>) {
           status,
           denied,
           durationMs: data.durationMs,
+          truncated: Boolean(data.truncated),
+          resultChars: data.resultChars == null ? undefined : Number(data.resultChars),
+          keptChars: data.keptChars == null ? undefined : Number(data.keptChars),
+          truncationReason: data.truncationReason || undefined,
+          spillId: data.spillId || undefined,
         })
       }
       scheduleScroll()

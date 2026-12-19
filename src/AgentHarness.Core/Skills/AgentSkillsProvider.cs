@@ -17,6 +17,9 @@ public sealed class AgentSkillsProviderOptions
 
     public int MaxSkillBodyChars { get; set; } = 24000;
 
+    /// <summary>脚本输出返回给模型的字符上限；spill 启用时由宿主抬到阈值之上。</summary>
+    public int MaxScriptResultChars { get; set; } = 20_000;
+
     public TimeSpan ScriptTimeout { get; set; } = TimeSpan.FromSeconds(60);
 
     /// <summary>脚本执行沙箱；为空时按技能目录创建默认进程沙箱。</summary>
@@ -64,7 +67,8 @@ public sealed class AgentSkillsProvider : AIContextProvider
             this._options.EnableScripts,
             this._options.ScriptTimeout,
             logger,
-            this._options.Sandbox);
+            this._options.Sandbox,
+            this._options.MaxScriptResultChars);
     }
 
     public IReadOnlyList<AgentSkill> Skills => this._source.Skills;
@@ -251,7 +255,7 @@ public sealed class AgentSkillsProvider : AIContextProvider
             try
             {
                 string output = await found.ContentProvider.RunScriptAsync(found, script, arguments).ConfigureAwait(false);
-                return Truncate(output, Math.Max(this._options.MaxSkillBodyChars, 12000));
+                return Truncate(output, Math.Max(this._options.MaxSkillBodyChars, this._options.MaxScriptResultChars));
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidOperationException or NotSupportedException)
             {
@@ -305,23 +309,25 @@ public sealed class SkillScriptRunner
     /// <summary>stdout/stderr 各自最多保留的字符数，防止脚本刷屏把内存打满。</summary>
     private const int MaxCapturedChars = 200_000;
 
-    /// <summary>返回给模型的正文上限。</summary>
-    private const int MaxResultChars = 20_000;
-
     private readonly bool _enabled;
     private readonly TimeSpan _timeout;
     private readonly IHarnessLogger _logger;
     private readonly IToolSandbox? _sandbox;
 
+    /// <summary>返回给模型的正文上限（spill 启用时可高于默认 20k）。</summary>
+    private readonly int _maxResultChars;
+
     public SkillScriptRunner(
         bool enabled,
         TimeSpan? timeout = null,
         IHarnessLogger? logger = null,
-        IToolSandbox? sandbox = null)
+        IToolSandbox? sandbox = null,
+        int maxResultChars = 20_000)
     {
         this._enabled = enabled;
         this._timeout = timeout ?? TimeSpan.FromSeconds(60);
         this._logger = logger ?? new ConsoleHarnessLogger();
+        this._maxResultChars = Math.Clamp(maxResultChars <= 0 ? 20_000 : maxResultChars, 1000, MaxCapturedChars);
         // 未注入时按技能目录创建默认进程沙箱：技能脚本与命令工具走同一契约。
         this._sandbox = sandbox;
     }
@@ -391,7 +397,7 @@ public sealed class SkillScriptRunner
             ? $"\n...[输出超过 {MaxCapturedChars} 字符已截断]"
             : string.Empty;
         string body = $"exit_code={result.ExitCode}\n--- stdout ---\n{result.StdOut}\n--- stderr ---\n{result.StdErr}{suffix}";
-        string output = TruncateSafe(body, MaxResultChars, "\n...[输出已截断]");
+        string output = TruncateSafe(body, this._maxResultChars, "\n...[输出已截断]");
         this._logger.Debug("skills", $"脚本 {Path.GetFileName(scriptPath)} 执行完成：exit={result.ExitCode}");
         return result.ExitCode == 0
             ? output

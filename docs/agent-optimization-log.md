@@ -339,3 +339,35 @@ python3 scripts/e2e_full_chain.py --base http://localhost:5170
 
 **残留**：断流与主动停止同时发生时的归因精度；`prompt_cache_key` 仅字段级支持；
 容器/OS 隔离仍不在范围内。
+
+## P12. web-search / http_get 结果截断修复：统一预算 + 结构化预览（已优化）
+
+**现象**：用户反馈 web-search 检索结果被截断、内容不可用。截图中的工具卡为 `http_get`，
+结果在 8000/12000 字符处裸切，只有半截 HTML。
+
+**根因（链路定位）**：
+1. 工具层（http_get / shell / 技能脚本）有各自的字符上限，且可低于 spill 阈值；
+   结果在进入投影层前已被裸切，spill 永远不会触发；
+2. `TextTruncation` 只按字符切，不识别 JSON；长 snippet/多结果时截断后 JSON 不可解析；
+3. 技能脚本输出被包成 `exit_code/stdout/stderr`，投影层看不到里面的 JSON；
+4. 压缩 `PruneToolResults` 固定 500 字符裸切，压缩后再次破坏结构；
+5. 沙箱环境白名单没有代理变量，技能脚本“本机可跑、沙箱内超时”。
+
+**修复**：
+- `ToolOutputBudget`：spill 启用时 http 捕获全文、shell/技能 200k 档位，`max_chars` 只作预览偏好；
+- `StructuredTruncation`：web-search JSON 保留顶层字段与完整条目，URL/标题优先，snippet 逐步收缩
+  （200→20）后再丢尾部；技能信封先定位 stdout JSON 再拼回；非 JSON 回退 UTF-16 安全截断；
+- spill 预览：JSON 内嵌 `truncation{originalChars,keptChars,keptItems,droppedItems,reason,snippetChars,spillId}`，
+  文本预览附“完整内容已落盘、可用 read_tool_result 读取”；
+- 压缩/请求裁剪改用结构化预览，继承 spillId；
+- `ProcessToolSandbox` 白名单补 `HTTP(S)_PROXY/ALL_PROXY/NO_PROXY`；
+- SSE/前端追加 `keptChars/truncationReason/spillId` 与温和的“已截断/可读取”标记。
+
+**验证**：
+- 构建 0 警告 0 错误；单测 82/82（新增 9 项）；离线自测 115/115；
+- 新增三轮：脚本与工具链 3/3、真实 web-search 端到端 3/3、回归 4/4；
+- 回归：全链路 46/46、v3 各 3/3、优化轮 14/14 + 10/10 + 28/28、边界轮各 3/3；
+- 证据：`docs/validation/web-search-truncation.json`（真实查询 1.6–1.8KB 可解析；502,960 字符大页面
+  旧实现丢 490,960 字符；修复后预览 2,000 字符、spill 全文可读）。
+
+**回滚**：还原提交即可；spill 关闭时行为回到原工具截断。

@@ -365,7 +365,7 @@ public static class HarnessAgentFactory
         IToolSandbox sandbox = options.Sandbox ?? new ProcessToolSandbox(new ProcessToolSandboxOptions
         {
             RootDirectory = options.WorkspaceRoot,
-            MaxOutputChars = Math.Max(options.ShellMaxOutputChars, options.MaxToolResultChars),
+            MaxOutputChars = ToolOutputBudget.FullCapture(options.ShellMaxOutputChars, options.ResultSpill),
         });
 
         // 超长结果 spill：完整内容写工作区内独立文件，模型只看到预览 + spillId，并暴露受控读取工具。
@@ -375,6 +375,8 @@ public static class HarnessAgentFactory
             spillStore = new ToolResultSpillStore(options.ResultSpill, options.WorkspaceRoot);
             tools.Add(spillStore.CreateReadTool());
         }
+
+        // 统一工具捕获上限：spill 启用时工具层捕获全文，由投影层负责结构化预览与落盘。
 
         if (options.EnableFileTools)
         {
@@ -395,9 +397,15 @@ public static class HarnessAgentFactory
 
         if (options.EnableHttpTool)
         {
+            // spill 启用时 http_get 捕获全文（仍受 MaxResponseBytes 约束），由投影层落盘+预览。
+            int httpCapture = options.ResultSpill.Enabled
+                ? ToolOutputBudget.CaptureChars(options.HttpMaxChars, options.ResultSpill)
+                : options.HttpMaxChars;
             var httpTools = new HttpTools(new HttpToolsOptions
             {
-                MaxChars = options.HttpMaxChars,
+                MaxChars = httpCapture,
+                CaptureFull = options.ResultSpill.Enabled,
+                MinCaptureChars = ToolOutputBudget.RequestFloor(options.ResultSpill),
                 TimeoutSeconds = options.HttpTimeoutSeconds,
                 AllowedHosts = [.. options.HttpAllowedHosts],
             });
@@ -410,7 +418,7 @@ public static class HarnessAgentFactory
             {
                 Enabled = true,
                 Timeout = options.ShellTimeout,
-                MaxOutputChars = options.ShellMaxOutputChars,
+                MaxOutputChars = ToolOutputBudget.FullCapture(options.ShellMaxOutputChars, options.ResultSpill),
             };
             if (options.ShellDeniedPatterns.Count > 0)
             {
@@ -575,6 +583,7 @@ public static class HarnessAgentFactory
                         EnableScripts = options.EnableSkillScripts,
                         RequireApprovalForScripts = options.RequireApprovalForSkillScripts,
                         MaxSkillBodyChars = options.MaxSkillBodyChars,
+                        MaxScriptResultChars = ToolOutputBudget.FullCapture(20_000, options.ResultSpill),
                         ScriptTimeout = options.SkillScriptTimeout,
                         Sandbox = options.Sandbox,
                     },

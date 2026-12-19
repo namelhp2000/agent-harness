@@ -606,7 +606,7 @@ public sealed class ResultSpillSettings
     public int ThresholdChars { get; set; } = 12000;
 
     /// <summary>模型可见预览字符数。</summary>
-    public int PreviewChars { get; set; } = 1200;
+    public int PreviewChars { get; set; } = 2000;
 
     /// <summary>单个 spill 文件字符上限。</summary>
     public int MaxPerFileChars { get; set; } = 1_000_000;

@@ -5311,3 +5311,62 @@ C8 暴露并修复了一个真实不一致：MCP 服务器未置 `isError` 只�
 2. 第三方远程 MCP 的真实网络与鉴权；
 3. 容器 / OS 级隔离、真实磁盘写满（用单测注入替代）；
 4. 进程被强杀（SIGKILL）时的 `server_shutdown` 终态（只能在信号路径保证）。
+
+## 76. web-search / 工具结果截断修复验证（2026-12-19，起点 HEAD `3fac53b`）
+
+环境：.NET 11 + SqlSugar/SQLite `.harness/harness.db`，`HARNESS_MODEL_PROVIDER=mock`，
+审批超时 8s，服务 5170，admin / `Admin12345!`。
+
+### 76.1 构建与自动化
+
+| 项 | 命令 | 结果 |
+| --- | --- | --- |
+| 构建 | `dotnet build AgentHarness.sln -v q --nologo` | 0 警告 0 错误 |
+| 单测 | `dotnet test tests/AgentHarness.Core.Tests` | 82/82（新增 `HarnessV4Tests` 10 项） |
+| 离线自测 | `HARNESS_MODEL_PROVIDER=mock dotnet run --project src/AgentHarness.Cli --no-build -- --self-test` | 115/115 |
+
+新增用例覆盖：合法/非法 JSON、超长字段、多结果、CJK/emoji、代理对边界、恰好等于阈值、
+超阈值落盘、spill 回读、路径逃逸、技能信封内 JSON、压缩后仍可解析、捕获上限高于 spill 阈值。
+
+### 76.2 三轮验证
+
+| 轮次 | 范围 | 命令 | 结果 |
+| --- | --- | --- | --- |
+| 第一轮 | 真实查询 + 工具链（http_get 大页面 → spill → 回读） | `python3 scripts/e2e_web_search_fix.py --round 1` | 3/3 |
+| 第二轮 | 真实 web-search 端到端（对话 + 前端 + 中文查询） | `python3 scripts/e2e_web_search_fix.py --round 2` | 3/3 |
+| 第三轮 | 回归（小结果/取消/前缀/spill 目录安全） | `python3 scripts/e2e_web_search_fix.py --round 3` | 4/4 |
+
+关键数据：
+- 真实查询 `AI news` 1,638 字节、5 条；`北京 人工智能 最新进展` 1,744–1,796 字节、5 条，JSON 全部可解析；
+- `http_get` 抓取 `rfc9110.txt`：`resultChars=502,960`，`keptChars=2,000`，落盘 502,960 字符，
+  `spillId` 可回读，工具卡显示“已截断/可读取”；
+- 修复前同页面只保留 8,000/12,000 字符（丢失 490,960+ 字符）；
+- 构造 11,345 字符、12 条、400 字 snippet：旧实现 8,000 处裸切后 `json_parse=false`；
+  新预览 1,200 预算保留 4 条（snippet 20）且 `json_parse=true`，2,000 预算时可保留更多条目。
+
+### 76.3 回归
+
+| 套件 | 结果 |
+| --- | --- |
+| `e2e_full_chain.py` | 46/46 |
+| `e2e_harness_v3.py --round 1/2/3` | 3/3、3/3、3/3 |
+| `e2e_optimization_rounds.py --round 1/2/3` | 14/14、10/10、28/28 |
+| `e2e_boundary_rounds.py --round 1/2/3` | 3/3、3/3、3/3 |
+
+> 边界第二轮需显式传入真实库：`--db /workspace/agent-harness/.harness/harness.db`；
+> 默认参数指向 `/tmp/harness-e2e-v2.db`，损坏注入会因库不存在而跳过（测试脚本问题，非功能回归）。
+
+### 76.4 证据与截图
+
+- 证据 JSON：`docs/validation/web-search-truncation.json`
+- 截图：`docs/screenshots/v4-web-search-tool.png`（完整 5 条 JSON）、
+  `docs/screenshots/v4-spill-tool.png`（已截断/可读取 + 原始/保留/spillId）、
+  `docs/screenshots/v4-web-search.png`、`docs/screenshots/v4-spill-preview.png`
+- 复现命令：`python3 scripts/repro_web_search_truncation.py --with-dotnet --out docs/validation/web-search-truncation.json`
+
+### 76.5 未验证项（不计入通过）
+
+1. 真实模型 provider 下模型是否会主动调用 `read_tool_result`（本轮只验证可读回与提示）；
+2. 第三方搜索引擎限流/代理不稳定导致 `count=0`（属外部可用性，不是截断）；
+3. HTML 正文抽取（当前只保证不丢内容，不把 `<script>` 清洗成语义正文）；
+4. 前端历史恢复不回填 `truncated/spillId` 徽标（结果文本内含元数据）。

@@ -56,6 +56,16 @@ public sealed class ProcessToolSandboxOptions
         "PROGRAMFILES",
         "NUMBER_OF_PROCESSORS",
         "PROCESSOR_ARCHITECTURE",
+        // 代理配置不是密钥，但技能脚本（web-search 等）依赖它访问外网；
+        // 不继承会导致“本地能跑、沙箱里超时”的隐蔽故障。
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "ALL_PROXY",
+        "NO_PROXY",
+        "http_proxy",
+        "https_proxy",
+        "all_proxy",
+        "no_proxy",
         "HOMEDRIVE",
         "HOMEPATH",
     };

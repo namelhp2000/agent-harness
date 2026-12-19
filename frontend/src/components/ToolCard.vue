@@ -143,6 +143,8 @@ async function copyResult() {
       <el-icon v-else color="var(--ok)"><CircleCheckFilled /></el-icon>
       <span class="tool-name" :class="{ 'is-missing': missingName }" :title="item.callId">{{ displayName }}</span>
       <span v-if="item.category || missingName" class="tool-cat" :class="{ 'is-unknown': missingName || item.category === 'unknown' }">{{ categoryText }}</span>
+      <span v-if="item.truncated" class="tool-trunc" title="结果已按结构化预览截断">已截断</span>
+      <span v-if="item.spillId" class="tool-spill" :title="`完整内容已落盘：${item.spillId}`">可读取</span>
       <span v-if="argsSummary" class="tool-args-summary" :title="item.arguments">{{ argsSummary }}</span>
       <span class="tool-status">{{ statusText }}</span>
       <el-icon><ArrowDown v-if="!open" /><ArrowRight v-else /></el-icon>
@@ -162,6 +164,12 @@ async function copyResult() {
           结果
           <button type="button" class="tool-copy" @click.stop="copyResult">复制</button>
         </div>
+        <div v-if="item.truncated" class="tool-trunc-hint">
+          结果已按结构化预览截断：原始 {{ item.resultChars ?? '?' }} 字符，保留 {{ item.keptChars ?? '?' }} 字符。
+          <template v-if="item.spillId">
+            完整内容已落盘 <code>{{ item.spillId }}</code>，可用 <code>read_tool_result</code> 读取。
+          </template>
+        </div>
         <pre v-if="diffLines" class="tool-diff"><span
           v-for="(line, index) in diffLines" :key="index" :class="line.kind"
         >{{ line.text }}</span></pre>
@@ -172,6 +180,38 @@ async function copyResult() {
 </template>
 
 <style scoped>
+/* 截断/可读取标记：温和提示，不抢状态与工具名的视觉层级。 */
+.tool-trunc,
+.tool-spill {
+  flex: 0 0 auto;
+  padding: 0 6px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  color: var(--muted);
+  font-size: 11px;
+  line-height: 18px;
+}
+
+.tool-spill {
+  color: var(--accent);
+  border-color: color-mix(in srgb, var(--accent) 35%, transparent);
+}
+
+.tool-trunc-hint {
+  margin: 0 0 8px;
+  padding: 6px 8px;
+  border-radius: 6px;
+  background: color-mix(in srgb, var(--accent) 6%, transparent);
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 1.6;
+}
+
+.tool-trunc-hint code {
+  color: var(--accent);
+  font-size: 11px;
+}
+
 /* edit_file 的 unified diff 预览：新增/删除/块头分别着色。 */
 .tool-diff span {
   display: block;

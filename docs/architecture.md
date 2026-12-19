@@ -1743,3 +1743,72 @@ parent_cancel / server_shutdown / session_persistence_failed`。
 3. spill 只覆盖工具结果，不覆盖 SSE 文本增量；读取工具受 `run_skill_script` 同类审批策略约束；
 4. 前缀缓存标记仅在支持的 provider 生效，其余服务端按普通请求处理；
 5. 仍不做容器/OS 级隔离，沙箱仍是进程级。
+
+## 33. 工具结果截断链路：统一预算与结构化预览（2026-12-19）
+
+起点 HEAD `3fac53b`。用户反馈 web-search 检索结果被截断不可用；定位为「工具层裸切先于 spill」+
+「截断不识别 JSON」+「技能输出信封遮挡 JSON」三处叠加，而非单一上限问题。
+
+### 33.1 数据流与截断点
+
+```
+search.py (JSON ~1.4KB)
+  → SkillScriptRunner (exit_code/stdout/stderr 信封, 20k 上限)
+  → http_get / 工具层 (max_chars 8000 或 12k 裸切)      ← 根因 1
+  → ToolResultProjection (spill 阈值 12k；收到的已是残文) ← 根因 2
+  → TextTruncation (按字符切，不识别 JSON)
+  → 压缩 PruneToolResults (固定 500 字符裸切)            ← 根因 3
+  → 模型上下文 / SSE / 前端
+```
+
+### 33.2 统一预算（`ToolOutputBudget`）
+
+- `CaptureChars(configured, spill)`：spill 启用时下限 = `ThresholdChars + max(4000, PreviewChars)`；
+- `FullCapture(configured, spill)`：http/shell/技能脚本按全文或 200k 档位捕获，硬上限 2MB；
+- `RequestFloor(spill)`：模型传入的 `max_chars` 不允许低于「阈值 + 预览预算」；
+- `http_get` 在 spill 启用时直接捕获全文（仅受 `MaxResponseBytes` 约束），模型只看预览。
+
+### 33.3 结构化截断（`StructuredTruncation`）
+
+- web-search 契约 `{query,count,elapsed_ms,sources,results[]}`：
+  - 顶层标量原样保留；
+  - `results` 按完整条目保留，URL/标题优先，snippet 按字段截断；
+  - 条目放不下时先收缩 snippet（200→160→120→80→50→30→20），再丢尾部条目；
+  - 输出 `truncation` 元数据（原/保留字符、条目数、丢弃数、原因、snippetChars、spillId）。
+- 任意 JSON 数组：保留前 N 个条目并追加 `count/truncation`。
+- 技能脚本信封：先定位 `--- stdout ---` 中的 JSON，结构化截断后拼回 `exit_code/stderr`。
+- 非 JSON：UTF-16 安全截断 + 文本元数据（原长度/保留长度/原因/spillId）。
+
+### 33.4 spill 与回读
+
+- 预览是合法 JSON 时，`spillId/recoverable/readWith` 放在 `truncation` 内，不再追加破坏 JSON 的尾注；
+- 非 JSON 预览在尾部标注“完整内容已落盘 spillId=…，可用 read_tool_result 读取”；
+- 完整原文写入 `.harness/tool-results/spill-*.txt`，受单条/总量/数量/过期限制，标识与路径双重校验。
+
+### 33.5 压缩与请求裁剪
+
+`PruneToolResults`、`TrimOversizedToolResults` 改用 `StructuredTruncation.CompactPreview`：
+压缩后 JSON 仍可解析，已有 `spillId` 会被继承；文本回退仍保证不切断代理对。
+
+### 33.6 沙箱环境
+
+`ProcessToolSandbox.EnvironmentWhitelist` 追加 `HTTP_PROXY/HTTPS_PROXY/ALL_PROXY/NO_PROXY`
+及小写形式。代理配置不是密钥，但技能脚本依赖它访问外网；缺失会造成“本机可跑、沙箱超时”。
+
+### 33.7 可观测性与前端
+
+- `ToolCallCompletedEvent`：`KeptChars`、`TruncationReason`、`SpillId`；
+- SSE `tool_end` / 会话 `tool_result`：同步上述字段；
+- 前端工具卡：`已截断`、`可读取` 轻量标记 + “原始 N / 保留 M / spillId”说明。
+
+### 33.8 兼容与回滚
+
+- 只追加字段与新增文件；小结果、未启用 spill、旧配置行为不变；
+- 回滚还原本轮提交即可；spill 目录可随时清空。
+
+### 33.9 限制
+
+1. `http_get` 返回的 HTML 仍是原始标记，结构化只解决“不丢内容”，不做正文抽取；
+2. 单条 spill 文件上限 1MB、捕获硬上限 2MB，超出部分仍会截断并标注；
+3. 外部搜索源可用性受网络/代理影响，失败时脚本返回 `count=0` 与 `error`（非截断问题）；
+4. 前端历史恢复只渲染结果文本（含元数据），不回填 `truncated/spillId` 徽标（下一轮可补）。

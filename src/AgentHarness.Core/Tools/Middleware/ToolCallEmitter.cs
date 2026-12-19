@@ -58,6 +58,11 @@ internal static class ToolCallEmitter
         context.ResultText = message;
         int originalChars = resultChars ?? (context.ResultChars > 0 ? context.ResultChars : message.Length);
         context.ResultChars = originalChars;
+        if (context.KeptChars <= 0 || context.KeptChars > message.Length)
+        {
+            context.KeptChars = message.Length;
+        }
+
         context.Attempts = attempts;
         context.Truncated = truncated;
         context.Activity?.SetTag("harness.tool.status", status.ToString());
@@ -81,6 +86,8 @@ internal static class ToolCallEmitter
             Attempts = attempts,
             Truncated = truncated,
             ResultChars = originalChars,
+            KeptChars = context.KeptChars,
+            TruncationReason = context.TruncationReason,
             SpillId = context.SpillId,
         });
 
