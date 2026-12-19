@@ -50,7 +50,53 @@ public sealed class SessionEntry
     /// <summary>事件游标是否已初始化（进程内只做一次）。</summary>
     public bool EventInitialized { get; set; }
 
+    private readonly object _runLock = new();
+    private CancellationTokenSource? _runCts;
+
     public bool IsRunning => this.Gate.CurrentCount == 0;
+
+    /// <summary>登记本轮运行的取消源（与请求断开令牌联动），供停止接口立即取消。</summary>
+    public CancellationToken BeginRun(CancellationToken requestAborted)
+    {
+        lock (this._runLock)
+        {
+            this._runCts?.Dispose();
+            this._runCts = CancellationTokenSource.CreateLinkedTokenSource(requestAborted);
+            return this._runCts.Token;
+        }
+    }
+
+    /// <summary>运行结束：清理取消源，避免后续取消请求误伤下一轮。</summary>
+    public void EndRun()
+    {
+        lock (this._runLock)
+        {
+            this._runCts?.Dispose();
+            this._runCts = null;
+        }
+    }
+
+    /// <summary>主动停止当前运行（浏览器“停止”按钮 / 断流兜底）。返回是否有运行中的任务被取消。</summary>
+    public bool CancelRun()
+    {
+        lock (this._runLock)
+        {
+            if (this._runCts is null)
+            {
+                return false;
+            }
+
+            try
+            {
+                this._runCts.Cancel();
+                return true;
+            }
+            catch (ObjectDisposedException)
+            {
+                return false;
+            }
+        }
+    }
 
     public bool EnqueueInjection(string text, int maxQueued)
     {

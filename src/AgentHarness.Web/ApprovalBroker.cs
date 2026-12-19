@@ -500,18 +500,37 @@ public static class SseWriter
 {
     private static readonly JsonSerializerOptions JsonOptions = AgentJson.Options;
 
-    public static async Task WriteAsync(HttpResponse response, System.Threading.Channels.ChannelReader<SseMessage> reader, CancellationToken cancellationToken)
+    public static async Task WriteAsync(
+        HttpResponse response,
+        System.Threading.Channels.ChannelReader<SseMessage> reader,
+        CancellationToken cancellationToken,
+        Action? onDisconnected = null)
     {
         try
         {
             while (!cancellationToken.IsCancellationRequested)
             {
-                Task<bool> waitTask = reader.WaitToReadAsync(cancellationToken).AsTask();
-                Task delayTask = Task.Delay(TimeSpan.FromSeconds(15), cancellationToken);
+                // 每轮使用独立的取消源：心跳超时需要取消「本次等待读」，
+                // 否则上一轮的 WaitToReadAsync 仍挂起，下一轮并发读会让 Channel 直接抛异常并终止写出循环。
+                using var readCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+                Task<bool> waitTask = reader.WaitToReadAsync(readCts.Token).AsTask();
+                // 5 秒心跳：既能让代理保持连接，也能在浏览器断流后尽快触发取消，
+                // 避免 Agent 在无人接收的事件流上继续占用会话。
+                Task delayTask = Task.Delay(TimeSpan.FromSeconds(5), cancellationToken);
                 Task finished = await Task.WhenAny(waitTask, delayTask).ConfigureAwait(false);
 
                 if (finished == delayTask)
                 {
+                    readCts.Cancel();
+                    try
+                    {
+                        await waitTask.ConfigureAwait(false);
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        // 本轮没有可读事件，正常走心跳。
+                    }
+
                     await WriteRawAsync(response, ": ping\n\n", cancellationToken).ConfigureAwait(false);
                     continue;
                 }
@@ -535,11 +554,13 @@ public static class SseWriter
         }
         catch (ObjectDisposedException)
         {
-            // 响应已结束。
+            // 响应已结束；通知运行侧取消，避免继续占用会话。
+            onDisconnected?.Invoke();
         }
         catch (IOException)
         {
-            // 连接被对端关闭。
+            // 连接被对端关闭；通知运行侧取消。
+            onDisconnected?.Invoke();
         }
     }
 

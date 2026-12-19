@@ -305,6 +305,8 @@ export const api = {
       `/api/sessions/${encodeURIComponent(id)}/checkpoints`),
   inject: (id: string, message: string) =>
     request<{ queued: boolean }>(`/api/sessions/${encodeURIComponent(id)}/inject`, json({ message })),
+  cancelSession: (id: string) =>
+    request<{ cancelled: boolean; sessionId: string }>(`/api/sessions/${encodeURIComponent(id)}/cancel`, { method: 'POST' }),
   answerElicitation: (
     sessionId: string,
     elicitationId: string,

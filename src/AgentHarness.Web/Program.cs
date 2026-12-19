@@ -488,6 +488,44 @@ app.MapPost("/api/sessions/{sessionId}/inject", async (string sessionId, InjectR
         : Results.Conflict(new { error = $"插话队列已满（上限 {current.MessageInjection.MaxQueuedMessages} 条）。" });
 });
 
+// 主动停止：立即取消当前运行（含等待中的审批/反问），释放会话 Gate。
+// 浏览器断流时 SSE 写出失败也会走同一入口；这里让“停止”按钮不依赖 TCP 断开检测。
+app.MapPost("/api/sessions/{sessionId}/cancel", async (string sessionId, HttpContext context, CancellationToken cancellationToken) =>
+{
+    if (!SessionManager.IsValidId(sessionId))
+    {
+        return Results.BadRequest(new { error = "非法的会话 ID。" });
+    }
+
+    SessionEntry? entry = await state.Sessions.FindAsync(sessionId, cancellationToken);
+    if (entry is null)
+    {
+        return Results.NotFound(new { error = "会话不存在。" });
+    }
+
+    if (!CanAccessSession(context, entry))
+    {
+        return Results.Json(new { error = "无权操作其他用户的会话。" }, statusCode: 403);
+    }
+
+    if (!entry.IsRunning)
+    {
+        return Results.Conflict(new { error = "会话当前没有运行中的任务。" });
+    }
+
+    bool cancelled = entry.CancelRun();
+    if (cancelled)
+    {
+        // 给运行侧一点时间走完取消收尾（保存会话、释放 Gate），便于前端立即发下一条消息。
+        for (int i = 0; i < 150 && entry.IsRunning; i++)
+        {
+            await Task.Delay(20, cancellationToken).ConfigureAwait(false);
+        }
+    }
+
+    return Results.Ok(new { cancelled, sessionId });
+});
+
 app.MapPost("/api/chat", async (HttpContext context, ChatRequest request, CancellationToken cancellationToken) =>
 {
     string messageText = (request.Message ?? string.Empty).Trim();
@@ -636,7 +674,18 @@ app.MapPost("/api/chat", async (HttpContext context, ChatRequest request, Cancel
 
         IAgentEventSink runSink = new CompositeEventSink([.. sinks]);
 
-        Task writerTask = SseWriter.WriteAsync(context.Response, sink.Reader, cancellationToken);
+        // 客户端断流时要真正取消本轮运行：SSE 写出失败只说明浏览器已离开，
+        // 若只结束写出任务，Agent 会继续占用会话 Gate（反问/审批甚至要等满超时）。
+        CancellationToken runToken = entry.BeginRun(cancellationToken);
+        Task writerTask = SseWriter.WriteAsync(
+            context.Response,
+            sink.Reader,
+            runToken,
+            () =>
+            {
+                // 写出失败说明浏览器已离开；调用统一的停止入口，释放会话。
+                entry.CancelRun();
+            });
         if (matchedCommand is not null)
         {
             sink.EmitRaw("command", new
@@ -692,7 +741,7 @@ app.MapPost("/api/chat", async (HttpContext context, ChatRequest request, Cancel
                 : [BuildUserMessage(messageText, imageValidation.Images)];
 
             await foreach (AgentResponseUpdate update in entryAgent.Runtime.Agent
-                .RunStreamingAsync(runMessages, entry.Session, runOptions, cancellationToken)
+                .RunStreamingAsync(runMessages, entry.Session, runOptions, runToken)
                 .ConfigureAwait(false))
             {
                 // 文本增量已通过 TextDeltaEvent 进入 SSE 通道，这里只负责驱动 Agent 循环。
@@ -706,7 +755,7 @@ app.MapPost("/api/chat", async (HttpContext context, ChatRequest request, Cancel
                 ok = true,
             });
         }
-        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        catch (OperationCanceledException) when (runToken.IsCancellationRequested)
         {
             runStatus = "cancelled";
             sink.EmitRaw("cancelled", new { sessionId = entry.Session.SessionId, message = "已停止本轮运行。" });
@@ -760,6 +809,7 @@ app.MapPost("/api/chat", async (HttpContext context, ChatRequest request, Cancel
     }
     finally
     {
+        entry.EndRun();
         entry.Gate.Release();
     }
 });

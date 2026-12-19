@@ -876,6 +876,9 @@ async function send() {
 }
 
 function stop() {
+  // 先显式通知服务端取消（不依赖 TCP 断开检测），再中止本地流；两步都是幂等的。
+  const sid = session.value?.sessionId
+  if (sid) void api.cancelSession(sid).catch(() => undefined)
   abortController?.abort()
   markRunningToolsCancelled()
   finishRun('cancelled')
