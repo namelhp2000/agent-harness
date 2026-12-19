@@ -39,6 +39,7 @@ public static class HarnessRuntimeBuilder
             MaxToolCalls = agent.MaxToolCalls,
             MaxToolResultChars = agent.MaxToolResultChars,
             ToolTimeout = TimeSpan.FromSeconds(agent.ToolTimeoutSeconds),
+            MaxRunDuration = TimeSpan.FromSeconds(Math.Max(0, agent.RunTimeoutSeconds)),
             MaxParallelToolCalls = agent.MaxParallelToolCalls,
             ToolMaxRetries = agent.ToolMaxRetries,
             Temperature = agent.Temperature is double temperature ? (float)temperature : null,

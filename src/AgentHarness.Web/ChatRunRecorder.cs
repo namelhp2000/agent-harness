@@ -1,5 +1,6 @@
 using AgentHarness.Abstractions.Agent;
 using AgentHarness.Abstractions.Chat;
+using AgentHarness.Abstractions.Tools;
 
 namespace AgentHarness.Web;
 
@@ -29,7 +30,6 @@ public sealed class ChatRunRecorder : IAgentEventSink
     private readonly Func<string, string> _categoryResolver;
     private readonly Dictionary<string, ToolMetaRecord> _tools = new(StringComparer.Ordinal);
     private readonly System.Diagnostics.Stopwatch _watch = new();
-    private ApprovalRequestedEvent? _pendingApproval;
 
     public ChatRunRecorder(Func<string, string> categoryResolver) => this._categoryResolver = categoryResolver;
 
@@ -66,26 +66,19 @@ public sealed class ChatRunRecorder : IAgentEventSink
                 break;
 
             case ToolCallCompletedEvent completed:
+                // 统一契约：拒绝/超时/参数错误都由 Status 表达，不再靠 ApprovalDecided 事件合成记录。
                 this._tools[completed.CallId] = new ToolMetaRecord(
                     this._categoryResolver(completed.ToolName),
                     Math.Round(completed.Duration.TotalMilliseconds, 1),
-                    completed.IsError ? "error" : "done");
+                    completed.Status == ToolCallStatus.Denied
+                        ? "denied"
+                        : completed.IsError ? "error" : "done");
                 break;
 
-            case ApprovalRequestedEvent requested:
-                this._pendingApproval = requested;
+            case ApprovalRequestedEvent:
                 break;
 
-            case ApprovalDecidedEvent decided:
-                // 被拒绝时工具没有执行，也就没有 tool_start/tool_end，这里补一条 denied 记录。
-                ApprovalRequestedEvent? pending = this._pendingApproval;
-                this._pendingApproval = null;
-                if (!decided.Approved && pending is not null)
-                {
-                    this._tools[pending.CallId] = new ToolMetaRecord(
-                        this._categoryResolver(pending.ToolName), 0, "denied");
-                }
-
+            case ApprovalDecidedEvent:
                 break;
 
             case RunCompletedEvent run:

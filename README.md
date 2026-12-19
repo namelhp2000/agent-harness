@@ -10,6 +10,7 @@
 - 测试记录与结论：[docs/test-report.md](docs/test-report.md)
 - 智能体绑定 → 对话运行时验证矩阵：[docs/binding-matrix.md](docs/binding-matrix.md)
 - Harness 能力差距矩阵与分批落地：[docs/harness-gap-matrix.md](docs/harness-gap-matrix.md)
+- 开源 harness 对照与本系统演进路线：[docs/harness-benchmark.md](docs/harness-benchmark.md)
 - 登录与 RBAC 权限体系：[docs/rbac.md](docs/rbac.md)
 
 核心特点：

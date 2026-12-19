@@ -4948,3 +4948,83 @@ Gitee Agent Harness、北京 天气预报。
 - 工具清单是进程内缓存，服务重启后需重新连接或点“测试”才会重新出现（符合“展示上次发现结果”的定位，不落库）。
 - 需要密钥的 slack/github/brave 未用真实令牌验证，只验证“缺配置提示、不拉进程、启用被拒”。
 - `puppeteer` 首次运行需下载 Chromium，本轮未启用；工具发现依赖网络与 npm 缓存。
+
+## 71. Harness 执行契约改造：六轮验证（2026-12-19，起点 HEAD `fbe8eaf`）
+
+对应设计见 [harness-benchmark.md](harness-benchmark.md) 与 [architecture.md](architecture.md) §28。
+
+### 71.0 环境与命令
+
+| 项 | 值 |
+| --- | --- |
+| SDK | .NET `11.0.x`（`dotnet --version` 见构建日志） |
+| 宿主 | `HARNESS_MODEL_PROVIDER=mock`，`ASPNETCORE_URLS=http://127.0.0.1:5170`，SQLite `.harness/harness.db` |
+| 登录 | `admin / Admin12345!`（验证环境以 `HARNESS_CFG__SEED__ADMINMUSTCHANGEPASSWORD=false` 启动，避免首次登录改密阻断脚本） |
+| 前端 | `npm run build`（Vue 3 + Vite，产物由 Web 静态托管） |
+| 构建 | `dotnet build AgentHarness.sln` → **0 警告 / 0 错误** |
+| 单测 | `dotnet test tests/AgentHarness.Core.Tests` → **14/14** |
+| 离线自测 | `dotnet run --project src/AgentHarness.Cli -- --self-test` → **115/115** |
+| 在线六轮 | `python3 scripts/audit/harness-contract-rounds.py` → **57/57** |
+
+### 71.1 三轮功能验证（主题相同，连续执行 3 次）
+
+每轮覆盖 12 个断言：对话、上下文预算字段、工具状态计数、工具执行、审批通过、审批拒绝、
+技能装配、MCP 工具清单、子智能体派发、任务查询、会话历史、检查点。
+
+| 用例 | 断言 | R1 | R2 | R3 |
+| --- | --- | --- | --- | --- |
+| 对话 | `run_start` + `run_complete` + `usage` | ✓ | ✓ | ✓ |
+| 上下文预算 | `contextTokens`、`contextBudget` 存在 | ✓ | ✓ | ✓ |
+| 状态计数 | `run_complete.toolStatusCounts` 为对象 | ✓ | ✓ | ✓ |
+| 工具 | `tool_end.status=Succeeded`、`errorCode=OK` | ✓ | ✓ | ✓ |
+| 审批通过 | 出现 `approval_required`，允许后 `Succeeded`，无 denied | ✓ | ✓ | ✓ |
+| 审批拒绝 | 仅 1 张 denied 卡片，`status=Denied`、`errorCode=APPROVAL_DENIED` | ✓ | ✓ | ✓ |
+| 无重复卡片 | 每个 `callId` 只有一条 `tool_end` | ✓ | ✓ | ✓ |
+| 技能 | `meta.skills` 非空且 `list_skills` 被调用 | ✓ | ✓ | ✓ |
+| MCP | 对话内可见 MCP 工具（`toolNames` 含 `demo__*`） | ✓ | ✓ | ✓ |
+| 子智能体 | `background_spawn` 被调用，任务列表可查 | ✓ | ✓ | ✓ |
+| 会话 | `GET /api/sessions/{id}` 有历史 | ✓ | ✓ | ✓ |
+| 检查点 | `GET /api/sessions/{id}/checkpoints` 200 | ✓ | ✓ | ✓ |
+
+### 71.2 三轮不同边界验证
+
+| 轮次 | 用例 | 结果 |
+| --- | --- | --- |
+| A 输入边界 | A1 空消息 400；A2 纯空白 400；A3 `sessionId=../escape` 400；A4 8000 句超长输入仍 `run_complete`；A5 超长输入后 `contextTokens`/`contextBudget` 均 > 0 | 5/5 |
+| B 并发与取消 | B1 3 个并发会话全部完成；B2 3 个 sessionId 互不重复；B3 客户端 350ms 主动断流；B4 断流会话可重新读取；B5 断流后同一会话可继续对话 | 5/5 |
+| C 畸形与超大 | C1 MCP 空工具名 400；C2 未知服务器返回 `ok:false` 且不 5xx；C3 技能路径穿越 4xx；C4 不存在档案 400；C5 20 万字符输入无 error 事件；C6 该会话仍可序列化读取；C7 MCP 8 万字符输出被截断且 200；C8 MCP 畸形参数 `ok:false` | 8/8 |
+
+C8 暴露并修复了一个真实不一致：MCP 服务器未置 `isError` 只返回「错误：」文本时，
+调试接口曾报 `ok:true`。现已抽出 `ToolResultText.IsError` 供 Agent 路径与调试接口共用。
+
+### 71.3 重启恢复（真实进程重启）
+
+1. 会话 `cdb1947f8a45` 在客户端断流后留下 7 条消息（含中断的 `write_file` 调用与配对结果）；
+2. `pkill` 停止宿主后以相同配置重启；
+3. `GET /api/sessions/cdb1947f8a45` 返回 7 条历史；
+4. 在该会话继续发送「重启后继续」→ `run_start.historyCount=7`，
+   `model_request` 带 `estimatedTokens=3441`（消息 243 / 指令 902 / 工具 2296），
+   `run_complete` 带 `timedOut=false`、`toolStatusCounts={}`。
+
+说明：历史修复把中断的工具调用补成了配对结果，重启后模型请求未被拒绝。
+
+### 71.4 界面验证（截图）
+
+浏览器实测（1440×900，亮色）：
+
+- 审批「允许」后工具卡片显示「已允许」「已执行完毕」「已写入 mock-demo.txt（44 字符）」，统计「成功 1」；
+- 审批「拒绝」后**只出现一张**卡片，显示「审批拒绝」「审批被拒绝，工具未执行。」，统计「拒绝 1」；
+  证明移除 SSE 端合成卡片后没有重复渲染。
+
+截图：`screenshots/harness-contract-login.jpg`、`screenshots/harness-contract-tool-approved.jpg`、
+`screenshots/harness-contract-tool-denied.jpg`。
+
+### 71.5 仍未覆盖 / 限制
+
+- 全部在线用例使用离线 Mock 模型，未使用真实模型密钥；真实模型的流式分片、限流与
+  token 计费差异不在本轮验证范围。
+- 运行时间预算默认关闭（`0`），六轮验证通过单测与自测覆盖；生产环境是否开启需产品确认。
+- 并行工具批次仍受「所有调用必须并行安全且免审批」约束，默认并行度为 1；
+  高并行度下的文件竞争未做压力验证。
+- `conda`/Windows 平台分支、真实 MCP 远程 HTTP 服务器与真实技能包市场未在六轮中重复验证
+  （沿用 §70 结论）。

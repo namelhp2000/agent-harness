@@ -47,6 +47,9 @@ public sealed class HarnessOptions
 
     public TimeSpan ToolTimeout { get; set; } = TimeSpan.FromSeconds(120);
 
+    /// <summary>单轮运行墙钟预算；<see cref="TimeSpan.Zero"/> 表示不限制。</summary>
+    public TimeSpan MaxRunDuration { get; set; } = TimeSpan.Zero;
+
     /// <summary>同一批只读工具调用的最大并行度；1 表示串行。</summary>
     public int MaxParallelToolCalls { get; set; } = 1;
 
@@ -573,6 +576,7 @@ public static class HarnessAgentFactory
             MaxToolCalls = options.MaxToolCalls,
             MaxToolResultChars = options.MaxToolResultChars,
             ToolTimeout = options.ToolTimeout,
+            MaxRunDuration = options.MaxRunDuration,
             EnableCompaction = options.EnableCompaction,
             CompactionTokenBudget = options.CompactionTokenBudget,
             CompactionStrategy = options.CompactionStrategy,

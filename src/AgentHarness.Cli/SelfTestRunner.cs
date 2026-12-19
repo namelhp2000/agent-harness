@@ -151,6 +151,10 @@ internal static partial class SelfTestRunner
             await RunTestAsync("工具名兜底：空名与未知名拒绝执行且错误可读", () => TestToolNameRejectionAsync(logger));
             await RunTestAsync("工具名端到端：空名不崩溃 / ask_user 恢复 / legacy 执行", () => TestToolNameEndToEndAsync(logger));
             await RunTestAsync("技能脚本边界：成功/非零退出/超时终止/非法 JSON/路径穿越/无网络", () => TestSkillScriptRuntimeAsync(workRoot, logger));
+            await RunTestAsync("工具契约：未知工具/参数错误/超时/拒绝的状态与错误码", () => TestToolContractAsync(workRoot, logger));
+            await RunTestAsync("工具契约：大输出截断元数据", () => TestToolContractTruncationAsync(workRoot, logger));
+            await RunTestAsync("运行预算：超时收尾并保留可重放历史", () => TestRunBudgetAsync(workRoot, logger));
+            await RunTestAsync("上下文预算：请求明细与压缩原因事件", () => TestContextBudgetEventAsync(workRoot, logger));
             await RunTestAsync("planner 能力：不静态裁剪工具，execute 后可执行脚本", TestPlannerCapabilitySeedAsync);
         }
         finally

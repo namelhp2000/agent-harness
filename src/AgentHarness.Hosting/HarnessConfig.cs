@@ -409,6 +409,9 @@ public sealed class AgentSettings
 
     public int ToolTimeoutSeconds { get; set; } = 120;
 
+    /// <summary>单轮运行的墙钟预算（秒）；0 表示不限制。超时后在两次模型调用之间协作式收尾。</summary>
+    public int RunTimeoutSeconds { get; set; }
+
     /// <summary>同一批工具调用的最大并行度；1 表示保持串行（默认）。仅对标记为并行安全的只读工具生效。</summary>
     public int MaxParallelToolCalls { get; set; } = 1;
 
@@ -469,6 +472,9 @@ public sealed class AgentProfileSettings
     public int? MaxToolResultChars { get; set; }
 
     public int? ToolTimeoutSeconds { get; set; }
+
+    /// <summary>单轮运行墙钟预算（秒）覆盖；0 表示不限制。</summary>
+    public int? RunTimeoutSeconds { get; set; }
 
     public double? Temperature { get; set; }
 
@@ -2360,6 +2366,11 @@ public static class ConfigValidator
             result.Errors.Add($"{path}.maxToolCalls 必须在 1-1000 之间。");
         }
 
+        if (agent.RunTimeoutSeconds is < 0 or > 86400)
+        {
+            result.Errors.Add($"{path}.runTimeoutSeconds 必须在 0-86400 之间（0 表示不限制）。");
+        }
+
         if (agent.ToolTimeoutSeconds is < 1 or > 3600)
         {
             result.Errors.Add($"{path}.toolTimeoutSeconds 必须在 1-3600 之间。");
@@ -2396,6 +2407,11 @@ public static class ConfigValidator
         if (profile.Temperature is < 0 or > 2)
         {
             result.Errors.Add($"{path}.temperature 必须在 0-2 之间。");
+        }
+
+        if (profile.RunTimeoutSeconds is < 0 or > 86400)
+        {
+            result.Errors.Add($"{path}.runTimeoutSeconds 必须在 0-86400 之间（0 表示不限制）。");
         }
 
         if (profile.ToolTimeoutSeconds is < 1 or > 3600)

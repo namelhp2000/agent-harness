@@ -1,0 +1,96 @@
+namespace AgentHarness.Abstractions.Tools;
+
+/// <summary>
+/// 一次工具调用的最终状态。事件、SSE 与审计日志统一用它表达结果，
+/// 避免下游靠解析中文错误文本判断「超时 / 拒绝 / 参数错误」。
+/// </summary>
+public enum ToolCallStatus
+{
+    /// <summary>执行成功且工具未返回可读错误。</summary>
+    Succeeded = 0,
+
+    /// <summary>工具执行完毕但返回错误（异常或「错误：」文本）。</summary>
+    Failed = 1,
+
+    /// <summary>审批策略拒绝（含审批超时）。</summary>
+    Denied = 2,
+
+    /// <summary>运行模式（plan / readonly）在运行时拒绝副作用工具。</summary>
+    Rejected = 3,
+
+    /// <summary>参数缺失或无法转换为声明类型。</summary>
+    InvalidArguments = 4,
+
+    /// <summary>模型调用了不存在的工具（含工具名为空）。</summary>
+    UnknownTool = 5,
+
+    /// <summary>找到同名工具但不是可执行函数。</summary>
+    NotInvokable = 6,
+
+    /// <summary>超过工具超时时间。</summary>
+    TimedOut = 7,
+
+    /// <summary>达到本轮工具调用上限，未执行。</summary>
+    LimitExceeded = 8,
+
+    /// <summary>pre_tool hook 以 abort 策略中止。</summary>
+    HookAborted = 9,
+
+    /// <summary>调用方取消；不写入工具结果（会话由历史修复兜底）。</summary>
+    Cancelled = 10,
+}
+
+/// <summary>稳定的机器可读错误码：与 <see cref="ToolCallStatus"/> 一一对应，可安全用于日志聚合与前端分支。</summary>
+public static class ToolErrorCodes
+{
+    public const string None = "OK";
+    public const string ToolError = "TOOL_ERROR";
+    public const string ApprovalDenied = "APPROVAL_DENIED";
+    public const string ModeRestricted = "MODE_RESTRICTED";
+    public const string InvalidArgs = "INVALID_ARGS";
+    public const string UnknownTool = "UNKNOWN_TOOL";
+    public const string NotInvokable = "NOT_INVOKABLE";
+    public const string Timeout = "TIMEOUT";
+    public const string ToolCallLimit = "TOOL_CALL_LIMIT";
+    public const string HookAborted = "HOOK_ABORTED";
+    public const string Cancelled = "CANCELLED";
+
+    /// <summary>状态对应的错误码；成功返回 <see cref="None"/>。</summary>
+    public static string ForStatus(ToolCallStatus status) => status switch
+    {
+        ToolCallStatus.Succeeded => None,
+        ToolCallStatus.Denied => ApprovalDenied,
+        ToolCallStatus.Rejected => ModeRestricted,
+        ToolCallStatus.InvalidArguments => InvalidArgs,
+        ToolCallStatus.UnknownTool => UnknownTool,
+        ToolCallStatus.NotInvokable => NotInvokable,
+        ToolCallStatus.TimedOut => Timeout,
+        ToolCallStatus.LimitExceeded => ToolCallLimit,
+        ToolCallStatus.HookAborted => HookAborted,
+        ToolCallStatus.Cancelled => Cancelled,
+        _ => ToolError,
+    };
+
+    /// <summary>是否为失败态（成功以外都算失败）。</summary>
+    public static bool IsFailure(ToolCallStatus status) => status != ToolCallStatus.Succeeded;
+}
+
+/// <summary>
+/// 工具结果文本的语义判定。工具层约定：可读错误用「错误：」文本返回而不是抛异常；
+/// 该约定同时被 Agent 循环（升级为错误结果）和 MCP 调试接口（决定 ok 字段）使用，
+/// 集中在一处避免两套判定漂移。
+/// </summary>
+public static class ToolResultText
+{
+    public static bool IsError(string? text)
+    {
+        if (string.IsNullOrWhiteSpace(text))
+        {
+            return false;
+        }
+
+        string trimmed = text.TrimStart();
+        return trimmed.StartsWith("错误：", StringComparison.Ordinal) ||
+               trimmed.StartsWith("错误:", StringComparison.Ordinal);
+    }
+}

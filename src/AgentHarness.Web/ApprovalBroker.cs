@@ -293,7 +293,6 @@ public sealed class SseEventSink : IAgentEventSink
     private readonly int _approvalTimeoutSeconds;
     private readonly Func<string, string, bool> _shouldPrompt;
     private readonly bool _showReasoning;
-    private ApprovalRequestedEvent? _pendingApproval;
 
     public SseEventSink(
         Func<string, string> categoryResolver,
@@ -311,34 +310,8 @@ public sealed class SseEventSink : IAgentEventSink
 
     public void Emit(AgentEvent agentEvent)
     {
-        if (agentEvent is ApprovalRequestedEvent approvalRequest &&
-            this._shouldPrompt(approvalRequest.ToolName, this._categoryResolver(approvalRequest.ToolName)))
-        {
-            this._pendingApproval = approvalRequest;
-        }
-        else if (agentEvent is ApprovalDecidedEvent decided)
-        {
-            // 被拒绝时 ToolInvoker 不会发出 tool_start/tool_end，这里补一张错误卡片，
-            // 让用户能看到“哪个调用被拦下了”，而不是只看到弹窗关闭。
-            ApprovalRequestedEvent? approval = this._pendingApproval;
-            this._pendingApproval = null;
-            if (!decided.Approved && approval is not null)
-            {
-                this._channel.Writer.TryWrite(new SseMessage("tool_end", new
-                {
-                    callId = approval.CallId,
-                    name = approval.ToolName,
-                    argumentsJson = approval.ArgumentsJson,
-                    category = this._categoryResolver(approval.ToolName),
-                    isError = true,
-                    denied = true,
-                    preview = "审批被拒绝，工具未执行。",
-                    result = "审批被拒绝，工具未执行。",
-                    durationMs = 0,
-                }));
-            }
-        }
-
+        // 事件到 SSE 的映射保持无状态：拒绝/超时等结果由 ToolCallCompletedEvent.Status 表达，
+        // 这里不再缓存待审批事件或合成卡片，避免同一调用出现两张结果卡片。
         SseMessage? message = this.Map(agentEvent);
         if (message is not null)
         {
@@ -365,6 +338,12 @@ public sealed class SseEventSink : IAgentEventSink
             toolCount = e.ToolCount,
             // 实际下发给模型的工具名（含系统技能工具与 MCP 工具），用于前端诊断与端到端校验。
             toolNames = e.ToolNames ?? Array.Empty<string>(),
+            // 上下文预算明细：消息 / 指令 / 工具 schema，便于解释「为什么会被压缩」。
+            estimatedTokens = e.EstimatedTokens,
+            contextBudget = e.ContextBudget,
+            messageTokens = e.MessageTokens,
+            instructionsTokens = e.InstructionsTokens,
+            toolTokens = e.ToolTokens,
         }),
         TextDeltaEvent e => new SseMessage("delta", new { text = e.Delta }),
         // agent.showReasoning=false 时后端不向前端推送思考内容（会话历史仍会持久化）。
@@ -382,7 +361,13 @@ public sealed class SseEventSink : IAgentEventSink
             name = e.ToolName,
             category = this._categoryResolver(e.ToolName),
             isError = e.IsError,
-            denied = false,
+            // 统一契约：审批拒绝由 Status 表达（前端沿用 denied 字段渲染）。
+            denied = e.Status == ToolCallStatus.Denied,
+            status = e.Status.ToString(),
+            errorCode = e.ErrorCode,
+            attempts = e.Attempts,
+            truncated = e.Truncated,
+            resultChars = e.ResultChars,
             preview = e.ResultPreview,
             result = e.ResultText ?? e.ResultPreview,
             durationMs = Math.Round(e.Duration.TotalMilliseconds, 1),
@@ -483,6 +468,9 @@ public sealed class SseEventSink : IAgentEventSink
         {
             removedMessages = e.RemovedMessages,
             remainingMessages = e.RemainingMessages,
+            reason = e.Reason,
+            beforeTokens = e.BeforeTokens,
+            afterTokens = e.AfterTokens,
         }),
         WarningEvent e => new SseMessage("warning", new { message = e.Message }),
         RunCompletedEvent e => new SseMessage("run_complete", new
@@ -494,6 +482,8 @@ public sealed class SseEventSink : IAgentEventSink
             durationMs = Math.Round(e.Duration.TotalMilliseconds, 1),
             contextTokens = e.ContextTokens,
             contextBudget = e.ContextBudget,
+            timedOut = e.TimedOut,
+            toolStatusCounts = e.ToolStatusCounts,
             usage = new
             {
                 input = e.Usage?.InputTokens ?? 0,

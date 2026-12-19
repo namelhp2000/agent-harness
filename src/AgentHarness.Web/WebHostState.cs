@@ -858,7 +858,9 @@ public sealed class WebHostState : IAsyncDisposable
             McpToolResult result = await toolset.Client
                 .CallToolAsync(toolset.RemoteToolName(toolName), payload, cancellationToken)
                 .ConfigureAwait(false);
-            return (!result.IsError, result.Text);
+            // 与服务端 Agent 路径同一判定：MCP 服务器未置 isError 但返回「错误：」文本时也视为失败，
+            // 避免调试接口报 ok=true 而模型看到的是错误。
+            return (!result.IsError && !ToolResultText.IsError(result.Text), result.Text);
         }
         catch (Exception ex) when (ex is TimeoutException or InvalidOperationException or IOException)
         {

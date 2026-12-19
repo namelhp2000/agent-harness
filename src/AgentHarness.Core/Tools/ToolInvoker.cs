@@ -54,11 +54,11 @@ public sealed class ToolInvoker
         using Activity? activity = HarnessDiagnostics.Source.StartActivity("tool.call");
         activity?.SetTag("gen_ai.tool.name", call.Name);
         activity?.SetTag("gen_ai.tool.call_id", call.CallId);
+        long start = Stopwatch.GetTimestamp();
 
         AITool? tool = tools.FirstOrDefault(t => string.Equals(t.Name, call.Name, StringComparison.OrdinalIgnoreCase));
         if (tool is null)
         {
-            activity?.SetStatus(ActivityStatusCode.Error, "unknown tool");
             string available = string.Join(", ", tools.Select(t => t.Name).Take(40));
             // 空工具名通常来自模型/网关的流式分片丢失 function.name：必须拒绝执行并给出可操作诊断，
             // 而不是当成普通未知工具静默失败（否则模型只会看到 ''，不知道如何纠正）。
@@ -70,17 +70,13 @@ public sealed class ToolInvoker
                   "请改用上述有效工具名重试，不要重复调用未知工具。";
             this._logger.Warn("tool", $"拒绝工具调用（call_id={call.CallId}，name='{call.Name}'）：工具名缺失或未知。");
             // 模型可能凭空生成工具名：仍要出工具卡片，避免用户只看到模型自说自话。
-            sink.Emit(new ToolCallStartedEvent(call.CallId, call.Name, call.RawArguments));
-            sink.Emit(new ToolCallCompletedEvent(call.CallId, call.Name, true, message, TimeSpan.Zero) { ResultText = message });
-            return new FunctionResultContent(call.CallId, call.Name, message, isError: true);
+            return this.Reject(call, sink, activity, ToolCallStatus.UnknownTool, message, start);
         }
 
         if (tool is not AIFunction function)
         {
             string message = $"错误：工具 '{call.Name}' 不支持直接调用。";
-            sink.Emit(new ToolCallStartedEvent(call.CallId, call.Name, call.RawArguments));
-            sink.Emit(new ToolCallCompletedEvent(call.CallId, call.Name, true, message, TimeSpan.Zero) { ResultText = message });
-            return new FunctionResultContent(call.CallId, call.Name, message, isError: true);
+            return this.Reject(call, sink, activity, ToolCallStatus.NotInvokable, message, start);
         }
 
         var arguments = new AIFunctionArguments();
@@ -105,9 +101,7 @@ public sealed class ToolInvoker
             string message = mode == AgentModeProvider.PlanMode
                 ? $"错误：当前处于 plan 模式，工具 '{tool.Name}' 会被运行时拒绝。请先完成计划，并取得用户同意后调用 set_agent_mode 切换到 execute。"
                 : $"错误：当前处于只读模式（readonly），工具 '{tool.Name}' 会被运行时拒绝。如确需修改，请让用户显式切换到 execute。";
-            sink.Emit(new ToolCallStartedEvent(call.CallId, tool.Name, call.RawArguments));
-            sink.Emit(new ToolCallCompletedEvent(call.CallId, tool.Name, true, message, TimeSpan.Zero) { ResultText = message });
-            return new FunctionResultContent(call.CallId, call.Name, message, isError: true);
+            return this.Reject(call, sink, activity, ToolCallStatus.Rejected, message, start);
         }
 
         // 2. 审批（写操作 / 命令执行 / 技能脚本默认需要）
@@ -136,13 +130,17 @@ public sealed class ToolInvoker
             activity?.SetTag("harness.approval.decision", decision.ToString());
             if (decision != ToolApprovalDecision.Approve)
             {
-                activity?.SetStatus(ActivityStatusCode.Error, "approval denied");
                 this._logger.Info("tool", $"工具 {tool.Name} 被审批策略拒绝");
-                return new FunctionResultContent(
-                    call.CallId,
-                    call.Name,
+                // 拒绝同样是「一次完整的工具结果」：统一出 started/completed 两张卡片，
+                // 宿主不再需要自己在 ApprovalDecided 上合成卡片（曾经导致事件与卡片语义重复）。
+                return this.Reject(
+                    call,
+                    sink,
+                    activity,
+                    ToolCallStatus.Denied,
                     "错误：该工具调用需要用户审批，但被拒绝。请不要重复尝试，改为向用户说明需要授权或选择只读方案。",
-                    isError: true);
+                    start,
+                    preview: "审批被拒绝，工具未执行。");
             }
         }
 
@@ -165,9 +163,7 @@ public sealed class ToolInvoker
             }
             catch (HookAbortedException ex)
             {
-                sink.Emit(new ToolCallStartedEvent(call.CallId, tool.Name, call.RawArguments));
-                sink.Emit(new ToolCallCompletedEvent(call.CallId, tool.Name, true, ex.Message, TimeSpan.Zero) { ResultText = ex.Message });
-                return new FunctionResultContent(call.CallId, call.Name, "错误：" + ex.Message, isError: true);
+                return this.Reject(call, sink, activity, ToolCallStatus.HookAborted, "错误：" + ex.Message, start);
             }
         }
 
@@ -185,7 +181,6 @@ public sealed class ToolInvoker
 
         // 4. 执行（带超时；只读工具可按配置重试）
         sink.Emit(new ToolCallStartedEvent(call.CallId, tool.Name, call.RawArguments));
-        long start = Stopwatch.GetTimestamp();
         int maxAttempts = tool.IsParallelSafe && !tool.RequiresApproval
             ? Math.Max(1, this._options.MaxRetries + 1)
             : 1;
@@ -209,6 +204,7 @@ public sealed class ToolInvoker
                 object? raw = await function.InvokeAsync(arguments, timeoutCts.Token).ConfigureAwait(false);
                 object? unwrapped = await UnwrapAsync(raw).ConfigureAwait(false);
                 string text = Format(unwrapped);
+                int originalChars = text.Length;
 
                 bool truncated = false;
                 if (text.Length > this._options.MaxResultChars)
@@ -224,22 +220,32 @@ public sealed class ToolInvoker
                 TimeSpan elapsed = Stopwatch.GetElapsedTime(start);
                 // 工具层约定：可读错误用「错误：」文本返回而不是抛异常（文件/网络/技能等）。
                 // 这里统一升级为错误结果，保证 SSE 卡片、模型上下文与日志的错误语义一致。
-                bool isErrorResult = IsErrorText(text);
-                activity?.SetTag("harness.tool.result_chars", text.Length);
+                bool isErrorResult = ToolResultText.IsError(text);
+                ToolCallStatus status = isErrorResult ? ToolCallStatus.Failed : ToolCallStatus.Succeeded;
+                activity?.SetTag("harness.tool.result_chars", originalChars);
                 activity?.SetTag("harness.tool.attempts", attempt);
+                activity?.SetTag("harness.tool.status", status.ToString());
                 if (isErrorResult)
                 {
                     activity?.SetStatus(ActivityStatusCode.Error, "tool error text");
                 }
 
-                sink.Emit(new ToolCallCompletedEvent(call.CallId, tool.Name, isErrorResult, Preview(text), elapsed) { ResultText = text });
+                sink.Emit(new ToolCallCompletedEvent(call.CallId, tool.Name, isErrorResult, Preview(text), elapsed)
+                {
+                    ResultText = text,
+                    Status = status,
+                    ErrorCode = ToolErrorCodes.ForStatus(status),
+                    Attempts = attempt,
+                    Truncated = truncated,
+                    ResultChars = originalChars,
+                });
                 if (isErrorResult)
                 {
                     this._logger.Warn("tool", $"工具 {tool.Name} 返回错误（{elapsed.TotalMilliseconds:0}ms）：{Preview(text)}");
                 }
                 else
                 {
-                    this._logger.Debug("tool", $"工具 {tool.Name} 成功，耗时 {elapsed.TotalMilliseconds:0}ms，输出 {text.Length} 字符{(truncated ? "（已截断）" : string.Empty)}");
+                    this._logger.Debug("tool", $"工具 {tool.Name} 成功，耗时 {elapsed.TotalMilliseconds:0}ms，输出 {originalChars} 字符{(truncated ? "（已截断）" : string.Empty)}");
                 }
 
                 var success = new FunctionResultContent(call.CallId, call.Name, text, isError: isErrorResult);
@@ -256,12 +262,9 @@ public sealed class ToolInvoker
                     continue;
                 }
 
-                TimeSpan elapsed = Stopwatch.GetElapsedTime(start);
                 string message = $"错误：工具 '{tool.Name}' 执行超时（{executionTimeout.TotalSeconds:0}s）。";
-                activity?.SetTag("harness.tool.attempts", attempt);
-                activity?.SetStatus(ActivityStatusCode.Error, "timeout");
-                sink.Emit(new ToolCallCompletedEvent(call.CallId, tool.Name, true, message, elapsed) { ResultText = message });
-                var timeoutResult = new FunctionResultContent(call.CallId, call.Name, message, isError: true);
+                FunctionResultContent timeoutResult = this.Fail(
+                    call, tool, sink, activity, ToolCallStatus.TimedOut, message, start, attempt);
                 await this.CompleteAsync(timeoutResult, tool, pathArgument, tracker, trackFile, hooks, hookPayload, cancellationToken)
                     .ConfigureAwait(false);
                 return timeoutResult;
@@ -281,19 +284,94 @@ public sealed class ToolInvoker
                     continue;
                 }
 
-                TimeSpan elapsed = Stopwatch.GetElapsedTime(start);
-                string message = $"错误：工具 '{tool.Name}' 执行失败（{actual.GetType().Name}）：{actual.Message}";
-                activity?.SetTag("harness.tool.attempts", attempt);
-                activity?.SetTag("harness.tool.error", actual.GetType().Name);
-                activity?.SetStatus(ActivityStatusCode.Error, actual.Message);
-                sink.Emit(new ToolCallCompletedEvent(call.CallId, tool.Name, true, message, elapsed) { ResultText = message });
-                this._logger.Warn("tool", message, actual);
-                var failed = new FunctionResultContent(call.CallId, call.Name, message, isError: true);
+                // 参数缺失/类型不匹配由 AIFunctionFactory 抛 ArgumentException：这类错误模型可以自行修正，
+                // 单独归类为 InvalidArguments，避免和工具内部异常混在一起。
+                bool invalidArgs = actual is ArgumentException or JsonException;
+                ToolCallStatus status = invalidArgs ? ToolCallStatus.InvalidArguments : ToolCallStatus.Failed;
+                string message = invalidArgs
+                    ? $"错误：工具 '{tool.Name}' 参数校验失败：{actual.Message} 请按工具 schema 修正参数后重试。"
+                    : $"错误：工具 '{tool.Name}' 执行失败（{actual.GetType().Name}）：{actual.Message}";
+                FunctionResultContent failed = this.Fail(
+                    call, tool, sink, activity, status, message, start, attempt, actual);
                 await this.CompleteAsync(failed, tool, pathArgument, tracker, trackFile, hooks, hookPayload, cancellationToken)
                     .ConfigureAwait(false);
                 return failed;
             }
         }
+    }
+
+    /// <summary>
+    /// 统一的失败收尾：发出 started + completed 两张卡片并返回错误结果。
+    /// 所有「未真正执行到工具函数」的路径（未知工具、模式拒绝、审批拒绝、hook 中止）都经过这里，
+    /// 保证调用方（SSE、运行记录、审计）看到的事件序列一致。
+    /// </summary>
+    private FunctionResultContent Reject(
+        FunctionCallContent call,
+        IAgentEventSink sink,
+        Activity? activity,
+        ToolCallStatus status,
+        string message,
+        long start,
+        string? preview = null)
+    {
+        sink.Emit(new ToolCallStartedEvent(call.CallId, call.Name, call.RawArguments));
+        activity?.SetTag("harness.tool.status", status.ToString());
+        activity?.SetStatus(ActivityStatusCode.Error, status.ToString());
+        sink.Emit(new ToolCallCompletedEvent(
+            call.CallId,
+            call.Name,
+            true,
+            preview ?? Preview(message),
+            Stopwatch.GetElapsedTime(start))
+        {
+            ResultText = message,
+            Status = status,
+            ErrorCode = ToolErrorCodes.ForStatus(status),
+            ResultChars = message.Length,
+        });
+        return new FunctionResultContent(call.CallId, call.Name, message, isError: true);
+    }
+
+    /// <summary>执行期失败（超时 / 异常）的统一收尾：保留已发出的 tool_start，只补 completed。</summary>
+    private FunctionResultContent Fail(
+        FunctionCallContent call,
+        AITool tool,
+        IAgentEventSink sink,
+        Activity? activity,
+        ToolCallStatus status,
+        string message,
+        long start,
+        int attempts,
+        Exception? error = null)
+    {
+        TimeSpan elapsed = Stopwatch.GetElapsedTime(start);
+        activity?.SetTag("harness.tool.attempts", attempts);
+        activity?.SetTag("harness.tool.status", status.ToString());
+        if (error is not null)
+        {
+            activity?.SetTag("harness.tool.error", error.GetType().Name);
+        }
+
+        activity?.SetStatus(ActivityStatusCode.Error, status.ToString());
+        sink.Emit(new ToolCallCompletedEvent(call.CallId, tool.Name, true, Preview(message), elapsed)
+        {
+            ResultText = message,
+            Status = status,
+            ErrorCode = ToolErrorCodes.ForStatus(status),
+            Attempts = attempts,
+            ResultChars = message.Length,
+        });
+
+        if (error is not null)
+        {
+            this._logger.Warn("tool", message, error);
+        }
+        else
+        {
+            this._logger.Warn("tool", message);
+        }
+
+        return new FunctionResultContent(call.CallId, call.Name, message, isError: true);
     }
 
     /// <summary>执行后收尾：记录文件快照（after）并触发 post_tool hook。</summary>
@@ -404,11 +482,4 @@ public sealed class ToolInvoker
         return singleLine.Length <= 160 ? singleLine : singleLine[..160] + "…";
     }
 
-    /// <summary>识别工具用文本表达的可读错误（以「错误：」开头），避免误判为成功结果。</summary>
-    private static bool IsErrorText(string text)
-    {
-        string trimmed = text.TrimStart();
-        return trimmed.StartsWith("错误：", StringComparison.Ordinal) ||
-               trimmed.StartsWith("错误:", StringComparison.Ordinal);
-    }
 }

@@ -1,5 +1,6 @@
 using System.Text;
 using AgentHarness.Abstractions.Chat;
+using AgentHarness.Abstractions.Text;
 
 namespace AgentHarness.Abstractions.Chat;
 
@@ -63,22 +64,27 @@ public sealed class ChatMessage
         return clone;
     }
 
-    /// <summary>历史记录裁剪时用于粗算 token：1 token ≈ 4 字符（英文），中文约 1.5 字符。</summary>
+    /// <summary>
+    /// 历史记录裁剪时用于粗算 token：统一走 <see cref="Text.TokenEstimator"/>（ASCII 4 字符/token、
+    /// CJK 1.5 字符/token），并计入每条消息的协议开销与图片的固定开销。
+    /// </summary>
     public int EstimateTokenCount()
     {
-        int chars = 0;
+        int tokens = TokenEstimator.MessageOverheadTokens;
         foreach (AIContent content in this.Contents)
         {
-            chars += content switch
+            tokens += content switch
             {
-                TextContent t => t.Text.Length,
-                FunctionCallContent f => f.Name.Length + f.RawArguments.Length,
-                FunctionResultContent r => r.Result.Length,
+                TextContent t => TokenEstimator.Estimate(t.Text),
+                FunctionCallContent f => TokenEstimator.Estimate(f.Name) + TokenEstimator.Estimate(f.RawArguments) + 8,
+                FunctionResultContent r => TokenEstimator.Estimate(r.Result),
+                // 图片按固定下限估算：没有尺寸信息时宁可可观测地高估，也不要让多模态会话突破窗口。
+                ImageContent => 256,
                 _ => 0,
             };
         }
 
-        return Math.Max(1, chars / 3);
+        return Math.Max(1, tokens);
     }
 
     public override string ToString()

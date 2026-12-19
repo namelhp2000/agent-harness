@@ -1315,3 +1315,97 @@ python3 /tmp/e2e/matrix.py mcp       # stdio + HTTP MCP 连通与调用
 - 下架：改为 `draft` 或 `Enabled=false`；删除会同时清理已读记录。
 - 过期：`ExpiresAt<=now` 自动不可见，管理列表仍可查看。
 - 告警不可通过公告 CRUD 删除；接口仅允许删除 `announcement`。
+
+## 28. Harness 执行契约、预算与测试接缝（2026-12-19，起点 HEAD `fbe8eaf`）
+
+本节记录本轮「开源 harness 对照 → 本系统落地」后的运行时契约。设计论证与开源位置见
+[harness-benchmark.md](harness-benchmark.md)。
+
+### 28.1 工具执行：一个状态机，两张卡片
+
+所有工具调用（含未执行）都经过 `ToolInvoker`，并遵守同一条事件序列：
+
+```text
+ApprovalRequested?  ->  ApprovalDecided?
+ToolCallStarted     ->  ToolCallCompleted(Status, ErrorCode, Attempts, Truncated, ResultChars)
+```
+
+| 路径 | Status | ErrorCode | 是否执行工具函数 |
+| --- | --- | --- | --- |
+| 正常返回且无「错误：」前缀 | `Succeeded` | `OK` | 是 |
+| 返回「错误：」文本 | `Failed` | `TOOL_ERROR` | 是 |
+| 抛异常 | `Failed` | `TOOL_ERROR` | 是 |
+| 缺参/类型不匹配（`ArgumentException`、`JsonException`） | `InvalidArguments` | `INVALID_ARGS` | 否 |
+| 超时 | `TimedOut` | `TIMEOUT` | 是（结果丢弃） |
+| 审批拒绝 | `Denied` | `APPROVAL_DENIED` | 否 |
+| plan / readonly 模式拦截 | `Rejected` | `MODE_RESTRICTED` | 否 |
+| 未知工具 / 空工具名 | `UnknownTool` | `UNKNOWN_TOOL` | 否 |
+| 同名但非 `AIFunction` | `NotInvokable` | `NOT_INVOKABLE` | 否 |
+| pre_tool hook abort | `HookAborted` | `HOOK_ABORTED` | 否 |
+| 本轮工具调用超限 | `LimitExceeded` | `TOOL_CALL_LIMIT` | 否 |
+| 调用方取消 | （无结束事件） | — | 中断 |
+
+约定：
+
+- 拒绝路径**也发 `ToolCallStartedEvent`**，SSE 与运行统计不再各自合成「被拒绝」卡片。
+- `IsError` 仍保留，用于旧消费者与前端渲染；新代码读 `Status`。
+- 错误文案不变（模型可见文本是兼容面），只增加结构化元数据。
+- 审批拒绝的 `ResultPreview` 固定为「审批被拒绝，工具未执行。」，`ResultText` 是模型看到的完整说明。
+
+### 28.2 取消与并行批次
+
+`ChatClientAgent.InvokeBatchAsync` 在并行批次中：
+
+1. 每个调用捕获「调用方取消」导致的 `OperationCanceledException`，让任务正常结算；
+2. `Task.WhenAll` 之后再检查 `cancellationToken`，已取消则统一抛出；
+3. 未产生结果的槽位补一条错误结果，避免模型历史出现「有调用无结果」。
+
+这与 deepseek-harness「取消后工具体必须静默（quiescence）才变成 ABORTED」的语义一致。
+
+### 28.3 运行时间预算
+
+`ChatClientAgentOptions.MaxRunDuration` / `AgentRunOptions.MaxDuration` /
+`config.agents.runTimeoutSeconds`（秒，0 表示不限）三处入口，默认全部关闭。
+
+- 检查点是「每次模型调用前」，属于协作式预算：不强行中断在途工具，
+  单次调用上限仍由 `ToolTimeout` 与模型客户端超时负责。
+- 触发时：发 `WarningEvent`，`RunCompletedEvent.TimedOut=true`，正常走
+  `CompleteRunAsync`（压缩、上下文提供器回调、检查点、`run_end` hook 都照常执行）。
+- 因检查点在批次之间，历史里不会出现悬空工具调用；会话可直接继续。
+
+### 28.4 上下文预算：单一估算口径
+
+`AgentHarness.Abstractions.Text.TokenEstimator`：
+
+- ASCII 4 字符/token，非 ASCII（CJK / 假名 / emoji）1.5 字符/token；
+- 每条消息附加 4 token 协议开销，工具调用额外 +8，图片按 256 token 下限估算。
+
+`ChatMessage.EstimateTokenCount`、压缩策略、`ChatClientAgent.MeasureRequest` 全部走该口径，
+请求预算 = 消息 + 指令 + 工具 schema。
+
+可观测字段：
+
+| 事件 | 新增字段 |
+| --- | --- |
+| `ModelRequestEvent` | `EstimatedTokens`、`ContextBudget`、`MessageTokens`、`InstructionsTokens`、`ToolTokens` |
+| `CompactionEvent` | `Reason`（`run_end` / `context_budget`）、`BeforeTokens`、`AfterTokens` |
+| `ToolCallCompletedEvent` | `Status`、`ErrorCode`、`Attempts`、`Truncated`、`ResultChars` |
+| `RunCompletedEvent` | `TimedOut`、`ToolStatusCounts` |
+
+SSE 对应字段：`model_request.estimatedTokens/contextBudget/messageTokens/instructionsTokens/toolTokens`、
+`tool_end.status/errorCode/attempts/truncated/resultChars/denied`、
+`compaction.reason/beforeTokens/afterTokens`、`run_complete.timedOut/toolStatusCounts`。
+
+### 28.5 测试接缝
+
+| 层 | 位置 | 覆盖 |
+| --- | --- | --- |
+| 单元/契约 | `tests/AgentHarness.Core.Tests`（xunit） | 工具状态矩阵、取消传播、并行结算、预算明细、token 估算 |
+| 离线集成 | `dotnet run --project src/AgentHarness.Cli -- --self-test` | 115 项端到端自测（工具/审批/技能/MCP/子智能体/重启/压缩/反问） |
+| 在线 API/SSE | `scripts/*.py` 矩阵脚本 + 浏览器脚本 | 见 [test-report.md](test-report.md) 对应章节 |
+
+新增能力的落点：
+
+- 新的工具失败原因：加 `ToolCallStatus` 成员 + `ToolErrorCodes` 映射 + 一条契约测试。
+- 新的横切工具能力：优先挂在 `ToolInvoker` 的 `Reject/Fail/CompleteAsync` 之一，避免每个调用点各写一套。
+- 新的预算来源：只改 `MeasureRequest` 与 `TokenEstimator`，不要在策略里各自估算。

@@ -141,6 +141,7 @@ public static class AgentProfileResolver
             MaxToolCalls = baseline.MaxToolCalls,
             MaxToolResultChars = baseline.MaxToolResultChars,
             ToolTimeoutSeconds = baseline.ToolTimeoutSeconds,
+            RunTimeoutSeconds = baseline.RunTimeoutSeconds,
             MaxParallelToolCalls = baseline.MaxParallelToolCalls,
             ToolMaxRetries = baseline.ToolMaxRetries,
             Temperature = baseline.Temperature,
@@ -179,6 +180,7 @@ public static class AgentProfileResolver
         merged.MaxToolCalls = profile.MaxToolCalls ?? merged.MaxToolCalls;
         merged.MaxToolResultChars = profile.MaxToolResultChars ?? merged.MaxToolResultChars;
         merged.ToolTimeoutSeconds = profile.ToolTimeoutSeconds ?? merged.ToolTimeoutSeconds;
+        merged.RunTimeoutSeconds = profile.RunTimeoutSeconds ?? merged.RunTimeoutSeconds;
         merged.Temperature = profile.Temperature ?? merged.Temperature;
         merged.MaxOutputTokens = profile.MaxOutputTokens ?? merged.MaxOutputTokens;
         merged.CompactionTokenBudget = profile.CompactionTokenBudget ?? merged.CompactionTokenBudget;

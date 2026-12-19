@@ -250,7 +250,9 @@ public sealed class SummarizingCompactionStrategy : ICompactionStrategy
         }
 
         // 目标压到预算的 50%，避免每轮都触发摘要。
-        int target = Math.Max(1000, budget / 2);
+        // 下限取 200 而不是固定的 1000：预算本身可能小于 1000（例如小窗口本地模型），
+        // 固定下限会让目标值高于预算，压缩后仍然超预算、下一轮立刻再压缩。
+        int target = Math.Max(200, budget / 2);
         var removedMessages = new List<ChatMessage>();
         int removed = CompactionHelper.RemoveOldest(
             session,

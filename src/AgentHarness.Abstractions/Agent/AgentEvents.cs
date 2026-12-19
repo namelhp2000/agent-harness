@@ -19,7 +19,23 @@ public sealed record ModelRequestEvent(
     int Iteration,
     int MessageCount,
     int ToolCount,
-    IReadOnlyList<string>? ToolNames = null) : AgentEvent;
+    IReadOnlyList<string>? ToolNames = null) : AgentEvent
+{
+    /// <summary>本次请求的估算 token 总量（消息 + 指令 + 工具 schema）。</summary>
+    public int EstimatedTokens { get; init; }
+
+    /// <summary>本次请求生效的上下文预算；0 表示未启用预算。</summary>
+    public int ContextBudget { get; init; }
+
+    /// <summary>消息部分估算 token。</summary>
+    public int MessageTokens { get; init; }
+
+    /// <summary>系统指令估算 token。</summary>
+    public int InstructionsTokens { get; init; }
+
+    /// <summary>工具描述与 schema 估算 token。</summary>
+    public int ToolTokens { get; init; }
+}
 
 public sealed record TextDeltaEvent(string Delta) : AgentEvent;
 
@@ -32,6 +48,24 @@ public sealed record ToolCallCompletedEvent(string CallId, string ToolName, bool
 {
     /// <summary>完整结果（已受 MaxToolResultChars 限制），供 Web / 审计展示。</summary>
     public string? ResultText { get; init; }
+
+    /// <summary>
+    /// 结构化结果状态。与 <see cref="IsError"/> 同时存在是为了兼容旧消费者：
+    /// 新代码按状态分支，旧代码继续只看 IsError。
+    /// </summary>
+    public ToolCallStatus Status { get; init; } = ToolCallStatus.Succeeded;
+
+    /// <summary>稳定错误码（见 <see cref="ToolErrorCodes"/>）；成功为 OK 或 null。</summary>
+    public string? ErrorCode { get; init; }
+
+    /// <summary>实际尝试次数（含重试）。</summary>
+    public int Attempts { get; init; } = 1;
+
+    /// <summary>结果是否被截断。</summary>
+    public bool Truncated { get; init; }
+
+    /// <summary>截断前的结果字符数。</summary>
+    public int ResultChars { get; init; }
 }
 
 public sealed record ApprovalRequestedEvent(string CallId, string ToolName, string ArgumentsJson) : AgentEvent;
@@ -106,7 +140,17 @@ public sealed record UserInputResolvedEvent(string Id, string Answer, string Sou
 /// <summary>反问被取消（超时 / 跳过 / 会话中断）。</summary>
 public sealed record UserInputCancelledEvent(string Id, string Reason) : AgentEvent;
 
-public sealed record CompactionEvent(int RemovedMessages, int RemainingMessages) : AgentEvent;
+public sealed record CompactionEvent(int RemovedMessages, int RemainingMessages) : AgentEvent
+{
+    /// <summary>触发原因：run_end（运行结束）/ context_budget（运行中预算）/ manual。</summary>
+    public string? Reason { get; init; }
+
+    /// <summary>压缩前估算 token。</summary>
+    public int BeforeTokens { get; init; }
+
+    /// <summary>压缩后估算 token。</summary>
+    public int AfterTokens { get; init; }
+}
 
 /// <summary>运行中注入的用户/系统消息（对应 MessageInjectingChatClient）。</summary>
 public sealed record MessageInjectedEvent(string Text, ChatRole Role = ChatRole.User) : AgentEvent;
@@ -120,6 +164,12 @@ public sealed record RunCompletedEvent(string AgentId, string? SessionId, int It
 
     /// <summary>压缩预算（token）；0 表示未配置预算。</summary>
     public int ContextBudget { get; init; }
+
+    /// <summary>是否因运行级时间预算（<see cref="AgentRunOptions.MaxDuration"/>）被提前结束。</summary>
+    public bool TimedOut { get; init; }
+
+    /// <summary>各工具状态计数（仅统计失败态之后仍为 0 的项省略），用于运行统计与回归比对。</summary>
+    public IReadOnlyDictionary<string, int> ToolStatusCounts { get; init; } = new Dictionary<string, int>(StringComparer.Ordinal);
 }
 
 /// <summary>事件接收器。</summary>
@@ -172,6 +222,12 @@ public sealed class AgentRunOptions
 
     /// <summary>反问 / 澄清：前置规则判定与挂起等待（为空表示本轮不启用）。</summary>
     public ElicitationRunOptions? Elicitation { get; set; }
+
+    /// <summary>
+    /// 单轮运行的墙钟预算；超时后本轮以「已超时」正常收尾（已产生的工具结果与会话检查点保留），
+    /// 而不是把取消异常抛给宿主。为空或 &lt;= 0 表示不限制。
+    /// </summary>
+    public TimeSpan? MaxDuration { get; set; }
 
     public IAgentEventSink Events => this.EventSink ?? NullAgentEventSink.Instance;
 }

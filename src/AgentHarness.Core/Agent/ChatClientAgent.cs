@@ -38,6 +38,12 @@ public sealed class ChatClientAgentOptions
     /// <summary>同一批工具调用的最大并行度；仅对 IsParallelSafe 且无需审批的只读工具生效。</summary>
     public int MaxParallelToolCalls { get; set; } = 1;
 
+    /// <summary>
+    /// 单轮运行的墙钟预算；&gt; 0 时在每次模型调用与工具批次之间做协作式检查，
+    /// 超时后正常收尾并保留已产生的消息与检查点。0 表示不限制。
+    /// </summary>
+    public TimeSpan MaxRunDuration { get; set; } = TimeSpan.Zero;
+
     /// <summary>只读工具的重试次数。</summary>
     public int ToolMaxRetries { get; set; }
 
@@ -224,6 +230,13 @@ public sealed class ChatClientAgent : AIAgent
 
         while (state.Iterations < state.MaxIterations)
         {
+            // 运行级时间预算：在模型调用与工具批次之间协作式检查，超时后正常收尾（保留历史与检查点）。
+            if (this.IsRunBudgetExceeded(state, options?.MaxDuration))
+            {
+                finishReason = ChatFinishReason.Error;
+                break;
+            }
+
             // 反问前置闸门：只在新输入的第一轮、且规则命中时执行；命中后本轮不调用模型。
             if (state.Iterations == 0 &&
                 await this.RunPreflightElicitationAsync(state, cancellationToken).ConfigureAwait(false))
@@ -236,11 +249,7 @@ public sealed class ChatClientAgent : AIAgent
             this.InjectMessages(state);
             await this.EnsureContextBudgetAsync(state, cancellationToken).ConfigureAwait(false);
 
-            state.Sink.Emit(new ModelRequestEvent(
-                state.Iterations,
-                state.ApiMessages.Count,
-                state.Tools.Count,
-                state.Tools.Select(tool => tool.Name).ToList()));
+            this.EmitModelRequest(state);
             ChatResponse response = await this._chatClient
                 .GetResponseAsync(state.ApiMessages, state.ChatOptions, cancellationToken)
                 .ConfigureAwait(false);
@@ -305,6 +314,13 @@ public sealed class ChatClientAgent : AIAgent
 
         while (state.Iterations < state.MaxIterations)
         {
+            // 运行级时间预算：在模型调用与工具批次之间协作式检查，超时后正常收尾（保留历史与检查点）。
+            if (this.IsRunBudgetExceeded(state, options?.MaxDuration))
+            {
+                finishReason = ChatFinishReason.Error;
+                break;
+            }
+
             // 反问前置闸门：只在新输入的第一轮、且规则命中时执行；命中后本轮不调用模型。
             if (state.Iterations == 0 &&
                 await this.RunPreflightElicitationAsync(state, cancellationToken).ConfigureAwait(false))
@@ -317,11 +333,7 @@ public sealed class ChatClientAgent : AIAgent
             this.InjectMessages(state);
             await this.EnsureContextBudgetAsync(state, cancellationToken).ConfigureAwait(false);
 
-            state.Sink.Emit(new ModelRequestEvent(
-                state.Iterations,
-                state.ApiMessages.Count,
-                state.Tools.Count,
-                state.Tools.Select(tool => tool.Name).ToList()));
+            this.EmitModelRequest(state);
 
             var updates = new List<ChatResponseUpdate>();
             var streamedText = new StringBuilder();
@@ -428,7 +440,9 @@ public sealed class ChatClientAgent : AIAgent
                 new AgentModeState { Mode = initialMode });
         }
 
-        IAgentEventSink sink = options?.EventSink ?? NullAgentEventSink.Instance;
+        // 事件旁路计数：统一在一条链路上统计工具状态，避免每个调用点自己维护计数。
+        var counter = new ToolStatusCounter();
+        IAgentEventSink sink = new CountingEventSink(options?.EventSink ?? NullAgentEventSink.Instance, counter);
         var stopwatch = Stopwatch.StartNew();
         sink.Emit(new RunStartedEvent(this.Id, actualSession.SessionId, actualSession.ChatHistory.Count));
 
@@ -541,6 +555,7 @@ public sealed class ChatClientAgent : AIAgent
                 .Select(message => message.Text.Trim())),
             InputMessageCount = inputMessages.Count(message => !string.IsNullOrWhiteSpace(message.Text)),
             Stopwatch = stopwatch,
+            Counter = counter,
         };
 
         // 工具路径（ask_user）在挂起前需要主动落一次检查点：把宿主提供的持久化回调交给反问问选项。
@@ -663,6 +678,9 @@ public sealed class ChatClientAgent : AIAgent
                 state.Sink.Emit(new ToolCallCompletedEvent(call.CallId, call.Name, true, message, TimeSpan.Zero)
                 {
                     ResultText = message,
+                    Status = ToolCallStatus.LimitExceeded,
+                    ErrorCode = ToolErrorCodes.ToolCallLimit,
+                    ResultChars = message.Length,
                 });
                 var toolMessage = new ChatMessage(ChatRole.Tool);
                 toolMessage.Contents.Add(new FunctionResultContent(call.CallId, call.Name, message, isError: true));
@@ -687,21 +705,7 @@ public sealed class ChatClientAgent : AIAgent
 
         if (canParallel)
         {
-            using var gate = new SemaphoreSlim(parallel, parallel);
-            await Task.WhenAll(calls.Select(async (call, index) =>
-            {
-                await gate.WaitAsync(cancellationToken).ConfigureAwait(false);
-                try
-                {
-                    results[index] = await this._toolInvoker
-                        .InvokeAsync(call, state.Tools, state.Session, state.Sink, state.ApprovalPolicy, cancellationToken, state.RunOptions)
-                        .ConfigureAwait(false);
-                }
-                finally
-                {
-                    gate.Release();
-                }
-            })).ConfigureAwait(false);
+            await this.InvokeBatchAsync(state, calls, results, parallel, cancellationToken).ConfigureAwait(false);
         }
         else
         {
@@ -724,6 +728,72 @@ public sealed class ChatClientAgent : AIAgent
         }
 
         return true;
+    }
+
+    /// <summary>
+    /// 并行批次：限制并发度，并在调用方取消时等待所有在途调用结算后再向上抛出，
+    /// 避免「已取消但仍后台写会话」的任务泄漏。
+    /// </summary>
+    private async Task InvokeBatchAsync(
+        RunState state,
+        List<FunctionCallContent> calls,
+        FunctionResultContent[] results,
+        int parallel,
+        CancellationToken cancellationToken)
+    {
+        using var gate = new SemaphoreSlim(parallel, parallel);
+        Task[] tasks = calls.Select(async (call, index) =>
+        {
+            await gate.WaitAsync(cancellationToken).ConfigureAwait(false);
+            try
+            {
+                results[index] = await this._toolInvoker
+                    .InvokeAsync(call, state.Tools, state.Session, state.Sink, state.ApprovalPolicy, cancellationToken, state.RunOptions)
+                    .ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                // 取消是预期路径：结果留给历史修复兜底，这里只保证任务正常结束。
+            }
+            finally
+            {
+                gate.Release();
+            }
+        }).ToArray();
+
+        try
+        {
+            await Task.WhenAll(tasks).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            // ToolInvoker 已把工具异常转成结果；这里兜底防止单个任务异常导致整批结果丢失。
+            await Task.WhenAll(tasks.Where(task => !task.IsCompleted)).ConfigureAwait(false);
+        }
+
+        if (cancellationToken.IsCancellationRequested)
+        {
+            throw new OperationCanceledException(cancellationToken);
+        }
+
+        for (int index = 0; index < results.Length; index++)
+        {
+            if (results[index] is not null)
+            {
+                continue;
+            }
+
+            FunctionCallContent call = calls[index];
+            const string message = "错误：工具调用未产生结果（并发批次被中断），请重试。";
+            state.Sink.Emit(new ToolCallCompletedEvent(call.CallId, call.Name, true, message, TimeSpan.Zero)
+            {
+                ResultText = message,
+                Status = ToolCallStatus.Failed,
+                ErrorCode = ToolErrorCodes.ToolError,
+                ResultChars = message.Length,
+            });
+            results[index] = new FunctionResultContent(call.CallId, call.Name, message, isError: true);
+        }
     }
 
     /// <summary>把新消息写入会话历史，保证取消/崩溃时历史仍然完整。</summary>
@@ -781,7 +851,7 @@ public sealed class ChatClientAgent : AIAgent
         // 1. 历史压缩，避免上下文无限增长
         if (this._options.EnableCompaction)
         {
-            await this.CompactAsync(state.Session, state.Sink, cancellationToken).ConfigureAwait(false);
+            await this.CompactAsync(state.Session, state.Sink, "run_end", cancellationToken).ConfigureAwait(false);
         }
 
         var response = new AgentResponse(state.Produced, finishReason, state.Usage);
@@ -837,32 +907,76 @@ public sealed class ChatClientAgent : AIAgent
         {
             ContextTokens = state.Session.EstimateTokenCount(),
             ContextBudget = this._contextBudget,
+            TimedOut = state.TimedOut,
+            ToolStatusCounts = state.Counter.Snapshot(),
         });
 
         this._logger.Debug(
             "agent",
             $"运行结束：iterations={state.Iterations} toolCalls={state.ToolCallCount} " +
-            $"tokens={state.Usage.InputTokens}/{state.Usage.OutputTokens} 历史={state.Session.ChatHistory.Count} 条");
+            $"tokens={state.Usage.InputTokens}/{state.Usage.OutputTokens} 历史={state.Session.ChatHistory.Count} 条" +
+            (state.TimedOut ? "（已达运行时间预算）" : string.Empty));
 
         return response;
     }
 
-    /// <summary>本轮请求的估算 token：消息 + 系统指令 + 工具描述与 schema（粗估）。</summary>
-    private int EstimateRequestTokens(RunState state)
+    /// <summary>
+    /// 运行级时间预算检查：只做协作式判断（发生在两次模型调用之间），
+    /// 不强行取消在途工具——单次调用的上限由工具超时与模型客户端超时负责。
+    /// </summary>
+    private bool IsRunBudgetExceeded(RunState state, TimeSpan? overrideDuration)
     {
-        int tokens = state.ApiMessages.Sum(message => message.EstimateTokenCount());
-        string instructions = state.ChatOptions.Instructions ?? string.Empty;
-        if (instructions.Length > 0)
+        TimeSpan budget = overrideDuration is { } value && value > TimeSpan.Zero
+            ? value
+            : this._options.MaxRunDuration;
+        if (budget <= TimeSpan.Zero || state.Stopwatch.Elapsed < budget)
         {
-            tokens += Math.Max(1, instructions.Length / 3);
+            return false;
         }
 
+        state.TimedOut = true;
+        string budgetText = FormatDuration(budget);
+        state.Sink.Emit(new WarningEvent(
+            $"本轮运行已超过时间预算 {budgetText}，已停止继续调用模型；" +
+            "已产生的消息与检查点保留，可发送新消息继续。"));
+        this._logger.Warn("agent", $"会话 {state.Session.SessionId} 达到运行时间预算 {budgetText}，提前收尾。");
+        return true;
+    }
+
+    private static string FormatDuration(TimeSpan value)
+        => value.TotalSeconds >= 1 ? $"{value.TotalSeconds:0}s" : $"{value.TotalMilliseconds:0}ms";
+
+    /// <summary>本轮请求的估算 token 明细：消息 + 系统指令 + 工具描述与 schema。</summary>
+    private ContextUsage MeasureRequest(RunState state)
+    {
+        int messages = state.ApiMessages.Sum(message => message.EstimateTokenCount());
+        int instructions = Abstractions.Text.TokenEstimator.Estimate(state.ChatOptions.Instructions);
+        int tools = 0;
         foreach (AITool tool in state.Tools)
         {
-            tokens += Math.Max(1, ((tool.Description?.Length ?? 0) + tool.JsonSchema.GetRawText().Length) / 4);
+            tools += Abstractions.Text.TokenEstimator.Estimate(tool.Description) +
+                     Abstractions.Text.TokenEstimator.Estimate(tool.JsonSchema.GetRawText());
         }
 
-        return tokens;
+        return new ContextUsage(messages, instructions, tools);
+    }
+
+    /// <summary>发出模型请求事件，并附带本轮上下文预算明细（前端与审计据此展示占用）。</summary>
+    private void EmitModelRequest(RunState state)
+    {
+        ContextUsage usage = this.MeasureRequest(state);
+        state.Sink.Emit(new ModelRequestEvent(
+            state.Iterations,
+            state.ApiMessages.Count,
+            state.Tools.Count,
+            state.Tools.Select(tool => tool.Name).ToList())
+        {
+            EstimatedTokens = usage.Total,
+            ContextBudget = this._contextBudget,
+            MessageTokens = usage.Messages,
+            InstructionsTokens = usage.Instructions,
+            ToolTokens = usage.Tools,
+        });
     }
 
     /// <summary>
@@ -876,7 +990,7 @@ public sealed class ChatClientAgent : AIAgent
             return;
         }
 
-        int estimate = this.EstimateRequestTokens(state);
+        int estimate = this.MeasureRequest(state).Total;
         if (estimate <= this._contextBudget)
         {
             return;
@@ -885,7 +999,7 @@ public sealed class ChatClientAgent : AIAgent
         int before = state.Session.ChatHistory.Count;
         state.Sink.Emit(new WarningEvent(
             $"上下文估算约 {estimate} tokens，超过预算 {this._contextBudget}，本次模型调用前先压缩历史。"));
-        await this.CompactAsync(state.Session, state.Sink, cancellationToken).ConfigureAwait(false);
+        await this.CompactAsync(state.Session, state.Sink, "context_budget", cancellationToken).ConfigureAwait(false);
 
         if (state.Session.ChatHistory.Count != before)
         {
@@ -893,7 +1007,7 @@ public sealed class ChatClientAgent : AIAgent
             state.ApiMessages = state.Session.ChatHistory.Select(message => message.Clone()).ToList();
         }
 
-        if (this.EstimateRequestTokens(state) > this._contextBudget)
+        if (this.MeasureRequest(state).Total > this._contextBudget)
         {
             // 压缩后仍超预算（例如单条工具结果过大）：只截断本次请求，不改写会话历史。
             int trimmed = TrimOversizedToolResults(state.ApiMessages, Math.Max(2000, this._contextBudget / 8));
@@ -933,26 +1047,42 @@ public sealed class ChatClientAgent : AIAgent
         return trimmed;
     }
 
-    private async Task CompactAsync(AgentSession session, IAgentEventSink sink, CancellationToken cancellationToken)
+    private async Task CompactAsync(
+        AgentSession session,
+        IAgentEventSink sink,
+        string reason,
+        CancellationToken cancellationToken)
     {
-        int before = session.ChatHistory.Count;
+        int beforeMessages = session.ChatHistory.Count;
+        int beforeTokens = session.EstimateTokenCount();
         CompactionOutcome outcome = await this._compactionStrategy
             .CompactAsync(session, this._chatClient, this._compactionPreferences, cancellationToken)
             .ConfigureAwait(false);
 
         if (outcome.RemovedMessages > 0)
         {
-            sink.Emit(new CompactionEvent(outcome.RemovedMessages, outcome.RemainingMessages));
+            sink.Emit(new CompactionEvent(outcome.RemovedMessages, outcome.RemainingMessages)
+            {
+                Reason = reason,
+                BeforeTokens = beforeTokens,
+                AfterTokens = session.EstimateTokenCount(),
+            });
             this._logger.Info(
                 "compaction",
-                $"历史已压缩（{this._compactionStrategy.Name}）：移除 {outcome.RemovedMessages} 条，" +
+                $"历史已压缩（{this._compactionStrategy.Name}/{reason}）：移除 {outcome.RemovedMessages} 条，" +
                 $"剩余 {outcome.RemainingMessages} 条，约 {session.EstimateTokenCount()} tokens" +
                 (outcome.Summarized ? "（已生成摘要）" : string.Empty));
         }
-        else if (before == 0)
+        else if (beforeMessages == 0)
         {
             this._logger.Debug("compaction", "空历史，跳过压缩。");
         }
+    }
+
+    /// <summary>上下文预算明细（token）。</summary>
+    private readonly record struct ContextUsage(int Messages, int Instructions, int Tools)
+    {
+        public int Total => this.Messages + this.Instructions + this.Tools;
     }
 
     private static void Merge(AIContext target, AIContext extra)
@@ -1035,5 +1165,37 @@ public sealed class ChatClientAgent : AIAgent
         public int Iterations { get; set; }
 
         public int InjectedCount { get; set; }
+
+        /// <summary>是否因运行级时间预算提前收尾。</summary>
+        public bool TimedOut { get; set; }
+
+        /// <summary>工具状态计数（由 <see cref="CountingEventSink"/> 旁路统计）。</summary>
+        public required ToolStatusCounter Counter { get; init; }
+    }
+
+    /// <summary>工具状态计数器：线程安全，供并行工具批次并发写入。</summary>
+    private sealed class ToolStatusCounter
+    {
+        private readonly System.Collections.Concurrent.ConcurrentDictionary<string, int> _counts = new(StringComparer.Ordinal);
+
+        public void Record(ToolCallStatus status)
+            => this._counts.AddOrUpdate(status.ToString(), 1, (_, current) => current + 1);
+
+        public IReadOnlyDictionary<string, int> Snapshot()
+            => new Dictionary<string, int>(this._counts, StringComparer.Ordinal);
+    }
+
+    /// <summary>在向下游转发事件的同时旁路统计工具状态，避免调用点各自维护计数。</summary>
+    private sealed class CountingEventSink(IAgentEventSink inner, ToolStatusCounter counter) : IAgentEventSink
+    {
+        public void Emit(AgentEvent agentEvent)
+        {
+            if (agentEvent is ToolCallCompletedEvent completed)
+            {
+                counter.Record(completed.Status);
+            }
+
+            inner.Emit(agentEvent);
+        }
     }
 }
