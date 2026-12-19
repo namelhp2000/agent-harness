@@ -21,6 +21,12 @@ public sealed class ChatOptions
     /// <summary>停止词。</summary>
     public IList<string> StopSequences { get; } = new List<string>();
 
+    /// <summary>
+    /// 前缀缓存键（可选）：provider 支持时用于复用稳定 system 前缀；
+    /// 不支持该字段的服务端会忽略，不影响请求语义。
+    /// </summary>
+    public string? PromptCacheKey { get; set; }
+
     public ChatOptions Clone()
     {
         var clone = new ChatOptions
@@ -29,6 +35,7 @@ public sealed class ChatOptions
             ToolChoice = this.ToolChoice,
             Temperature = this.Temperature,
             MaxOutputTokens = this.MaxOutputTokens,
+            PromptCacheKey = this.PromptCacheKey,
         };
 
         foreach (AITool tool in this.Tools)

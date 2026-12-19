@@ -81,6 +81,9 @@ public sealed class HarnessConfig
     /// <summary>工作区结构摘要（仓库地图）。</summary>
     public RepoMapSettings RepoMap { get; set; } = new();
 
+    /// <summary>系统提示组装：稳定前缀 + 动态上下文，以及可选的前缀缓存标记。</summary>
+    public SystemPromptSettings SystemPrompt { get; set; } = new();
+
     /// <summary>数据库持久化配置（默认 SQLite；改连接串即可切 MySQL/PostgreSQL）。</summary>
     public DatabaseSettings Database { get; set; } = new();
 
@@ -573,6 +576,52 @@ public sealed class ToolsSettings
 
     /// <summary>工具沙箱（进程级受控实现或插件提供的自定义实现）。</summary>
     public SandboxSettings Sandbox { get; set; } = new();
+
+    /// <summary>超长工具结果 spill（落盘 + 预览 + 按标识回读）。</summary>
+    public ResultSpillSettings ResultSpill { get; set; } = new();
+}
+
+/// <summary>
+/// 系统提示组装配置：稳定前缀（基础指令 + 项目规则）在前，动态上下文（仓库地图、技能清单、
+/// 待办、时间等）统一后置；可选下发 prompt cache key（仅 provider 支持时生效）。
+/// </summary>
+public sealed class SystemPromptSettings
+{
+    /// <summary>是否启用稳定 system head；关闭时退回旧顺序（按提供器顺序拼接）。</summary>
+    public bool StableHead { get; set; } = true;
+
+    /// <summary>是否在模型请求中携带 prompt_cache_key。</summary>
+    public bool EnablePromptCacheKey { get; set; }
+
+    /// <summary>prompt cache key 前缀；为空时使用 harness-{agentName}。</summary>
+    public string PromptCacheKeyPrefix { get; set; } = "";
+}
+
+/// <summary>超长工具结果 spill 配置（受工作区约束，带单条/总量上限与过期清理）。</summary>
+public sealed class ResultSpillSettings
+{
+    public bool Enabled { get; set; } = true;
+
+    /// <summary>超过该字符数才落盘；小结果保持原样。</summary>
+    public int ThresholdChars { get; set; } = 12000;
+
+    /// <summary>模型可见预览字符数。</summary>
+    public int PreviewChars { get; set; } = 1200;
+
+    /// <summary>单个 spill 文件字符上限。</summary>
+    public int MaxPerFileChars { get; set; } = 1_000_000;
+
+    /// <summary>spill 目录总字节上限（按最旧优先清理）。</summary>
+    public long MaxTotalBytes { get; set; } = 64L * 1024 * 1024;
+
+    /// <summary>spill 文件数量上限。</summary>
+    public int MaxFiles { get; set; } = 500;
+
+    /// <summary>保留小时数；0 表示不按时间过期。</summary>
+    public int RetentionHours { get; set; } = 24;
+
+    /// <summary>相对工作区根目录的存放目录。</summary>
+    public string Directory { get; set; } = ".harness/tool-results";
 }
 
 /// <summary>

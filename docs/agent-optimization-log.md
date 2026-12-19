@@ -296,3 +296,46 @@ python3 scripts/e2e_full_chain.py --base http://localhost:5170
 - 无 schema/配置变更；回滚还原本轮提交即可，已压缩历史仍合法。
 - 残留：单条超大消息无法压缩恢复；取消原因未分类；子任务不随父取消；未做 spill/OS 隔离。
 
+
+## P11. 第四轮：持久化前置、父取消传播、取消原因、spill 与稳定 system head（已优化）
+
+**背景**：第三轮结束后仍列有五项运行期风险（落盘与副作用顺序、后台孤儿任务、取消原因不可分、
+超长工具结果占满上下文、system 前缀每轮抖动）。本轮按「高置信、低风险、可回滚」全部闭环，
+不做容器/OS 隔离。
+
+**改动**：
+
+1. `ChatClientAgent`：新增 `PersistBeforeToolExecutionAsync`，工具批次前强制落盘；
+   失败则中止本轮、补错误 tool 结果、发 `SessionPersistenceFailedEvent`，
+   `RunCompletedEvent` 追加 `TerminationReason/Succeeded`。
+2. `BackgroundAgentManager`：新增 `CancelByParentAsync`、`CancelReason` 字段与关闭原因；
+   任务状态仍为 `cancelled`，原因写入 `CancelReason` 与错误文本。
+3. `RunTerminationReasons`：统一 `user_cancel / timeout / disconnect / parent_cancel /
+   server_shutdown / session_persistence_failed`；`SessionEntry` 记录显式原因，
+   断流回调传 `disconnect`，停机钩子批量标 `server_shutdown`；SSE 与会话事件追加字段。
+4. `ToolResultSpillStore` + `read_tool_result`：阈值落盘、预览 + spillId、单条/总量/数量/过期上限、
+   路径逃逸校验；`ToolCallCompletedEvent.SpillId`、SSE `tool_end.spillId` 为追加字段。
+5. `SystemPromptComposer` + `AIContextProvider.IsStableContext`：稳定区前置、动态区后置，
+   `SystemPromptEvent` 输出 `prefixHash/prefixChanged`；可选 `prompt_cache_key`。
+
+**配置**：`tools.resultSpill.*`、`systemPrompt.*`，全部有默认值；无 schema 变更。
+
+**验证**（起点 `8d00f46`）：
+
+- 构建 0 警告 0 错误；单测 72/72（新增 13 项）；离线自测 115/115。
+- 功能：全链路 46/46；优化轮 14/14、10/10、28/28；本轮 v3 每轮 3/3。
+- 边界：并发取消/断流 3/3；重放/损坏事件 3/3；超大输入/工具结果/极小预算 3/3；
+  跨会话前缀抖动/spill 目录扫描/并发取消 3/3。
+- 关键观测：spill 触发结果 12605 字符、落盘文件 > 10k；前缀哈希跨轮/跨会话一致；
+  断流终态 `disconnect`；取消终态 `user_cancel`。
+
+**风险与回滚**：
+
+- 工具执行前多一次持久化（原本检查点也在同一位置，增量是一次失败判定）；
+- 落盘长期故障时该轮会直接结束，而不是继续执行工具——这是有意的安全取舍，可用
+  `AgentRunOptions.RequirePersistenceBeforeToolExecution=false` 临时回退；
+- spill 目录位于工作区 `.harness/tool-results`，需要宿主保证目录权限；
+- 回滚还原本轮提交即可，事件/SSE 追加字段对旧消费方无影响。
+
+**残留**：断流与主动停止同时发生时的归因精度；`prompt_cache_key` 仅字段级支持；
+容器/OS 隔离仍不在范围内。

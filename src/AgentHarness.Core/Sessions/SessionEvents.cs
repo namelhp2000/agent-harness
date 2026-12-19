@@ -14,6 +14,7 @@ namespace AgentHarness.Core.Sessions;
 /// - compaction / history_replaced / restore：历史被压缩或整体替换（payload 只记录计数，正文以快照为准）；
 /// - checkpoint：用户可见的步骤检查点；
 /// - snapshot / session_created / session_migrated / run_completed：状态与生命周期事件。
+/// - system_prompt：系统提示组装指标（稳定前缀哈希与动态小节），仅观测。
 /// </summary>
 public static class SessionEventTypes
 {
@@ -31,6 +32,9 @@ public static class SessionEventTypes
     public const string Checkpoint = "checkpoint";
     public const string RunCompleted = "run_completed";
 
+    /// <summary>系统提示组装指标（稳定前缀哈希 / 是否变化 / 动态小节）。</summary>
+    public const string SystemPrompt = "system_prompt";
+
     /// <summary>参与历史重建的事件（其余事件只用于审计/回放观察）。</summary>
     public static readonly IReadOnlySet<string> HistoryEvents = new HashSet<string>(StringComparer.Ordinal)
     {
@@ -41,7 +45,7 @@ public static class SessionEventTypes
     {
         Snapshot or SessionCreated or SessionMigrated or UserMessage or AssistantMessage or
         ToolCall or ToolResult or Approval or Compaction or HistoryReplaced or Restore or
-        Checkpoint or RunCompleted => true,
+        Checkpoint or RunCompleted or SystemPrompt => true,
         _ => false,
     };
 }

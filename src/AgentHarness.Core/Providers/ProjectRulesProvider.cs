@@ -45,6 +45,9 @@ public sealed class ProjectRulesProvider : AIContextProvider
     public ProjectRulesProvider(ProjectRulesProviderOptions options)
         => this._options = options ?? throw new ArgumentNullException(nameof(options));
 
+    /// <summary>项目规则属于稳定上下文：放在系统提示前缀，跨轮不变，利于前缀缓存。</summary>
+    public override bool IsStableContext => true;
+
     /// <summary>最近一次加载的规则文件清单（按注入顺序）。</summary>
     public IReadOnlyList<ProjectRuleFile> Files
     {

@@ -578,6 +578,12 @@ public sealed class OpenAiCompatibleChatClient : IChatClient
             body["stop"] = stopArray;
         }
 
+        // 前缀缓存标记：仅当宿主显式启用时下发，未知字段由兼容服务端忽略。
+        if (!string.IsNullOrWhiteSpace(options?.PromptCacheKey))
+        {
+            body["prompt_cache_key"] = options.PromptCacheKey;
+        }
+
         return body;
     }
 

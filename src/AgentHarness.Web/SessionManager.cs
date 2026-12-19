@@ -52,6 +52,7 @@ public sealed class SessionEntry
 
     private readonly object _runLock = new();
     private CancellationTokenSource? _runCts;
+    private string? _cancelReason;
 
     public bool IsRunning => this.Gate.CurrentCount == 0;
 
@@ -61,6 +62,7 @@ public sealed class SessionEntry
         lock (this._runLock)
         {
             this._runCts?.Dispose();
+            this._cancelReason = null;
             this._runCts = CancellationTokenSource.CreateLinkedTokenSource(requestAborted);
             return this._runCts.Token;
         }
@@ -77,7 +79,7 @@ public sealed class SessionEntry
     }
 
     /// <summary>主动停止当前运行（浏览器“停止”按钮 / 断流兜底）。返回是否有运行中的任务被取消。</summary>
-    public bool CancelRun()
+    public bool CancelRun(string reason = RunTerminationReasons.UserCancel)
     {
         lock (this._runLock)
         {
@@ -88,6 +90,7 @@ public sealed class SessionEntry
 
             try
             {
+                this._cancelReason = RunTerminationReasons.Normalize(reason);
                 this._runCts.Cancel();
                 return true;
             }
@@ -95,6 +98,31 @@ public sealed class SessionEntry
             {
                 return false;
             }
+        }
+    }
+
+    /// <summary>
+    /// 解析本轮取消原因：显式停止优先，其次请求断流，最后回退到 user_cancel。
+    /// 只读取不清理，宿主在收尾时按需调用 <see cref="ClearCancelReason"/>。
+    /// </summary>
+    public string ResolveCancelReason(bool requestAborted)
+    {
+        lock (this._runLock)
+        {
+            if (!string.IsNullOrWhiteSpace(this._cancelReason))
+            {
+                return this._cancelReason!;
+            }
+
+            return requestAborted ? RunTerminationReasons.Disconnect : RunTerminationReasons.UserCancel;
+        }
+    }
+
+    public void ClearCancelReason()
+    {
+        lock (this._runLock)
+        {
+            this._cancelReason = null;
         }
     }
 
@@ -252,6 +280,21 @@ public sealed class SessionManager : IAsyncDisposable
         }
 
         return map.Values.OrderByDescending(s => s.UpdatedAt).ToList();
+    }
+
+    /// <summary>停机/宿主关闭：取消所有运行中的会话（原因 server_shutdown），返回取消数量。</summary>
+    public int CancelAllRuns(string reason = RunTerminationReasons.ServerShutdown)
+    {
+        int cancelled = 0;
+        foreach (SessionEntry entry in this._entries.Values)
+        {
+            if (entry.CancelRun(reason))
+            {
+                cancelled++;
+            }
+        }
+
+        return cancelled;
     }
 
     public async Task SaveAsync(SessionEntry entry, CancellationToken cancellationToken = default)

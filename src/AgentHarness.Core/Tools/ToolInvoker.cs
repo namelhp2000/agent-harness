@@ -30,6 +30,9 @@ public sealed class ToolInvokerOptions
     /// 为空时命令/脚本类工具按各自默认实现执行（仍走 <see cref="IToolSandbox"/> 契约）。
     /// </summary>
     public IToolSandbox? Sandbox { get; set; }
+
+    /// <summary>超长工具结果 spill 存储；为空表示只做内存截断（旧行为）。</summary>
+    public ToolResultSpillStore? SpillStore { get; set; }
 }
 
 /// <summary>
@@ -50,7 +53,7 @@ public sealed class ToolInvoker
     {
         this._logger = logger ?? new ConsoleHarnessLogger();
         this._options = options ?? new ToolInvokerOptions();
-        this._pipeline = new ToolMiddlewarePipeline(middlewares ?? CreateDefaultMiddlewares());
+        this._pipeline = new ToolMiddlewarePipeline(middlewares ?? this.CreateDefaultMiddlewares());
     }
 
     /// <summary>当前管道（按 Order 排序），用于诊断与顺序断言。</summary>
@@ -110,7 +113,7 @@ public sealed class ToolInvoker
         return new FunctionResultContent(context.Call.CallId, context.Call.Name, string.Empty, isError: false);
     }
 
-    private static IReadOnlyList<IToolMiddleware> CreateDefaultMiddlewares() =>
+    private IReadOnlyList<IToolMiddleware> CreateDefaultMiddlewares() =>
     [
         new ToolValidationMiddleware(),
         new ToolPolicyMiddleware(),
@@ -118,6 +121,6 @@ public sealed class ToolInvoker
         new ToolSnapshotMiddleware(),
         new ToolSandboxMiddleware(),
         new ToolExecutionMiddleware(),
-        new ToolResultProjectionMiddleware(),
+        new ToolResultProjectionMiddleware(this._options.SpillStore),
     ];
 }

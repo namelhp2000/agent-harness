@@ -62,6 +62,12 @@ public abstract class AIContextProvider
     /// <summary>在会话状态袋中占用的键，用于冲突检测与诊断。</summary>
     public virtual IReadOnlyList<string> StateKeys => [this.GetType().Name];
 
+    /// <summary>
+    /// 是否为稳定上下文：稳定区放在系统提示最前面（跨轮不变，利于 provider 前缀缓存）；
+    /// 动态上下文统一后置。默认 false，表示每轮可能变化的运行期上下文。
+    /// </summary>
+    public virtual bool IsStableContext => false;
+
     public ValueTask<AIContext> InvokingAsync(InvokingContext context, CancellationToken cancellationToken = default)
         => this.InvokingCoreAsync(context, cancellationToken);
 

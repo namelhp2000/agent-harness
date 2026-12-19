@@ -5243,3 +5243,71 @@ C8 暴露并修复了一个真实不一致：MCP 服务器未置 `isError` 只�
 3. OS 级隔离（容器/bubblewrap/Job Object）未验证。
 4. 单条超大 user 消息导致的溢出无法通过压缩恢复，仍返回原错误。
 5. 取消原因分类、后台子任务随父取消、工具结果 spill 未实施（v2 P1/P2）。
+
+## 75. 第四轮 harness 加固验证（2026-12-19，起点 HEAD `8d00f46`）
+
+验证对象：persist-before-execute、后台子任务随父取消、取消原因分类、超长工具结果 spill、
+稳定 system head / 前缀哈希。环境：.NET 11 + SqlSugar + SQLite `/tmp/harness-e2e-v3.db`，
+`HARNESS_MODEL_PROVIDER=mock`，审批超时 8s，服务 5170，admin / `Admin12345!`。
+
+### 75.1 构建与自动化
+
+| 项 | 命令 | 结果 |
+| --- | --- | --- |
+| 构建 | `dotnet build AgentHarness.sln -v q --nologo` | 0 警告 0 错误 |
+| 单测 | `dotnet test tests/AgentHarness.Core.Tests` | 72/72（新增 `HarnessV3Tests` 13 项） |
+| 离线自测 | `HARNESS_MODEL_PROVIDER=mock dotnet run --project src/AgentHarness.Cli --no-build -- --self-test` | 115/115 |
+
+新增单测覆盖：
+- 落盘失败不执行工具，且历史补齐 tool 结果；
+- 未配置检查点时工具正常执行（默认行为不回归）；
+- 父取消传播（`parent_cancel`）、用户取消、超时、停机四类后台任务原因；
+- spill 阈值 / 预览 / 按标识读取 / 清理 / 路径逃逸 / 单条与总量上限 / 小结果原样；
+- 稳定前缀哈希跨轮不变、动态上下文变化不影响前缀、`prefixChanged` 指标正确。
+
+### 75.2 三轮功能验证（HTTP）
+
+| 轮次 | 范围 | 命令 | 结果 |
+| --- | --- | --- | --- |
+| 功能 1 | 全链路：对话、工具审批、技能、MCP、子智能体、事件恢复、压缩、取消、回滚 | `python3 scripts/e2e_full_chain.py` | 46/46 |
+| 功能 2 | harness 优化轮 1/2/3 | `python3 scripts/e2e_optimization_rounds.py --round 1|2|3` | 14/14、10/10、28/28 |
+| 功能 3 | 本轮五项 | `python3 scripts/e2e_harness_v3.py --round 1|2|3` | 3/3、3/3、3/3 |
+
+本轮新增 HTTP 断言（`scripts/e2e_harness_v3.py`）：
+- F01：同一会话两轮 `system_prompt.prefixHash` 一致，第二次 `prefixChanged=false`；
+- F02：列表输出 12605 字符触发 spill，`tool_end.spillId=spill-...`、`truncated=true`，
+  落盘文件内容 > 10000 字符且可按标识读取；
+- F03：审批挂起中取消，SSE `cancelled.reason=user_cancel`；
+- F04：客户端断流后会话事件 `run_completed.terminationReason=disconnect`；
+- F05：后台任务链路取消父运行后无 Queued/Running 孤儿任务；
+- F06：正常轮次 `run_complete` 保留旧字段并新增 `terminationReason=completed/succeeded=true`。
+
+### 75.3 三轮边界验证
+
+| 轮次 | 边界 | 结果 |
+| --- | --- | --- |
+| 边界 1 | 审批挂起中取消 / 同会话三路并发 / 客户端断流 | 3/3 |
+| 边界 2 | 事件重放确定性 / 损坏事件跳过 / 损坏后继续追加 | 3/3 |
+| 边界 3 | 140k 超大输入 / 超大工具结果 / 极小压缩预算（1000） | 3/3 |
+| 补充边界 | 跨会话前缀抖动 / spill 目录逃逸扫描 / 三路并发取消 | 3/3 |
+
+关键数据：
+- B01 取消在 0.0s 内结算，事件序列以 `cancelled` 结束；
+- B05 损坏事件回放 `skipped=1` 且返回 warning，接口 200；
+- B08 工具结果 `resultChars=13222`，`truncated=true`（spill 生效）；
+- B09 十次压缩 `targetTokens` 均为 1000，未超预算。
+
+### 75.4 故障注入（单测）
+
+- `PersistBeforeToolExecute_FailureAbortsWithoutRunningTools`：检查点抛 `IOException`，
+  工具执行计数 0、模型请求 1 次、`SessionPersistenceFailedEvent` 1 条、
+  `RunCompletedEvent.TerminationReason=session_persistence_failed`、`Succeeded=false`；
+- `CancelByParent_PropagatesAndRecordsReason`：父取消后任务 `cancelled/parent_cancel`；
+- `CancelReason_Timeout_IsRecorded` / `CancelReason_ServerShutdown_IsRecorded`：原因正确落库。
+
+### 75.5 未验证项（不计入通过）
+
+1. 真实模型 provider 的 `prompt_cache_key` 命中与计费（仅验证请求字段与稳定前缀哈希）；
+2. 第三方远程 MCP 的真实网络与鉴权；
+3. 容器 / OS 级隔离、真实磁盘写满（用单测注入替代）；
+4. 进程被强杀（SIGKILL）时的 `server_shutdown` 终态（只能在信号路径保证）。

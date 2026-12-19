@@ -147,6 +147,19 @@ app.Lifetime.ApplicationStopping.Register(() =>
 {
     Interlocked.Exchange(ref stopping, 1);
     logger.Info("web", "收到停机信号：停止接收新请求，准备 drain 日志队列。");
+    try
+    {
+        // 停机取消所有运行中的会话，原因标记为 server_shutdown（SSE/会话记录可见）。
+        int cancelled = state.Sessions.CancelAllRuns(RunTerminationReasons.ServerShutdown);
+        if (cancelled > 0)
+        {
+            logger.Info("web", $"停机取消 {cancelled} 个运行中的会话。");
+        }
+    }
+    catch (Exception ex)
+    {
+        logger.Warn("web", $"停机取消运行失败：{ex.Message}");
+    }
 });
 
 if (config.Web.AllowedOrigins.Count > 0)
@@ -706,8 +719,8 @@ app.MapPost("/api/chat", async (HttpContext context, ChatRequest request, Cancel
             context.RequestAborted,
             () =>
             {
-                // 写出失败说明浏览器已离开；调用统一的停止入口，释放会话。
-                entry.CancelRun();
+                // 写出失败说明浏览器已离开；调用统一的停止入口，释放会话并标记为断流。
+                entry.CancelRun(RunTerminationReasons.Disconnect);
             });
         if (matchedCommand is not null)
         {
@@ -737,6 +750,7 @@ app.MapPost("/api/chat", async (HttpContext context, ChatRequest request, Cancel
         int historyBefore = entry.Session.ChatHistory.Count;
         string runStatus = "ok";
         string? runError = null;
+        string? cancelReason = null;
 
         try
         {
@@ -771,17 +785,43 @@ app.MapPost("/api/chat", async (HttpContext context, ChatRequest request, Cancel
                 _ = update;
             }
 
-            sink.EmitRaw("done", new
+            if (recorder.TerminationReason == RunTerminationReasons.SessionPersistenceFailed)
             {
-                sessionId = entry.Session.SessionId,
-                agent = entryAgent.Profile.Id,
-                ok = true,
-            });
+                // 落盘失败：本轮未执行任何工具，返回可识别的终态，前端可提示重试。
+                runStatus = "error";
+                runError = "会话持久化失败：本轮未执行任何工具，请检查数据库/磁盘后重试。";
+                sink.EmitRaw("error", new
+                {
+                    message = runError,
+                    code = RunTerminationReasons.SessionPersistenceFailed,
+                    reason = RunTerminationReasons.SessionPersistenceFailed,
+                    retryable = true,
+                });
+            }
+            else
+            {
+                sink.EmitRaw("done", new
+                {
+                    sessionId = entry.Session.SessionId,
+                    agent = entryAgent.Profile.Id,
+                    ok = true,
+                    terminationReason = recorder.TerminationReason,
+                });
+            }
         }
         catch (OperationCanceledException) when (runToken.IsCancellationRequested)
         {
             runStatus = "cancelled";
-            sink.EmitRaw("cancelled", new { sessionId = entry.Session.SessionId, message = "已停止本轮运行。" });
+            cancelReason = entry.ResolveCancelReason(context.RequestAborted.IsCancellationRequested);
+            sink.EmitRaw("cancelled", new
+            {
+                sessionId = entry.Session.SessionId,
+                message = "已停止本轮运行。",
+                // 取消原因分类：user_cancel / disconnect / server_shutdown / parent_cancel；
+                // 旧前端仍可只读 message 与 cancelled 事件名。
+                reason = cancelReason,
+                code = cancelReason,
+            });
         }
         catch (Exception ex)
         {
@@ -803,6 +843,24 @@ app.MapPost("/api/chat", async (HttpContext context, ChatRequest request, Cancel
         {
             try
             {
+                if (runStatus == "cancelled")
+                {
+                    cancelReason ??= entry.ResolveCancelReason(context.RequestAborted.IsCancellationRequested);
+                    recorder.SetTerminationReason(cancelReason);
+
+                    // 父运行取消/断流/关闭：传播到该会话派生的后台任务，避免孤儿运行继续写会话。
+                    if (state.BackgroundAgents is { } background)
+                    {
+                        await background
+                            .CancelByParentAsync(entry.Session.SessionId, RunTerminationReasons.ParentCancel)
+                            .ConfigureAwait(false);
+                    }
+
+                    state.Sessions.EnqueueEvent(
+                        entry,
+                        SessionEventSink.RunTerminated(recorder.Iterations, recorder.ToolCalls, cancelReason));
+                }
+
                 // 先落运行统计/工具元数据，再保存会话，保证刷新后统计与工具卡片可还原。
                 ChatRunStore.Persist(entry.Session, recorder, runStatus, runError);
                 await state.Sessions.SaveAsync(entry, CancellationToken.None).ConfigureAwait(false);
@@ -832,6 +890,7 @@ app.MapPost("/api/chat", async (HttpContext context, ChatRequest request, Cancel
     }
     finally
     {
+        entry.ClearCancelReason();
         entry.EndRun();
         entry.Gate.Release();
     }

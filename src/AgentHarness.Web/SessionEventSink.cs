@@ -103,10 +103,39 @@ public sealed class SessionEventSink : IAgentEventSink
                         ["contextBudget"] = run.ContextBudget,
                         ["overflowRecovered"] = run.OverflowRecovered,
                         ["compactions"] = run.Compactions,
+                        ["terminationReason"] = run.TerminationReason,
+                        ["succeeded"] = run.Succeeded,
+                    })));
+                break;
+
+            case SystemPromptEvent prompt:
+                this._enqueue(new SessionEventDraft(
+                    SessionEventTypes.SystemPrompt,
+                    Serialize(new Dictionary<string, object?>
+                    {
+                        ["prefixHash"] = prompt.PrefixHash,
+                        ["prefixChanged"] = prompt.PrefixChanged,
+                        ["stableChars"] = prompt.StableChars,
+                        ["dynamicChars"] = prompt.DynamicChars,
+                        ["dynamicSections"] = prompt.DynamicSections,
                     })));
                 break;
         }
     }
+
+    /// <summary>取消/超时等非正常路径的终态事件（宿主在收尾时补写，字段与代理事件保持一致）。</summary>
+    public static SessionEventDraft RunTerminated(int iterations, int toolCalls, string terminationReason)
+        => new(
+            SessionEventTypes.RunCompleted,
+            Serialize(new Dictionary<string, object?>
+            {
+                ["iterations"] = iterations,
+                ["toolCalls"] = toolCalls,
+                ["timedOut"] = terminationReason == RunTerminationReasons.Timeout,
+                ["terminationReason"] = terminationReason,
+                ["succeeded"] = false,
+                ["cancelled"] = RunTerminationReasons.IsCancellation(terminationReason),
+            }));
 
     private static string Serialize(Dictionary<string, object?> payload)
         => JsonSerializer.Serialize(payload, AgentJson.Options);

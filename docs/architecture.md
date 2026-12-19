@@ -1659,3 +1659,87 @@ Task<ToolSandboxResult> ExecuteAsync(ToolSandboxRequest request, CancellationTok
 2. 强制压缩仍受 `MinRetainedMessages` 下限影响（强制模式最低 2 条）；
 3. 估算器对 CJK 仍为近似值，溢出恢复依赖模型侧错误标记；
 4. 取消原因未分类、后台子任务未随父取消、超长工具结果未 spill，仍列在 v2 文档 P1/P2。
+
+## 32. 第四轮 harness 加固：持久化前置、取消传播、结果 spill 与稳定前缀（2026-12-19）
+
+起点 HEAD `8d00f46`。本轮不做容器/OS 级隔离，只闭环上一轮列出的五项运行期风险；
+所有改动保持 API / SSE / 工具结果向后兼容，可回滚，无数据库 schema 变更。
+
+### 32.1 强制 persist-before-execute
+
+旧行为：助手消息（含 `tool_calls`）追加到会话后调用检查点，但检查点失败只发告警，
+随后仍然执行工具；进程/数据库异常时会话里可能留下「已执行但未落盘」的副作用。
+
+新行为（`ChatClientAgent.PersistBeforeToolExecutionAsync`）：
+- 每个工具批次执行前，用 `CancellationToken.None` 强制落盘（取消不能成为跳过持久化的理由）；
+- 落盘失败：本轮不再执行任何工具，`RunState.PersistenceFailed=true`；
+- 为每个待执行调用补写一条错误工具结果，保证历史可重放（不出现悬空 `tool_calls`）；
+- 发出 `SessionPersistenceFailedEvent`（含 operation / 待执行调用数），
+  `RunCompletedEvent.TerminationReason=session_persistence_failed`、`Succeeded=false`；
+- Web 宿主把 SSE 终态写成 `error{code=session_persistence_failed,retryable=true}`，
+  旧前端仍能按既有 `error` 事件处理。
+- 开关：`AgentRunOptions.RequirePersistenceBeforeToolExecution`（默认 true），便于宿主灰度回滚。
+
+### 32.2 后台子任务随父取消
+
+`BackgroundAgentManager` 新增 `CancelByParentAsync(ownerSessionId, reason)`：
+- 只取消该会话 Queued/Running 的任务，协作式取消（复用各自 CTS）；
+- 任务落库为 `Cancelled`，`BackgroundTaskInfo.CancelReason=parent_cancel`，错误信息写明来源；
+- Web `/api/chat` 在取消类终态收尾时统一调用，避免孤儿运行继续写子会话；
+- `DisposeAsync` 先把未结束任务标记为 `server_shutdown` 再取消，覆盖进程关闭路径。
+
+### 32.3 取消原因分类
+
+新增 `RunTerminationReasons` 契约：`completed / user_cancel / timeout / disconnect /
+parent_cancel / server_shutdown / session_persistence_failed`。
+- `SessionEntry.CancelRun(reason)` 记录显式原因；断流回调显式传 `disconnect`；
+- 停机钩子 `SessionManager.CancelAllRuns(server_shutdown)` 批量标记运行中会话；
+- `ResolveCancelReason(requestAborted)` 优先级：显式原因 > 请求断流 > user_cancel；
+- SSE `cancelled` 追加 `reason/code`，`run_complete` 追加 `terminationReason/succeeded`；
+- 会话事件 `run_completed` 追加 `terminationReason/succeeded/cancelled`，旧字段（iterations、
+  toolCalls、timedOut）保持不变，旧消费方无需解析新字段。
+
+### 32.4 超长工具结果 spill
+
+`ToolResultSpillStore`（`src/AgentHarness.Core/Tools/ToolResultSpill.cs`）：
+- 超过 `ThresholdChars` 才落盘，小结果原样返回；
+- 完整内容写入工作区内 `.harness/tool-results/spill-<hash>.txt`，模型只看到预览 +
+  `spillId: spill-...`，并可用 `read_tool_result(id, offset, max_chars)` 分段回读；
+- 单条上限 `MaxPerFileChars`、目录总量 `MaxTotalBytes`、文件数 `MaxFiles`、
+  过期 `RetentionHours`；超限按最旧优先清理，单条超过总量上限时拒绝落盘并退回内存截断；
+- 标识只允许 `[A-Za-z0-9_-]{4,80}`，解析后的绝对路径必须位于根目录内，杜绝路径逃逸；
+- `ToolCallCompletedEvent.SpillId` 与 SSE `tool_end.spillId` 为追加字段。
+
+### 32.5 稳定 system head / prompt cache
+
+`SystemPromptComposer` 把系统提示拆成稳定区与动态区：
+- 稳定区：基础指令 + `IsStableContext=true` 的提供器（当前为项目规则）；
+- 动态区：仓库地图、待办、记忆、技能清单、模式、后台智能体等，
+  统一放在 `<!-- harness:dynamic-context -->` 标记之后；
+- `SystemPromptEvent` 输出 `PrefixHash`（只哈希稳定区）、`PrefixChanged`、稳定/动态字符数与动态小节名；
+- 配置 `systemPrompt.stableHead` 可关闭退回旧顺序；`enablePromptCacheKey` 开启后，
+  OpenAI 兼容请求会携带 `prompt_cache_key=harness-{agent}-{prefixHash}`，不支持的服务端忽略。
+
+### 32.6 配置与兼容
+
+新增配置（全部有默认值，旧配置文件无需迁移）：
+```jsonc
+{
+  "tools": { "resultSpill": { "enabled": true, "thresholdChars": 12000, "previewChars": 1200,
+             "maxPerFileChars": 1000000, "maxTotalBytes": 67108864, "maxFiles": 500,
+             "retentionHours": 24, "directory": ".harness/tool-results" } },
+  "systemPrompt": { "stableHead": true, "enablePromptCacheKey": false, "promptCacheKeyPrefix": "" }
+}
+```
+兼容性：
+- 事件/SSE 只追加字段；`RunCompletedEvent` 旧字段语义不变；
+- 小工具结果、未启用 spill/稳定前缀时行为与旧版本一致；
+- 无 schema 变更，回滚还原本轮提交即可。
+
+### 32.7 已知限制
+
+1. 断流与主动停止共用同一运行令牌，极端竞态下原因可能记为 `user_cancel`；
+2. `server_shutdown` 依赖进程收到停机信号，强杀进程无法写终态；
+3. spill 只覆盖工具结果，不覆盖 SSE 文本增量；读取工具受 `run_skill_script` 同类审批策略约束；
+4. 前缀缓存标记仅在支持的 provider 生效，其余服务端按普通请求处理；
+5. 仍不做容器/OS 级隔离，沙箱仍是进程级。

@@ -109,6 +109,9 @@ public sealed class ToolExecutionContext
 
     public int ResultChars { get; set; }
 
+    /// <summary>超长结果落盘后的引用标识（未落盘为 null），用于按标识回读。</summary>
+    public string? SpillId { get; set; }
+
     /// <summary>工具函数的原始返回值，供投影阶段格式化。</summary>
     public object? RawOutput { get; set; }
 

@@ -366,6 +366,7 @@ public sealed class SseEventSink : IAgentEventSink
             attempts = e.Attempts,
             truncated = e.Truncated,
             resultChars = e.ResultChars,
+            spillId = e.SpillId,
             preview = e.ResultPreview,
             result = e.ResultText ?? e.ResultPreview,
             durationMs = Math.Round(e.Duration.TotalMilliseconds, 1),
@@ -473,6 +474,21 @@ public sealed class SseEventSink : IAgentEventSink
             forced = e.Forced,
         }),
         WarningEvent e => new SseMessage("warning", new { message = e.Message }),
+        SystemPromptEvent e => new SseMessage("system_prompt", new
+        {
+            prefixHash = e.PrefixHash,
+            prefixChanged = e.PrefixChanged,
+            stableChars = e.StableChars,
+            dynamicChars = e.DynamicChars,
+            dynamicSections = e.DynamicSections,
+        }),
+        SessionPersistenceFailedEvent e => new SseMessage("session_persistence_failed", new
+        {
+            message = e.Message,
+            code = RunTerminationReasons.SessionPersistenceFailed,
+            operation = e.Operation,
+            pendingToolCalls = e.PendingToolCalls,
+        }),
         RunCompletedEvent e => new SseMessage("run_complete", new
         {
             agentId = e.AgentId,
@@ -486,6 +502,8 @@ public sealed class SseEventSink : IAgentEventSink
             toolStatusCounts = e.ToolStatusCounts,
             overflowRecovered = e.OverflowRecovered,
             compactions = e.Compactions,
+            terminationReason = e.TerminationReason,
+            succeeded = e.Succeeded,
             usage = new
             {
                 input = e.Usage?.InputTokens ?? 0,

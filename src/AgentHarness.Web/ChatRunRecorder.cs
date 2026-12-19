@@ -16,7 +16,8 @@ public sealed record RunStatsRecord(
     string? Error,
     DateTimeOffset At,
     int ContextTokens = 0,
-    int ContextBudget = 0);
+    int ContextBudget = 0,
+    string? TerminationReason = null);
 
 /// <summary>持久化的工具调用元数据：历史恢复时补回类别、耗时与状态。</summary>
 public sealed record ToolMetaRecord(string? Category, double? DurationMs, string Status);
@@ -45,6 +46,9 @@ public sealed class ChatRunRecorder : IAgentEventSink
     public int ContextTokens { get; private set; }
 
     public int ContextBudget { get; private set; }
+
+    /// <summary>运行结束原因（RunCompletedEvent 携带；取消时由宿主补写）。</summary>
+    public string? TerminationReason { get; private set; }
 
     public IReadOnlyDictionary<string, ToolMetaRecord> Tools => this._tools;
 
@@ -88,6 +92,7 @@ public sealed class ChatRunRecorder : IAgentEventSink
                 this.Usage = run.Usage;
                 this.ContextTokens = run.ContextTokens;
                 this.ContextBudget = run.ContextBudget;
+                this.TerminationReason = run.TerminationReason;
                 this._watch.Stop();
                 break;
         }
@@ -116,6 +121,9 @@ public sealed class ChatRunRecorder : IAgentEventSink
     }
 
     public string? Error { get; private set; }
+
+    /// <summary>取消路径由宿主补写终止原因（RunCompletedEvent 不会在取消时发出）。</summary>
+    public void SetTerminationReason(string? reason) => this.TerminationReason = reason;
 }
 
 /// <summary>运行统计与工具元数据的会话级持久化（StateBag，随会话一起序列化）。</summary>
@@ -143,7 +151,8 @@ public static class ChatRunStore
             recorder.Error,
             DateTimeOffset.UtcNow,
             recorder.ContextTokens,
-            recorder.ContextBudget));
+            recorder.ContextBudget,
+            recorder.TerminationReason));
         if (runs.Count > MaxRuns)
         {
             runs.RemoveRange(0, runs.Count - MaxRuns);

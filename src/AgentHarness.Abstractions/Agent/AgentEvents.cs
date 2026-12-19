@@ -72,6 +72,9 @@ public sealed record ToolCallCompletedEvent(string CallId, string ToolName, bool
 
     /// <summary>截断前的结果字符数。</summary>
     public int ResultChars { get; init; }
+
+    /// <summary>超长结果落盘引用标识（未落盘为 null），供前端/模型按标识回读。</summary>
+    public string? SpillId { get; init; }
 }
 
 public sealed record ApprovalRequestedEvent(string CallId, string ToolName, string ArgumentsJson) : AgentEvent;
@@ -164,6 +167,28 @@ public sealed record CompactionEvent(int RemovedMessages, int RemainingMessages)
     public bool Forced { get; init; }
 }
 
+/// <summary>
+/// 工具执行前持久化失败：本轮不再执行任何工具，直接以可识别终态结束。
+/// 宿主据此返回 <c>session_persistence_failed</c>，旧消费者仍可按普通警告处理。
+/// </summary>
+public sealed record SessionPersistenceFailedEvent(
+    string AgentId,
+    string? SessionId,
+    string Message,
+    string Operation,
+    int PendingToolCalls) : AgentEvent;
+
+/// <summary>
+/// 系统提示组装指标：稳定前缀（缓存友好）+ 动态上下文分离。
+/// 只用于观测，不改变模型请求；<see cref="PrefixChanged"/> 为true 表示本轮前缀相对上一次运行变化。
+/// </summary>
+public sealed record SystemPromptEvent(
+    string PrefixHash,
+    bool PrefixChanged,
+    int StableChars,
+    int DynamicChars,
+    IReadOnlyList<string> DynamicSections) : AgentEvent;
+
 /// <summary>运行中注入的用户/系统消息（对应 MessageInjectingChatClient）。</summary>
 public sealed record MessageInjectedEvent(string Text, ChatRole Role = ChatRole.User) : AgentEvent;
 
@@ -188,6 +213,15 @@ public sealed record RunCompletedEvent(string AgentId, string? SessionId, int It
 
     /// <summary>本运行实际发生的压缩次数（运行中/结束/超限恢复）。</summary>
     public int Compactions { get; init; }
+
+    /// <summary>
+    /// 运行结束原因（见 <see cref="RunTerminationReasons"/>）。
+    /// 旧消费者可忽略；新 UI 用它在同一条终态里区分取消/超时/持久化失败。
+    /// </summary>
+    public string TerminationReason { get; init; } = RunTerminationReasons.Completed;
+
+    /// <summary>运行是否成功（取消或持久化失败为 false）。</summary>
+    public bool Succeeded { get; init; } = true;
 }
 
 /// <summary>事件接收器。</summary>
@@ -246,6 +280,12 @@ public sealed class AgentRunOptions
     /// 而不是把取消异常抛给宿主。为空或 &lt;= 0 表示不限制。
     /// </summary>
     public TimeSpan? MaxDuration { get; set; }
+
+    /// <summary>
+    /// 工具执行前是否强制持久化助手消息（含 tool_calls）。默认开启：
+    /// 落盘失败时本轮不执行任何工具，并以 <c>session_persistence_failed</c> 结束。
+    /// </summary>
+    public bool RequirePersistenceBeforeToolExecution { get; set; } = true;
 
     public IAgentEventSink Events => this.EventSink ?? NullAgentEventSink.Instance;
 }

@@ -113,6 +113,12 @@ public sealed class BackgroundTaskInfo
 
     public int Depth { get; init; }
 
+    /// <summary>
+    /// 取消原因（见 <see cref="RunTerminationReasons"/>）：user_cancel / parent_cancel /
+    /// server_shutdown / timeout；未取消为 null。旧消费者可继续只看 Status。
+    /// </summary>
+    public string? CancelReason { get; set; }
+
     public long DurationMs => this.StartedAt is { } started
         ? (long)((this.CompletedAt ?? DateTimeOffset.UtcNow) - started).TotalMilliseconds
         : 0;
@@ -130,6 +136,12 @@ public interface IBackgroundAgentHost
     BackgroundTaskInfo? Get(string id);
 
     Task<BackgroundTaskInfo?> CancelAsync(string id);
+
+    /// <summary>
+    /// 父运行取消/断流/关闭时批量传播取消到该会话派生的后台任务；
+    /// 任务落库为 cancelled 并记录原因，避免孤儿运行继续写会话。
+    /// </summary>
+    Task<int> CancelByParentAsync(string ownerSessionId, string reason = RunTerminationReasons.ParentCancel);
 
     Task<BackgroundTaskInfo?> WaitAsync(string id, TimeSpan timeout, CancellationToken cancellationToken = default);
 }
@@ -364,11 +376,48 @@ public sealed class BackgroundAgentManager : IBackgroundAgentHost, IAsyncDisposa
 
         if (state.Info.Status is BackgroundTaskStatus.Queued or BackgroundTaskStatus.Running)
         {
-            state.CancelledByUser = true;
+            state.CancelReason = RunTerminationReasons.UserCancel;
             state.Cts.Cancel();
         }
 
         return Task.FromResult<BackgroundTaskInfo?>(state.Snapshot());
+    }
+
+    /// <summary>
+    /// 父运行取消传播：只取消该会话未结束的后台任务，返回实际发出取消的任务数。
+    /// 取消是协作式的，任务会在下一个可取消点结束并落库 cancelled + 原因。
+    /// </summary>
+    public Task<int> CancelByParentAsync(string ownerSessionId, string reason = RunTerminationReasons.ParentCancel)
+    {
+        string owner = ownerSessionId ?? string.Empty;
+        string normalized = RunTerminationReasons.Normalize(reason);
+        int cancelled = 0;
+        foreach (BackgroundTaskState state in this._tasks.Values)
+        {
+            if (!string.Equals(state.Info.OwnerSessionId, owner, StringComparison.Ordinal) ||
+                state.Info.Status is not (BackgroundTaskStatus.Queued or BackgroundTaskStatus.Running))
+            {
+                continue;
+            }
+
+            state.CancelReason = normalized;
+            try
+            {
+                state.Cts.Cancel();
+                cancelled++;
+            }
+            catch (ObjectDisposedException)
+            {
+                // 任务刚好结束：忽略。
+            }
+        }
+
+        if (cancelled > 0)
+        {
+            this._logger.Info("background", $"父运行取消传播：会话 {owner} 的 {cancelled} 个后台任务已请求取消（{normalized}）。");
+        }
+
+        return Task.FromResult(cancelled);
     }
 
     public async Task<BackgroundTaskInfo?> WaitAsync(string id, TimeSpan timeout, CancellationToken cancellationToken = default)
@@ -400,7 +449,7 @@ public sealed class BackgroundAgentManager : IBackgroundAgentHost, IAsyncDisposa
         }
         catch (OperationCanceledException)
         {
-            await this.CompleteAsync(state, state.CancelledByUser ? BackgroundTaskStatus.Cancelled : BackgroundTaskStatus.TimedOut);
+            await this.GateWaitCancelledAsync(state).ConfigureAwait(false);
             return;
         }
 
@@ -457,12 +506,7 @@ public sealed class BackgroundAgentManager : IBackgroundAgentHost, IAsyncDisposa
         }
         catch (OperationCanceledException)
         {
-            BackgroundTaskStatus status = state.CancelledByUser
-                ? BackgroundTaskStatus.Cancelled
-                : this._disposeCts.IsCancellationRequested
-                    ? BackgroundTaskStatus.Cancelled
-                    : BackgroundTaskStatus.TimedOut;
-            await this.CompleteAsync(state, status);
+            await this.GateWaitCancelledAsync(state).ConfigureAwait(false);
         }
         catch (Exception ex)
         {
@@ -477,24 +521,60 @@ public sealed class BackgroundAgentManager : IBackgroundAgentHost, IAsyncDisposa
         }
     }
 
-    private async Task CompleteAsync(BackgroundTaskState state, BackgroundTaskStatus status)
+    /// <summary>排队/运行阶段被取消：按显式原因落库为 cancelled 或 timed out。</summary>
+    private async Task GateWaitCancelledAsync(BackgroundTaskState state)
+    {
+        string reason = this.ResolveCancelReason(state);
+        BackgroundTaskStatus status = reason == RunTerminationReasons.Timeout
+            ? BackgroundTaskStatus.TimedOut
+            : BackgroundTaskStatus.Cancelled;
+        await this.CompleteAsync(state, status, reason).ConfigureAwait(false);
+    }
+
+    /// <summary>取消原因优先级：显式传播（父取消/关闭/用户）> 关闭令牌 > 超时。</summary>
+    private string ResolveCancelReason(BackgroundTaskState state)
+    {
+        if (!string.IsNullOrWhiteSpace(state.CancelReason))
+        {
+            return state.CancelReason!;
+        }
+
+        if (this._disposeCts.IsCancellationRequested)
+        {
+            return RunTerminationReasons.ServerShutdown;
+        }
+
+        return RunTerminationReasons.Timeout;
+    }
+
+    private async Task CompleteAsync(BackgroundTaskState state, BackgroundTaskStatus status, string? cancelReason = null)
     {
         BackgroundTaskInfo info = state.Info;
         info.Status = status;
         info.CompletedAt = DateTimeOffset.UtcNow;
+        info.CancelReason = cancelReason ?? info.CancelReason;
 
         if (status == BackgroundTaskStatus.Cancelled && string.IsNullOrEmpty(info.Error))
         {
-            info.Error = "任务已取消。";
+            info.Error = info.CancelReason switch
+            {
+                RunTerminationReasons.ParentCancel => "父运行已取消，任务随之终止。",
+                RunTerminationReasons.ServerShutdown => "服务关闭，任务已终止。",
+                RunTerminationReasons.Timeout => "任务超时。",
+                _ => "任务已取消。",
+            };
         }
         else if (status == BackgroundTaskStatus.TimedOut)
         {
+            info.CancelReason ??= RunTerminationReasons.Timeout;
             info.Error = $"任务超时（{this._options.TimeoutSeconds}s）。";
         }
 
         this._logger.Info(
             "background",
-            $"后台任务 {info.Id} 结束：{status}，耗时 {info.DurationMs}ms" +
+            $"后台任务 {info.Id} 结束：{status}" +
+            (info.CancelReason is null ? string.Empty : $"（{info.CancelReason}）") +
+            $"，耗时 {info.DurationMs}ms" +
             (status == BackgroundTaskStatus.Completed ? $"，结果 {info.Result?.Length ?? 0} 字符" : $"（{info.Error}）"));
 
         await this.PersistAsync(info, CancellationToken.None).ConfigureAwait(false);
@@ -566,6 +646,14 @@ public sealed class BackgroundAgentManager : IBackgroundAgentHost, IAsyncDisposa
         }
 
         this._disposed = true;
+        foreach (BackgroundTaskState task in this._tasks.Values)
+        {
+            if (task.Info.Status is BackgroundTaskStatus.Queued or BackgroundTaskStatus.Running)
+            {
+                task.CancelReason ??= RunTerminationReasons.ServerShutdown;
+            }
+        }
+
         this._disposeCts.Cancel();
 
         try
@@ -595,7 +683,8 @@ public sealed class BackgroundAgentManager : IBackgroundAgentHost, IAsyncDisposa
 
         public Task RunTask { get; set; } = Task.CompletedTask;
 
-        public volatile bool CancelledByUser;
+        /// <summary>取消原因（user_cancel / parent_cancel / server_shutdown / timeout）。</summary>
+        public volatile string? CancelReason;
 
         public BackgroundTaskInfo Snapshot() => this.Info.Snapshot();
     }

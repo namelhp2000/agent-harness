@@ -81,6 +81,7 @@ internal static class ToolCallEmitter
             Attempts = attempts,
             Truncated = truncated,
             ResultChars = originalChars,
+            SpillId = context.SpillId,
         });
 
         context.Result = new FunctionResultContent(context.Call.CallId, context.Call.Name, message, isError);

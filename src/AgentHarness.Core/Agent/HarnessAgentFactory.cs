@@ -45,6 +45,17 @@ public sealed class HarnessOptions
 
     public int MaxToolResultChars { get; set; } = 32000;
 
+    /// <summary>超长工具结果 spill（落盘 + 预览 + 按标识回读）；默认开启。</summary>
+    public ToolResultSpillOptions ResultSpill { get; set; } = new();
+
+    /// <summary>稳定 system head：稳定前缀在前，动态上下文后置（默认开启）。</summary>
+    public bool EnableStableSystemPrompt { get; set; } = true;
+
+    /// <summary>是否下发 prompt cache key（仅 provider 支持时生效）。</summary>
+    public bool EnablePromptCacheKey { get; set; }
+
+    public string? PromptCacheKeyPrefix { get; set; }
+
     public TimeSpan ToolTimeout { get; set; } = TimeSpan.FromSeconds(120);
 
     /// <summary>单轮运行墙钟预算；<see cref="TimeSpan.Zero"/> 表示不限制。</summary>
@@ -357,6 +368,14 @@ public static class HarnessAgentFactory
             MaxOutputChars = Math.Max(options.ShellMaxOutputChars, options.MaxToolResultChars),
         });
 
+        // 超长结果 spill：完整内容写工作区内独立文件，模型只看到预览 + spillId，并暴露受控读取工具。
+        ToolResultSpillStore? spillStore = null;
+        if (options.ResultSpill.Enabled)
+        {
+            spillStore = new ToolResultSpillStore(options.ResultSpill, options.WorkspaceRoot);
+            tools.Add(spillStore.CreateReadTool());
+        }
+
         if (options.EnableFileTools)
         {
             var fileTools = new FileSystemTools(options.WorkspaceRoot, new FileSystemToolsOptions
@@ -603,6 +622,10 @@ public static class HarnessAgentFactory
             EnableMessageInjection = options.EnableMessageInjection,
             InitialMode = options.InitialMode,
             Hooks = options.Hooks.Enabled ? new HookRunner(options.Hooks, logger) : null,
+            ResultSpillStore = spillStore,
+            EnableStableSystemPrompt = options.EnableStableSystemPrompt,
+            EnablePromptCacheKey = options.EnablePromptCacheKey,
+            PromptCacheKeyPrefix = options.PromptCacheKeyPrefix,
         };
 
         foreach (AITool tool in tools)

@@ -401,3 +401,30 @@ python3 scripts/compare_harness_v2.py --base http://localhost:5172 --label after
 - `src/AgentHarness.Abstractions/Agent/AgentEvents.cs`（Attempt/GraceCall/Forced/OverflowRecovered/Compactions）
 - `src/AgentHarness.Web/ApprovalBroker.cs`、`SessionEventSink.cs`（SSE/事件字段）
 - `tests/AgentHarness.Core.Tests/HarnessV2Tests.cs`（本轮 13 项回归）
+
+## 10. 第四轮实施：五项运行期风险的闭环（2026-12-19，起点 HEAD `8d00f46`）
+
+本轮只做上一轮结论中「高置信、低风险、可回滚」的五项，不做容器/OS 级隔离；
+开源对照结论沿用第 2-8 节，这里只记录「机制 → 本系统落地」的映射与取舍。
+
+| # | 差距（开源常见做法） | 本系统落地 | 兼容/回滚 |
+| --- | --- | --- | --- |
+| 1 | 工具执行前先把含 tool_calls 的助手消息持久化；落盘失败不产生副作用（deepseek-harness 的 checkpoint 前置、hermes-agent 的 tool-call 事务式落盘） | `ChatClientAgent.PersistBeforeToolExecutionAsync`：每批工具前用 `None` 令牌强制落盘；失败则不执行工具、补错误 tool 结果、发 `SessionPersistenceFailedEvent`，终态 `session_persistence_failed` | 新增 `AgentRunOptions.RequirePersistenceBeforeToolExecution`（默认 true），可灰度关闭 |
+| 2 | 子智能体生命周期绑定父运行，父取消/断流时级联取消，避免孤儿任务（hermes-agent 的 subagent cancellation propagation） | `BackgroundAgentManager.CancelByParentAsync(owner, reason)`；任务落库 `cancelled` + `CancelReason=parent_cancel`；Web 取消收尾统一调用；`DisposeAsync` 标记 `server_shutdown` | 纯追加 API；未取消时行为不变 |
+| 3 | 取消原因分类（user / timeout / disconnect / parent / shutdown）进入终态事件 | `RunTerminationReasons` 契约；`SessionEntry.CancelRun(reason)`、断流显式 `disconnect`、停机 `CancelAllRuns(server_shutdown)`；SSE 与 `run_completed` 追加 `reason/terminationReason/succeeded` | 旧字段（`cancelled` 事件名、`timedOut`、`iterations`）不变 |
+| 4 | 超长工具结果 offload 到文件，模型看预览 + 引用（deepseek-harness 的 large tool output offloading） | `ToolResultSpillStore`：阈值触发、预览 + `spillId`、`read_tool_result` 分段读取、单条/总量/数量/过期上限、标识与路径双重校验 | 小结果原样；未启用或落盘失败退回原内存截断 |
+| 5 | 稳定 system 前缀 + 动态上下文后置，配合 provider 前缀缓存 | `SystemPromptComposer` + `AIContextProvider.IsStableContext`；`SystemPromptEvent` 输出 `prefixHash/prefixChanged`；可选 `prompt_cache_key` | `systemPrompt.stableHead=false` 退回旧顺序 |
+
+### 10.1 仍然保留的取舍（未做）
+
+1. 容器 / OS 级隔离、网络命名空间与资源限额（需要基础设施配合，超出本轮范围）；
+2. 模型侧原生 prompt cache 的命中率统计（只提供前缀哈希与是否变化，不解析 provider 计费字段）；
+3. spill 内容的二次加密与跨会话隔离（当前按工作区目录约束，依赖宿主部署权限）；
+4. 取消原因在「断流与主动停止同时发生」时的精确归因（当前显式原因优先）。
+
+### 10.2 验证入口
+
+- 单测：`dotnet test tests/AgentHarness.Core.Tests`（新增 `HarnessV3Tests` 13 项）；
+- HTTP 功能/边界：`python3 scripts/e2e_harness_v3.py --round 1|2|3`；
+- 回归：`e2e_full_chain.py`、`e2e_optimization_rounds.py --round 1|2|3`、
+  `e2e_boundary_rounds.py --round 1|2|3`。

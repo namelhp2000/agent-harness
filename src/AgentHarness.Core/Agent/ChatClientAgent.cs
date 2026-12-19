@@ -94,6 +94,21 @@ public sealed class ChatClientAgentOptions
 
     /// <summary>文件快照跟踪器兜底（Web 宿主按会话注入，CLI 可直接设置）。</summary>
     public IFileChangeTracker? FileChangeTracker { get; set; }
+
+    /// <summary>超长工具结果 spill 存储；为空表示只做内存截断（旧行为）。</summary>
+    public ToolResultSpillStore? ResultSpillStore { get; set; }
+
+    /// <summary>
+    /// 稳定 system head：稳定指令/项目规则放前缀，动态上下文（时间、仓库地图、技能清单等）后置。
+    /// 默认开启；关闭时退回“按提供器顺序拼接”的旧行为。
+    /// </summary>
+    public bool EnableStableSystemPrompt { get; set; } = true;
+
+    /// <summary>是否在模型请求中携带 prompt cache key（仅 provider 支持时生效）。</summary>
+    public bool EnablePromptCacheKey { get; set; }
+
+    /// <summary>prompt cache key 前缀；为空时使用 <c>harness-{agentName}</c>。</summary>
+    public string? PromptCacheKeyPrefix { get; set; }
 }
 
 /// <summary>
@@ -112,6 +127,9 @@ public sealed class ChatClientAgent : AIAgent
     /// <summary>每次模型调用前实际生效的上下文预算（已按模型窗口钳制）。</summary>
     private readonly int _contextBudget;
 
+    /// <summary>上一次稳定前缀的哈希：用于观测前缀是否变化（缓存友好性）。</summary>
+    private string? _lastPromptPrefixHash;
+
     public ChatClientAgent(IChatClient chatClient, ChatClientAgentOptions? options = null, IHarnessLogger? logger = null)
     {
         this._chatClient = chatClient ?? throw new ArgumentNullException(nameof(chatClient));
@@ -126,6 +144,7 @@ public sealed class ChatClientAgent : AIAgent
             Hooks = this._options.Hooks,
             FileChangeTracker = this._options.FileChangeTracker,
             Sandbox = this._options.Sandbox,
+            SpillStore = this._options.ResultSpillStore,
         });
         ValidateProviderStateKeys(this._options.ContextProviders);
 
@@ -308,6 +327,13 @@ public sealed class ChatClientAgent : AIAgent
             }
 
             finishReason = ChatFinishReason.ToolCalls;
+            // 强制 persist-before-execute：先落盘含 tool_calls 的助手消息，再执行工具。
+            if (!await this.PersistBeforeToolExecutionAsync(state, calls, cancellationToken).ConfigureAwait(false))
+            {
+                finishReason = ChatFinishReason.Error;
+                break;
+            }
+
             if (!await this.HandleToolCallsAsync(state, calls, cancellationToken).ConfigureAwait(false))
             {
                 break;
@@ -495,6 +521,13 @@ public sealed class ChatClientAgent : AIAgent
             }
 
             finishReason = ChatFinishReason.ToolCalls;
+            // 强制 persist-before-execute：先落盘含 tool_calls 的助手消息，再执行工具。
+            if (!await this.PersistBeforeToolExecutionAsync(state, calls, cancellationToken).ConfigureAwait(false))
+            {
+                finishReason = ChatFinishReason.Error;
+                break;
+            }
+
             if (!await this.HandleToolCallsAsync(state, calls, cancellationToken).ConfigureAwait(false))
             {
                 break;
@@ -579,12 +612,19 @@ public sealed class ChatClientAgent : AIAgent
 
         var context = new AIContext
         {
-            Instructions = this._options.Instructions,
             Messages = actualSession.ChatHistory.Select(m => m.Clone()).ToList(),
             Tools = this._options.Tools.ToList(),
         };
 
-        // 1. 上下文提供器依次注入指令 / 消息 / 工具
+        // 1. 上下文提供器依次注入指令 / 消息 / 工具。
+        //    稳定提供器（项目规则等）进入前缀，动态提供器统一后置，避免每轮改动 system 前缀。
+        var stableSections = new List<string>();
+        if (!string.IsNullOrWhiteSpace(this._options.Instructions))
+        {
+            stableSections.Add(this._options.Instructions);
+        }
+
+        var dynamicSections = new List<(string Name, string Text)>();
         foreach (AIContextProvider provider in this._options.ContextProviders)
         {
             try
@@ -592,6 +632,21 @@ public sealed class ChatClientAgent : AIAgent
                 AIContext extra = await provider
                     .InvokingAsync(new InvokingContext(this, actualSession, context), cancellationToken)
                     .ConfigureAwait(false);
+                if (!string.IsNullOrWhiteSpace(extra.Instructions))
+                {
+                    if (provider.IsStableContext)
+                    {
+                        stableSections.Add(extra.Instructions);
+                    }
+                    else
+                    {
+                        dynamicSections.Add((DisplayName(provider), extra.Instructions));
+                    }
+
+                    // 指令已单独收集，避免 Merge 再按旧顺序拼接。
+                    extra.Instructions = null;
+                }
+
                 Merge(context, extra);
             }
             catch (Exception ex) when (ex is not OperationCanceledException)
@@ -599,6 +654,20 @@ public sealed class ChatClientAgent : AIAgent
                 sink.Emit(new WarningEvent($"上下文提供器 {provider.GetType().Name} 执行失败：{ex.Message}"));
             }
         }
+
+        SystemPromptComposition composition = SystemPromptComposer.Compose(
+            stableSections,
+            dynamicSections,
+            this._options.EnableStableSystemPrompt);
+        context.Instructions = composition.Text;
+        bool prefixChanged = !string.Equals(this._lastPromptPrefixHash, composition.PrefixHash, StringComparison.Ordinal);
+        this._lastPromptPrefixHash = composition.PrefixHash;
+        sink.Emit(new SystemPromptEvent(
+            composition.PrefixHash,
+            prefixChanged,
+            composition.StableChars,
+            composition.DynamicChars,
+            composition.DynamicSections));
 
         // 2. 统一工具过滤（档案白名单 / 黑名单 / 类别排除）；系统工具（技能等）由模块开关控制，不参与过滤。
         if (this._options.ToolFilter is not null)
@@ -625,6 +694,13 @@ public sealed class ChatClientAgent : AIAgent
         }
 
         chatOptions.Instructions = CombineInstructions(chatOptions.Instructions, context.Instructions);
+        if (this._options.EnablePromptCacheKey && string.IsNullOrWhiteSpace(chatOptions.PromptCacheKey))
+        {
+            string prefix = string.IsNullOrWhiteSpace(this._options.PromptCacheKeyPrefix)
+                ? "harness-" + this.Name
+                : this._options.PromptCacheKeyPrefix.Trim();
+            chatOptions.PromptCacheKey = prefix + "-" + composition.PrefixHash;
+        }
 
         var runState = new RunState
         {
@@ -647,6 +723,7 @@ public sealed class ChatClientAgent : AIAgent
             InputMessageCount = inputMessages.Count(message => !string.IsNullOrWhiteSpace(message.Text)),
             Stopwatch = stopwatch,
             Counter = counter,
+            RequirePersistenceBeforeTools = options?.RequirePersistenceBeforeToolExecution ?? true,
         };
 
         // 工具路径（ask_user）在挂起前需要主动落一次检查点：把宿主提供的持久化回调交给反问问选项。
@@ -917,22 +994,79 @@ public sealed class ChatClientAgent : AIAgent
         this.Append(state, partial);
     }
 
-    private async Task CheckpointAsync(RunState state, CancellationToken cancellationToken)
+    private async Task<bool> CheckpointAsync(RunState state, CancellationToken cancellationToken, bool strict = false)
     {
         if (state.Checkpoint is null)
         {
-            return;
+            return true;
         }
 
         try
         {
             state.Session.UpdatedAt = DateTimeOffset.UtcNow;
             await state.Checkpoint(state.Session, cancellationToken).ConfigureAwait(false);
+            return true;
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
-            state.Sink.Emit(new WarningEvent($"会话检查点保存失败：{ex.Message}"));
+            state.Sink.Emit(new WarningEvent(
+                strict
+                    ? $"会话持久化失败（强制模式）：{ex.Message}"
+                    : $"会话检查点保存失败：{ex.Message}"));
+            return false;
         }
+    }
+
+    /// <summary>
+    /// 工具执行前的强制持久化：助手消息（含 tool_calls）必须先落盘；
+    /// 失败时本轮不再执行任何工具，并为每个调用补错误结果，保证历史可重放。
+    /// </summary>
+    private async Task<bool> PersistBeforeToolExecutionAsync(
+        RunState state,
+        IReadOnlyList<FunctionCallContent> calls,
+        CancellationToken cancellationToken)
+    {
+        if (!state.RequirePersistenceBeforeTools || state.Checkpoint is null)
+        {
+            return true;
+        }
+
+        // 用 None 而不是运行令牌：取消不能成为“跳过持久化再执行工具”的理由。
+        bool saved = await this.CheckpointAsync(state, CancellationToken.None, strict: true).ConfigureAwait(false);
+        if (saved)
+        {
+            return true;
+        }
+
+        state.PersistenceFailed = true;
+        state.TerminationReason = RunTerminationReasons.SessionPersistenceFailed;
+        this._logger.Warn(
+            "agent",
+            $"会话 {state.Session.SessionId} 工具执行前持久化失败，本轮中止（{calls.Count} 个调用未执行）。");
+        state.Sink.Emit(new SessionPersistenceFailedEvent(
+            this.Id,
+            state.Session.SessionId,
+            "会话持久化失败：已中止本轮，未执行任何工具。请检查数据库/磁盘后重试。",
+            "checkpoint_before_tool",
+            calls.Count));
+
+        const string message = "错误：会话持久化失败，本次工具调用未执行。";
+        foreach (FunctionCallContent call in calls)
+        {
+            state.Sink.Emit(new ToolCallCompletedEvent(call.CallId, call.Name, true, message, TimeSpan.Zero)
+            {
+                ResultText = message,
+                Status = ToolCallStatus.Failed,
+                ErrorCode = ToolErrorCodes.ToolError,
+                ResultChars = message.Length,
+            });
+            var toolMessage = new ChatMessage(ChatRole.Tool);
+            toolMessage.Contents.Add(new FunctionResultContent(call.CallId, call.Name, message, isError: true));
+            this.Append(state, toolMessage);
+            state.ApiMessages.Add(toolMessage);
+        }
+
+        return false;
     }
 
     private async Task<AgentResponse> CompleteRunAsync(RunState state, ChatFinishReason? finishReason, CancellationToken cancellationToken)
@@ -1002,6 +1136,12 @@ public sealed class ChatClientAgent : AIAgent
             ToolStatusCounts = state.Counter.Snapshot(),
             OverflowRecovered = state.OverflowRecovered,
             Compactions = state.Compactions,
+            TerminationReason = state.PersistenceFailed
+                ? RunTerminationReasons.SessionPersistenceFailed
+                : state.TimedOut
+                    ? RunTerminationReasons.Timeout
+                    : RunTerminationReasons.Completed,
+            Succeeded = !state.PersistenceFailed && !state.TimedOut,
         });
 
         this._logger.Debug(
@@ -1308,6 +1448,13 @@ public sealed class ChatClientAgent : AIAgent
         };
     }
 
+    /// <summary>动态上下文的小节名：去掉 Provider 后缀，便于阅读。</summary>
+    private static string DisplayName(AIContextProvider provider)
+    {
+        string name = provider.GetType().Name;
+        return name.EndsWith("Provider", StringComparison.Ordinal) ? name[..^8] : name;
+    }
+
     private sealed class RunState
     {
         public required AgentSession Session { get; init; }
@@ -1366,6 +1513,15 @@ public sealed class ChatClientAgent : AIAgent
 
         /// <summary>本次运行实际执行的压缩次数。</summary>
         public int Compactions { get; set; }
+
+        /// <summary>工具执行前强制持久化（落盘失败即中止本轮）。</summary>
+        public bool RequirePersistenceBeforeTools { get; init; } = true;
+
+        /// <summary>是否发生过工具执行前持久化失败。</summary>
+        public bool PersistenceFailed { get; set; }
+
+        /// <summary>运行终止原因（见 <see cref="RunTerminationReasons"/>）。</summary>
+        public string? TerminationReason { get; set; }
 
         /// <summary>工具状态计数（由 <see cref="CountingEventSink"/> 旁路统计）。</summary>
         public required ToolStatusCounter Counter { get; init; }

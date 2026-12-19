@@ -107,6 +107,9 @@ public static class HarnessRuntimeBuilder
             ToolFilter = CombineToolFilters(
                 BuildToolFilter(agent.Tools),
                 BuildToolFilter(new ToolSelectionSettings { Exclude = [.. config.ToolExcludes] })),
+            EnableStableSystemPrompt = config.SystemPrompt.StableHead,
+            EnablePromptCacheKey = config.SystemPrompt.EnablePromptCacheKey,
+            PromptCacheKeyPrefix = config.SystemPrompt.PromptCacheKeyPrefix,
             LoopAgent = new LoopAgentOptions
             {
                 Enabled = profile.LoopAgent.Enabled,
@@ -121,6 +124,16 @@ public static class HarnessRuntimeBuilder
         options.CompactionPipeline.AddRange(config.Compaction.Pipeline);
         options.HttpAllowedHosts.AddRange(config.Tools.Http.AllowedHosts);
         options.SkillPaths.AddRange(profile.SkillPaths);
+
+        // 超长工具结果 spill：阈值/预览/单条与总量上限/过期清理全部来自配置。
+        options.ResultSpill.Enabled = config.Tools.ResultSpill.Enabled;
+        options.ResultSpill.ThresholdChars = config.Tools.ResultSpill.ThresholdChars;
+        options.ResultSpill.PreviewChars = config.Tools.ResultSpill.PreviewChars;
+        options.ResultSpill.MaxPerFileChars = config.Tools.ResultSpill.MaxPerFileChars;
+        options.ResultSpill.MaxTotalBytes = config.Tools.ResultSpill.MaxTotalBytes;
+        options.ResultSpill.MaxFiles = config.Tools.ResultSpill.MaxFiles;
+        options.ResultSpill.RetentionHours = config.Tools.ResultSpill.RetentionHours;
+        options.ResultSpill.Directory = config.Tools.ResultSpill.Directory;
 
         // 工具沙箱：命令/脚本类工具共用同一实例；custom 未注册时留空，
         // 由配置校验阻断保存（运行时沙箱中间件会拒绝必须沙箱的工具，不会静默降级）。
