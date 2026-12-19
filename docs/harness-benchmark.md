@@ -15,8 +15,7 @@
 | 本地仓库 | `src/AgentHarness.{Abstractions,Core,Hosting,Web,Cli}`、`tests/AgentHarness.Core.Tests` |
 | 未验证 | 两边都需要真实模型密钥与平台凭据，本文不做运行期行为验证，只做代码/文档级解析 |
 
-规模参考：hermes-agent 约 3.2 万文件（含文档与桌面端），`agent/` 内 40 余个 `turn_*.py`
-阶段文件；deepseek-harness 约 2.6 万文件，`packages/` 下按 `core / llm / session / storage / client`
+规模参考：hermes-agent 约 3.2 万文件（含文档与桌面端），`agent/` 内 40 个 `turn_*.py` 阶段文件；deepseek-harness 约 2.6 万文件，`packages/` 下按 `core / llm / session / storage / client`
 分组，测试文件约 2900 个。
 
 ---
@@ -26,7 +25,7 @@
 ### 1.1 hermes-agent：单核 + 阶段拆分 + 强不变量
 
 - **入口与循环**：`run_agent.py` 是门面，`AIAgent` 由 mixin 组装；一轮对话是
-  `agent/conversation_loop.py::run_conversation`，循环体被拆成 `agent/turn_*.py` 的 40 多个阶段
+  `agent/conversation_loop.py::run_conversation`，循环体被拆成 `agent/turn_*.py` 的 40 个阶段
   （`turn_preflight` → `turn_request_assembly` → `turn_api_call` → `turn_response_intake` →
   `turn_tool_round` → `turn_context_compaction` → `turn_finalizer`），见 `agent/AGENTS.md` 第 21-46 行。
 - **预算**：`agent/iteration_budget.py` 的 `IterationBudget` 线程安全计数（第 26-38 行），
