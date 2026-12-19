@@ -162,40 +162,48 @@ public static class ElicitationTools
 
         ElicitationTicket ticket = broker.Begin(request, session, sink);
 
-        // 工具路径与前置路径一致：问题写入会话状态后立刻落一次检查点，
-        // 进程异常/重启时仍能恢复卡片，而不是只能靠客户端断流触发保存。
-        if (arguments?.Services?.GetService(typeof(ElicitationRunOptions)) is ElicitationRunOptions optionsWithCheckpoint &&
-            optionsWithCheckpoint.CheckpointAsync is { } checkpoint)
+        try
         {
-            try
+            if (arguments?.Services?.GetService(typeof(ElicitationRunOptions)) is ElicitationRunOptions optionsWithCheckpoint &&
+                optionsWithCheckpoint.CheckpointAsync is { } checkpoint)
             {
-                await checkpoint(cancellationToken).ConfigureAwait(false);
+                try
+                {
+                    await checkpoint(cancellationToken).ConfigureAwait(false);
+                }
+                catch (Exception ex) when (ex is not OperationCanceledException)
+                {
+                    // 检查点失败不阻断提问：问题仍可回答，只是崩溃恢复能力下降。
+                    sink.Emit(new WarningEvent($"反问问答检查点失败：{ex.Message}"));
+                }
             }
-            catch (Exception ex) when (ex is not OperationCanceledException)
+
+            ElicitationAnswer? answer = await broker.WaitAsync(ticket, cancellationToken).ConfigureAwait(false);
+            if (answer is null)
             {
-                // 检查点失败不阻断提问：问题仍可回答，只是崩溃恢复能力下降。
-                sink.Emit(new WarningEvent($"反问问答检查点失败：{ex.Message}"));
+                return ticket.Dismissed
+                    ? "用户跳过了这个问题。请基于合理假设继续，并在回答开头说明你采用的假设。"
+                    : "用户未在时限内回答。请基于合理假设继续，并在回答开头说明你采用的假设。";
             }
-        }
 
-        ElicitationAnswer? answer = await broker.WaitAsync(ticket, cancellationToken).ConfigureAwait(false);
-        if (answer is null)
+            string? invalid = ElicitationValidation.Validate(request, answer);
+            if (invalid is not null)
+            {
+                return $"错误：用户回答未通过校验（{invalid}）。请基于已有信息继续，或重新提问。";
+            }
+
+            string composed = ElicitationValidation.ComposeAnswerText(request, answer);
+            return composed.Contains('\n', StringComparison.Ordinal)
+                ? $"用户回答：\n{composed}"
+                : $"用户回答：{composed}";
+        }
+        catch (OperationCanceledException)
         {
-            return ticket.Dismissed
-                ? "用户跳过了这个问题。请基于合理假设继续，并在回答开头说明你采用的假设。"
-                : "用户未在时限内回答。请基于合理假设继续，并在回答开头说明你采用的假设。";
+            // 运行在等待建立前就被取消（常见于提问检查点写入期间断流）：
+            // 移除活等待槽但保留 pending，回答接口才能正确走 resume，而不是把回答投递到无人消费的槽位。
+            broker.Cancel(ticket);
+            throw;
         }
-
-        string? invalid = ElicitationValidation.Validate(request, answer);
-        if (invalid is not null)
-        {
-            return $"错误：用户回答未通过校验（{invalid}）。请基于已有信息继续，或重新提问。";
-        }
-
-        string composed = ElicitationValidation.ComposeAnswerText(request, answer);
-        return composed.Contains('\n', StringComparison.Ordinal)
-            ? $"用户回答：\n{composed}"
-            : $"用户回答：{composed}";
     }
 
     /// <summary>

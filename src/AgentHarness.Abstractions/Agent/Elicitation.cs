@@ -909,6 +909,15 @@ public interface IElicitationBroker
     /// 以便刷新后用回答接口继续。
     /// </summary>
     ValueTask<ElicitationAnswer?> WaitAsync(ElicitationTicket ticket, CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// 运行在开始等待前就被取消（如会话检查点写入期间断流）时调用：移除内存等待槽，
+    /// 但保留会话中的 pending，后续回答仍可走 resume 分支。
+    /// </summary>
+    void Cancel(ElicitationTicket ticket)
+    {
+        // 默认实现无需清理；具体 broker 负责移除自己的等待槽。
+    }
 }
 
 /// <summary>一次挂起中的反问；由 broker 创建并跟踪生命周期。</summary>

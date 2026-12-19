@@ -196,6 +196,12 @@ public sealed class ElicitationBroker : IElicitationBroker
         return answer;
     }
 
+    /// <summary>
+    /// 运行在进入 WaitAsync 之前被取消时清理等待槽：问题仍保留在会话状态中，回答接口会走 resume。
+    /// 重复调用（WaitAsync 已自行摘除）是安全的。
+    /// </summary>
+    public void Cancel(ElicitationTicket ticket) => this.Remove(ticket.Request.Id);
+
     /// <summary>回答一个仍在本进程等待的请求；返回是否命中活等待者。</summary>
     public bool TryAnswer(string id, ElicitationAnswer answer)
     {
