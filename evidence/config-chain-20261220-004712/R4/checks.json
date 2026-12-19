@@ -1,0 +1,62 @@
+[
+  {
+    "name": "R4 重启前登录",
+    "status": "PASS",
+    "detail": "HTTP 200"
+  },
+  {
+    "name": "R4 重启后服务可用",
+    "status": "PASS",
+    "detail": "HTTP 200"
+  },
+  {
+    "name": "R4 配置跨重启持久化",
+    "status": "PASS",
+    "detail": "before=4, after=4"
+  },
+  {
+    "name": "R4 重启后绑定仍生效",
+    "status": "FAIL",
+    "detail": "HTTP 404, tools=0"
+  },
+  {
+    "name": "R4 种子角色幂等",
+    "status": "PASS",
+    "detail": "roles=['admin', 'operator', 'viewer']"
+  },
+  {
+    "name": "R4 旧技能配置兼容",
+    "status": "PASS",
+    "detail": "mode=legacy, count=1"
+  },
+  {
+    "name": "R4 热重载立即生效",
+    "status": "PASS",
+    "detail": "skills=['workspace-inspector']"
+  },
+  {
+    "name": "R4 required MCP 失败自动回滚",
+    "status": "PASS",
+    "detail": "HTTP 400, rolledBack=True, msg=数据库已恢复到上一版本，旧运行时继续服务"
+  },
+  {
+    "name": "R4 回滚后无残留配置",
+    "status": "PASS",
+    "detail": "servers=9"
+  },
+  {
+    "name": "R4 回滚后旧运行时继续服务",
+    "status": "PASS",
+    "detail": "{'applied': True, 'at': '2026-12-19T16:47:35.2112491+00:00', 'error': None, 'agentCount': 5, 'toolCount': 70}"
+  },
+  {
+    "name": "R4 启用不可用 MCP 自动回滚",
+    "status": "PASS",
+    "detail": "HTTP 400, rolledBack=True"
+  },
+  {
+    "name": "R4 回滚后 MCP 仍为停用",
+    "status": "PASS",
+    "detail": "{\"enabled\": false, \"status\": \"stopped\"}"
+  }
+]

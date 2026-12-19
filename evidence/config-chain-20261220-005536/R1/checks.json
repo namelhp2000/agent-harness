@@ -1,0 +1,77 @@
+[
+  {
+    "name": "R1 admin 登录",
+    "status": "PASS",
+    "detail": "HTTP 200"
+  },
+  {
+    "name": "R1 新建智能体落库",
+    "status": "PASS",
+    "detail": "HTTP 200"
+  },
+  {
+    "name": "R1 工具/技能/MCP 绑定持久化",
+    "status": "PASS",
+    "detail": "{\"tools\": {\"include\": [\"list_directory\", \"read_file\"], \"exclude\": [], \"excludeCategories\": []}, \"skills\": {\"include\": [], \"exclude\": [], \"additionalPaths\": [], \"enableScripts\": null, \"mcpSources\": [], \"mode\": \"selected\", \"names\": [\"web-search\"]}, \"mcp\": [\"demo\"]}"
+  },
+  {
+    "name": "R1 生效预览包含工具 list_directory",
+    "status": "PASS",
+    "detail": ""
+  },
+  {
+    "name": "R1 生效预览包含工具 read_file",
+    "status": "PASS",
+    "detail": ""
+  },
+  {
+    "name": "R1 生效预览包含技能 web-search",
+    "status": "PASS",
+    "detail": ""
+  },
+  {
+    "name": "R1 生效预览包含MCP demo",
+    "status": "PASS",
+    "detail": ""
+  },
+  {
+    "name": "R1 生效预览显示能力诊断",
+    "status": "PASS",
+    "detail": ""
+  },
+  {
+    "name": "R1 生效预览无错误诊断",
+    "status": "PASS",
+    "detail": "{\"errors\": 0, \"warnings\": 0, \"infos\": 1}"
+  },
+  {
+    "name": "R1 /api/meta 返回绑定工具",
+    "status": "PASS",
+    "detail": "HTTP 200, tools=7"
+  },
+  {
+    "name": "R1 /api/meta 排除未绑定工具",
+    "status": "PASS",
+    "detail": "write_file in tools=False"
+  },
+  {
+    "name": "R1 /api/meta 注入技能系统工具",
+    "status": "PASS",
+    "detail": "list_skills,load_skill,read_skill_resource,run_skill_script"
+  },
+  {
+    "name": "R1 对话实际调用 list_directory",
+    "status": "PASS",
+    "detail": "reply_len=495"
+  },
+  {
+    "name": "R1 配置变更写入审计",
+    "status": "PASS",
+    "detail": "HTTP 200, actions=['agent.create']"
+  },
+  {
+    "name": "R1 运行时热重载已应用",
+    "status": "PASS",
+    "detail": "{\"applied\": true, \"at\": \"2026-12-19T16:56:00.4910249+00:00\", \"error\": null, \"agentCount\": 5, \"toolCount\": 71}"
+  }
+]

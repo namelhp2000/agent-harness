@@ -421,3 +421,50 @@ python3 scripts/e2e_full_chain.py --base http://localhost:5170
 - 截图：`docs/screenshots/chat-ui-audit-*.png`（390/zoom200/long520/long2100/incremental/disconnect/light/dark/retry）。
 
 **回滚**：三块改动互相独立（渲染 / 窗口化 / 重放），可分别还原；SSE、工具结果、spill、主题、RBAC 未变，新增 rewind 路由对旧客户端无影响。
+
+## 2026-12-19 · 智能体配置全链路：绑定诊断、有效能力预览、保存校验、审计与热重载回滚
+
+**输入**：用户要求对智能体配置模块与工具/MCP/技能绑定做全链路分析，参考 hermes-agent / deepseek-harness，
+先分析再优化，并用五种不同方式完成至少五轮真实浏览器验证。
+
+**上游对照**（详见 `docs/agent-config-chain-analysis.md` 第 2 节）：
+
+- hermes-agent：`resolve_toolset` 递归展开工具集（`tools/toolsets.py:404-450`）；远程 MCP 变量缺失失败关闭并点名
+  （`tools/mcp/transport.py:1340-1356`）；MCP 整批保存校验（`hermes_cli/mcp_config.py:288-310`）。
+- deepseek-harness：MCP schema 默认值/必填（`packages/mcp/mcp-client/src/config.ts:64-107`）；稳定诊断码
+  （`diagnostic.ts:11-25`）；未知 allow 工具直接抛错（`packages/core/tools/src/index.ts:262-295`）。
+
+**发现的问题**：
+
+1. 生效预览直接读 `Runtime.Tools`（19），漏掉提供器注入工具，与 `/api/meta`（37）不一致；
+2. 白名单未命中、include/exclude 冲突、类别写 `skill`、技能不存在、绑定停用 MCP 等均静默；
+3. 保存校验缺重复项、`none` 混用、`selected` 空清单、`mcpSources` 引用不存在服务器；
+4. 配置 CRUD 无审计；
+5. 热重载失败只弹一次 toast；required MCP 连接异常返回 500 且留下坏配置；
+6. MCP `url`/`headers` 的 `${VAR}` 不检查不展开。
+
+**改动**：
+
+1. 新增 `Core/Configuration/AgentBindingDiagnostics.cs`：纯函数输出稳定 code/level/field/message/suggestion，
+   覆盖工具、技能、MCP 共 17 类诊断；
+2. `HarnessRuntime.AllTools` 保留过滤前工具；`EffectiveConfigPreview` 复用 `/api/meta` 工具表，
+   新增诊断表、被过滤工具、技能库差集、MCP 缺失变量、`runtime.mockFallback`、`LastApply`；
+3. 服务端补齐列表空值/重复/超长、`none` 互斥、`selected` 非空、`mcpServers`/`mcpSources` 存在性校验；
+4. `AuthService` 在 Build 前注册单例；智能体/工具/MCP/技能写操作写审计；
+5. `WebHostState.LastApply` + `ApplyAsync` 捕获所有非取消异常；新增 `ApplyWithRollbackAsync`：
+   MCP 创建/更新/启停/删除与智能体创建/更新/启停在构建失败时恢复数据库快照并重应用旧配置；
+6. MCP 环境体检覆盖 `url`/`headers`，HTTP 传输展开变量，缺失失败关闭；
+7. 前端：智能体页常驻运行期失败告警；生效配置弹窗增加 Mock 回退告警、能力诊断表、
+   被过滤工具、技能差集、MCP 缺失变量列、系统/可配置工具标记。
+
+**验证**：
+
+- 构建 0 警告 0 错误（`dotnet build -warnaserror`）；前端 `vue-tsc -b && vite build` 通过；
+- 单测 101/101（新增 18 项 `ConfigBindingTests`）；
+- 新增 `scripts/config_chain_rounds.py`，五轮真实浏览器 + 真实重启：78/78 通过；
+  证据 `evidence/config-chain-20261220-005536/`（每轮 checks/steps/截图，`summary.json`）；
+- 性能抽测：agents 35.3ms/156.6ms、effective 8.0ms/9.6ms、meta 4.9ms/5.3ms（avg/max）。
+
+**回滚**：新增诊断与预览为只读；保存校验只影响非法输入；审计失败不阻断配置写入；
+自动回滚只在运行期构建失败分支触发，正常运行路径不变。文档见
+`docs/agent-config-chain-analysis.md`、`docs/agent-config-five-round-report.md`、`docs/architecture.md` 第 36 节。

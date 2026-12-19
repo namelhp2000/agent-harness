@@ -1,0 +1,82 @@
+[
+  {
+    "name": "R2 admin 登录",
+    "status": "PASS",
+    "detail": "HTTP 200"
+  },
+  {
+    "name": "R2 内置三角色存在",
+    "status": "PASS",
+    "detail": "HTTP 200, roles=['admin', 'operator', 'viewer']"
+  },
+  {
+    "name": "R2 创建 operator 用户",
+    "status": "PASS",
+    "detail": "HTTP 200"
+  },
+  {
+    "name": "R2 创建 viewer 用户",
+    "status": "PASS",
+    "detail": "HTTP 200"
+  },
+  {
+    "name": "R2 operator/viewer 可登录",
+    "status": "PASS",
+    "detail": "operator=200, viewer=200"
+  },
+  {
+    "name": "R2 operator 可见新增智能体",
+    "status": "PASS",
+    "detail": "['', '', '', 'r2-operator', '工作台', '对话工作台', '智能体', '模型']"
+  },
+  {
+    "name": "R2 operator 可见编辑按钮",
+    "status": "PASS",
+    "detail": ""
+  },
+  {
+    "name": "R2 operator 可创建智能体",
+    "status": "PASS",
+    "detail": "HTTP 200 {'ok': True, 'saved': True, 'applied': True, 'message': '智能体已创建', 'entity': {'id': 'r2-op-agent', 'name': 'R2 operator 创"
+  },
+  {
+    "name": "R2 operator 不能访问用户管理",
+    "status": "PASS",
+    "detail": "HTTP 403"
+  },
+  {
+    "name": "R2 viewer 新增按钮为只读禁用",
+    "status": "PASS",
+    "detail": "{\"text\": \"新增智能体\", \"disabled\": true}"
+  },
+  {
+    "name": "R2 viewer 编辑/删除按钮全部禁用",
+    "status": "PASS",
+    "detail": "count=16, enabled=0"
+  },
+  {
+    "name": "R2 viewer 可见生效配置（只读）",
+    "status": "PASS",
+    "detail": ""
+  },
+  {
+    "name": "R2 viewer 创建接口被拒绝",
+    "status": "PASS",
+    "detail": "HTTP 403"
+  },
+  {
+    "name": "R2 viewer 编辑接口被拒绝",
+    "status": "PASS",
+    "detail": "HTTP 403"
+  },
+  {
+    "name": "R2 viewer 工具启停被拒绝",
+    "status": "PASS",
+    "detail": "HTTP 403"
+  },
+  {
+    "name": "R2 viewer 可读配置列表",
+    "status": "PASS",
+    "detail": "HTTP 200"
+  }
+]

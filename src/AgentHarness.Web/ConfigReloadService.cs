@@ -43,8 +43,10 @@ public sealed class ConfigReloadService
             await this._state.ApplyConfigAndReloadAsync(config, cancellationToken).ConfigureAwait(false);
             return new AdminMutationResult(true, true, true, message, entity ?? this.BuildRuntimeSummary());
         }
-        catch (Exception ex) when (ex is InvalidOperationException or IOException)
+        catch (Exception ex) when (ex is not OperationCanceledException)
         {
+            // 连接 MCP 失败可能是 Win32Exception/SocketException 等，不能只捕获 IO 异常，
+            // 否则管理端会收到 500，用户看不到“已保存/未应用”的明确状态。
             return new AdminMutationResult(
                 true,
                 true,

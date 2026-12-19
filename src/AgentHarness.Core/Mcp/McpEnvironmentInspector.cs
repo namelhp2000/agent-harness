@@ -31,27 +31,53 @@ public static partial class McpEnvironmentInspector
             if (string.IsNullOrWhiteSpace(variable.Value))
             {
                 // 空值通常是“先建配置、稍后填密钥”，同样视为待配置。
-                if (seen.Add(variable.Key))
-                {
-                    missing.Add(new MissingEnv(variable.Key, string.Empty));
-                }
-
+                AddKey(missing, seen, variable.Key, string.Empty);
                 continue;
             }
 
-            foreach (Match match in PlaceholderPattern().Matches(variable.Value))
-            {
-                string key = match.Groups[1].Value;
-                if (!string.IsNullOrWhiteSpace(readEnvironment(key)) || !seen.Add(key))
-                {
-                    continue;
-                }
+            AddPlaceholders(missing, seen, variable.Value, readEnvironment);
+        }
 
-                missing.Add(new MissingEnv(key, match.Value));
-            }
+        // 远程 MCP 的 URL / headers 也支持 ${VAR}。不检查会把“变量未设置”
+        // 变成远端 401/404，错误信息与根因无关（hermes-agent 同样按失败关闭处理）。
+        AddPlaceholders(missing, seen, config.Url, readEnvironment);
+        foreach (KeyValuePair<string, string> header in config.Headers)
+        {
+            AddPlaceholders(missing, seen, header.Value, readEnvironment);
         }
 
         return missing;
+    }
+
+    private static void AddPlaceholders(
+        List<MissingEnv> missing,
+        HashSet<string> seen,
+        string? value,
+        Func<string, string?> readEnvironment)
+    {
+        if (string.IsNullOrEmpty(value) || !value.Contains("${", StringComparison.Ordinal))
+        {
+            return;
+        }
+
+        foreach (Match match in PlaceholderPattern().Matches(value))
+        {
+            string key = match.Groups[1].Value;
+            if (!string.IsNullOrWhiteSpace(readEnvironment(key)))
+            {
+                continue;
+            }
+
+            AddKey(missing, seen, key, match.Value);
+        }
+    }
+
+    private static void AddKey(List<MissingEnv> missing, HashSet<string> seen, string key, string placeholder)
+    {
+        if (!string.IsNullOrWhiteSpace(key) && seen.Add(key))
+        {
+            missing.Add(new MissingEnv(key, placeholder));
+        }
     }
 
     /// <summary>读取并展开 ${VAR}；变量缺失时保留空串（与原运行时行为一致）。</summary>
@@ -84,7 +110,7 @@ public static partial class McpEnvironmentInspector
             missing.Select(item => string.IsNullOrWhiteSpace(item.Placeholder)
                 ? item.Key
                 : $"{item.Key}（占位符 {item.Placeholder}）"));
-        return $"缺少环境变量 {keys}：服务器 '{config.Name}' 需要这些变量才能启动，" +
+        return $"缺少环境变量 {keys}：服务器 '{config.Name}' 需要这些变量才能连接或启动，" +
                "请在服务器环境变量中填写实际值，或先在宿主环境变量中提供后再启用。";
     }
 

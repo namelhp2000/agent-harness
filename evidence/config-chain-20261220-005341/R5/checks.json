@@ -1,0 +1,72 @@
+[
+  {
+    "name": "R5 admin 登录",
+    "status": "PASS",
+    "detail": "HTTP 200"
+  },
+  {
+    "name": "R5 全部页面加载非空",
+    "status": "PASS",
+    "detail": "[('home', 715), ('chat', 437), ('config/agents', 1501), ('config/models', 916), ('config/tools', 1107), ('config/mcp', 2422), ('config/skills', 1237), ('config/dicts', 971), ('config/params', 903), ('admin/logs', 725), ('admin/users', 741), ('admin/roles', 757)]"
+  },
+  {
+    "name": "R5 智能体分页可用",
+    "status": "PASS",
+    "detail": "pagination=共 19 条 10条/页 1 2 前往 页"
+  },
+  {
+    "name": "R5 1440px 无横向溢出",
+    "status": "PASS",
+    "detail": "overflow=0px"
+  },
+  {
+    "name": "R5 1024px 无横向溢出",
+    "status": "PASS",
+    "detail": "overflow=0px"
+  },
+  {
+    "name": "R5 390px 无横向溢出",
+    "status": "PASS",
+    "detail": "overflow=0px"
+  },
+  {
+    "name": "R5 320px 无横向溢出",
+    "status": "PASS",
+    "detail": "overflow=0px"
+  },
+  {
+    "name": "R5 暗色主题生效",
+    "status": "PASS",
+    "detail": "attr=dark"
+  },
+  {
+    "name": "R5 键盘可打开/关闭生效配置",
+    "status": "PASS",
+    "detail": "opened=1, closed=0"
+  },
+  {
+    "name": "R5 刷新后历史回放",
+    "status": "PASS",
+    "detail": "AH | Agent Harness | CONSOLE | HarnessAgent | 模式：readonly | openai / gpt-4o-mini | Mock | 面板 | 1 | 系统管理员 | 导航 | 工作台 | 对话工作台 | 配置中心 | 智能体 | 模型 | 工具 | MCP | 技能 | 字典管理 | 系统参数 | 系统管理 | 用户管理 | 菜单管理 | 角色管理 | 系统维护 | 日志中"
+  },
+  {
+    "name": "R5 浏览器可中断流式请求",
+    "status": "PASS",
+    "detail": "completed"
+  },
+  {
+    "name": "R5 断流后服务仍可创建会话",
+    "status": "PASS",
+    "detail": "HTTP 200, session=None"
+  },
+  {
+    "name": "R5 关键接口性能抽测 <1500ms",
+    "status": "PASS",
+    "detail": "{\"agents\": {\"avg\": 35.6, \"p95\": 158.7}, \"effective\": {\"avg\": 7.6, \"p95\": 9.6}, \"meta\": {\"avg\": 5.5, \"p95\": 9.3}}"
+  },
+  {
+    "name": "R5 页面无 JS 运行时错误",
+    "status": "PASS",
+    "detail": "[]"
+  }
+]

@@ -47,7 +47,7 @@ public static partial class AdminApi
             });
         });
 
-        app.MapPost("/api/admin/mcp-servers", async (McpServerUpsertRequest request) =>
+        app.MapPost("/api/admin/mcp-servers", async (McpServerUpsertRequest request, AuthService auth, HttpContext context) =>
         {
             if (state.Database is null)
             {
@@ -74,10 +74,21 @@ public static partial class AdminApi
 
             McpServerConfigEntity entity = BuildMcpEntity(request, existing: null, name, state.RepoRoot, "manual");
             await repo.InsertAsync(entity);
-            return await ApplyAndRespondAsync(state, "MCP 服务器已创建", ToDto(entity, state));
+            IResult result = await ApplyWithRollbackAsync(
+                state,
+                "MCP 服务器已创建",
+                ToDto(entity, state),
+                async () =>
+                {
+                    await repo.DeleteAsync(name);
+                    state.McpHost.ClearFailures(name);
+                    state.McpTools.Remove(name);
+                });
+            await AuditConfigChangeAsync(auth, context, "mcp", "server.create", "mcp_server", name, $"transport={entity.Transport}; enabled={entity.Enabled}");
+            return result;
         });
 
-        app.MapPut("/api/admin/mcp-servers/{name}", async (string name, McpServerUpsertRequest request) =>
+        app.MapPut("/api/admin/mcp-servers/{name}", async (string name, McpServerUpsertRequest request, AuthService auth, HttpContext context) =>
         {
             if (state.Database is null)
             {
@@ -97,16 +108,28 @@ public static partial class AdminApi
                 return Invalid(errors);
             }
 
+            McpServerConfigEntity snapshot = CloneEntity(existing);
             McpServerConfigEntity entity = BuildMcpEntity(request, existing, name, state.RepoRoot, existing.Source);
             await repo.UpdateAsync(entity);
             state.McpHost.ClearFailures(name);
             state.McpTools.Remove(name);
-            return await ApplyAndRespondAsync(state, "MCP 服务器已更新", ToDto(entity, state));
+            IResult result = await ApplyWithRollbackAsync(
+                state,
+                "MCP 服务器已更新",
+                ToDto(entity, state),
+                async () =>
+                {
+                    await repo.UpdateAsync(snapshot);
+                    state.McpHost.ClearFailures(name);
+                    state.McpTools.Remove(name);
+                });
+            await AuditConfigChangeAsync(auth, context, "mcp", "server.update", "mcp_server", name, $"transport={entity.Transport}; enabled={entity.Enabled}");
+            return result;
         });
 
         // 删除 MCP 服务器：先从数据库智能体的白名单移除，再删配置并热重载，
         // 保证连接与工具在运行时立即消失；系统内置服务器只允许停用。
-        app.MapDelete("/api/admin/mcp-servers/{name}", async (string name) =>
+        app.MapDelete("/api/admin/mcp-servers/{name}", async (string name, AuthService auth, HttpContext context) =>
         {
             if (state.Database is null)
             {
@@ -128,17 +151,23 @@ public static partial class AdminApi
             var agentRepo = new AgentConfigRepository(state.Database);
             var databaseAgentIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             var unbound = new List<string>();
+            var bindingSnapshots = new List<AgentConfigEntity>();
+            McpServerConfigEntity deletedSnapshot = CloneEntity(existing);
             foreach (AgentConfigEntity row in await agentRepo.GetAllAsync())
             {
                 databaseAgentIds.Add(row.Id);
                 List<string> servers = Deserialize(row.McpServersJson, new List<string>());
-                int removed = servers.RemoveAll(item =>
+                int removed = servers.Count(item =>
                     string.Equals(item, name, StringComparison.OrdinalIgnoreCase));
                 if (removed == 0)
                 {
                     continue;
                 }
 
+                // 先留存原始绑定，运行期失败时连同服务器配置一起恢复。
+                bindingSnapshots.Add(CloneEntity(row));
+                servers.RemoveAll(item =>
+                    string.Equals(item, name, StringComparison.OrdinalIgnoreCase));
                 row.McpServersJson = JsonSerializer.Serialize(servers, JsonOptions);
                 await agentRepo.UpdateAsync(row);
                 unbound.Add($"{row.Name}({row.Id})");
@@ -161,10 +190,26 @@ public static partial class AdminApi
             string message = unbound.Count > 0
                 ? $"MCP 服务器已删除，并解除 {unbound.Count} 个智能体绑定，进程已释放"
                 : "MCP 服务器已删除，进程已释放";
-            return await ApplyAndRespondAsync(state, message, new { name, unboundAgents = unbound });
+            IResult result = await ApplyWithRollbackAsync(
+                state,
+                message,
+                new { name, unboundAgents = unbound },
+                async () =>
+                {
+                    await repo.InsertAsync(deletedSnapshot);
+                    foreach (AgentConfigEntity snapshotRow in bindingSnapshots)
+                    {
+                        await agentRepo.UpdateAsync(snapshotRow);
+                    }
+
+                    state.McpHost.ClearFailures(name);
+                    state.McpTools.Remove(name);
+                });
+            await AuditConfigChangeAsync(auth, context, "mcp", "server.delete", "mcp_server", name, $"unbound={unbound.Count}");
+            return result;
         });
 
-        app.MapPost("/api/admin/mcp-servers/{name}/toggle", async (string name, ToggleRequest request) =>
+        app.MapPost("/api/admin/mcp-servers/{name}/toggle", async (string name, ToggleRequest request, AuthService auth, HttpContext context) =>
         {
             if (state.Database is null)
             {
@@ -189,6 +234,7 @@ public static partial class AdminApi
                 }
             }
 
+            bool previousEnabled = existing.Enabled;
             existing.Enabled = target;
             existing.UpdatedAt = DateTime.UtcNow;
             await repo.UpdateAsync(existing);
@@ -201,10 +247,20 @@ public static partial class AdminApi
                 state.McpTools.Remove(name);
             }
 
-            return await ApplyAndRespondAsync(
+            IResult result = await ApplyWithRollbackAsync(
                 state,
                 existing.Enabled ? "MCP 服务器已启用，正在建立连接" : "MCP 服务器已禁用，连接与工具已释放",
-                ToDto(existing, state));
+                ToDto(existing, state),
+                async () =>
+                {
+                    existing.Enabled = previousEnabled;
+                    existing.UpdatedAt = DateTime.UtcNow;
+                    await repo.UpdateAsync(existing);
+                    state.McpHost.ClearFailures(name);
+                    state.McpTools.Remove(name);
+                });
+            await AuditConfigChangeAsync(auth, context, "mcp", "server.toggle", "mcp_server", name, $"enabled={existing.Enabled}");
+            return result;
         });
 
         // 测试已保存配置：直接建立一次连接并拉取工具清单，不写库。

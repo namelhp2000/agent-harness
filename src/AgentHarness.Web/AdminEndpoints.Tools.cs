@@ -4,6 +4,7 @@ using AgentHarness.Core.Mcp;
 using AgentHarness.Data;
 using AgentHarness.Hosting;
 using AgentHarness.Hosting.Seed;
+using AgentHarness.Hosting.Security;
 
 namespace AgentHarness.Web;
 
@@ -31,7 +32,7 @@ public static partial class AdminApi
             });
         });
 
-        app.MapPost("/api/admin/tools", async (ToolUpsertRequest request) =>
+        app.MapPost("/api/admin/tools", async (ToolUpsertRequest request, AuthService auth, HttpContext context) =>
         {
             if (state.Database is null)
             {
@@ -71,10 +72,12 @@ public static partial class AdminApi
 
             ToolConfigEntity entity = BuildToolEntity(request, existing: null, name, kind);
             await repo.InsertAsync(entity);
-            return await ApplyAndRespondAsync(state, "工具配置已创建", ToDto(entity));
+            IResult result = await ApplyAndRespondAsync(state, "工具配置已创建", ToDto(entity));
+            await AuditConfigChangeAsync(auth, context, "tools", "tool.create", "tool", name, $"kind={kind}; category={entity.Category}");
+            return result;
         });
 
-        app.MapPut("/api/admin/tools/{name}", async (string name, ToolUpsertRequest request) =>
+        app.MapPut("/api/admin/tools/{name}", async (string name, ToolUpsertRequest request, AuthService auth, HttpContext context) =>
         {
             if (state.Database is null)
             {
@@ -96,10 +99,12 @@ public static partial class AdminApi
 
             ToolConfigEntity entity = BuildToolEntity(request, existing, name, existing.Kind);
             await repo.UpdateAsync(entity);
-            return await ApplyAndRespondAsync(state, "工具配置已更新", ToDto(entity));
+            IResult result = await ApplyAndRespondAsync(state, "工具配置已更新", ToDto(entity));
+            await AuditConfigChangeAsync(auth, context, "tools", "tool.update", "tool", name, $"enabled={entity.Enabled}; category={entity.Category}");
+            return result;
         });
 
-        app.MapDelete("/api/admin/tools/{name}", async (string name) =>
+        app.MapDelete("/api/admin/tools/{name}", async (string name, AuthService auth, HttpContext context) =>
         {
             if (state.Database is null)
             {
@@ -119,10 +124,12 @@ public static partial class AdminApi
             }
 
             await repo.DeleteAsync(name);
-            return await ApplyAndRespondAsync(state, "工具配置已删除", new { name });
+            IResult result = await ApplyAndRespondAsync(state, "工具配置已删除", new { name });
+            await AuditConfigChangeAsync(auth, context, "tools", "tool.delete", "tool", name, $"kind={existing.Kind}");
+            return result;
         });
 
-        app.MapPost("/api/admin/tools/{name}/toggle", async (string name, ToggleRequest request) =>
+        app.MapPost("/api/admin/tools/{name}/toggle", async (string name, ToggleRequest request, AuthService auth, HttpContext context) =>
         {
             if (state.Database is null)
             {
@@ -139,7 +146,9 @@ public static partial class AdminApi
             existing.Enabled = request.Enabled ?? !existing.Enabled;
             existing.UpdatedAt = DateTime.UtcNow;
             await repo.UpdateAsync(existing);
-            return await ApplyAndRespondAsync(state, existing.Enabled ? "工具已启用" : "工具已禁用", ToDto(existing));
+            IResult result = await ApplyAndRespondAsync(state, existing.Enabled ? "工具已启用" : "工具已禁用", ToDto(existing));
+            await AuditConfigChangeAsync(auth, context, "tools", "tool.toggle", "tool", name, $"enabled={existing.Enabled}");
+            return result;
         });
     }
 

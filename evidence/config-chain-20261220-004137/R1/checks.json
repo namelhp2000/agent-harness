@@ -1,0 +1,22 @@
+[
+  {
+    "name": "R1 admin 登录",
+    "status": "PASS",
+    "detail": "HTTP 200"
+  },
+  {
+    "name": "R1 新建智能体落库",
+    "status": "PASS",
+    "detail": "HTTP 200"
+  },
+  {
+    "name": "R1 工具/技能/MCP 绑定持久化",
+    "status": "PASS",
+    "detail": "{\"tools\": {\"include\": [\"list_directory\", \"read_file\"], \"exclude\": [], \"excludeCategories\": []}, \"skills\": {\"include\": [], \"exclude\": [], \"additionalPaths\": [], \"enableScripts\": null, \"mcpSources\": [], \"mode\": \"selected\", \"names\": [\"web-search\"]}, \"mcp\": [\"demo\"]}"
+  },
+  {
+    "name": "R1 执行未完成",
+    "status": "FAIL",
+    "detail": "TimeoutError: Locator.wait_for: Timeout 15000ms exceeded.\nCall log:\n  - waiting for locator(\".el-drawer\").filter(has_text=\"最终生效配置\").last to be visible\n"
+  }
+]

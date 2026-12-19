@@ -18,6 +18,14 @@ using AgentHarness.Hosting.Mcp;
 
 namespace AgentHarness.Web;
 
+/// <summary>最近一次配置应用到运行时的结果，用于解释“数据库已保存但运行期未生效”。</summary>
+public sealed record RuntimeApplyStatus(
+    bool Applied,
+    DateTimeOffset At,
+    string? Error,
+    int AgentCount,
+    int ToolCount);
+
 /// <summary>一个智能体档案对应的运行时资产。</summary>
 public sealed class AgentRuntimeEntry
 {
@@ -62,6 +70,10 @@ public sealed class WebHostState : IAsyncDisposable
     private AgentRuntimeEntry _defaultEntry;
     private HarnessConfig _config;
     private BackgroundAgentManager? _backgroundAgents;
+    private RuntimeApplyStatus? _lastApply;
+
+    /// <summary>最近一次配置应用到运行时的结果；从未应用时为 null（启动加载不算一次显式应用）。</summary>
+    public RuntimeApplyStatus? LastApply => Volatile.Read(ref this._lastApply);
 
     private WebHostState(
         HarnessConfig config,
@@ -547,6 +559,25 @@ public sealed class WebHostState : IAsyncDisposable
                     ? null
                     : (await this._ruleRepository.GetAllAsync().ConfigureAwait(false))
                         .Select(ApprovalRuleRepository.ToRule)));
+
+            Volatile.Write(ref this._lastApply, new RuntimeApplyStatus(
+                Applied: true,
+                At: DateTimeOffset.UtcNow,
+                Error: null,
+                AgentCount: entries.Count,
+                ToolCount: entries.Values.Sum(entry => entry.Runtime.Tools.Count(entry.Runtime.IsToolAllowed))));
+        }
+        catch (Exception ex)
+        {
+            // 运行时构建失败时旧运行时仍然保留；这里只记录失败事实，供管理端明确提示
+            // “数据库已保存、运行期未应用”，而不是让用户从一次 toast 里猜。
+            Volatile.Write(ref this._lastApply, new RuntimeApplyStatus(
+                Applied: false,
+                At: DateTimeOffset.UtcNow,
+                Error: ex.Message,
+                AgentCount: this._entries.Count,
+                ToolCount: this._entries.Values.Sum(entry => entry.Runtime.Tools.Count(entry.Runtime.IsToolAllowed))));
+            throw;
         }
         finally
         {
@@ -986,8 +1017,22 @@ public sealed class WebHostState : IAsyncDisposable
     }
 
     /// <summary>最终生效配置预览：标注各字段来源层级，供配置页只读查看。</summary>
-    public object GetEffectiveConfig(string? agentId)
-        => EffectiveConfigPreview.Build(this.GetEntry(agentId), this.Config);
+    /// <summary>
+    /// 生效配置 + 绑定诊断。工具清单复用 /api/meta 的运行时探测结果（含技能/待办/记忆等
+    /// 上下文提供器注入的工具），保证“预览数量”和“模型实际看到的能力”一致。
+    /// </summary>
+    public async Task<object> GetEffectiveConfigAsync(string? agentId, CancellationToken cancellationToken = default)
+    {
+        AgentRuntimeEntry entry = this.GetEntry(agentId);
+        MetaDto meta = await this.GetMetaAsync(entry.Profile.Id, cancellationToken).ConfigureAwait(false);
+        (IReadOnlyList<AgentSkill> catalog, _) = await this.BuildSkillCatalogAsync(cancellationToken).ConfigureAwait(false);
+        List<string> catalogNames = catalog
+            .Select(skill => skill.Name)
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .OrderBy(name => name, StringComparer.OrdinalIgnoreCase)
+            .ToList();
+        return EffectiveConfigPreview.Build(entry, this.Config, meta, catalogNames, this.LastApply);
+    }
 
     /// <summary>生效配置 + 运行时诊断（不含密钥，只报告是否已从环境变量注入）。</summary>
     public object GetConfigSnapshot(string? agentId)

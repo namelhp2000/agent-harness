@@ -1,0 +1,47 @@
+[
+  {
+    "name": "R5 admin 登录",
+    "status": "PASS",
+    "detail": "HTTP 200"
+  },
+  {
+    "name": "R5 全部页面加载非空",
+    "status": "PASS",
+    "detail": "[('home', 705), ('chat', 417), ('config/agents', 1492), ('config/models', 915), ('config/tools', 1106), ('config/mcp', 2566), ('config/skills', 1236), ('config/dicts', 971), ('config/params', 903), ('admin/logs', 715), ('admin/users', 731), ('admin/roles', 747)]"
+  },
+  {
+    "name": "R5 智能体分页可用",
+    "status": "PASS",
+    "detail": "pagination=共 14 条 10条/页 1 2 前往 页"
+  },
+  {
+    "name": "R5 1440px 无横向溢出",
+    "status": "PASS",
+    "detail": "overflow=0px"
+  },
+  {
+    "name": "R5 1024px 无横向溢出",
+    "status": "PASS",
+    "detail": "overflow=0px"
+  },
+  {
+    "name": "R5 390px 无横向溢出",
+    "status": "PASS",
+    "detail": "overflow=0px"
+  },
+  {
+    "name": "R5 320px 无横向溢出",
+    "status": "PASS",
+    "detail": "overflow=0px"
+  },
+  {
+    "name": "R5 暗色主题生效",
+    "status": "PASS",
+    "detail": "attr=dark"
+  },
+  {
+    "name": "R5 执行未完成",
+    "status": "FAIL",
+    "detail": "TimeoutError: Locator.focus: Timeout 20000ms exceeded.\nCall log:\n  - waiting for locator(\"tr\").filter(has_text=\"r1-alpha\").first.locator(\"button:has-text(\\\"生效配置\\\")\")\n"
+  }
+]

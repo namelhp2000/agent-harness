@@ -1,0 +1,97 @@
+[
+  {
+    "name": "R3 admin 登录",
+    "status": "PASS",
+    "detail": "HTTP 200"
+  },
+  {
+    "name": "R3 保存校验拒绝：重复工具黑名单",
+    "status": "PASS",
+    "detail": "HTTP 400 {'error': \"tools.exclude 存在重复项 'x'。\", 'fields': [\"tools.exclude 存在重复项 'x'。\"]}"
+  },
+  {
+    "name": "R3 保存校验拒绝：none 与其它项混用",
+    "status": "PASS",
+    "detail": "HTTP 400 {'error': 'tools.include 中的 none 必须单独使用。', 'fields': ['tools.include 中的 none 必须单独使用。']}"
+  },
+  {
+    "name": "R3 保存校验拒绝：selected 但未选技能",
+    "status": "PASS",
+    "detail": "HTTP 400 {'error': 'skills.mode=selected 时至少需要选择一个技能；如需关闭请使用 off。', 'fields': ['skills.mode=selected 时至少需要选择一个技能；如需关闭请使用 off。']}"
+  },
+  {
+    "name": "R3 保存校验拒绝：引用不存在的 MCP",
+    "status": "PASS",
+    "detail": "HTTP 400 {'error': \"mcpServers 引用了不存在的服务器 'ghost-mcp'。\", 'fields': [\"mcpServers 引用了不存在的服务器 'ghost-mcp'。\"]}"
+  },
+  {
+    "name": "R3 保存校验拒绝：引用不存在的 MCP 技能源",
+    "status": "PASS",
+    "detail": "HTTP 400 {'error': \"skills.mcpSources 引用了不存在的 MCP 服务器 'ghost-source'。\", 'fields': [\"skills.mcpSources 引用了不存在的 MCP 服务器 'ghost-source'。\"]}"
+  },
+  {
+    "name": "R3 保存校验拒绝：非法技能模式",
+    "status": "PASS",
+    "detail": "HTTP 400 {'error': 'skills.mode 只能是 inherit / all / selected / off。', 'fields': ['skills.mode 只能是 inherit / all / selected / off。']}"
+  },
+  {
+    "name": "R3 保存校验拒绝：超长工具名",
+    "status": "PASS",
+    "detail": "HTTP 400 {'error': 'tools.include 的条目过长（最多 128 字符）：tttttttttttttttttttttttttttttttt…', 'fields': ['tools.include 的条目过长（最多 128 字符）：tttttttttttttttttttttttttttttttt…']}"
+  },
+  {
+    "name": "R3 保存校验拒绝：重复 MCP 绑定",
+    "status": "PASS",
+    "detail": "HTTP 400 {'error': \"mcpServers 存在重复项 'demo'。\", 'fields': [\"mcpServers 存在重复项 'demo'。\"]}"
+  },
+  {
+    "name": "R3 可保存但会告警的配置",
+    "status": "PASS",
+    "detail": "HTTP 200 {'ok': True, 'saved': True, 'applied': True, 'message': '智能体已创建', 'entity': {'id': 'r3-warn', 'name': 'R3 诊断告警', 'descri"
+  },
+  {
+    "name": "R3 生效预览给出冲突/静默丢失诊断",
+    "status": "PASS",
+    "detail": "HTTP 200, codes=['skills.selected.missing', 'tools.category.system-ignored', 'tools.category.unknown', 'tools.exclude.shadows-include', 'tools.filtered-out', 'tools.include.unmatched']"
+  },
+  {
+    "name": "R3 生效预览工具数量与 /api/meta 一致",
+    "status": "PASS",
+    "detail": "preview=6"
+  },
+  {
+    "name": "R3 UI 展示诊断表",
+    "status": "PASS",
+    "detail": "最终生效配置 · r3-warn | 模型\topenai / gpt-4o-mini\t模型档案\tdefault | 指令来源\tnone · 0 字符\t模式\texecute | 工具上限\t40\t工具超时\t120s | 并行度\t1\t工具重试\t0 | 运行时会回退到离线 Mock |  | 模型档案缺少密钥（或 Provider 不可用）。真实对话不会"
+  },
+  {
+    "name": "R3 创建停用 MCP",
+    "status": "PASS",
+    "detail": "HTTP 200"
+  },
+  {
+    "name": "R3 绑定停用 MCP 给出显式警告",
+    "status": "PASS",
+    "detail": "save=200, codes=['mcp.binding.disabled', 'skills.selected.missing', 'tools.category.system-ignored', 'tools.category.unknown', 'tools.exclude.shadows-include', 'tools.filtered-out', 'tools.include.unmatched']"
+  },
+  {
+    "name": "R3 创建缺密钥 MCP",
+    "status": "PASS",
+    "detail": "HTTP 200"
+  },
+  {
+    "name": "R3 缺密钥 MCP 不允许启用",
+    "status": "PASS",
+    "detail": "HTTP 400 {'error': \"缺少环境变量 API_KEY：服务器 'r3-key' 需要这些变量才能连接或启动，请在服务器环境变量中填写实际值，或先在宿主环境变量中提供后再启用。；请先在服务器配置中填写环境变量，或改回停用。\", 'fields': [\"缺少环境变量 API_KEY：服务器 'r3-key' 需要这些变量才能"
+  },
+  {
+    "name": "R3 并发保存无 5xx",
+    "status": "PASS",
+    "detail": "HTTP=[200, 200, 200, 200, 200]"
+  },
+  {
+    "name": "R3 并发后运行时仍可用",
+    "status": "PASS",
+    "detail": "{'applied': True, 'at': '2026-12-19T16:47:07.6943374+00:00', 'error': None, 'agentCount': 6, 'toolCount': 71}"
+  }
+]

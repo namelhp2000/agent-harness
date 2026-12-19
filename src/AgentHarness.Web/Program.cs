@@ -111,8 +111,18 @@ catch (Exception ex)
     return 1;
 }
 
+// 认证与 RBAC：数据库启用时强制登录；HARNESS_WEB_TOKEN 作为可选自动化令牌保留。
+// 实例在 Build 前创建并注册，管理端点才能注入 AuthService 写配置变更审计。
+string? webToken = Environment.GetEnvironmentVariable("HARNESS_WEB_TOKEN");
+var auth = new AuthService(
+    database,
+    repoRoot,
+    message => logger.Info("auth", message));
+
 builder.Services.AddSingleton(state);
+builder.Services.AddSingleton(auth);
 WebApplication app = builder.Build();
+await auth.InitializeAsync();
 
 // 安全响应头：所有响应（含 API、静态资源与错误页）统一添加。
 app.Use(async (context, next) =>
@@ -166,14 +176,6 @@ if (config.Web.AllowedOrigins.Count > 0)
 {
     app.UseCors();
 }
-
-// 认证与 RBAC：数据库启用时强制登录；HARNESS_WEB_TOKEN 作为可选自动化令牌保留。
-string? webToken = Environment.GetEnvironmentVariable("HARNESS_WEB_TOKEN");
-var auth = new AuthService(
-    database,
-    repoRoot,
-    message => logger.Info("auth", message));
-await auth.InitializeAsync();
 
 // 日志中心：异常/操作日志异步落库；数据库关闭时自动降级为仅控制台。
 var logCenter = new LogCenter(

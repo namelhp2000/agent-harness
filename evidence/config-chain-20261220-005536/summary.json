@@ -1,0 +1,40 @@
+{
+  "stamp": "20261220-005536",
+  "rounds": [
+    {
+      "round": "R1",
+      "pass": 15,
+      "fail": 0,
+      "total": 15
+    },
+    {
+      "round": "R2",
+      "pass": 16,
+      "fail": 0,
+      "total": 16
+    },
+    {
+      "round": "R3",
+      "pass": 19,
+      "fail": 0,
+      "total": 19
+    },
+    {
+      "round": "R4",
+      "pass": 14,
+      "fail": 0,
+      "total": 14
+    },
+    {
+      "round": "R5",
+      "pass": 14,
+      "fail": 0,
+      "total": 14
+    }
+  ],
+  "totals": {
+    "pass": 78,
+    "fail": 0,
+    "checks": 78
+  }
+}

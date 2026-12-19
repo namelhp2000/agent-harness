@@ -1,0 +1,295 @@
+最终生效配置 · r3-warn
+模型	openai / gpt-4o-mini	模型档案	default
+指令来源	none · 0 字符	模式	execute
+工具上限	40	工具超时	120s
+并行度	1	工具重试	0
+运行时会回退到离线 Mock
+
+模型档案缺少密钥（或 Provider 不可用）。真实对话不会调用远端模型；请配置 apiKeyEnv 指向的环境变量。
+
+能力诊断 
+警告 5
+提示 1
+级别
+	
+字段
+	
+说明
+	
+建议
+警告
+	
+tools.include
+	
+白名单项 'ghost_tool' 没有匹配到任何已知工具，保存后不会带来任何能力。
+	
+检查工具名/通配符拼写，或先在「工具」页启用对应模块。
+
+
+警告
+	
+tools.exclude
+	
+白名单命中的 1 个工具被黑名单排除：read_file。
+	
+黑名单优先；如需保留这些工具，请从 exclude 中移除。
+
+
+警告
+	
+tools.excludeCategories
+	
+类别 'skill' 属于运行时系统工具，不参与档案工具过滤，排除不会生效。
+	
+系统工具只能通过技能模块/反问开关整体启停。
+
+
+警告
+	
+tools.excludeCategories
+	
+类别 'netwrok' 不在当前工具表的已知类别中（elicitation, file, mcp, network, skill, system），排除不会命中任何工具。
+	
+从下拉建议中选择类别，避免手写拼写错误。
+
+
+提示
+	
+tools
+	
+运行时装配后被过滤的静态工具 17 个：create_directory, delete_file, edit_file, grep, list_directory, read_file 等 17 项。
+	
+确认这是预期结果；可在生效配置的工具清单中查看原因。
+
+
+警告
+	
+skills.names
+	
+选中的技能 'missing-skill' 当前不在技能库中，运行时会被忽略。
+	
+确认技能已导入/目录已扫描，或在「技能」页重新添加。
+黑名单优先；如需保留这些工具，请从 exclude 中移除。
+继承来源
+
+profile 表示档案显式覆盖；global 表示继承全局；global+profile 表示两者合并。
+
+字段
+	
+来源
+	
+继承
+instructions
+	
+none
+	
+是
+
+
+model
+	
+profile
+	
+否
+
+
+limits
+	
+global+profile
+	
+是
+
+
+tools.include
+	
+profile
+	
+否
+
+
+tools.exclude
+	
+global+profile
+	
+是
+
+
+tools.excludeCategories
+	
+global+profile
+	
+是
+
+
+skills.mode
+	
+profile
+	
+否
+
+
+skills.names
+	
+profile
+	
+否
+
+
+skills.paths
+	
+global
+	
+是
+
+
+mcp.servers
+	
+profile
+	
+否
+
+
+compaction
+	
+profile
+	
+否
+
+
+approval
+	
+global
+	
+是
+
+
+background
+	
+global
+	
+是
+工具（6 · 系统 5）
+名称
+	
+类别
+	
+类型
+	
+审批
+	
+并行安全
+	
+说明
+ask_user
+	
+elicitation
+	
+系统
+	
+否
+	
+否
+	
+向用户提出结构化问题并等待回答。仅当缺少完成任务所必需的信息时使用，不要确认显而易见的事情。 推荐使用 questions 数组一次问 1-5 道题，每题字段：question（题面）、type（single/multi/text/confirm）、options（[{value,label,description}]，single/multi 必填）、required（是否必答）、defaultValue、placeholder、minSelections/maxSelections、minLength/maxLength、allowOther/otherLabel。 兼容旧写法：只传 question + options + multiple。题型非法、选项为空/重复、题面为空等会被拒绝并返回可读错误，请按错误提示修正后重试；不要假设用户已经回答。
+
+
+read_tool_result
+	
+file
+	
+可配置
+	
+否
+	
+否
+	
+读取先前因过长被截断保存的工具结果：传入结果预览中的 spillId，可用 offset/max_chars 分段读取。
+
+
+list_skills
+	
+skill
+	
+系统
+	
+否
+	
+否
+	
+列出所有可用技能（名称与描述）。
+
+
+load_skill
+	
+skill
+	
+系统
+	
+否
+	
+否
+	
+加载指定技能的完整说明（SKILL.md 正文）。在按技能工作前必须先调用。
+
+
+read_skill_resource
+	
+skill
+	
+系统
+	
+否
+	
+否
+	
+读取技能目录下的资源文件（如 references/xxx.md）。
+
+
+run_skill_script
+	
+skill
+	
+系统
+	
+是
+	
+否
+	
+运行技能自带的脚本（如 scripts/check.sh），可传入命令行参数。
+被档案过滤掉的工具（17）
+技能（1 / 技能库 5）
+名称
+	
+来源
+	
+归属
+	
+说明
+web-search
+	
+directory
+	
+builtin
+	
+一次调用完成联网搜索，返回去重排序后的标题/链接/摘要。需要最新信息、事实核查或资料检索时使用；拿到 JSON 后直接回答，不要重复调用。
+当前档案未启用的技能 4 个
+
+answer-format、demo-mcp-skill、release-notes、workspace-inspector
+
+MCP（启用 1 · 已连接 1）
+服务器
+	
+传输
+	
+启用
+	
+缺失环境变量
+demo
+	
+stdio
+	
+是
+	
+—
+查看完整 JSON
+关闭

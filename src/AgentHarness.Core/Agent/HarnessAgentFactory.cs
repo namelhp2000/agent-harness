@@ -238,6 +238,9 @@ public sealed class HarnessRuntime : IAsyncDisposable
 
     public required IReadOnlyList<AITool> Tools { get; init; }
 
+    /// <summary>过滤前的全部静态/MCP/插件工具（含被档案白名单/类别排除的），用于生效配置诊断。</summary>
+    public IReadOnlyList<AITool> AllTools { get; init; } = [];
+
     public required IReadOnlyList<AIContextProvider> ContextProviders { get; init; }
 
     public required IReadOnlyList<AgentSkill> Skills { get; init; }
@@ -674,6 +677,7 @@ public static class HarnessAgentFactory
             Agent = agent,
             CoreAgent = coreAgent,
             Tools = effectiveTools,
+            AllTools = tools,
             ContextProviders = providers,
             Skills = skills,
             SkillConflicts = skillConflicts,

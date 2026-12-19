@@ -1,0 +1,77 @@
+[
+  {
+    "name": "R1 admin 登录",
+    "status": "PASS",
+    "detail": "HTTP 200"
+  },
+  {
+    "name": "R1 新建智能体落库",
+    "status": "PASS",
+    "detail": "HTTP 200"
+  },
+  {
+    "name": "R1 工具/技能/MCP 绑定持久化",
+    "status": "PASS",
+    "detail": "{\"tools\": {\"include\": [\"list_directory\", \"read_file\"], \"exclude\": [], \"excludeCategories\": []}, \"skills\": {\"include\": [], \"exclude\": [], \"additionalPaths\": [], \"enableScripts\": null, \"mcpSources\": [], \"mode\": \"selected\", \"names\": [\"web-search\"]}, \"mcp\": [\"demo\"]}"
+  },
+  {
+    "name": "R1 生效预览包含工具 list_directory",
+    "status": "PASS",
+    "detail": ""
+  },
+  {
+    "name": "R1 生效预览包含工具 read_file",
+    "status": "PASS",
+    "detail": ""
+  },
+  {
+    "name": "R1 生效预览包含技能 web-search",
+    "status": "PASS",
+    "detail": ""
+  },
+  {
+    "name": "R1 生效预览包含MCP demo",
+    "status": "PASS",
+    "detail": ""
+  },
+  {
+    "name": "R1 生效预览显示能力诊断",
+    "status": "PASS",
+    "detail": ""
+  },
+  {
+    "name": "R1 生效预览无错误诊断",
+    "status": "FAIL",
+    "detail": "最终生效配置 · r1-alpha | 模型\topenai / gpt-4o-mini\t模型档案\tdefault | 指令来源\tnone · 0 字符\t模式\texecute | 工具上限\t40\t工具超时\t120s | 并行度\t1\t工具重试\t0 | 运行时会回退到离线 Mock |  | 模型档案缺少密钥（或 Provider 不可用）。真实对话不会调用远端模型；请配置 apiKeyEnv 指向的环境变量。 |  | 能力诊断  | 提示"
+  },
+  {
+    "name": "R1 /api/meta 返回绑定工具",
+    "status": "PASS",
+    "detail": "HTTP 200, tools=7"
+  },
+  {
+    "name": "R1 /api/meta 排除未绑定工具",
+    "status": "PASS",
+    "detail": "write_file in tools=False"
+  },
+  {
+    "name": "R1 /api/meta 注入技能系统工具",
+    "status": "PASS",
+    "detail": "list_skills,load_skill,read_skill_resource,run_skill_script"
+  },
+  {
+    "name": "R1 对话实际调用 list_directory",
+    "status": "FAIL",
+    "detail": "reply_len=495"
+  },
+  {
+    "name": "R1 配置变更写入审计",
+    "status": "PASS",
+    "detail": "HTTP 200, actions=['agent.create']"
+  },
+  {
+    "name": "R1 运行时热重载已应用",
+    "status": "PASS",
+    "detail": "{\"applied\": true, \"at\": \"2026-12-19T16:43:42.3674136+00:00\", \"error\": null, \"agentCount\": 5, \"toolCount\": 71}"
+  }
+]

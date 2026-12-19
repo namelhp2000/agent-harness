@@ -133,6 +133,10 @@ CLI 与 Web 共用同一条装配链：
 4. 模型：档案 `model` 引用 `models` 下的具名档案；`default` 使用根 `model`（环境变量覆盖只作用于它）。
 5. MCP：档案 `mcpServers` 为空表示使用全部启用服务器；非空则按名称筛选。`["none"]` 是保留值，表示该档案完全不加载 MCP（与其他名称互斥）。
 6. 技能绑定：`agent.skills` 为全局基线，档案 `skills.mode`（`inherit/all/selected/off`）+ `names` 显式清单覆盖或继承基线；旧 `include/exclude` 只在 `mode` 为空时按通配语义生效，并由启动迁移一次性展开。
+7. 绑定诊断：`AgentBindingDiagnostics` 对工具白名单/黑名单/类别、技能选择、MCP 绑定做纯函数分析，
+   输出稳定 code/level/field/message/suggestion；管理端“生效配置”与单测共用。
+8. 热重载：`WebHostState.LastApply` 记录最近一次应用结果；高风险写操作在运行期构建失败时自动回滚数据库
+   并重新应用旧配置（见第 36 节）。
 
 ### 4.3 配置校验
 
@@ -143,9 +147,12 @@ CLI 与 Web 共用同一条装配链：
 - 审批模式、规则决策、压缩策略、会话存储类型非法；
 - 数值边界（迭代、工具调用、端口、审批超时等）；
 - MCP 名称重复、stdio 缺命令、HTTP 缺 URL、传输类型非法；
-- 内联技能缺名称/正文、技能来源类型不支持。
+- 内联技能缺名称/正文、技能来源类型不支持；
+- 管理端保存前的绑定校验：列表空值/重复/超长、`none` 互斥、`selected` 非空、
+  `mcpServers` 与 `skills.mcpSources` 必须引用已配置服务器。
 
-CLI 校验失败退出码 2；Web 启动失败并打印原因，不会带病运行。
+CLI 校验失败退出码 2；Web 启动失败并打印原因，不会带病运行。运行期应用失败不会只返回一次 toast：
+`LastApply` 会记录 `applied/at/error`，高风险写操作自动回滚（第 36 节）。
 
 ## 5. 运行时核心
 
@@ -1899,3 +1906,71 @@ dotnet build AgentHarness.sln    # 再复制到 bin/.../wwwroot
 
 - 未改 `/api/chat` SSE 事件与字段、工具结果结构、spill、主题变量、RBAC；唯一接口新增是 `rewind`（新增路由，旧客户端不调用即无影响）。
 - 回滚粒度：`markdown.ts`+`MarkdownView.vue`（渲染）、`App.vue` 的 `RENDER_WINDOW`（窗口化）、`App.vue` 的 `retryFromMessage`+`api.rewindSession`+`Program.cs` 的 rewind 路由（重放），三者互不依赖。
+
+## 36. 智能体配置绑定诊断、能力预览与热重载回滚（2026-12-19）
+
+### 36.1 问题
+
+- “生效配置”读 `HarnessRuntime.Tools`，不含技能/待办/记忆/计划模式/后台智能体等提供器注入的工具，
+  与 `/api/meta` 不一致（实测 19 vs 37）。
+- 白名单未命中、include 与 exclude 冲突、`excludeCategories` 写 `skill`、选中不存在的技能、
+  绑定已停用 MCP 等，运行时只是少能力，配置页无提示。
+- 配置 CRUD 无审计；热重载失败只弹一次 toast；required MCP 连接异常返回 500 且留下坏配置。
+- MCP HTTP `url`/`headers` 的 `${VAR}` 既不检查也不展开。
+
+### 36.2 组成
+
+| 组件 | 职责 |
+| --- | --- |
+| `Core/Configuration/AgentBindingDiagnostics.cs` | 纯函数诊断，稳定 code/level/field/message/suggestion |
+| `HarnessRuntime.AllTools` | 保留过滤前全部静态/MCP/插件工具，供“为什么被过滤”解释 |
+| `EffectiveConfigPreview` | 复用 `/api/meta` 工具表；输出诊断、被过滤工具、技能库差集、MCP 缺失变量、Mock 回退 |
+| `WebHostState.LastApply` | 最近一次应用结果（applied/at/error/agentCount/toolCount） |
+| `AdminApi.ApplyWithRollbackAsync` | 构建失败 → 恢复数据库快照 → 重新应用旧配置 → 返回 `rolledBack=true` |
+| `AuthService` 单例 | 管理端点写配置审计（actor/action/target/detail） |
+| `McpEnvironmentInspector` | `env` + `url` + `headers` 的 `${VAR}` 扫描；HTTP 传输展开变量，缺失失败关闭 |
+
+### 36.3 写路径
+
+```
+管理端保存
+  → 服务端字段/重复/none/引用校验
+  → 写业务表
+  → ApplyEffectiveAsync（加载 + 校验 + 构建新 entries）
+      ├─ 成功：原子替换运行时；LastApply=applied
+      └─ 失败：LastApply=failed
+            → ApplyWithRollbackAsync 恢复数据库快照
+            → 重新应用旧配置
+            → 400 {saved:false, applied:false, rolledBack:true}
+```
+
+高风险写操作：MCP 创建/更新/启停/删除、智能体创建/更新/启停。MCP 删除回滚会同时恢复被解除的智能体绑定。
+
+### 36.4 读路径
+
+```
+GET /api/admin/agents/{id}/effective
+  → GetEntry + /api/meta（含提供器探测）
+  → BuildSkillCatalogAsync（技能库差集）
+  → AgentBindingDiagnostics.Analyze
+  → 工具（系统/可配置）、技能、MCP、诊断、运行时状态
+```
+
+### 36.5 诊断规则与语义
+
+- `error`：按现状无法生效（如 `mcp.binding.missing`、`skills.selected.empty`）；
+- `warning`：会静默丢失能力（未命中白名单、被黑名单/类别覆盖、停用 MCP、缺环境变量、技能不存在）；
+- `info`：提示（`none`、off 残留、被过滤静态工具）。
+- `skill/elicitation/system` 类别不参与工具过滤，因此 `tools.category.system-ignored` 只告警，不假装能关闭。
+
+### 36.6 与上游差异
+
+- 采用 hermes 的远程 MCP 失败关闭与 dsh 的稳定诊断码/未知工具报错；
+- “白名单未命中”只告警不拒绝：插件工具可能在保存后才注册，强拒绝会误伤；
+- 不引入绑定关系表：JSON 绑定 + 应用层级联已满足当前规模，关系表会显著增加迁移与热重载复杂度。
+
+### 36.7 验证与回滚
+
+- 单测 `ConfigBindingTests` 18 项；总计 101 项通过；构建 0 警告 0 错误。
+- 五轮浏览器 78/78 通过，证据 `evidence/config-chain-20261220-005536/`。
+- 回滚：新增组件可独立还原；正常运行路径不经过回滚分支；诊断/预览为只读，不影响 SSE、审批与工具执行。

@@ -5,6 +5,7 @@ using AgentHarness.Core.Skills;
 using AgentHarness.Data;
 using AgentHarness.Hosting;
 using AgentHarness.Hosting.Seed;
+using AgentHarness.Hosting.Security;
 using Microsoft.AspNetCore.Http.Features;
 
 namespace AgentHarness.Web;
@@ -95,7 +96,7 @@ public static partial class AdminApi
             });
         });
 
-        app.MapPost("/api/admin/skills", async (SkillUpsertRequest request) =>
+        app.MapPost("/api/admin/skills", async (SkillUpsertRequest request, AuthService auth, HttpContext context) =>
         {
             if (state.Database is null)
             {
@@ -123,10 +124,12 @@ public static partial class AdminApi
 
             SkillConfigEntity entity = BuildSkillEntity(request, existing: null, name, kind);
             await repo.InsertAsync(entity);
-            return await ApplyAndRespondAsync(state, "技能配置已创建", ToDto(entity, state));
+            IResult result = await ApplyAndRespondAsync(state, "技能配置已创建", ToDto(entity, state));
+            await AuditConfigChangeAsync(auth, context, "skills", "skill.create", "skill", name, $"kind={kind}; enabled={entity.Enabled}");
+            return result;
         });
 
-        app.MapPut("/api/admin/skills/{**name}", async (string name, SkillUpsertRequest request) =>
+        app.MapPut("/api/admin/skills/{**name}", async (string name, SkillUpsertRequest request, AuthService auth, HttpContext context) =>
         {
             if (state.Database is null)
             {
@@ -149,12 +152,14 @@ public static partial class AdminApi
 
             SkillConfigEntity entity = BuildSkillEntity(request, existing, name, kind);
             await repo.UpdateAsync(entity);
-            return await ApplyAndRespondAsync(state, "技能配置已更新", ToDto(entity, state));
+            IResult result = await ApplyAndRespondAsync(state, "技能配置已更新", ToDto(entity, state));
+            await AuditConfigChangeAsync(auth, context, "skills", "skill.update", "skill", name, $"kind={kind}; enabled={entity.Enabled}");
+            return result;
         });
 
         // 删除技能：内置 / MCP / 类技能受保护；导入技能删目录，内联技能删元数据；
         // 同一次操作里解除智能体绑定并热重载，保证运行时立即失效。
-        app.MapDelete("/api/admin/skills/{**name}", async (string name, CancellationToken cancellationToken) =>
+        app.MapDelete("/api/admin/skills/{**name}", async (string name, AuthService auth, HttpContext context, CancellationToken cancellationToken) =>
         {
             string target = (name ?? string.Empty).Trim().Trim('/');
             if (target.Length == 0)
@@ -221,7 +226,7 @@ public static partial class AdminApi
                 message += "；" + string.Join("；", detach.Warnings);
             }
 
-            return await ApplyAndRespondAsync(state, message, new
+            IResult result = await ApplyAndRespondAsync(state, message, new
             {
                 name = target,
                 kind = plan.KindLabel,
@@ -231,8 +236,16 @@ public static partial class AdminApi
                 detach,
                 warnings = removal.Warnings.Concat(detach.Warnings).ToList(),
             });
+            await AuditConfigChangeAsync(
+                auth,
+                context,
+                "skills",
+                "skill.delete",
+                "skill",
+                target,
+                $"kind={plan.KindLabel}; files={removal.DeletedFiles}; detached={detach.Agents.Count}");
+            return result;
         });
-
         // 导出技能：zip 内含 SKILL.md / scripts / resources / manifest.json，
         // 文件名带名称与版本；体积与路径校验复用导入侧限制。
         app.MapGet("/api/admin/skills/{name}/export", async (string name, CancellationToken cancellationToken) =>
@@ -262,7 +275,7 @@ public static partial class AdminApi
             }
         });
 
-        app.MapPost("/api/admin/skills/toggle/{**name}", async (string name, ToggleRequest request) =>
+        app.MapPost("/api/admin/skills/toggle/{**name}", async (string name, ToggleRequest request, AuthService auth, HttpContext context) =>
         {
             if (state.Database is null)
             {
@@ -279,11 +292,13 @@ public static partial class AdminApi
             existing.Enabled = request.Enabled ?? !existing.Enabled;
             existing.UpdatedAt = DateTime.UtcNow;
             await repo.UpdateAsync(existing);
-            return await ApplyAndRespondAsync(state, existing.Enabled ? "技能已启用" : "技能已禁用", ToDto(existing, state));
+            IResult result = await ApplyAndRespondAsync(state, existing.Enabled ? "技能已启用" : "技能已禁用", ToDto(existing, state));
+            await AuditConfigChangeAsync(auth, context, "skills", "skill.toggle", "skill", name, $"enabled={existing.Enabled}");
+            return result;
         });
 
         // 技能页直接维护“某智能体启用哪些技能”，不经过完整智能体表单。
-        app.MapPut("/api/admin/skills/bindings/{agentId}", async (string agentId, SkillBindingRequest request) =>
+        app.MapPut("/api/admin/skills/bindings/{agentId}", async (string agentId, SkillBindingRequest request, AuthService auth, HttpContext context) =>
         {
             if (state.Database is null)
             {
@@ -296,6 +311,12 @@ public static partial class AdminApi
                 return Invalid("mode 只能是 inherit / all / selected / off。");
             }
 
+            List<string> names = SkillBinding.NormalizeNames(request.Names);
+            if (mode == SkillBinding.ModeSelected && names.Count == 0)
+            {
+                return Invalid("selected 模式至少需要选择一个技能；如需关闭请使用 off。");
+            }
+
             var repo = new AgentConfigRepository(state.Database);
             AgentConfigEntity? existing = await repo.FindAsync(agentId);
             if (existing is null)
@@ -305,7 +326,7 @@ public static partial class AdminApi
 
             SkillSelectionSettings selection = Deserialize(existing.SkillsJson, new SkillSelectionSettings());
             selection.Mode = mode;
-            selection.Names = SkillBinding.NormalizeNames(request.Names);
+            selection.Names = names;
             selection.Include = [];
             selection.Exclude = [];
             if (request.EnableScripts is bool enableScripts)
@@ -315,13 +336,22 @@ public static partial class AdminApi
 
             existing.SkillsJson = JsonSerializer.Serialize(selection, JsonOptions);
             await repo.UpdateAsync(existing);
-            return await ApplyAndRespondAsync(state, "技能绑定已更新", new
+            IResult result = await ApplyAndRespondAsync(state, "技能绑定已更新", new
             {
                 agentId,
                 mode,
                 names = selection.Names,
                 enableScripts = selection.EnableScripts,
             });
+            await AuditConfigChangeAsync(
+                auth,
+                context,
+                "skills",
+                "binding.update",
+                "agent",
+                agentId,
+                $"mode={mode}; names={string.Join(",", selection.Names)}; scripts={selection.EnableScripts}");
+            return result;
         });
 
         // 导入开源技能：zip 包或 Git 仓库。导入后落在 skills/imported/<name>，

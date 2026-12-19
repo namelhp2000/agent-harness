@@ -1593,7 +1593,9 @@ internal sealed class McpHttpTransport : IMcpTransport
         await this._gate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
-            using var request = new HttpRequestMessage(HttpMethod.Post, this._config.Url)
+            using var request = new HttpRequestMessage(
+                HttpMethod.Post,
+                McpEnvironmentInspector.Expand(this._config.Url ?? string.Empty))
             {
                 Content = new StringContent(json, Encoding.UTF8, "application/json"),
             };
@@ -1601,7 +1603,7 @@ internal sealed class McpHttpTransport : IMcpTransport
 
             foreach (KeyValuePair<string, string> header in this._config.Headers)
             {
-                request.Headers.TryAddWithoutValidation(header.Key, header.Value);
+                request.Headers.TryAddWithoutValidation(header.Key, McpEnvironmentInspector.Expand(header.Value));
             }
 
             if (!string.IsNullOrEmpty(this._sessionId))

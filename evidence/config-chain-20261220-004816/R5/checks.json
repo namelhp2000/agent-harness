@@ -1,0 +1,17 @@
+[
+  {
+    "name": "R5 admin 登录",
+    "status": "PASS",
+    "detail": "HTTP 200"
+  },
+  {
+    "name": "R5 全部页面加载非空",
+    "status": "PASS",
+    "detail": "[('home', 705), ('chat', 417), ('config/agents', 1490), ('config/models', 915), ('config/tools', 1106), ('config/mcp', 2566), ('config/skills', 1236), ('config/dicts', 971), ('config/params', 903), ('admin/logs', 715), ('admin/users', 731), ('admin/roles', 747)]"
+  },
+  {
+    "name": "R5 执行未完成",
+    "status": "FAIL",
+    "detail": "TimeoutError: Locator.click: Timeout 20000ms exceeded.\nCall log:\n  - waiting for locator(\".el-pagination .btn-next\")\n    - locator resolved to <button disabled type=\"button\" class=\"btn-next\" aria-label=\"下一页\" aria-disabled=\"true\">…</button>\n  - attempting click action\n    2 × waiting for element to be visible, enabled and stable\n      - element is not enabled\n    - retrying click action\n    - waiting 20ms\n    2 × waiting for element to be visible, enabled and stable\n      - element is not enabled\n    - retrying click action\n      - waiting 100ms\n    39 × waiting for element to be visible, enabled and stable\n       - element is not enabled\n     - retrying click action\n       - waiting 500ms\n"
+  }
+]

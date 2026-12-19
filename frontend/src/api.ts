@@ -340,7 +340,13 @@ export const api = {
     request<{ cancelled: boolean; task?: BackgroundTask | null }>(
       `/api/background-tasks/${encodeURIComponent(id)}/cancel`, { method: 'POST' }),
 
-  adminAgents: () => request<{ enabled: boolean; defaultAgent: string; agents: AdminAgent[] }>('/api/admin/agents'),
+  adminAgents: () => request<{
+    enabled: boolean
+    defaultAgent: string
+    agents: AdminAgent[]
+    runtime?: { applied: boolean; at?: string; error?: string | null; agentCount?: number; toolCount?: number } | null
+    runtimeAgents?: string[]
+  }>('/api/admin/agents'),
   agentEffective: (id: string) => request<any>(`/api/admin/agents/${encodeURIComponent(id)}/effective`),
   createAgent: (body: unknown) => request<MutationResult>('/api/admin/agents', json(body)),
   updateAgent: (id: string, body: unknown) => request<MutationResult>(`/api/admin/agents/${encodeURIComponent(id)}`, put(body)),

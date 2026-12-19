@@ -1,0 +1,16 @@
+{
+  "stamp": "20261220-004648",
+  "rounds": [
+    {
+      "round": "R3",
+      "pass": 19,
+      "fail": 0,
+      "total": 19
+    }
+  ],
+  "totals": {
+    "pass": 19,
+    "fail": 0,
+    "checks": 19
+  }
+}

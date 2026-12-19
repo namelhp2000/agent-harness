@@ -4,6 +4,7 @@ using AgentHarness.Core.Mcp;
 using AgentHarness.Data;
 using AgentHarness.Hosting;
 using AgentHarness.Hosting.Seed;
+using AgentHarness.Hosting.Security;
 
 namespace AgentHarness.Web;
 
@@ -100,13 +101,110 @@ public static partial class AdminApi
 
     internal static async Task<IResult> ApplyAndRespondAsync(WebHostState state, string message, object? entity)
     {
+        AdminMutationResult result = await state.ConfigReload.ApplyEffectiveAsync(message, entity);
+        return result.Applied
+            ? Results.Ok(result)
+            : Results.BadRequest(new
+            {
+                error = "配置已保存，但运行期应用失败：" + result.Message,
+                saved = true,
+                applied = false,
+                entity,
+            });
+    }
+
+    /// <summary>
+    /// 写入后应用；若运行期构建失败则执行 rollback 恢复数据库中的上一版本并重新应用。
+    /// 适用于可能让整个运行时启动失败的配置（如 required MCP、绑定 required MCP 的智能体）。
+    /// </summary>
+    internal static async Task<IResult> ApplyWithRollbackAsync(
+        WebHostState state,
+        string message,
+        object? entity,
+        Func<Task> rollback)
+    {
+        AdminMutationResult result;
         try
         {
-            return Results.Ok(await state.ConfigReload.ApplyEffectiveAsync(message, entity));
+            result = await state.ConfigReload.ApplyEffectiveAsync(message, entity);
         }
-        catch (InvalidOperationException ex)
+        catch (Exception ex) when (ex is not OperationCanceledException)
         {
-            return Results.BadRequest(new { error = "配置未通过最终校验，已写入数据库但未应用：" + ex.Message, saved = true, applied = false });
+            result = new AdminMutationResult(true, true, false, message + "；" + ex.Message, entity);
+        }
+
+        if (result.Applied)
+        {
+            return Results.Ok(result);
+        }
+
+        string applyError = result.Message ?? message;
+        try
+        {
+            await rollback();
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            return Results.Json(new
+            {
+                error = "运行期应用失败，且自动回滚失败：" + applyError + "；回滚错误：" + ex.Message,
+                saved = true,
+                applied = false,
+                rolledBack = false,
+            }, statusCode: StatusCodes.Status500InternalServerError);
+        }
+
+        string rollbackState = "数据库已恢复到上一版本";
+        try
+        {
+            AdminMutationResult reapplied = await state.ConfigReload.ApplyEffectiveAsync(
+                "配置已回滚",
+                new { rolledBack = true },
+                CancellationToken.None);
+            rollbackState = reapplied.Applied
+                ? "数据库已恢复到上一版本，旧运行时继续服务"
+                : "数据库已恢复，但旧配置重新应用失败：" + reapplied.Message;
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            rollbackState = "数据库已恢复，但旧配置重新应用失败：" + ex.Message;
+        }
+
+        return Results.BadRequest(new
+        {
+            error = "运行期应用失败，已自动回滚：" + applyError,
+            saved = false,
+            applied = false,
+            rolledBack = true,
+            message = rollbackState,
+        });
+    }
+
+    /// <summary>
+    /// 记录配置变更审计。审计失败不能反过来阻断已经落库的配置变更，因此只吞掉审计异常；
+    /// 配置本身的可追溯性由数据库行 + 优化日志保证。
+    /// </summary>
+    internal static async Task AuditConfigChangeAsync(
+        AuthService auth,
+        HttpContext context,
+        string category,
+        string action,
+        string targetType,
+        string targetId,
+        string? detail)
+    {
+        try
+        {
+            AuthPrincipal? principal = context.GetPrincipal();
+            AuthActor actor = principal is null
+                ? AuthActor.Unknown
+                : new AuthActor(principal.User.Id, principal.User.Username);
+            await auth.RecordAuditAsync(category, action, actor, targetType, targetId, detail)
+                .ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            _ = ex;
         }
     }
 
@@ -126,6 +224,42 @@ public static partial class AdminApi
         if (value is int number && (number < min || number > max))
         {
             errors.Add($"{field} 必须在 {min}-{max} 之间。");
+        }
+    }
+
+    /// <summary>实体快照：用于热重载失败时恢复数据库中的上一版本（浅层 JSON 足够，实体均为扁平结构）。</summary>
+    internal static T CloneEntity<T>(T entity)
+        => JsonSerializer.Deserialize<T>(JsonSerializer.Serialize(entity))
+           ?? throw new InvalidOperationException("无法克隆配置实体。");
+
+    /// <summary>列表字段的空值、重复项与超长校验；绑定是集合语义，重复项会让界面与实际生效不一致。</summary>
+    internal static void CheckListEntries(List<string> errors, string field, IReadOnlyList<string>? values, int maxLength)
+    {
+        if (values is null)
+        {
+            return;
+        }
+
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (string raw in values)
+        {
+            string item = (raw ?? string.Empty).Trim();
+            if (item.Length == 0)
+            {
+                errors.Add($"{field} 不能包含空值。");
+                continue;
+            }
+
+            if (item.Length > maxLength)
+            {
+                string preview = item.Length > 32 ? item[..32] + "…" : item;
+                errors.Add($"{field} 的条目过长（最多 {maxLength} 字符）：{preview}");
+            }
+
+            if (!seen.Add(item))
+            {
+                errors.Add($"{field} 存在重复项 '{item}'。");
+            }
         }
     }
 

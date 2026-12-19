@@ -88,6 +88,8 @@ const loading = ref(false)
 const saving = ref(false)
 const database = ref<AdminDatabase | null>(null)
 const agents = ref<AdminAgent[]>([])
+/** 最近一次运行时应用结果：数据库已保存但运行期失败时必须在页面持续提示，而不是只弹一次 toast。 */
+const runtimeStatus = ref<{ applied: boolean; at?: string; error?: string | null } | null>(null)
 const models = ref<AdminModel[]>([])
 const providers = ref<AdminModelProvider[]>([])
 const plugins = ref<AdminPlugins | null>(null)
@@ -268,6 +270,18 @@ async function openEffectiveById(id: string) {
 
 function openEffective(row: AdminAgent) {
   void openEffectiveById(row.id)
+}
+
+function diagnosticTagType(level: string) {
+  if (level === 'error') return 'danger'
+  if (level === 'warning') return 'warning'
+  return 'info'
+}
+
+function diagnosticLabel(level: string) {
+  if (level === 'error') return '错误'
+  if (level === 'warning') return '警告'
+  return '提示'
 }
 
 const modelOptions = computed(() => Array.from(new Set([
@@ -1086,6 +1100,7 @@ async function loadAll() {
     if (agentRes.status === 'fulfilled') {
       agents.value = agentRes.value.agents
       enabled.value.agents = agentRes.value.enabled
+      runtimeStatus.value = agentRes.value.runtime ?? null
     }
     if (modelRes.status === 'fulfilled') {
       models.value = modelRes.value.models
@@ -2338,6 +2353,12 @@ function emptyDescription(kind: TabName) {
       />
 
       <div v-if="tab === 'agents'">
+        <el-alert
+          v-if="runtimeStatus && !runtimeStatus.applied"
+          type="error" :closable="false" show-icon class="config-alert"
+          title="数据库配置已保存，但运行期未应用（旧运行时仍在服务）"
+          :description="`${runtimeStatus.error || '未知原因'}。修复后点击「刷新」或保存任一配置以重试应用。`"
+        />
         <el-table
           v-loading="loading" element-loading-text="正在加载智能体…" :data="pagedAgents"
           row-key="id" size="small" class="config-table" max-height="460"
@@ -3864,6 +3885,50 @@ function emptyDescription(kind: TabName) {
           </el-descriptions>
 
           <el-alert
+            v-if="effectiveData.runtime?.mockFallback"
+            type="warning" :closable="false" show-icon class="effective-hint"
+            title="运行时会回退到离线 Mock"
+            description="模型档案缺少密钥（或 Provider 不可用）。真实对话不会调用远端模型；请配置 apiKeyEnv 指向的环境变量。"
+          />
+          <el-alert
+            v-if="effectiveData.runtime?.apply && !effectiveData.runtime.apply.applied"
+            type="error" :closable="false" show-icon class="effective-hint"
+            title="数据库配置已保存，但运行期应用失败"
+            :description="effectiveData.runtime.apply.error || '请检查配置后重试应用。'"
+          />
+
+          <div class="effective-section-title">
+            能力诊断
+            <el-tag v-if="effectiveData.diagnosticSummary?.errors" type="danger" size="small">
+              错误 {{ effectiveData.diagnosticSummary.errors }}
+            </el-tag>
+            <el-tag v-if="effectiveData.diagnosticSummary?.warnings" type="warning" size="small">
+              警告 {{ effectiveData.diagnosticSummary.warnings }}
+            </el-tag>
+            <el-tag v-if="effectiveData.diagnosticSummary?.infos" type="info" size="small">
+              提示 {{ effectiveData.diagnosticSummary.infos }}
+            </el-tag>
+          </div>
+          <el-table
+            v-if="effectiveData.diagnostics?.length" :data="effectiveData.diagnostics"
+            size="small" max-height="220" class="effective-table"
+          >
+            <el-table-column label="级别" width="80">
+              <template #default="{ row }">
+                <el-tag size="small" :type="diagnosticTagType(row.level)">{{ diagnosticLabel(row.level) }}</el-tag>
+              </template>
+            </el-table-column>
+            <el-table-column prop="field" label="字段" width="150" />
+            <el-table-column prop="message" label="说明" min-width="320" show-overflow-tooltip />
+            <el-table-column prop="suggestion" label="建议" min-width="220" show-overflow-tooltip />
+          </el-table>
+          <el-alert
+            v-else type="success" :closable="false" show-icon class="effective-hint"
+            title="没有发现绑定冲突或静默丢失"
+            description="白名单、类别排除、技能选择与 MCP 绑定都能被当前运行时解析。"
+          />
+
+          <el-alert
             type="info" :closable="false" show-icon class="effective-hint"
             title="继承来源"
             description="profile 表示档案显式覆盖；global 表示继承全局；global+profile 表示两者合并。"
@@ -3879,10 +3944,18 @@ function emptyDescription(kind: TabName) {
             </el-table-column>
           </el-table>
 
-          <div class="effective-section-title">工具（{{ effectiveData.tools.count }}）</div>
+          <div class="effective-section-title">
+            工具（{{ effectiveData.tools.count }} · 系统 {{ effectiveData.tools.systemCount ?? 0 }}）
+          </div>
           <el-table :data="effectiveData.tools.exposed" size="small" max-height="220" class="effective-table">
             <el-table-column prop="name" label="名称" min-width="150" />
             <el-table-column prop="category" label="类别" width="100" />
+            <el-table-column label="类型" width="80">
+              <template #default="{ row }">
+                <el-tag v-if="row.system" size="small" type="info">系统</el-tag>
+                <span v-else>可配置</span>
+              </template>
+            </el-table-column>
             <el-table-column label="审批" width="80">
               <template #default="{ row }">{{ row.requiresApproval ? '是' : '否' }}</template>
             </el-table-column>
@@ -3892,11 +3965,50 @@ function emptyDescription(kind: TabName) {
             <el-table-column prop="description" label="说明" min-width="240" show-overflow-tooltip />
           </el-table>
 
-          <div class="effective-section-title">技能（{{ effectiveData.skills.count }}）</div>
+          <details v-if="effectiveData.tools.filtered?.length" class="effective-json-wrap">
+            <summary>被档案过滤掉的工具（{{ effectiveData.tools.filtered.length }}）</summary>
+            <ul class="effective-filtered">
+              <li v-for="item in effectiveData.tools.filtered" :key="item.name">
+                <code>{{ item.name }}</code> · {{ item.category }}
+              </li>
+            </ul>
+          </details>
+
+          <div class="effective-section-title">
+            技能（{{ effectiveData.skills.count }} / 技能库 {{ effectiveData.skills.catalogCount ?? effectiveData.skills.count }}）
+          </div>
           <el-table :data="effectiveData.skills.items" size="small" max-height="180" class="effective-table">
             <el-table-column prop="name" label="名称" min-width="150" />
             <el-table-column prop="source" label="来源" width="100" />
+            <el-table-column prop="origin" label="归属" width="100" />
             <el-table-column prop="description" label="说明" min-width="300" show-overflow-tooltip />
+          </el-table>
+          <el-alert
+            v-if="effectiveData.skills.filtered?.length" type="info" :closable="false" show-icon
+            class="effective-hint"
+            :title="`当前档案未启用的技能 ${effectiveData.skills.filtered.length} 个`"
+            :description="effectiveData.skills.filtered.join('、')"
+          />
+
+          <div class="effective-section-title">
+            MCP（启用 {{ effectiveData.mcp.count }} · 已连接 {{ effectiveData.mcp.connected?.length ?? 0 }}）
+          </div>
+          <el-table :data="effectiveData.mcp.servers" size="small" max-height="180" class="effective-table">
+            <el-table-column prop="name" label="服务器" min-width="140" />
+            <el-table-column prop="transport" label="传输" width="90" />
+            <el-table-column label="启用" width="80">
+              <template #default="{ row }">
+                <el-tag size="small" :type="row.enabled ? 'success' : 'info'">{{ row.enabled ? '是' : '否' }}</el-tag>
+              </template>
+            </el-table-column>
+            <el-table-column label="缺失环境变量" min-width="220">
+              <template #default="{ row }">
+                <span v-if="row.missingEnvironment?.length" class="effective-missing">
+                  {{ row.missingEnvironment.join('、') }}
+                </span>
+                <span v-else>—</span>
+              </template>
+            </el-table-column>
           </el-table>
 
           <details class="effective-json-wrap">

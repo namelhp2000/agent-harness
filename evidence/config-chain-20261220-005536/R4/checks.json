@@ -1,0 +1,72 @@
+[
+  {
+    "name": "R4 重启前登录",
+    "status": "PASS",
+    "detail": "HTTP 200"
+  },
+  {
+    "name": "R4 准备持久化配置",
+    "status": "PASS",
+    "detail": "HTTP 200"
+  },
+  {
+    "name": "R4 重启后服务可用",
+    "status": "PASS",
+    "detail": "HTTP 200"
+  },
+  {
+    "name": "R4 配置跨重启持久化",
+    "status": "PASS",
+    "detail": "before=9, after=9"
+  },
+  {
+    "name": "R4 重启后绑定仍生效",
+    "status": "PASS",
+    "detail": "HTTP 200, tools=6"
+  },
+  {
+    "name": "R4 重启后 UI 生效配置可见绑定",
+    "status": "PASS",
+    "detail": "最终生效配置 · r4-persist | 模型\topenai / gpt-4o-mini\t模型档案\tdefault | 指令来源\tnone · 0 字符\t模式\texecute | 工具上限\t40\t工具超时\t120s | 并行度\t1\t工具重试\t0 | 运行时会回退到离线 Mock |  | 模型档案缺少密钥"
+  },
+  {
+    "name": "R4 种子角色幂等",
+    "status": "PASS",
+    "detail": "roles=['admin', 'operator', 'viewer']"
+  },
+  {
+    "name": "R4 旧技能配置兼容",
+    "status": "PASS",
+    "detail": "mode=legacy, count=1"
+  },
+  {
+    "name": "R4 热重载立即生效",
+    "status": "PASS",
+    "detail": "skills=['workspace-inspector']"
+  },
+  {
+    "name": "R4 required MCP 失败自动回滚",
+    "status": "PASS",
+    "detail": "HTTP 400, rolledBack=True, msg=数据库已恢复到上一版本，旧运行时继续服务"
+  },
+  {
+    "name": "R4 回滚后无残留配置",
+    "status": "PASS",
+    "detail": "servers=11"
+  },
+  {
+    "name": "R4 回滚后旧运行时继续服务",
+    "status": "PASS",
+    "detail": "{'applied': True, 'at': '2026-12-19T16:56:39.6707813+00:00', 'error': None, 'agentCount': 10, 'toolCount': 75}"
+  },
+  {
+    "name": "R4 启用不可用 MCP 自动回滚",
+    "status": "PASS",
+    "detail": "HTTP 400, rolledBack=True"
+  },
+  {
+    "name": "R4 回滚后 MCP 仍为停用",
+    "status": "PASS",
+    "detail": "{\"enabled\": false, \"status\": \"stopped\"}"
+  }
+]
