@@ -81,5 +81,11 @@ public interface IToolSandbox
     /// <summary>实现名，用于日志与诊断（如 process / container）。</summary>
     string Name { get; }
 
+    /// <summary>
+    /// 实现允许的工作目录根（可选）。返回 null 表示实现自行决定边界（如容器内挂载）。
+    /// 技能脚本位于技能目录时，调用方据此判断能否复用当前沙箱。
+    /// </summary>
+    string? RootDirectory => null;
+
     Task<ToolSandboxResult> ExecuteAsync(ToolSandboxRequest request, CancellationToken cancellationToken = default);
 }

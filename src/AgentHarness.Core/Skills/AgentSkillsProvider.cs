@@ -343,12 +343,14 @@ public sealed class SkillScriptRunner
         scriptArguments.Add(scriptPath);
         scriptArguments.AddRange(SplitArguments(arguments));
 
-        IToolSandbox sandbox = this._sandbox ?? new ProcessToolSandbox(new ProcessToolSandboxOptions
+        IToolSandbox sandbox = this._sandbox ?? this.CreateSkillSandbox(skill);
+        // 共享沙箱通常以工作区为根，而技能目录可能在工作区之外（仓库内置 skills/ 就是如此）。
+        // 此时继续复用会被路径守卫拒绝，导致 run_skill_script 永远失败；改为按技能目录新建受控沙箱。
+        if (sandbox is ProcessToolSandbox processSandbox &&
+            !WorkspacePathGuard.IsInside(Path.GetFullPath(skill.DirectoryPath), processSandbox.RootDirectory))
         {
-            RootDirectory = skill.DirectoryPath,
-            DefaultTimeout = this._timeout,
-            MaxOutputChars = MaxCapturedChars,
-        });
+            sandbox = this.CreateSkillSandbox(skill);
+        }
 
         // 解释器侧也要固定为 UTF-8：Windows 默认按代码页（cp936）写 stdout，
         // 即使父进程按 UTF-8 读取也会整段乱码；emoji 还会直接 UnicodeEncodeError。
@@ -395,6 +397,15 @@ public sealed class SkillScriptRunner
             ? output
             : $"错误：脚本退出码 {result.ExitCode}。\n{output}";
     }
+
+    /// <summary>按技能目录创建默认进程沙箱：技能脚本只能读写自己的目录。</summary>
+    private ProcessToolSandbox CreateSkillSandbox(AgentSkill skill)
+        => new(new ProcessToolSandboxOptions
+        {
+            RootDirectory = skill.DirectoryPath,
+            DefaultTimeout = this._timeout,
+            MaxOutputChars = MaxCapturedChars,
+        });
 
     /// <summary>按字符数截断，但不切断代理对（emoji 等），避免产生非法 UTF-16 让 JSON 序列化失败。</summary>
     public static string TruncateSafe(string value, int maxChars, string suffix = "")
