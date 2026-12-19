@@ -349,7 +349,7 @@ export const api = {
   toggleTool: (name: string, enabled: boolean) =>
     request<MutationResult>(`/api/admin/tools/${encodeURIComponent(name)}/toggle`, json({ enabled })),
 
-  adminMcps: () => request<{ enabled: boolean; running: string[]; servers: AdminMcp[] }>('/api/admin/mcp-servers'),
+  adminMcps: () => request<{ enabled: boolean; running: string[]; npxAvailable?: boolean; npxPath?: string | null; servers: AdminMcp[] }>('/api/admin/mcp-servers'),
   createMcp: (body: unknown) => request<MutationResult>('/api/admin/mcp-servers', json(body)),
   updateMcp: (name: string, body: unknown) => request<MutationResult>(`/api/admin/mcp-servers/${encodeURIComponent(name)}`, put(body)),
   deleteMcp: (name: string) => request<MutationResult>(`/api/admin/mcp-servers/${encodeURIComponent(name)}`, { method: 'DELETE' }),

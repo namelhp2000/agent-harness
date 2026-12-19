@@ -4795,3 +4795,86 @@ Gitee Agent Harness、北京 天气预报。
 - 重连耗尽后进入 30 秒冷却，期间工具调用快速失败，避免持续拉起坏进程；管理页“测试连接”或停用/启用会清除失败缓存并立即重试。
 - MCP 工具在运行时重启后重新发现；服务器动态增删工具不会在会话中途热替换工具表（需保存配置或重连触发同步）。
 - 管理页删除 appsettings 中的智能体引用仍会拒绝并提示手动修改；数据库智能体引用会自动解绑。
+
+## 69. npx stdio MCP 种子与全系统种子缺口（2026-12-19）
+
+### 69.1 改动范围
+
+- `PlatformMcpSeed` 新增 8 个 npx stdio 服务器（`filesystem` / `memory` / `sequential-thinking` / `everything` / `puppeteer` / `github` / `brave-search` / `slack`），加内置 `demo` 共 9 个 MCP 种子。
+- 无密钥项默认停用；需要密钥的 `github` / `brave-search` / `slack` 只保存 `${ENV}` 占位符，不含真实密钥；`description` 字段写明依赖、密钥与启用条件。
+- 新增 `McpCommandResolver`：裸命令按 PATH 解析，Windows 自动匹配 `.cmd/.bat/.com`；解析失败返回可读安装提示。
+- 新增 `${WORKSPACE}` / `${REPO_ROOT}` 占位符解析（MCP 参数、cwd、接口校验共用），种子以 `${WORKSPACE}` 保存，跨机器迁移无需改配置。
+- `GET /api/admin/mcp-servers` 返回 `npxAvailable` / `npxPath`；管理页在缺少 npx 时显示提示横幅，列表展示说明/禁用原因。
+- 种子幂等修正：已有行若 `Source=manual/import` 或 `SeedSource` 属于其他种子类，missing-only 不接管、force 不覆盖不删除。
+- schema v19：`ah_mcp_servers.Description`；CodeFirst 自动加列，旧行保持 NULL。
+
+### 69.2 种子清单（standard profile）
+
+| 类别 | 数量 | 说明 |
+| --- | ---: | --- |
+| MCP | 9 | `demo` 启用；8 个 npx 默认停用 |
+| 菜单 | +1 | 新增 `mcp.test`（测试连接），`admin` 全量、`operator` 补齐 |
+| 角色 | 3 | admin / operator / viewer；missing-only 只补缺失权限码 |
+| 字典项 | +2 | `log.module=notices`、`log.action=test` |
+| 公告 | demo +1 | `seed:demo-welcome`，仅 demo profile 注入 |
+| 系统参数 | 4 | 无新增（现有参数均被代码引用） |
+| 模型 / 智能体 / 技能 | 6 / 4 / 2 | 无缺口，未改动 |
+| 审批规则 | 7 | 无缺口，未改动 |
+
+**缺口审计结论**
+
+| 项目 | 结论 |
+| --- | --- |
+| `skills.delete` / `skills.export` | 已存在且 RBAC 已接线，本轮只需回归 |
+| `mcp.delete` | 已存在；`mcp.test` 原缺失，本轮新增并映射 `/test`、`/debug`（兼容保留 `mcp.debug`） |
+| 通知权限 | `notices.*` 菜单与 RBAC 完整；通知读取对登录用户开放，符合设计 |
+| 示例公告 | 标准/生产 profile 不注入，避免运营噪声；demo profile 提供一条可编辑/下架示例 |
+| 智能体绑定 | 种子不写 `McpServersJson`；启用服务器后由管理员显式绑定，`[]` 仍表示继承全部启用项 |
+| 系统参数 | 现有 4 项均有代码引用，未添加未消费的死参数 |
+
+### 69.3 第一轮：全新库
+
+| 项目 | 结果 |
+| --- | --- |
+| 启动 | `HARNESS_DB_CONNECTION=Data Source=/tmp/verify-fresh/harness.db`，schema v19 |
+| MCP 列表 | 9 条：`demo` 启用 + 8 个 npx 停用；`npxAvailable=true`，路径 `/usr/local/bin/npx` |
+| 列表 UI | 9 行，说明文本完整；亮/暗主题控制台 0 错误；390px `scrollWidth=390` |
+| 种子报告 | `mcp` 分类 inserted=9（demo + 8 npx） |
+| 构建 | `dotnet build AgentHarness.sln`：0 警告 / 0 错误；前端 `npm run build` 成功 |
+
+截图：`screenshots/mcp-npx-seeds-light.png`、`mcp-npx-seeds-dark.png`、`mcp-npx-seeds-narrow.png`。
+
+### 69.4 第二轮：现有库升级与幂等
+
+| 项目 | 结果 |
+| --- | --- |
+| 模拟 v18 库 | 复制现有库，删除 8 个 npx 行、删除 `Description` 列、`schema.version=18` |
+| 升级执行 | `--seed`：inserted=8，skipped=1（已有 demo），`demo-import` 用户导入行保留 |
+| schema | 19；`Description` 列自动补齐 |
+| 再次执行 | inserted=0，skipped=248；MCP 9 skipped |
+| 真实库 | 启动时 18 → 19；10 行 = demo + demo-import + 8 npx；`demo-import` 仍为 `import/非系统` |
+| 同名用户配置 | 新测试预置 `filesystem`（manual）→ 种子跳过；force 后命令、来源、非系统标记均不变 |
+
+### 69.5 第三轮：npx 可用 / 不可用与真实调用
+
+| 项目 | 结果 |
+| --- | --- |
+| 启用 `memory` | `POST /toggle` 约 20s 完成（首次 npx 下载），状态 `connected`，9 个工具 |
+| 测试连接 | `POST /memory/debug`：`ok=true`，2744ms，9 个工具，`memory-server 0.6.3`，协议 `2024-11-05` |
+| 智能体绑定 | `PUT /api/admin/agents/default {"mcpServers":["memory"]}`；`/api/meta?agent=default` 返回 9 个 `memory__*` 工具 |
+| 工具调用 | `POST /api/mcp/memory/call?agent=default`：`create_entities` 成功；`read_graph` 读回 `seed-verify` |
+| npx 不可用 | 以 `PATH=/workspace/.dotnet:/usr/bin:/bin` 启动：`npxAvailable=false`，管理页横幅提示 |
+| 失败降级 | 启用 `memory` 后 1 条 WARN；`/debug` HTTP 400，错误包含“未找到命令 'npx'…请安装 Node.js 18+”及停用建议 |
+| 日志抑制 | 4 个档案只记录 1 条连接失败 WARN；失败缓存 8 秒内不再重复拉起 |
+| 自测 | `--self-test`：**109/109 通过**（新增 npx 种子/占位符/同名保护 1 项） |
+
+截图：`screenshots/mcp-npx-memory-connected-light.png`、`mcp-npx-memory-test-light.png`、
+`mcp-npx-unavailable-light.png`、`mcp-npx-unavailable-error-light.png`。
+
+### 69.6 限制
+
+- npx 首次运行需要联网下载包与依赖；离线环境请先预热 npm 缓存，或改用本地命令/HTTP 传输。
+- `puppeteer` 首次运行会下载 Chromium，体积与耗时较大，种子默认停用并设置 180s 超时。
+- `github` / `brave-search` / `slack` 只是配置示例，未验证真实令牌；启用前需设置对应环境变量并确认账号权限。
+- `${WORKSPACE}` 固定解析为 `<repo>/workspace`；如需暴露其他目录，请在管理页显式修改 `cwd` 与 filesystem 参数，并保持仓库根内约束。
+- 公告示例只在 demo profile 注入；标准/生产环境需由管理员通过公告管理创建。

@@ -16,7 +16,7 @@
 
 - **配置驱动**：模型档案、智能体档案、工具开关、技能来源、MCP 服务器、压缩策略、审批规则、Web 与安全开关全部可配置，且真实生效。
 - **数据库持久化**：SqlSugar + CodeFirst，默认 SQLite，连接串可切 MySQL/PostgreSQL；智能体/工具/MCP/技能/会话/审批规则全部入库，重启恢复。
-- **可视化配置中心**：Web 端可直接增删改查智能体、工具、MCP、技能，支持启用/禁用与参数校验，保存后热重载运行时；MCP 页支持粘贴 Claude Desktop/Cursor 风格 `mcpServers` JSON 批量导入、草稿测试连接、状态/工具数/最近错误展示；技能页支持上传 zip 或填 Git 仓库地址导入开源技能（SKILL.md 目录格式）。
+- **可视化配置中心**：Web 端可直接增删改查智能体、工具、MCP、技能，支持启用/禁用与参数校验，保存后热重载运行时；MCP 页支持粘贴 Claude Desktop/Cursor 风格 `mcpServers` JSON 批量导入、草稿测试连接、状态/工具数/最近错误展示，并内置官方 npx stdio 种子（filesystem/memory/sequential-thinking/everything 等，默认停用、一键启用）；技能页支持上传 zip 或填 Git 仓库地址导入开源技能（SKILL.md 目录格式）。
 - **多智能体档案**：`default` / `researcher` / `coder` / `planner` 可在 CLI 与 Web 中切换，各自拥有不同的工具白名单、技能、MCP 与模块开关；`mcpServers: ["none"]` 可完全关闭某个档案的 MCP。
 - **零密钥可体验**：内置离线 Mock 模型和示例 MCP 服务器；未配置密钥时自动回退并提示。
 - **密钥只在环境变量**：代码、配置、日志、Web API 都不包含密钥。
@@ -30,7 +30,7 @@
 | 智能体档案 | 模型、指令、模式、上限、工具白/黑名单、技能、MCP、模块开关可覆盖 | `Hosting/AgentProfileResolver.cs` |
 | 工具运行时 | 参数 JSON Schema、反射绑定、审批、超时、结果截断、类别标签 | `Core/Tools/ToolInvoker.cs` |
 | 内置工具 | 文件读写/列目录/搜索/grep、时间、HTTP、命令（默认关闭）；读写删可分别开关 | `Core/Tools` |
-| MCP | stdio + Streamable HTTP JSON-RPC；工具、资源、提示词均可适配为 Agent 工具；服务器级白/黑名单；进程退出检测 + 指数退避重连 + 输出截断；`mcpServers` JSON 批量导入 | `Core/Mcp` / `Hosting/Mcp` |
+| MCP | stdio + Streamable HTTP JSON-RPC；工具、资源、提示词均可适配为 Agent 工具；服务器级白/黑名单；进程退出检测 + 指数退避重连 + 输出截断；`mcpServers` JSON 批量导入；官方 npx 种子与跨平台命令解析 | `Core/Mcp` / `Hosting/Mcp` |
 | Skills | 目录扫描 + 内联技能 + zip/Git 导入；可扩展技能来源注册表；渐进披露：广告 → `load_skill` → `read_skill_resource` → `run_skill_script`；配置中心文件树与内容预览 | `Core/Skills` / `Hosting/SkillImporter.cs` |
 | 上下文提供器 | Todo、AgentMode（plan/execute）、FileMemory、Skills；状态存入 `AgentSessionStateBag` | `Core/Providers` |
 | 会话 | 多会话、历史 + 状态序列化、数据库/文件/内存存储、逐步检查点（崩溃恢复） | `Core/Sessions` / `Data` |
@@ -45,7 +45,7 @@
 | 可观测 | 事件流、JSONL 审计日志、`ActivitySource` 遥测 | `Core/Diagnostics` |
 | Web 控制台 | 流式对话、工具/技能/MCP 过程卡片、会话管理、审批弹窗、智能体切换、配置中心、运行中插话、登录会话与安全审计 | `src/AgentHarness.Web` |
 | 安全 | 工作区沙箱、命令黑名单、HTTP 主机限制、可选 Bearer Token、调试/配置接口开关、CORS 白名单 | 见架构文档 |
-| 自测 | 64 条离线链路（含菜单/RBAC/改密、代码种子/分层/force/校验、模型 Provider/插件加载/技能文件浏览、数据库建表/CRUD/事务/会话恢复、Ollama 配置归一化），无需密钥 | `src/AgentHarness.Cli/SelfTestRunner.cs` |
+| 自测 | 109 条离线链路（含菜单/RBAC/改密、代码种子/分层/force/校验、npx MCP 种子/占位符、模型 Provider/插件加载/技能文件浏览、数据库建表/CRUD/事务/会话恢复、Ollama 配置归一化），无需密钥 | `src/AgentHarness.Cli/SelfTestRunner.cs` |
 
 ## 2. 快速开始
 

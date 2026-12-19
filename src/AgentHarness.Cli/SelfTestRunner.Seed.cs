@@ -1,4 +1,5 @@
 using AgentHarness.Core.Diagnostics;
+using AgentHarness.Core.Mcp;
 using AgentHarness.Data;
 using AgentHarness.Hosting;
 using AgentHarness.Hosting.Security;
@@ -35,7 +36,8 @@ internal static partial class SelfTestRunner
             Assert(first.Category("models").Inserted == 6, $"应补齐 default+5 个模型档案，实际 {first.Category("models").Inserted}");
             Assert(first.Category("agents").Inserted == 4, "应补齐 default/researcher/coder/planner");
             Assert(Count(first, "tools") == 25, $"应补齐内置工具，实际 {Count(first, "tools")}");
-            Assert(first.Category("mcp").Inserted == 1, "应补齐 demo MCP");
+            Assert(first.Category("mcp").Inserted == PlatformMcpSeed.Create().Count,
+                $"应补齐 {PlatformMcpSeed.Create().Count} 个 MCP 种子（demo + npx），实际 {first.Category("mcp").Inserted}");
             Assert(first.Category("skills").Inserted == 2, "应补齐目录与内联技能");
             Assert(first.Category("approvalRules").Inserted == 7, "应补齐 7 条审批白名单");
             Assert(first.Layers.Select(item => item.Name).OrderBy(item => item, StringComparer.Ordinal)
@@ -203,7 +205,8 @@ internal static partial class SelfTestRunner
             SeedReport standard = await SeedService.RunAsync(standardDb, config, repoRoot, SeedMode.MissingOnly, logger);
             Assert(standard.Category("models").Inserted == 6, "standard 应加载 default+5 个模型档案");
             Assert(standard.Category("agents").Inserted == 4, "standard 应加载 4 个智能体");
-            Assert(standard.Category("mcp").Inserted == 1, "standard 应加载 demo MCP");
+            Assert(standard.Category("mcp").Inserted == PlatformMcpSeed.Create().Count,
+                $"standard 应加载 {PlatformMcpSeed.Create().Count} 个 MCP 种子");
             Assert(standard.Category("skills").Inserted == 2, "standard 应加载目录与内联技能");
             Assert(standard.Category("approvalRules").Inserted == 7, "standard 应加载审批规则");
             Assert(standard.Layers.All(item => item.Name != "demo"), "standard 不应加载演示层");
@@ -254,6 +257,122 @@ internal static partial class SelfTestRunner
                 if (File.Exists(passwordFile))
                 {
                     File.Delete(passwordFile);
+                }
+            }
+            catch (IOException)
+            {
+                // 临时文件清理失败不影响测试结论。
+            }
+        }
+    }
+
+    /// <summary>
+    /// npx MCP 种子：默认停用、占位符、禁用示例不含真实密钥；
+    /// 用户同名手动配置不被接管（missing-only 与 force 均保留）。
+    /// </summary>
+    private static async Task TestNpxMcpSeedsAsync(string workRoot, string repoRoot, IHarnessLogger logger)
+    {
+        string previousPassword = Environment.GetEnvironmentVariable("HARNESS_ADMIN_PASSWORD")!;
+        Environment.SetEnvironmentVariable("HARNESS_ADMIN_PASSWORD", "NpxSeed@123456");
+        string dbPath = Path.Combine(workRoot, $"npx-seed-{Guid.NewGuid():N}.db");
+        HarnessDatabase? database = null;
+        try
+        {
+            IReadOnlyList<McpServerConfigEntity> baseline = PlatformMcpSeed.Create();
+            List<McpServerConfigEntity> npx = baseline
+                .Where(item => string.Equals(item.Command, "npx", StringComparison.OrdinalIgnoreCase))
+                .ToList();
+            Assert(npx.Count >= 8, $"npx 种子至少应包含 8 个常用服务器，实际 {npx.Count}");
+            Assert(npx.All(item => !item.Enabled), "npx 种子默认必须停用，避免无网络/无 npx 时刷错误日志");
+            Assert(npx.All(item => item.Cwd == PlatformMcpSeed.WorkspacePlaceholder),
+                "npx 种子应使用 ${WORKSPACE} 工作目录占位符");
+            Assert(npx.All(item => item.ArgsJson?.Contains("\"-y\"", StringComparison.Ordinal) == true),
+                "npx 种子应带 -y 自动安装参数");
+            Assert(npx.Any(item => item.Name == "filesystem"), "应包含无密钥 filesystem 示例");
+            Assert(npx.Any(item => item.Name == "everything"), "应包含无密钥 everything 示例");
+            foreach (McpServerConfigEntity server in npx.Where(item =>
+                         item.Name is "github" or "brave-search" or "slack"))
+            {
+                Assert(server.EnvJson?.Contains("${", StringComparison.Ordinal) == true,
+                    $"'{server.Name}' 示例 env 必须使用占位符");
+            }
+
+            HarnessConfig config = ConfigLoader.Load(null, repoRoot, validate: false);
+            config.Seed.Profile = SeedProfiles.Standard;
+            database = HarnessDatabase.Create(
+                new DatabaseOptions { Provider = "sqlite", ConnectionString = $"Data Source={dbPath}" },
+                workRoot,
+                null);
+            database.Initialize();
+
+            // 用户先手动创建同名 filesystem：种子不得接管或覆盖。
+            var repo = new McpServerConfigRepository(database);
+            await repo.InsertAsync(new McpServerConfigEntity
+            {
+                Name = "filesystem",
+                Transport = "stdio",
+                Command = "dotnet",
+                ArgsJson = "[\"--version\"]",
+                Source = "manual",
+                Enabled = false,
+                IsSystem = false,
+                UpdatedAt = DateTime.UtcNow,
+            });
+
+            SeedReport first = await SeedService.RunAsync(database, config, repoRoot, SeedMode.MissingOnly, logger);
+            Assert(first.Category("mcp").Inserted == baseline.Count - 1,
+                $"同名用户配置应跳过，其余 MCP 种子应插入，实际 {first.Category("mcp").Inserted}");
+            Assert(first.Category("mcp").Skipped >= 1, "同名用户 MCP 配置应计入跳过");
+            McpServerConfigEntity manual = (await repo.FindAsync("filesystem"))!;
+            Assert(manual.Source == "manual" && !manual.IsSystem && manual.Command == "dotnet",
+                "missing-only 不得把用户同名 MCP 标记为内置，也不得覆盖命令");
+            Assert(string.IsNullOrWhiteSpace(manual.Description), "用户同名 MCP 不应被种子写入描述");
+
+            SeedReport forced = await SeedService.RunAsync(database, config, repoRoot, SeedMode.Force, logger);
+            manual = (await repo.FindAsync("filesystem"))!;
+            Assert(manual.Source == "manual" && !manual.IsSystem && manual.Command == "dotnet",
+                "force 也不得重置或删除用户同名 MCP 配置");
+            Assert(forced.Category("mcp").Skipped >= 1, "force 下同名用户配置仍应跳过");
+
+            McpServerConfigEntity memory = (await repo.FindAsync("memory"))!;
+            Assert(memory.SeedSource?.StartsWith("code:", StringComparison.Ordinal) == true,
+                "npx 种子行应记录代码种子来源");
+            Assert(!memory.Enabled, "npx 种子行默认停用");
+
+            // 占位符解析：写入数据库的是 ${WORKSPACE}，运行期与接口校验都按仓库绝对路径处理。
+            string workspace = ConfigLoader.ExpandMcpPath(repoRoot, PlatformMcpSeed.WorkspacePlaceholder);
+            Assert(Path.GetFullPath(workspace) == Path.GetFullPath(Path.Combine(repoRoot, "workspace")),
+                "${WORKSPACE} 应解析为 <repo>/workspace");
+            Assert(ConfigLoader.ResolveMcpArgument(repoRoot, "${WORKSPACE}/a.txt") ==
+                   Path.Combine(Path.GetFullPath(repoRoot), "workspace", "a.txt"),
+                "MCP 参数占位符应解析为绝对路径");
+
+            // 命令解析：不存在的命令必须返回 false；npx 可用时解析到绝对路径。
+            Assert(!McpCommandResolver.TryResolve("__harness_missing_command__", out _),
+                "不存在的命令不应被解析");
+            if (McpCommandResolver.TryResolve("npx", out string? npxPath))
+            {
+                Assert(!string.IsNullOrWhiteSpace(npxPath) && Path.IsPathRooted(npxPath),
+                    "npx 可用时应解析为绝对路径");
+            }
+
+            // 菜单/角色缺口：新增 mcp.test 后 admin 与 operator 都应有权限。
+            Assert(CoreMenuSeed.Create().Any(item => item.Code == "mcp.test"), "菜单种子应包含 mcp.test");
+            List<MenuEntity> menus = await new MenuRepository(database).GetAllAsync();
+            Assert(menus.Any(item => item.Code == "mcp.test"), "mcp.test 应写入菜单表");
+            RoleEntity operatorRole = (await new RoleRepository(database).FindByNameAsync("operator"))!;
+            List<string> operatorMenus = await new RoleRepository(database).GetMenuCodesAsync(operatorRole.Id);
+            Assert(operatorMenus.Contains("mcp.test"), "operator 角色应补齐 mcp.test 权限");
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable("HARNESS_ADMIN_PASSWORD", previousPassword);
+            database?.Dispose();
+            try
+            {
+                if (File.Exists(dbPath))
+                {
+                    File.Delete(dbPath);
                 }
             }
             catch (IOException)

@@ -25,7 +25,14 @@ public static partial class AdminApi
         {
             if (state.Database is null)
             {
-                return Results.Ok(new { enabled = false, running = Array.Empty<string>(), servers = Array.Empty<AdminMcpServerDto>() });
+                return Results.Ok(new
+                {
+                    enabled = false,
+                    running = Array.Empty<string>(),
+                    npxAvailable = McpCommandResolver.IsAvailable("npx"),
+                    npxPath = ResolveNpxPath(),
+                    servers = Array.Empty<AdminMcpServerDto>(),
+                });
             }
 
             List<McpServerConfigEntity> rows = await new McpServerConfigRepository(state.Database).GetAllAsync();
@@ -34,6 +41,8 @@ public static partial class AdminApi
             {
                 enabled = true,
                 running,
+                npxAvailable = McpCommandResolver.IsAvailable("npx"),
+                npxPath = ResolveNpxPath(),
                 servers = rows.Select(row => ToDto(row, statuses)).ToList(),
             });
         });
@@ -338,6 +347,9 @@ public static partial class AdminApi
         });
     }
 
+    private static string? ResolveNpxPath()
+        => McpCommandResolver.TryResolve("npx", out string? path) ? path : null;
+
     private static async Task<IResult> TestMcpConnectionAsync(
         McpServerConfig config,
         AgentHarness.Core.Diagnostics.IHarnessLogger logger,
@@ -494,6 +506,7 @@ public static partial class AdminApi
                 Deserialize(entity.EnvJson, new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)),
                 protector),
             Cwd = ResolveCwd(repoRoot, entity.Cwd),
+            Description = entity.Description,
             Url = entity.Url ?? string.Empty,
             Headers = McpSecretProtector.Unprotect(
                 Deserialize(entity.HeadersJson, new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)),
@@ -663,6 +676,7 @@ public static partial class AdminApi
             ArgsJson = request.Args is null ? existing?.ArgsJson ?? "[]" : JsonSerializer.Serialize(request.Args, JsonOptions),
             EnvJson = JsonSerializer.Serialize(McpSecretProtector.Protect(env, protector), JsonOptions),
             Cwd = NormalizeCwd(repoRoot, cwd),
+            Description = request.Description ?? existing?.Description,
             Source = string.IsNullOrWhiteSpace(source) ? "manual" : source,
             Url = request.Url ?? existing?.Url ?? string.Empty,
             HeadersJson = JsonSerializer.Serialize(McpSecretProtector.Protect(headers, protector), JsonOptions),
@@ -728,7 +742,8 @@ public static partial class AdminApi
             status?.ToolCount ?? 0,
             status?.LastError,
             status?.LastConnectedAt,
-            status?.ReconnectAttempts ?? 0);
+            status?.ReconnectAttempts ?? 0,
+            entity.Description);
     }
 
     private static async Task<McpImportPreview> PreviewMcpImportAsync(WebHostState state, McpImportRequest request)
@@ -1095,9 +1110,10 @@ public static partial class AdminApi
             return string.Empty;
         }
 
-        return Path.IsPathRooted(cwd)
-            ? Path.GetFullPath(cwd)
-            : Path.GetFullPath(Path.Combine(repoRoot, cwd));
+        string expanded = ConfigLoader.ExpandMcpPath(repoRoot, cwd.Trim());
+        return Path.IsPathRooted(expanded)
+            ? Path.GetFullPath(expanded)
+            : Path.GetFullPath(Path.Combine(repoRoot, expanded));
     }
 
     /// <summary>工作目录落库为仓库相对路径，便于迁移；绝对路径若在仓库内也转成相对路径。</summary>

@@ -115,6 +115,7 @@ internal static partial class SelfTestRunner
             await RunTestAsync("新功能配置校验：后台限制与 MCP 技能源", TestNewFeatureConfigAsync);
             await RunTestAsync("种子数据：空库 / 幂等 / 保留用户修改 / force 重置", () => TestSeedAsync(workRoot, repoRoot, logger));
             await RunTestAsync("种子分层：minimal / standard / demo / 损坏文件报错", () => TestSeedProfilesAsync(workRoot, repoRoot, logger));
+            await RunTestAsync("npx MCP 种子：默认停用 / 占位符 / 同名用户配置不被接管", () => TestNpxMcpSeedsAsync(workRoot, repoRoot, logger));
             await RunTestAsync("代码种子：发现 / 幂等 / force / IgnoreUpdateSeed / 校验", () => TestCodeSeedsAsync(workRoot, repoRoot, logger));
             await RunTestAsync("初始管理员密码：环境变量 / 配置 / 随机文件 / 弱密码 / 策略边界", () => TestAdminPasswordAsync(workRoot, repoRoot, logger));
             await RunTestAsync("SQL Server 映射静态审计：文本列/默认值/索引宽度", TestSqlServerMappingAsync);

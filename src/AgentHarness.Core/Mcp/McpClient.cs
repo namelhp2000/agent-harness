@@ -23,6 +23,9 @@ public sealed class McpServerConfig
     /// <summary>stdio 子进程工作目录；为空时继承宿主进程目录。必须是已存在的目录。</summary>
     public string Cwd { get; set; } = string.Empty;
 
+    /// <summary>说明/禁用原因（只用于展示，不参与连接）。</summary>
+    public string? Description { get; set; }
+
     /// <summary>HTTP 传输的端点（Streamable HTTP）。</summary>
     public string Url { get; set; } = string.Empty;
 
@@ -963,14 +966,38 @@ internal sealed class McpStdioTransport : IMcpTransport
         }
     }
 
+    /// <summary>解析可执行文件；解析失败时给管理页与日志一致的可读错误。</summary>
+    private static string ResolveExecutable(McpServerConfig config)
+    {
+        string command = config.Command.Trim();
+        bool hasDirectory = command.Contains(Path.DirectorySeparatorChar) ||
+                            command.Contains(Path.AltDirectorySeparatorChar);
+
+        // 相对路径由 Process 结合 WorkingDirectory 解析，避免按宿主进程目录误判。
+        if (hasDirectory && !Path.IsPathRooted(command))
+        {
+            return command;
+        }
+
+        if (McpCommandResolver.TryResolve(command, out string? resolved))
+        {
+            return resolved!;
+        }
+
+        return Path.IsPathRooted(command) ? command : throw new InvalidOperationException(
+            McpCommandResolver.DescribeMissing(config.Command));
+    }
+
     public static Task<McpStdioTransport> StartAsync(McpServerConfig config, IHarnessLogger logger)
     {
         config.ValidateForConnect();
         McpCommandValidator.RejectShellWrapping(config.Command, config.Args, config.Name);
 
+        // Windows 的 npx/npm 是 .cmd 垫片，必须解析成绝对路径；否则 Process.Start 直接报 Win32Exception。
+        string executable = ResolveExecutable(config);
         var startInfo = new ProcessStartInfo
         {
-            FileName = config.Command,
+            FileName = executable,
             RedirectStandardInput = true,
             RedirectStandardOutput = true,
             RedirectStandardError = true,

@@ -167,6 +167,7 @@ CREATE TABLE [ah_mcp_servers](
 [EnvJson] TEXT NULL  ,
 [Cwd] nvarchar(512) NULL  ,
 [Source] nvarchar(16) NOT NULL  ,
+[Description] nvarchar(512) NULL  ,
 [Url] nvarchar(512) NULL  ,
 [HeadersJson] TEXT NULL  ,
 [Enabled] bit NOT NULL  ,
@@ -208,6 +209,7 @@ CREATE TABLE [ah_mcp_servers](
   EXECUTE sp_addextendedproperty N'MS_Description', N'环境变量 JSON 对象', N'user', N'dbo', N'table', N'ah_mcp_servers', N'column', N'EnvJson';
   EXECUTE sp_addextendedproperty N'MS_Description', N'stdio 工作目录（仓库相对路径）', N'user', N'dbo', N'table', N'ah_mcp_servers', N'column', N'Cwd';
   EXECUTE sp_addextendedproperty N'MS_Description', N'配置来源：manual/import/seed/config', N'user', N'dbo', N'table', N'ah_mcp_servers', N'column', N'Source';
+  EXECUTE sp_addextendedproperty N'MS_Description', N'说明/禁用原因', N'user', N'dbo', N'table', N'ah_mcp_servers', N'column', N'Description';
   EXECUTE sp_addextendedproperty N'MS_Description', N'HTTP 端点', N'user', N'dbo', N'table', N'ah_mcp_servers', N'column', N'Url';
   EXECUTE sp_addextendedproperty N'MS_Description', N'HTTP 头 JSON 对象', N'user', N'dbo', N'table', N'ah_mcp_servers', N'column', N'HeadersJson';
   EXECUTE sp_addextendedproperty N'MS_Description', N'是否启用', N'user', N'dbo', N'table', N'ah_mcp_servers', N'column', N'Enabled';

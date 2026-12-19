@@ -1710,14 +1710,34 @@ public static class ConfigLoader
             server.Args = (server.Args ?? []).Select(arg => ResolveMcpArgument(repoRoot, arg)).ToList();
             if (!string.IsNullOrWhiteSpace(server.Cwd))
             {
-                server.Cwd = Absolute(repoRoot, server.Cwd);
+                server.Cwd = Absolute(repoRoot, ExpandMcpPath(repoRoot, server.Cwd));
             }
         }
+    }
+
+    /// <summary>
+    /// 展开 MCP 参数/工作目录里的仓库占位符：<c>${REPO_ROOT}</c>、<c>${WORKSPACE}</c>、<c>${HARNESS_WORKSPACE}</c>。
+    /// 种子用占位符保存，迁移到其他机器时无需改配置。
+    /// </summary>
+    public static string ExpandMcpPath(string repoRoot, string value)
+    {
+        if (string.IsNullOrEmpty(value) || !value.Contains("${", StringComparison.Ordinal))
+        {
+            return value;
+        }
+
+        string root = Path.GetFullPath(repoRoot);
+        string workspace = Path.Combine(root, "workspace");
+        return value
+            .Replace("${REPO_ROOT}", root, StringComparison.OrdinalIgnoreCase)
+            .Replace("${WORKSPACE}", workspace, StringComparison.OrdinalIgnoreCase)
+            .Replace("${HARNESS_WORKSPACE}", workspace, StringComparison.OrdinalIgnoreCase);
     }
 
     /// <summary>解析 MCP 参数中的相对 .dll 路径；数据库覆盖层（DatabaseConfigStore）也复用此逻辑。</summary>
     public static string ResolveMcpArgument(string repoRoot, string argument)
     {
+        argument = ExpandMcpPath(repoRoot, argument);
         if (!argument.EndsWith(".dll", StringComparison.OrdinalIgnoreCase) || Path.IsPathRooted(argument))
         {
             return argument;

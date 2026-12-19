@@ -191,6 +191,8 @@ public static class SeedClassCatalog
         [typeof(DictItemEntity)] = (item => ((DictItemEntity)item).TypeCode + "|" + ((DictItemEntity)item).Value,
             "dictItems"),
         [typeof(SystemParameterEntity)] = (item => ((SystemParameterEntity)item).Key, "sysParams"),
+        // 公告/告警用 DedupKey 作为稳定自然键；种子示例必须有值，运行时告警可空（不参与种子）。
+        [typeof(NotificationEntity)] = (item => ((NotificationEntity)item).DedupKey ?? string.Empty, "notifications"),
     };
 
     public static IReadOnlyList<CodeSeedDescriptor> Load(

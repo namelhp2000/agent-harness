@@ -119,6 +119,7 @@ public static class DictSeedData
                      ("plugins", "插件"), ("sessions", "会话"), ("approval", "审批"),
                      ("background-tasks", "后台任务"), ("config", "配置"), ("chat", "对话"),
                      ("api", "接口"), ("dicts", "字典"), ("sys-params", "系统参数"),
+                     ("notices", "公告通知"),
                  })
         {
             Add("log.module", value, label);
@@ -130,7 +131,7 @@ public static class DictSeedData
                      ("default", "设默认"), ("copy", "复制"), ("reset", "重置密码"), ("run", "执行"),
                      ("import", "导入"), ("export", "导出"), ("cleanup", "清理"), ("probe", "链路自检"),
                      ("reload", "重载"), ("decide", "审批"), ("inject", "插话"), ("cancel", "取消"),
-                     ("query", "查询"),
+                     ("query", "查询"), ("test", "测试连接"),
                  })
         {
             Add("log.action", value, label);

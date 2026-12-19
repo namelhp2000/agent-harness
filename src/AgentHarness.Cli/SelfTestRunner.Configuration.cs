@@ -1,6 +1,7 @@
 using AgentHarness.Data;
 using AgentHarness.Hosting;
 using AgentHarness.Hosting.Configuration;
+using AgentHarness.Hosting.Seed.Seeds;
 
 namespace AgentHarness.Cli;
 
@@ -38,8 +39,8 @@ internal static partial class SelfTestRunner
         DictTypeEntity? levelType = await repository.FindTypeAsync("notification.level");
         Assert(levelType is not null, "种子应写入 notification.level 字典类型");
         Assert(levelType!.IsSystem, "内置字典类型应标记 IsSystem");
-        Assert(await repository.CountTypesAsync(null) == 13, "字典类型种子应为 13 个");
-        Assert(await repository.CountItemsAsync(null, null) == 81, "字典项种子应为 81 个");
+        Assert(await repository.CountTypesAsync(null) == DictSeedData.Types().Count, "字典类型种子数量应与代码种子一致");
+        Assert(await repository.CountItemsAsync(null, null) == DictSeedData.Items().Count, "字典项种子数量应与代码种子一致");
         Assert(await repository.CountItemsAsync("notification.level", null) == 3, "通知级别应有 3 个内置字典项");
 
         // 菜单与角色授权：2 个页面 + 9 个按钮，admin/operator 全量、viewer 只读。
@@ -69,8 +70,8 @@ internal static partial class SelfTestRunner
 
         // 重复执行种子应保持幂等，不重复插入类型/字典项/菜单/授权。
         await DatabaseConfigStore.SeedAsync(database, config, repoRoot);
-        Assert(await repository.CountTypesAsync(null) == 13 &&
-               await repository.CountItemsAsync(null, null) == 81 &&
+        Assert(await repository.CountTypesAsync(null) == DictSeedData.Types().Count &&
+               await repository.CountItemsAsync(null, null) == DictSeedData.Items().Count &&
                database.Db.Queryable<MenuEntity>().Count(item => configMenuCodes.Contains(item.Code)) == 11,
             "重复种子不应插入重复字典类型/字典项/菜单");
 
@@ -143,7 +144,8 @@ internal static partial class SelfTestRunner
         database.SetMeta("schema.version", "14");
         database.Initialize();
         Assert(database.Db.DbMaintenance.IsAnyTable("ah_dict_types", false), "v14 → v16 应自动创建字典类型表");
-        Assert(await database.GetMetaAsync("schema.version") == "18", "升级后 schema.version 应为 18");
+        Assert(await database.GetMetaAsync("schema.version") == HarnessDatabase.SchemaVersion.ToString(),
+            "升级后 schema.version 应为当前版本");
         await DatabaseConfigStore.SeedAsync(database, config, repoRoot);
         service.Invalidate();
         Assert((await service.GetItemsAsync("notification.level")).Count >= 3,
@@ -159,7 +161,8 @@ internal static partial class SelfTestRunner
             .ExecuteCommand();
         database.SetMeta("schema.version", "15");
         database.Initialize();
-        Assert(await database.GetMetaAsync("schema.version") == "18", "v15 → v18 应更新 schema.version");
+        Assert(await database.GetMetaAsync("schema.version") == HarnessDatabase.SchemaVersion.ToString(),
+            "v15 → 当前版本应更新 schema.version");
         foreach (RoleEntity role in database.Db.Queryable<RoleEntity>()
                      .Where(item => item.Name == "operator" || item.Name == "viewer")
                      .ToList())

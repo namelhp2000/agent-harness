@@ -148,3 +148,36 @@ public sealed class DemoApprovalRuleSeed : ISqlSugarEntitySeedData<ApprovalRuleE
         },
     ];
 }
+
+/// <summary>
+/// 演示层：示例公告（profile=demo，layer=demo）。
+/// 公告与系统告警共用 ah_notifications；自然键使用 DedupKey（seed:demo-welcome），
+/// 只在 demo profile 注入，避免标准/生产库出现运营噪声。
+/// </summary>
+[SeedData(450, Profile = SeedProfiles.Demo, Layer = SeedLayers.Demo)]
+public sealed class DemoNoticeSeed : ISqlSugarEntitySeedData<NotificationEntity>
+{
+    public const string DedupKey = "seed:demo-welcome";
+
+    public IEnumerable<NotificationEntity> HasData() =>
+    [
+        new()
+        {
+            Type = "announcement",
+            Level = "info",
+            Title = "欢迎使用 Agent Harness（示例公告）",
+            Body = "这是一条演示公告：可在「系统管理 → 公告管理」中编辑、下架或删除；" +
+                   "标准/生产 profile 不会注入示例公告，避免干扰真实运营。",
+            Source = "seed",
+            TargetScope = "all",
+            Status = "published",
+            PublishAt = DateTime.UtcNow,
+            Enabled = true,
+            DedupKey = DedupKey,
+            CreatedByName = "系统种子",
+            Occurrences = 1,
+            CreatedAt = DateTime.UtcNow,
+            UpdatedAt = DateTime.UtcNow,
+        },
+    ];
+}

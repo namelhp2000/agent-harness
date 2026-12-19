@@ -179,6 +179,10 @@ public sealed class McpServerConfigEntity
     [SugarColumn(ColumnName = nameof(Source), Length = 16, DefaultValue = "'manual'", ColumnDescription = "配置来源")]
     public string Source { get; set; } = "manual";
 
+    /// <summary>说明/禁用原因：种子会写清 npx 依赖、需要哪些密钥等，管理页直接展示。</summary>
+    [SugarColumn(ColumnName = nameof(Description), Length = 512, IsNullable = true, ColumnDescription = "说明/禁用原因")]
+    public string? Description { get; set; }
+
     [SugarColumn(ColumnName = nameof(Url), Length = 512, IsNullable = true, ColumnDescription = "HTTP 端点")]
     public string? Url { get; set; }
 

@@ -541,10 +541,11 @@ OTLP 导出为批量的 `POST {endpoint}/v1/traces`（JSON），span 来源为 `
 | --- | --- | --- |
 | `name` | `mcp` | 唯一名称，工具前缀 |
 | `transport` | `stdio` | `stdio` / `http` |
-| `command` | `dotnet` | stdio 命令 |
-| `args` | `[]` | stdio 参数；相对 `.dll` 会解析到最新构建 |
+| `command` | `dotnet` | stdio 命令；裸命令按 PATH 解析，Windows 会自动补 `.cmd` |
+| `args` | `[]` | stdio 参数；相对 `.dll` 会解析到最新构建，支持 `${WORKSPACE}` / `${REPO_ROOT}` |
 | `env` | `{}` | 子进程环境变量，支持 `${VAR}`；敏感键（`*_KEY`/`*_TOKEN`/`*_SECRET`/`*_PASSWORD`/`AUTHORIZATION`）落库加密、接口掩码 |
-| `cwd` | `""` | stdio 工作目录；相对仓库根解析，必须存在且不能跳出仓库 |
+| `cwd` | `""` | stdio 工作目录；相对仓库根解析，支持 `${WORKSPACE}`，必须存在且不能跳出仓库 |
+| `description` | `null` | 说明/禁用原因；npx 种子用它标记依赖与密钥要求（schema v19） |
 | `url` | `""` | HTTP 端点（Streamable HTTP） |
 | `headers` | `{}` | HTTP 请求头；敏感值同样加密与掩码 |
 | `enabled` | `true` | 是否连接 |
@@ -572,6 +573,29 @@ OTLP 导出为批量的 `POST {endpoint}/v1/traces`（JSON），span 来源为 `
 7. **输出上限**：`tools/call`、`resources/read`、`prompts/get` 的文本统一截断到 `maxOutputChars`。
 8. **释放**：删除/停用/热重载时先关闭 stdin，3 秒未退出则 `Kill(entireProcessTree: true)`；共享连接宿主引用计数归零后释放。
 9. **内置 demo**：`demo` 为 `isSystem=true` 的 stdio 示例，允许停用/编辑/测试，不允许删除；停用后立即释放进程与 `demo__*` 工具，强制重置种子会恢复启用。
+10. **跨平台命令解析**：裸命令先按 `PATH` 解析为绝对路径；Windows 的 `npx` / `npm` / `pnpm` 是 `.cmd` 垫片，启动时自动匹配 `.exe/.cmd/.bat/.com`，避免 `Process.Start` 报找不到文件。解析失败时返回“未找到命令 + 安装建议”，不产生进程。
+11. **npx 可用性**：`GET /api/admin/mcp-servers` 返回 `npxAvailable` 与 `npxPath`；管理页在缺少 npx 时显示提示，npx 示例默认停用，避免无网络/无 Node.js 环境启动时刷连接失败日志。
+
+### 14.3 npx stdio 内置种子
+
+`PlatformMcpSeed`（order 240，standard/platform）在全新库与现有库升级时补齐以下服务器；自然键为 `name`，**不覆盖用户手动/导入创建的同名配置**。
+
+| 名称 | 包 | 默认 | 说明 |
+| --- | --- | --- | --- |
+| `demo` | 仓库内 `.NET` | 启用 | 离线演示，含资源/提示词 |
+| `filesystem` | `@modelcontextprotocol/server-filesystem` | 停用 | 无密钥；仅暴露 `${WORKSPACE}`（`<repo>/workspace`） |
+| `memory` | `@modelcontextprotocol/server-memory` | 停用 | 无密钥；知识图谱 |
+| `sequential-thinking` | `@modelcontextprotocol/server-sequential-thinking` | 停用 | 无密钥；顺序思考 |
+| `everything` | `@modelcontextprotocol/server-everything` | 停用 | 无密钥；全能力连通性验证 |
+| `puppeteer` | `@modelcontextprotocol/server-puppeteer` | 停用 | 无密钥；首次运行下载 Chromium，超时 180s |
+| `github` | `@modelcontextprotocol/server-github` | 停用 | 示例：需 `GITHUB_PERSONAL_ACCESS_TOKEN` |
+| `brave-search` | `@modelcontextprotocol/server-brave-search` | 停用 | 示例：需 `BRAVE_API_KEY` |
+| `slack` | `@modelcontextprotocol/server-slack` | 停用 | 示例：需 `SLACK_BOT_TOKEN` / `SLACK_TEAM_ID` |
+
+- 所有 npx 种子命令为 `npx -y <package>`，`cwd=${WORKSPACE}`，超时 120s，重连 2 次（2s 起、30s 上限），`required=false`：失败只跳过该服务器。
+- 需要密钥的示例只保存 `${ENV}` 占位符，**不含真实密钥**；设置环境变量后在管理页启用即可。
+- **启用步骤**：确认 Node.js 18+ 与 npx 可用 → MCP 页签打开对应开关（或点“测试”先验证）→ 首次运行会下载依赖，之后走 npm 缓存。
+- 无 npx/无网络时默认停用不会拉起进程；若手动启用，连接按失败隔离处理，日志只记录一次 WARN，管理页显示最近错误。
 
 ### 14.2 `mcpServers` 批量导入
 

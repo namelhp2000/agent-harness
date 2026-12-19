@@ -304,7 +304,7 @@ public static class RbacMiddleware
 
             if (value.Equals("/api/admin/mcp-servers/test", StringComparison.OrdinalIgnoreCase))
             {
-                return Any("mcp.debug");
+                return Any("mcp.test", "mcp.debug");
             }
 
             if (value.EndsWith("/toggle", StringComparison.OrdinalIgnoreCase))
@@ -314,7 +314,8 @@ public static class RbacMiddleware
 
             if (value.EndsWith("/debug", StringComparison.OrdinalIgnoreCase))
             {
-                return Any("mcp.debug");
+                // 该端点只做一次连接 + tools/list 测试；保留 mcp.debug 兼容旧角色。
+                return Any("mcp.test", "mcp.debug");
             }
 
             if (HttpMethods.IsDelete(method))

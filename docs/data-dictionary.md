@@ -4,7 +4,7 @@
 > 实体是唯一事实来源；新增/调整字段或索引后重新生成本文件即可。
 
 - 表数量：**24**
-- 字段数量：**253**
+- 字段数量：**262**
 - 索引数量：**53**（含唯一约束）
 - 数据库类型以 SQLite / MySQL / PostgreSQL / SQL Server 的公共类型为准；`varchar(n)`、`TEXT`、`integer`、`bigint`、`bit`、`real`、`datetime` 由各 provider 自行映射。
   SQL Server 下字符串列为 `nvarchar(n)`，`TEXT` 列由启动时的 `ApplySqlServerTextCompatibility()` 升级为 `nvarchar(max)`；
@@ -17,9 +17,9 @@
 | --- | --- | ---: | ---: |
 | `ah_agents` | 智能体档案 | 26 | 2 |
 | `ah_tools` | 工具配置 | 9 | 2 |
-| `ah_mcp_servers` | MCP 服务器配置 | 18 | 2 |
+| `ah_mcp_servers` | MCP 服务器配置 | 26 | 2 |
 | `ah_skills` | 技能配置 | 9 | 2 |
-| `ah_models` | 模型档案 | 16 | 2 |
+| `ah_models` | 模型档案 | 17 | 2 |
 | `ah_sessions` | 会话 | 8 | 2 |
 | `ah_approval_rules` | 审批规则 | 7 | 2 |
 | `ah_meta` | 元数据 | 3 | 0 |
@@ -126,20 +126,21 @@
 | `Transport` | varchar(16) | 否 | 'stdio' | — | 传输方式：stdio/http | ix_ah_mcp_servers_transport（普通） |
 | `Command` | varchar(256) | 是 | — | — | stdio 启动命令 | — |
 | `ArgsJson` | TEXT | 是 | — | — | 命令参数 JSON 数组 | — |
-| `EnvJson` | TEXT | 是 | — | — | 环境变量 JSON 对象；敏感键值为 `enc:v1:` 密文 | — |
-| `Cwd` | varchar(512) | 是 | — | — | stdio 工作目录（仓库相对路径） | — |
-| `Source` | varchar(16) | 否 | 'manual' | — | 配置来源：manual/import/seed/config | — |
+| `EnvJson` | TEXT | 是 | — | — | 环境变量 JSON 对象 | — |
+| `Cwd` | varchar(512) | 是 | — | — | stdio 工作目录 | — |
+| `Source` | varchar(16) | 否 | 'manual' | — | 配置来源 | — |
+| `Description` | varchar(512) | 是 | — | — | 说明/禁用原因 | — |
 | `Url` | varchar(512) | 是 | — | — | HTTP 端点 | — |
-| `HeadersJson` | TEXT | 是 | — | — | HTTP 头 JSON 对象；敏感值加密 | — |
+| `HeadersJson` | TEXT | 是 | — | — | HTTP 头 JSON 对象 | — |
 | `Enabled` | bit | 否 | 1 | — | 是否启用 | ix_ah_mcp_servers_enabled（普通） |
 | `RequireApproval` | bit | 否 | 0 | — | 调用是否需要审批 | — |
 | `Required` | bit | 否 | 0 | — | 是否必需（失败阻断启动） | — |
-| `TimeoutSeconds` | integer | 否 | 60 | — | 握手/调用超时（秒） | — |
+| `TimeoutSeconds` | integer | 否 | 60 | — | 调用超时（秒） | — |
 | `ReconnectEnabled` | bit | 否 | 1 | — | 进程退出后自动重连 | — |
 | `MaxReconnectAttempts` | integer | 否 | 5 | — | 最大重连次数 | — |
 | `ReconnectBaseDelayMs` | integer | 否 | 1000 | — | 首次重连等待毫秒 | — |
 | `ReconnectMaxDelayMs` | integer | 否 | 30000 | — | 重连等待上限毫秒 | — |
-| `MaxOutputChars` | integer | 否 | 100000 | — | 单次工具输出上限字符 | — |
+| `MaxOutputChars` | integer | 否 | 100000 | — | 工具输出最大字符数 | — |
 | `ToolAllowJson` | TEXT | 是 | — | — | 工具白名单 JSON | — |
 | `ToolDenyJson` | TEXT | 是 | — | — | 工具黑名单 JSON | — |
 | `ExposeResourcesAsTools` | bit | 否 | 0 | — | 是否把资源暴露为工具 | — |
@@ -196,6 +197,7 @@
 | `TimeoutSeconds` | integer | 否 | 180 | — | 请求超时（秒） | — |
 | `MaxRetries` | integer | 否 | 2 | — | 最大重试次数 | — |
 | `ApiKeyEnv` | varchar(128) | 是 | — | — | 密钥环境变量名（不存密钥） | — |
+| `ApiKeyCipher` | TEXT | 是 | — | — | API Key 密文（AES-GCM，不存明文） | — |
 | `ExtraHeadersJson` | TEXT | 是 | — | — | 额外请求头 JSON | — |
 | `Description` | varchar(512) | 是 | — | — | 描述 | — |
 | `Enabled` | bit | 否 | 1 | — | 是否启用 | ix_ah_models_enabled（普通） |

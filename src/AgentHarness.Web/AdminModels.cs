@@ -116,7 +116,8 @@ public sealed record AdminMcpServerDto(
     int ToolCount = 0,
     string? LastError = null,
     DateTimeOffset? LastConnectedAt = null,
-    int ReconnectAttempts = 0);
+    int ReconnectAttempts = 0,
+    string? Description = null);
 
 public sealed record McpServerUpsertRequest(
     string? Name,
@@ -139,7 +140,8 @@ public sealed record McpServerUpsertRequest(
     int? MaxReconnectAttempts = null,
     int? ReconnectBaseDelayMs = null,
     int? ReconnectMaxDelayMs = null,
-    int? MaxOutputChars = null);
+    int? MaxOutputChars = null,
+    string? Description = null);
 
 /// <summary>mcpServers JSON 导入（Claude Desktop / Cursor / Continue 兼容格式）。</summary>
 public sealed record McpImportRequest(string? Json, string? Mode = "skip");

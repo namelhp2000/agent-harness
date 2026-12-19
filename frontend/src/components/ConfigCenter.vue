@@ -94,6 +94,8 @@ const plugins = ref<AdminPlugins | null>(null)
 const tools = ref<AdminTool[]>([])
 const modules = ref<string[]>([])
 const mcps = ref<AdminMcp[]>([])
+const mcpNpxAvailable = ref(true)
+const mcpNpxPath = ref('')
 const skills = ref<AdminSkill[]>([])
 /** 全量已发现技能（不过滤档案），用于来源分组与冲突展示。 */
 const skillCatalog = ref<SkillCatalogItem[]>([])
@@ -977,6 +979,8 @@ const filteredAgents = computed(() => filterList(agents.value, (row) => [row.id,
 const filteredModels = computed(() => filterList(models.value, (row) => [row.name, row.provider, row.model, row.baseUrl, row.description]))
 const filteredTools = computed(() => filterList(tools.value, (row) => [row.name, row.kind, row.category, row.description]))
 const filteredMcps = computed(() => filterList(mcps.value, (row) => [row.name, row.transport, row.url, row.command, ...(row.args || [])]))
+/** 当前列表含 npx 示例且运行环境缺少 npx 时，在表格上方提示，避免启用后才看到连接失败。 */
+const mcpHasNpx = computed(() => mcps.value.some((row) => (row.command || '').toLowerCase() === 'npx'))
 
 /** 配置类列表数据量小，保留前端分页，但统一使用 ListPager 视觉与交互。 */
 type ConfigListKey = 'agents' | 'models' | 'tools' | 'mcp' | 'skills'
@@ -1054,6 +1058,8 @@ async function loadAll() {
     if (mcpRes.status === 'fulfilled') {
       mcps.value = mcpRes.value.servers
       enabled.value.mcp = mcpRes.value.enabled
+      mcpNpxAvailable.value = mcpRes.value.npxAvailable !== false
+      mcpNpxPath.value = mcpRes.value.npxPath || ''
     }
     if (skillRes.status === 'fulfilled') {
       skills.value = skillRes.value.skills
@@ -2481,6 +2487,12 @@ function emptyDescription(kind: TabName) {
       </div>
 
       <div v-else-if="tab === 'mcp'">
+        <el-alert
+          v-if="mcpHasNpx && !mcpNpxAvailable" type="warning" :closable="false" show-icon
+          title="当前环境未检测到 npx"
+          description="npx 示例服务器默认停用；请先安装 Node.js 18+ 并加入 PATH，或改为 HTTP/本地命令后再启用。"
+          style="margin-bottom: 10px"
+        />
         <el-table
           v-loading="loading" element-loading-text="正在加载 MCP 服务器…" :data="pagedMcps"
           row-key="name" size="small" class="config-table" max-height="460"
@@ -2492,6 +2504,7 @@ function emptyDescription(kind: TabName) {
                 <code>{{ row.transport }}</code>
                 <el-tag size="small" effect="plain" class="mcp-source-tag">{{ mcpSourceLabel(row) }}</el-tag>
               </div>
+              <div v-if="row.description" class="cell-sub" :title="row.description">{{ row.description }}</div>
               <div v-if="row.lastError" class="cell-sub mcp-error mcp-error-inline" :title="row.lastError">{{ row.lastError }}</div>
             </template>
           </el-table-column>
@@ -2535,7 +2548,7 @@ function emptyDescription(kind: TabName) {
           <el-table-column label="操作" width="216" fixed="right" align="right">
             <template #default="{ row }">
               <PermissionButton
-                code="mcp.debug" text size="small" :icon="Connection"
+                code="mcp.test" text size="small" :icon="Connection"
                 :loading="testingMcp === row.name" @click="testMcp(row)"
               >测试</PermissionButton>
               <PermissionButton code="mcp.edit" text type="primary" :icon="Edit" @click="openMcp(row)">编辑</PermissionButton>

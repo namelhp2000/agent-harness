@@ -233,7 +233,15 @@ public sealed class SeedService
             }
 
             // 旧 JSON 基线与空来源视为“历史内置行”：只补标记与来源，不覆盖内容。
-            bool changed = AdoptLegacyRow(current, source, category);
+            // 用户手动/导入创建的同名行（如 MCP Source=manual/import）绝不由种子接管。
+            bool owned = IsSeedOwned(current, source);
+            bool changed = owned && AdoptLegacyRow(current, source, category);
+            if (!owned)
+            {
+                category.Skipped++;
+                continue;
+            }
+
             if (descriptor.IgnoreUpdate || mode != SeedMode.Force)
             {
                 if (changed)
@@ -289,9 +297,45 @@ public sealed class SeedService
         }
     }
 
+    /// <summary>
+    /// 判断已有行是否归本种子类（或历史 JSON 基线）所有。
+    /// 用户手动/导入创建的同名行必须保留：即使自然键相同，也不能被标记内置或在 force 下重置。
+    /// </summary>
+    private static bool IsSeedOwned<TEntity>(TEntity row, string source)
+    {
+        string? current = GetSeedSource(row);
+        if (!string.IsNullOrWhiteSpace(current) &&
+            !string.Equals(current, "json", StringComparison.OrdinalIgnoreCase) &&
+            !string.Equals(current, source, StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        // MCP 等实体另有 Source=manual/import/seed/config，用来区分业务来源；
+        // 只有 seed/config 或空来源才允许种子接管。
+        PropertyInfo? origin = typeof(TEntity).GetProperty("Source");
+        if (origin is { CanRead: true } && origin.PropertyType == typeof(string))
+        {
+            string? value = origin.GetValue(row) as string;
+            if (value is not null &&
+                (string.Equals(value, "manual", StringComparison.OrdinalIgnoreCase) ||
+                 string.Equals(value, "import", StringComparison.OrdinalIgnoreCase)))
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
     /// <summary>把历史（JSON/空来源）系统行标记为本类所有；返回是否写入了变更。</summary>
     private static bool AdoptLegacyRow<TEntity>(TEntity row, string source, SeedCategoryResult category)
     {
+        if (!IsSeedOwned(row, source))
+        {
+            return false;
+        }
+
         bool changed = false;
         if (TrySetSystemFlag(row, true, out bool newlyMarked))
         {

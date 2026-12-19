@@ -379,6 +379,8 @@ export interface AdminMcp {
   updatedAt: string
   isSystem?: boolean
   source?: string
+  /** 说明/禁用原因（npx 种子标记依赖与密钥要求） */
+  description?: string | null
   /** connected | connecting | disconnected | error | stopped */
   status?: string
   toolCount?: number

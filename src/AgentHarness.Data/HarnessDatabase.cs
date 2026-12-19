@@ -24,7 +24,7 @@ public sealed record TransactionProbeResult(bool RolledBack, bool Committed, int
 /// </summary>
 public sealed class HarnessDatabase : IDisposable
 {
-    public const int SchemaVersion = 18;
+    public const int SchemaVersion = 19;
 
     private static readonly Regex PasswordPattern = new(
         @"(?i)\b(password|pwd)\s*=\s*[^;]*",
@@ -255,6 +255,13 @@ public sealed class HarnessDatabase : IDisposable
         if (previousVersion < 17)
         {
             this.Log?.Invoke("数据库已升级到 schema v17：模型档案支持加密保存 API Key（旧档案继续使用环境变量）。");
+        }
+
+        // v18：MCP 生命周期字段（cwd/来源/重连/输出上限）由 CodeFirst 自动加列。
+        // v19：MCP 增加说明/禁用原因列，用于 npx 种子标记依赖与密钥要求；旧行保持 NULL。
+        if (previousVersion < 19)
+        {
+            this.Log?.Invoke("数据库已升级到 schema v19：MCP 服务器支持说明/禁用原因（旧行保持为空）。");
         }
 
         this.SetMeta("schema.version", SchemaVersion.ToString());

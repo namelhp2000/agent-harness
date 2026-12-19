@@ -278,9 +278,10 @@ public static class DatabaseConfigStore
                 .ToList();
             if (!string.IsNullOrWhiteSpace(server.Cwd))
             {
-                server.Cwd = Path.IsPathRooted(server.Cwd)
-                    ? Path.GetFullPath(server.Cwd)
-                    : Path.GetFullPath(Path.Combine(repoRoot, server.Cwd));
+                string cwd = ConfigLoader.ExpandMcpPath(repoRoot, server.Cwd);
+                server.Cwd = Path.IsPathRooted(cwd)
+                    ? Path.GetFullPath(cwd)
+                    : Path.GetFullPath(Path.Combine(repoRoot, cwd));
             }
 
             return server;
@@ -373,6 +374,7 @@ public static class DatabaseConfigStore
             Deserialize(row.EnvJson, new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)),
             protector),
         Cwd = row.Cwd ?? string.Empty,
+        Description = row.Description,
         Url = row.Url ?? string.Empty,
         Headers = McpSecretProtector.Unprotect(
             Deserialize(row.HeadersJson, new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)),

@@ -268,7 +268,10 @@ public sealed class PlatformToolSeed : ISqlSugarEntitySeedData<ToolConfigEntity>
 
 /// <summary>
 /// 平台层：MCP 服务器（profile=standard，layer=platform）。
-/// 示例服务器的 dll 用仓库相对路径，运行期由配置覆盖层解析为绝对路径。
+/// - demo 使用仓库内 .NET 服务器，默认启用，用于离线连通性验证；
+/// - npx 系列引用官方 npm 包，无需密钥的默认停用：首次启动要联网下载依赖，
+///   无 npx/无网络时启用会刷错误日志，管理员确认环境后一键启用即可；
+/// - 需要密钥的只作为禁用示例，env 使用 ${ENV} 占位符，绝不写入真实密钥。
 /// </summary>
 [SeedData(240, Profile = SeedProfiles.Standard, Layer = SeedLayers.Platform)]
 public sealed class PlatformMcpSeed : ISqlSugarEntitySeedData<McpServerConfigEntity>
@@ -277,32 +280,139 @@ public sealed class PlatformMcpSeed : ISqlSugarEntitySeedData<McpServerConfigEnt
     public const string DemoServerAssembly =
         "mcp-servers/AgentHarness.DemoMcpServer/bin/Debug/net11.0/AgentHarness.DemoMcpServer.dll";
 
+    /// <summary>工作目录占位符：运行期解析为 &lt;repo&gt;/workspace，迁移机器无需改配置。</summary>
+    public const string WorkspacePlaceholder = "${WORKSPACE}";
+
     public IEnumerable<McpServerConfigEntity> HasData() => Create();
 
     public static IReadOnlyList<McpServerConfigEntity> Create() =>
     [
-        new()
-        {
-            Name = "demo",
-            Transport = "stdio",
-            Command = "dotnet",
-            ArgsJson = System.Text.Json.JsonSerializer.Serialize(new[] { DemoServerAssembly }),
-            Url = string.Empty,
-            Source = "seed",
-            Enabled = true,
-            RequireApproval = false,
-            Required = false,
-            TimeoutSeconds = 60,
-            ReconnectEnabled = true,
-            MaxReconnectAttempts = 5,
-            ReconnectBaseDelayMs = 1000,
-            ReconnectMaxDelayMs = 30000,
-            MaxOutputChars = 100000,
-            ToolDenyJson = """["skills_*"]""",
-            ExposeResourcesAsTools = true,
-            ExposePromptsAsTools = true,
-            IsSystem = true,
-            UpdatedAt = DateTime.UtcNow,
-        },
+        Demo(),
+        Npx(
+            "filesystem",
+            "@modelcontextprotocol/server-filesystem",
+            ["${WORKSPACE}"],
+            "内置示例（npx stdio，默认停用）：官方 filesystem 服务器，仅暴露 ${WORKSPACE} 目录；无需密钥。"),
+        Npx(
+            "memory",
+            "@modelcontextprotocol/server-memory",
+            [],
+            "内置示例（npx stdio，默认停用）：官方 memory 知识图谱服务器；无需密钥。"),
+        Npx(
+            "sequential-thinking",
+            "@modelcontextprotocol/server-sequential-thinking",
+            [],
+            "内置示例（npx stdio，默认停用）：官方顺序思考服务器；无需密钥。"),
+        Npx(
+            "everything",
+            "@modelcontextprotocol/server-everything",
+            [],
+            "内置示例（npx stdio，默认停用）：官方 everything 全能力服务器，适合验证握手与工具发现；无需密钥。"),
+        Npx(
+            "puppeteer",
+            "@modelcontextprotocol/server-puppeteer",
+            [],
+            "内置示例（npx stdio，默认停用）：官方 Puppeteer 浏览器服务器；无需密钥，" +
+            "但首次运行会下载 Chromium，耗时与体积较大，仅在需要浏览器自动化时启用。",
+            timeoutSeconds: 180),
+        Npx(
+            "github",
+            "@modelcontextprotocol/server-github",
+            [],
+            "禁用示例（npx stdio）：官方 GitHub 服务器，需要 GITHUB_PERSONAL_ACCESS_TOKEN。" +
+            "种子只保存环境变量占位符，请设置真实令牌后再启用。",
+            env: new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+            {
+                ["GITHUB_PERSONAL_ACCESS_TOKEN"] = "${GITHUB_PERSONAL_ACCESS_TOKEN}",
+            }),
+        Npx(
+            "brave-search",
+            "@modelcontextprotocol/server-brave-search",
+            [],
+            "禁用示例（npx stdio）：官方 Brave Search 服务器，需要 BRAVE_API_KEY。" +
+            "种子只保存环境变量占位符，请设置真实密钥后再启用。",
+            env: new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+            {
+                ["BRAVE_API_KEY"] = "${BRAVE_API_KEY}",
+            }),
+        Npx(
+            "slack",
+            "@modelcontextprotocol/server-slack",
+            [],
+            "禁用示例（npx stdio）：官方 Slack 服务器，需要 SLACK_BOT_TOKEN 与 SLACK_TEAM_ID。" +
+            "种子只保存环境变量占位符，请设置真实令牌后再启用。",
+            env: new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+            {
+                ["SLACK_BOT_TOKEN"] = "${SLACK_BOT_TOKEN}",
+                ["SLACK_TEAM_ID"] = "${SLACK_TEAM_ID}",
+            }),
     ];
+
+    /// <summary>仓库内 demo：本地 dotnet 进程，不依赖网络，保持默认启用。</summary>
+    private static McpServerConfigEntity Demo() => Row(
+        name: "demo",
+        command: "dotnet",
+        args: [DemoServerAssembly],
+        description: "内置演示 MCP：仓库内 .NET stdio 服务器，离线可用（含资源/提示词示例）。",
+        enabled: true,
+        timeoutSeconds: 60,
+        exposeResourcesAsTools: true,
+        exposePromptsAsTools: true,
+        toolDeny: new[] { "skills_*" });
+
+    private static McpServerConfigEntity Npx(
+        string name,
+        string package,
+        string[] extraArgs,
+        string description,
+        int timeoutSeconds = 120,
+        Dictionary<string, string>? env = null,
+        bool enabled = false) => Row(
+        name,
+        "npx",
+        ["-y", package, .. extraArgs],
+        description,
+        enabled,
+        timeoutSeconds,
+        env: env);
+
+    private static McpServerConfigEntity Row(
+        string name,
+        string command,
+        string[] args,
+        string description,
+        bool enabled,
+        int timeoutSeconds,
+        Dictionary<string, string>? env = null,
+        bool exposeResourcesAsTools = false,
+        bool exposePromptsAsTools = false,
+        string[]? toolDeny = null) => new()
+    {
+        Name = name,
+        Transport = "stdio",
+        Command = command,
+        Description = description,
+        ArgsJson = System.Text.Json.JsonSerializer.Serialize(args),
+        EnvJson = System.Text.Json.JsonSerializer.Serialize(
+            env ?? new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)),
+        Cwd = WorkspacePlaceholder,
+        Url = string.Empty,
+        HeadersJson = "{}",
+        Source = "seed",
+        Enabled = enabled,
+        RequireApproval = false,
+        Required = false,
+        TimeoutSeconds = timeoutSeconds,
+        ReconnectEnabled = true,
+        MaxReconnectAttempts = 2,
+        ReconnectBaseDelayMs = 2000,
+        ReconnectMaxDelayMs = 30000,
+        MaxOutputChars = 100000,
+        ToolAllowJson = "[]",
+        ToolDenyJson = System.Text.Json.JsonSerializer.Serialize(toolDeny ?? Array.Empty<string>()),
+        ExposeResourcesAsTools = exposeResourcesAsTools,
+        ExposePromptsAsTools = exposePromptsAsTools,
+        IsSystem = true,
+        UpdatedAt = DateTime.UtcNow,
+    };
 }
