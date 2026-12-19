@@ -216,6 +216,7 @@ public sealed class McpClient : IAsyncDisposable
     private IMcpTransport? _transport;
     private Task? _reconnectTask;
     private int _toolCount;
+    private IReadOnlyList<McpToolInfo> _tools = [];
     private int _disposed;
     private int _reconnectAttempts;
     private DateTimeOffset _retryAfter;
@@ -246,6 +247,12 @@ public sealed class McpClient : IAsyncDisposable
 
     public int ToolCount => Volatile.Read(ref this._toolCount);
 
+    /// <summary>最近一次 tools/list 的完整结果（管理页展示名称/说明/参数 schema）。</summary>
+    public IReadOnlyList<McpToolInfo> Tools => Volatile.Read(ref this._tools);
+
+    /// <summary>最近一次成功同步工具清单的时间。</summary>
+    public DateTimeOffset? ToolsFetchedAt { get; private set; }
+
     /// <summary>stdio 子进程 PID（HTTP 传输为 null），用于诊断与管理页排查。</summary>
     public int? ProcessId => (this._transport as McpStdioTransport)?.ProcessId;
 
@@ -275,9 +282,7 @@ public sealed class McpClient : IAsyncDisposable
             await client.DisposeAsync().ConfigureAwait(false);
             throw;
         }
-    }
-
-    /// <summary>确保连接可用；连接已断开时先尝试一次同步重连，失败则交给后台退避重连并抛出可读错误。</summary>
+    }    /// <summary>确保连接可用；连接已断开时先尝试一次同步重连，失败则交给后台退避重连并抛出可读错误。</summary>
     public async Task EnsureConnectedAsync(CancellationToken cancellationToken = default)
     {
         ObjectDisposedException.ThrowIf(Volatile.Read(ref this._disposed) == 1, this);
@@ -353,6 +358,8 @@ public sealed class McpClient : IAsyncDisposable
         }
 
         Volatile.Write(ref this._toolCount, tools.Count);
+        this._tools = tools;
+        this.ToolsFetchedAt = DateTimeOffset.UtcNow;
         return tools;
     }
 
@@ -566,6 +573,16 @@ public sealed class McpClient : IAsyncDisposable
         CancellationToken cancellationToken)
     {
         ObjectDisposedException.ThrowIf(Volatile.Read(ref this._disposed) == 1, this);
+
+        // 缺少必需环境变量时不拉起子进程：直接给出“缺少环境变量 X”，避免 stderr 里的无关报错掩盖根因。
+        string? missingEnv = McpEnvironmentInspector.DescribeMissing(this._config);
+        if (missingEnv is not null)
+        {
+            this.LastError = missingEnv;
+            this.State = McpConnectionState.Failed;
+            throw new McpConnectionException(this._config.Name, missingEnv);
+        }
+
         this.State = isReconnect ? McpConnectionState.Reconnecting : McpConnectionState.Connecting;
         IMcpTransport? transport = null;
         try
@@ -995,9 +1012,10 @@ internal sealed class McpStdioTransport : IMcpTransport
 
         // Windows 的 npx/npm 是 .cmd 垫片，必须解析成绝对路径；否则 Process.Start 直接报 Win32Exception。
         string executable = ResolveExecutable(config);
+        // .cmd/.bat 不能被 CreateProcess 直接执行，只能交给 cmd.exe；F 参数仍与命令分离，不做字符串拼接。
+        bool viaCommandShell = McpCommandResolver.RequiresCommandShell(executable);
         var startInfo = new ProcessStartInfo
         {
-            FileName = executable,
             RedirectStandardInput = true,
             RedirectStandardOutput = true,
             RedirectStandardError = true,
@@ -1007,24 +1025,38 @@ internal sealed class McpStdioTransport : IMcpTransport
             StandardErrorEncoding = Encoding.UTF8,
         };
 
+        string effectiveCommand;
+        if (viaCommandShell)
+        {
+            startInfo.FileName = CommandInterpreterPath();
+            startInfo.Arguments = McpCommandResolver.BuildCommandShellArguments(executable, config.Args);
+            effectiveCommand = $"{startInfo.FileName} {startInfo.Arguments}";
+        }
+        else
+        {
+            startInfo.FileName = executable;
+            foreach (string argument in config.Args)
+            {
+                startInfo.ArgumentList.Add(argument);
+            }
+
+            effectiveCommand = $"{executable} {string.Join(' ', config.Args)}";
+        }
+
         if (!string.IsNullOrWhiteSpace(config.Cwd))
         {
             startInfo.WorkingDirectory = config.Cwd;
         }
 
-        foreach (string argument in config.Args)
-        {
-            startInfo.ArgumentList.Add(argument);
-        }
-
         foreach (KeyValuePair<string, string> variable in config.Env)
         {
-            startInfo.Environment[variable.Key] = ExpandEnvironment(variable.Value);
+            startInfo.Environment[variable.Key] = McpEnvironmentInspector.Expand(variable.Value);
         }
 
         logger.Info(
             "mcp",
-            $"启动 MCP 服务器 '{config.Name}'：{config.Command} {string.Join(' ', config.Args)}" +
+            $"启动 MCP 服务器 '{config.Name}'：{effectiveCommand}" +
+            (viaCommandShell ? "（经 cmd.exe 包装批处理）" : string.Empty) +
             (string.IsNullOrWhiteSpace(config.Cwd) ? string.Empty : $"（cwd={config.Cwd}）"));
 
         var process = new Process { StartInfo = startInfo, EnableRaisingEvents = true };
@@ -1038,11 +1070,29 @@ internal sealed class McpStdioTransport : IMcpTransport
         catch (Exception ex) when (ex is System.ComponentModel.Win32Exception or InvalidOperationException or IOException)
         {
             process.Dispose();
+            string hint = McpCommandResolver.IsMissingHint(config.Command)
+                ? " " + McpCommandResolver.DescribeMissing(config.Command)
+                : string.Empty;
             throw new InvalidOperationException(
-                $"无法启动 MCP 服务器 '{config.Name}'（{config.Command}）：{ex.Message}", ex);
+                $"无法启动 MCP 服务器 '{config.Name}'（{config.Command}）：{ex.Message}{hint}", ex);
         }
 
         return Task.FromResult(new McpStdioTransport(config, process, logger));
+    }
+
+    /// <summary>Windows 命令解释器；优先 ComSpec，缺失时回退到 System32\cmd.exe。</summary>
+    private static string CommandInterpreterPath()
+    {
+        string? comSpec = Environment.GetEnvironmentVariable("ComSpec");
+        if (!string.IsNullOrWhiteSpace(comSpec) && File.Exists(comSpec))
+        {
+            return comSpec;
+        }
+
+        string system = Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.System),
+            "cmd.exe");
+        return File.Exists(system) ? system : "cmd.exe";
     }
 
     public async Task<JsonElement> SendRequestAsync(string method, object? parameters, CancellationToken cancellationToken)
@@ -1447,17 +1497,6 @@ internal sealed class McpStdioTransport : IMcpTransport
 
             this._pending.Clear();
         }
-    }
-
-    private static string ExpandEnvironment(string value)
-    {
-        if (!value.Contains("${", StringComparison.Ordinal))
-        {
-            return value;
-        }
-
-        return System.Text.RegularExpressions.Regex.Replace(value, @"\$\{([A-Za-z_][A-Za-z0-9_]*)\}", match =>
-            Environment.GetEnvironmentVariable(match.Groups[1].Value) ?? string.Empty);
     }
 
     private static string Truncate(string value, int max) => value.Length <= max ? value : value[..max] + "…";

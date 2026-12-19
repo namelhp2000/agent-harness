@@ -87,6 +87,13 @@ public sealed record ToolUpsertRequest(
     string? Description,
     JsonElement? Settings);
 
+/// <summary>管理页展示的 MCP 工具：远端名、智能体暴露名、说明与输入参数 schema（JSON 原文）。</summary>
+public sealed record AdminMcpToolDto(
+    string Name,
+    string ExposedName,
+    string? Description,
+    string? InputSchema);
+
 public sealed record AdminMcpServerDto(
     string Name,
     string Transport,
@@ -117,7 +124,10 @@ public sealed record AdminMcpServerDto(
     string? LastError = null,
     DateTimeOffset? LastConnectedAt = null,
     int ReconnectAttempts = 0,
-    string? Description = null);
+    string? Description = null,
+    IReadOnlyList<string>? MissingEnv = null,
+    IReadOnlyList<AdminMcpToolDto>? Tools = null,
+    DateTimeOffset? ToolsFetchedAt = null);
 
 public sealed record McpServerUpsertRequest(
     string? Name,

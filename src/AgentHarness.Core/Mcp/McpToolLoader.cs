@@ -84,7 +84,7 @@ public static class McpToolLoader
                     continue;
                 }
 
-                string exposedName = Sanitize($"{config.Name}__{info.Name}");
+                string exposedName = ExposedName(config.Name, info.Name);
                 if (!exposedNames.Add(exposedName))
                 {
                     // 同一服务器内 sanitize 后重名：加序号保证工具名唯一，远端名仍按映射调用。
@@ -311,6 +311,13 @@ public static class McpToolLoader
 
         return result.Text;
     }
+
+    /// <summary>
+    /// 远端工具在智能体里的暴露名：{server}__{tool}，非字母数字下划线短横线替换为下划线。
+    /// 管理页展示与运行时注册共用，保证“页面看到的工具名”就是“模型可调用的工具名”。
+    /// </summary>
+    public static string ExposedName(string serverName, string remoteToolName)
+        => Sanitize($"{serverName}__{remoteToolName}");
 
     private static string Sanitize(string name)
     {

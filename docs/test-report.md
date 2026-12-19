@@ -4878,3 +4878,73 @@ Gitee Agent Harness、北京 天气预报。
 - `github` / `brave-search` / `slack` 只是配置示例，未验证真实令牌；启用前需设置对应环境变量并确认账号权限。
 - `${WORKSPACE}` 固定解析为 `<repo>/workspace`；如需暴露其他目录，请在管理页显式修改 `cwd` 与 filesystem 参数，并保持仓库根内约束。
 - 公告示例只在 demo profile 注入；标准/生产环境需由管理员通过公告管理创建。
+
+## 70. MCP 工具方法展示与 Windows npx 启动修复（2026-12-19）
+
+### 70.1 现象与根因
+
+| 现象 | 根因 |
+| --- | --- |
+| Windows 报 `The specified executable is not a valid application for this OS platform`，路径指向 `D:\Program Files\nodejs\npx` | `McpCommandResolver.Candidates` 在 Windows 下**先返回无扩展名的 `npx`**，命中 Node 目录里给 Unix 用的无扩展名脚本；`.cmd` 垫片排在后面永远轮不到。即使解析到 `npx.cmd`，`ProcessStartInfo.FileName` 也不能直接执行批处理 |
+| 页面只有状态/命令，看不到服务器能调用什么方法 | `tools/list` 只写入 `_toolCount`，`McpToolInfo` 被丢弃；管理接口与页面没有工具明细字段 |
+| 缺 token 的 slack 测试/启用报进程启动错误 | 没有在拉起子进程前检查 `${VAR}` 占位符，stderr 里的“missing token”被包进通用启动失败信息；启用还会反复热重载重试 |
+
+### 70.2 改动
+
+| 层 | 改动 |
+| --- | --- |
+| 命令解析（Core） | `TryResolveOnPlatform(command, PATH, isWindows, PATHEXT, exists, out resolved)`：Windows 先按 PATHEXT（`.COM/.EXE/.BAT/.CMD`）补齐、最后回退无扩展名；显式路径缺扩展名同样补齐；PATH 分隔按平台处理，支持含空格/引号目录。新增 `RequiresCommandShell`、`BuildCommandShellArguments`（`/d /v:off /s /c ""exe" "arg""`，拒绝含 `%`/双引号/NUL 的参数）与 `IsMissingHint` |
+| 启动（Core） | `.cmd/.bat` 经 `ComSpec`（回退 `System32\cmd.exe`）启动，保留 stdin/stdout/stderr 重定向、UTF-8、cwd、进程树 Kill；普通命令仍用 `ArgumentList`；日志打印实际命令行；Windows 启动失败附 npx 安装提示 |
+| 环境体检（Core） | 新增 `McpEnvironmentInspector`：识别 `${VAR}` 占位符与空值，`FindMissing`/`DescribeMissing`/`Expand`；`McpClient.ConnectTransportAsync` 在任何进程启动前抛出“缺少环境变量 X”，释放路径不再刷重试日志 |
+| 工具缓存（Core/Web） | `McpClient` 新增 `Tools`/`ToolsFetchedAt`，`ListToolsAsync` 完整保留名称/描述/schema；`McpToolLoader.ExposedName` 公开复用；新增 `McpToolCache`（按服务器名缓存快照）挂在 `WebHostState` |
+| 管理接口 | 列表/创建/更新/启用返回 `tools`、`missingEnv`、`toolsFetchedAt`；缺 env 状态为 `needs_config` 并带可读消息；启用前拒绝缺 env（400 + 缺哪个变量）；测试连接返回工具对象数组 + `durationMs`，成功即写缓存 |
+| 前端 | `AdminMcp`/`McpTestResult` 增加 `tools`/`missingEnv`/`toolsFetchedAt`；列表新增“工具”列（点击打开抽屉），状态列显示“待配置”与缺失变量；测试成功 toast 显示耗时/工具数并自动打开工具抽屉；草稿测试可“查看”工具；抽屉为简单列表 + 单项展开（名称带服务器前缀、远端名、说明、格式化 schema），默认只展开第一项；窄屏隐藏低频列、操作列不再 fixed 以避免遮挡 |
+| 自测 | 新增 `MCP Windows 命令解析：PATHEXT / 空格路径 / cmd.exe 包装`、`MCP 缺必需 env：可读错误且不拉起进程`；`MCP 连接/工具/资源` 增加 `Tools` 缓存与 schema 断言 |
+
+### 70.3 第一轮：Windows 语义与缺配置（离线、不依赖真实 Windows）
+
+| 用例 | 结果 |
+| --- | --- |
+| PATHEXT 候选顺序 | 模拟 `C:\Program Files\nodejs` 同时存在 `npx`（无扩展名）与 `npx.cmd`：解析结果 `C:\Program Files\nodejs\npx.cmd`，含空格路径正确 |
+| 显式扩展名 / 显式路径 | `npx.ps1` 原样命中；`C:\Program Files\nodejs\npx` 补齐为 `.cmd`；Linux 传入同一 PATH 不追加 Windows 扩展名 |
+| cmd.exe 包装 | `RequiresCommandShell`: `.cmd/.bat=true`、`.exe=false`、Linux=false；参数串精确等于 `/d /v:off /s /c ""C:\Program Files\nodejs\npx.cmd" "-y" "@modelcontextprotocol/server-memory""` |
+| 不安全参数 | 含 `%`、含双引号均抛 `InvalidOperationException` 且消息说明原因 |
+| 缺 env | slack 种子测试/启用均 400：`缺少环境变量 SLACK_BOT_TOKEN（占位符 ${SLACK_BOT_TOKEN}）、SLACK_TEAM_ID…`；`durationMs=0`，无子进程、无重试日志；列表状态 `needs_config`，`missingEnv` 两项 |
+| github / brave | 分别报告 `GITHUB_PERSONAL_ACCESS_TOKEN`、`BRAVE_API_KEY`，状态同为待配置 |
+
+截图：`screenshots/mcp-tools-r2-needs-config-dark.png`。
+
+### 70.4 第二轮：npx 工具发现与展示
+
+| 服务器 | 结果 |
+| --- | --- |
+| `memory` | 测试连接 3434ms，9 个工具（`create_entities`/`create_relations`/`add_observations`/`read_graph`/`search_nodes`…），均带说明与 schema；抽屉默认展开第一项 |
+| `filesystem` | 21960ms，14 个工具（`read_text_file`/`write_file`/`directory_tree`/`list_allowed_directories`…），参数数量解析正确 |
+| `everything` | 20671ms，15 个工具（`echo`/`get-env`/`get-annotated-message`…），验证握手与完整工具发现 |
+| 停用后展示 | 停用 `memory` 后状态 `stopped`，但仍显示缓存的 9 个工具，管理员可离线查看方法清单 |
+| 名称前缀 | `exposedName` 统一为 `{server}__{tool}`（如 `memory__create_entities`），与运行时注册名、智能体调用名一致 |
+| 主题 / 窄屏 | 亮色、暗色列表与抽屉均无遮挡；390px 页面无横向溢出（`document.scrollWidth=390`），表格内部横向滚动 602px，取消 fixed 操作列后不再覆盖“启用”开关，抽屉单列可读 |
+
+截图：`screenshots/mcp-tools-r1-list-light.png`、`mcp-tools-r1-drawer-light.png`、
+`mcp-tools-r1-test-drawer-light.png`、`mcp-tools-r2-list-dark.png`、
+`mcp-tools-r2-drawer-dark.png`、`mcp-tools-r3-390-list-light.png`、
+`mcp-tools-r3-390-drawer-light.png`。
+
+### 70.5 第三轮：绑定、对话与实际调用、回归
+
+| 用例 | 结果 |
+| --- | --- |
+| 智能体绑定 | `PUT /api/admin/agents/mcp-round {"mcpServers":["demo-import","memory"]}` → `effective` 显示 2 个服务器、17 个 `{server}__*` 工具 |
+| 对话链路 | `POST /api/chat {"agent":"mcp-round"}` 的 `model_request` 事件 `toolNames` 同时包含 `demo-import__*`（8）与 `memory__*`（9），运行完成无错误 |
+| 实际工具调用 | `--self-test` 的 `MCP 工具接入 Agent 循环`：ScriptedChatClient 调用 `demo__word_count`，工具结果 `{"words":4}` 回填后生成最终回答 |
+| 进程与释放 | 停用/重启服务后 demo、demo-import 重新连接；停用 `memory` 后进程释放且状态 `stopped` |
+| 旧服务器回归 | `demo`/`demo-import` 仍 8 个工具；资源/提示词工具、白黑名单、HTTP 传输、崩溃重连、共享宿主、输出截断等既有用例全部通过 |
+| 日志 | 启动后无“未连接/连接已关闭”刷屏；仅服务被显式停止时出现 1 条断开 WARN |
+| 构建与自测 | `dotnet build AgentHarness.sln`：0 警告 / 0 错误；`npm run build` 成功；`--self-test`：**111/111 通过** |
+
+### 70.6 限制
+
+- 本环境为 Linux，Windows 的 `cmd.exe` 分支通过可注入平台参数的解析单测 + 参数串精确断言覆盖，未在真实 Windows 主机上执行端到端启动；建议在 Windows CI 上补一条 `npx.cmd` 冒烟。
+- 工具清单是进程内缓存，服务重启后需重新连接或点“测试”才会重新出现（符合“展示上次发现结果”的定位，不落库）。
+- 需要密钥的 slack/github/brave 未用真实令牌验证，只验证“缺配置提示、不拉进程、启用被拒”。
+- `puppeteer` 首次运行需下载 Chromium，本轮未启用；工具发现依赖网络与 npm 缓存。

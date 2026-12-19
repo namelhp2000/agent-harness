@@ -82,6 +82,8 @@ internal static partial class SelfTestRunner
             await RunTestAsync("MCP Streamable HTTP 传输", () => TestMcpHttpAsync(logger));
             await RunTestAsync("MCP 进程崩溃 → 状态检测 → 按需重连 → 工具再调用", () => TestMcpReconnectAsync(repoRoot, logger));
             await RunTestAsync("MCP stdio 安全边界：shell/换行/cwd 校验", () => TestMcpCommandValidationAsync(logger));
+            await RunTestAsync("MCP Windows 命令解析：PATHEXT / 空格路径 / cmd.exe 包装", TestMcpCommandResolutionAsync);
+            await RunTestAsync("MCP 缺必需 env：可读错误且不拉起进程", () => TestMcpEnvironmentGuardAsync(logger));
             await RunTestAsync("MCP 敏感 env：加密落库 / 接口掩码 / 占位符保留", () => TestMcpSecretProtectionAsync(logger));
             await RunTestAsync("MCP 输出上限截断", () => TestMcpOutputTruncationAsync(repoRoot, logger));
             await RunTestAsync("MCP 共享连接宿主：引用计数 + 失败缓存", () => TestMcpHostSharingAsync(repoRoot, logger));

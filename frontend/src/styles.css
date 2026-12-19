@@ -1780,6 +1780,25 @@ button, input, textarea { font-family: inherit; }
   .toolbar-actions .el-button { white-space: normal; }
 }
 .mcp-error-inline { display: none; }
+
+/* MCP 工具清单抽屉：简单列表 + 展开详情，避免一次铺满信息 */
+.mcp-tools-button { padding: 0; font-family: var(--mono); font-size: 12px; }
+.mcp-tool-list { margin-top: 10px; border-top: none; }
+.mcp-tool-list .el-collapse-item__header { height: auto; min-height: 40px; padding: 6px 0; line-height: 1.4; }
+.mcp-tool-title { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; min-width: 0; }
+.mcp-tool-title code {
+  font-family: var(--mono); font-size: 12px; word-break: break-all;
+  color: var(--text-strong, inherit);
+}
+.mcp-tool-body { display: flex; flex-direction: column; gap: 6px; padding: 4px 0 10px; }
+.mcp-tool-meta { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.mcp-tool-meta code { font-family: var(--mono); font-size: 12px; word-break: break-all; }
+.mcp-tool-desc { margin: 0; font-size: 12px; line-height: 1.55; color: var(--muted); white-space: pre-wrap; }
+.mcp-tool-schema {
+  margin: 0; padding: 10px; border-radius: 8px; background: var(--code-bg, rgba(127, 127, 127, 0.1));
+  font-family: var(--mono); font-size: 11px; line-height: 1.5;
+  max-height: 280px; overflow: auto; white-space: pre; tab-size: 2;
+}
 @media (max-width: 720px) {
   .config-toolbar .toolbar-copy { min-width: 100%; flex: 1 1 100%; }
   .config-toolbar .toolbar-actions { flex: 1 1 100%; width: 100%; }

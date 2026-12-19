@@ -541,7 +541,7 @@ OTLP 导出为批量的 `POST {endpoint}/v1/traces`（JSON），span 来源为 `
 | --- | --- | --- |
 | `name` | `mcp` | 唯一名称，工具前缀 |
 | `transport` | `stdio` | `stdio` / `http` |
-| `command` | `dotnet` | stdio 命令；裸命令按 PATH 解析，Windows 会自动补 `.cmd` |
+| `command` | `dotnet` | stdio 命令；裸命令按 PATH + PATHEXT 解析，Windows 优先命中 `.cmd/.bat` 并经 `cmd.exe` 启动 |
 | `args` | `[]` | stdio 参数；相对 `.dll` 会解析到最新构建，支持 `${WORKSPACE}` / `${REPO_ROOT}` |
 | `env` | `{}` | 子进程环境变量，支持 `${VAR}`；敏感键（`*_KEY`/`*_TOKEN`/`*_SECRET`/`*_PASSWORD`/`AUTHORIZATION`）落库加密、接口掩码 |
 | `cwd` | `""` | stdio 工作目录；相对仓库根解析，支持 `${WORKSPACE}`，必须存在且不能跳出仓库 |
@@ -573,7 +573,7 @@ OTLP 导出为批量的 `POST {endpoint}/v1/traces`（JSON），span 来源为 `
 7. **输出上限**：`tools/call`、`resources/read`、`prompts/get` 的文本统一截断到 `maxOutputChars`。
 8. **释放**：删除/停用/热重载时先关闭 stdin，3 秒未退出则 `Kill(entireProcessTree: true)`；共享连接宿主引用计数归零后释放。
 9. **内置 demo**：`demo` 为 `isSystem=true` 的 stdio 示例，允许停用/编辑/测试，不允许删除；停用后立即释放进程与 `demo__*` 工具，强制重置种子会恢复启用。
-10. **跨平台命令解析**：裸命令先按 `PATH` 解析为绝对路径；Windows 的 `npx` / `npm` / `pnpm` 是 `.cmd` 垫片，启动时自动匹配 `.exe/.cmd/.bat/.com`，避免 `Process.Start` 报找不到文件。解析失败时返回“未找到命令 + 安装建议”，不产生进程。
+10. **跨平台命令解析**：裸命令先按 `PATH` 解析为绝对路径。Windows 下**按 PATHEXT 先补齐扩展名、最后才回退无扩展名**（旧顺序会命中 Node 目录里的无扩展名 `npx`，`Process.Start` 报 `The specified executable is not a valid application for this OS platform`）；`.cmd` / `.bat` 不能由 CreateProcess 直接执行，改用 `cmd.exe /d /v:off /s /c ""<exe>" "<arg>"..."` 启动，参数仍逐项引用、含 `%` 或双引号时直接拒绝，路径含空格也能正确引用；Linux/macOS 仍直接 exec `npx`。解析失败时返回“未找到命令 + 安装建议”，不产生进程。
 11. **npx 可用性**：`GET /api/admin/mcp-servers` 返回 `npxAvailable` 与 `npxPath`；管理页在缺少 npx 时显示提示，npx 示例默认停用，避免无网络/无 Node.js 环境启动时刷连接失败日志。
 
 ### 14.3 npx stdio 内置种子
@@ -620,6 +620,15 @@ OTLP 导出为批量的 `POST {endpoint}/v1/traces`（JSON），span 来源为 `
 - `POST /api/admin/mcp-servers/import/preview` 先逐项校验名称、命令/参数、cwd、超时、JSON 内重名与数据库重名，返回 `create|conflict|invalid` 和逐行错误；敏感 env 只返回掩码。
 - `POST /api/admin/mcp-servers/import` 需 `mode=skip|overwrite` 与 `confirm=true`；内置服务器不允许覆盖；成功后立即热重载。
 - 表单“测试连接”调用 `POST /api/admin/mcp-servers/test`（草稿，不落库）；列表“测试”调用 `POST /api/admin/mcp-servers/{name}/debug`（已保存配置）。
+
+### 14.4 工具发现、展示与“待配置”
+
+1. **工具清单**：连接成功后立即 `tools/list`；`McpClient.Tools` 保留远端名、描述与 `inputSchema`，Web 端另存一份进程内缓存（`McpToolCache`），停用/断线后仍可回看上次发现的方法。
+2. **管理接口**：`GET /api/admin/mcp-servers` 每个服务器返回 `tools: [{ name, exposedName, description, inputSchema }]`、`toolCount`、`missingEnv`、`toolsFetchedAt`；`exposedName` 与运行时注册名一致（`{server}__{tool}`），即模型实际调用名。
+3. **测试连接**：`POST .../{name}/debug` 与草稿测试都返回 `tools` 明细 + `durationMs`；管理页成功提示耗时与工具数，并直接打开工具抽屉。
+4. **缺必需 env**：配置里 `${VAR}` 引用的变量在宿主不存在（或值为空）时，连接前即判定为“待配置”（`status=needs_config`），`missingEnv` 列出缺失变量；测试/启用返回 400 与“缺少环境变量 X”，**不拉起子进程、不产生重试日志**。
+5. **展示方式**：列表只显示工具数量，点击“工具”列或测试成功后的抽屉查看详情；抽屉为“简单列表 + 单项展开”，默认只展开第一个工具，避免一次铺满屏幕，亮暗主题与 390px 窄屏均可读。
+6. **失败隔离**：`required=false` 的服务器（含全部 npx 种子）失败只跳过自身与 `{server}__*` 工具，不影响其他服务器、内置工具与对话。
 
 ## 15. 其它环境变量
 

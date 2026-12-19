@@ -381,12 +381,27 @@ export interface AdminMcp {
   source?: string
   /** 说明/禁用原因（npx 种子标记依赖与密钥要求） */
   description?: string | null
-  /** connected | connecting | disconnected | error | stopped */
+  /** connected | connecting | disconnected | error | stopped | needs_config */
   status?: string
   toolCount?: number
+  /** 最近一次发现的可调用工具（连接/测试成功后缓存） */
+  tools?: AdminMcpTool[]
+  /** 缺少的环境变量名（配置里引用了但宿主未提供） */
+  missingEnv?: string[]
+  /** 工具清单的发现时间 */
+  toolsFetchedAt?: string | null
   lastError?: string | null
   lastConnectedAt?: string | null
   reconnectAttempts?: number
+}
+
+/** MCP 服务器暴露给智能体的单个工具。 */
+export interface AdminMcpTool {
+  name: string
+  exposedName: string
+  description?: string | null
+  /** 输入参数 schema（JSON 原文） */
+  inputSchema?: string | null
 }
 
 export interface McpImportItem {
@@ -572,7 +587,11 @@ export interface McpTestResult {
   transport?: string
   durationMs?: number
   toolCount?: number
-  tools?: string[]
+  /** 工具清单：name/exposedName/description/inputSchema */
+  tools?: AdminMcpTool[]
+  /** 缺少的环境变量（缺配置时返回） */
+  missingEnv?: string[]
+  configured?: boolean
   serverName?: string | null
   serverVersion?: string | null
   protocolVersion?: string | null

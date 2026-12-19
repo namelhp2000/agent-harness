@@ -8,7 +8,7 @@ import {
 import { api, ApiError } from '../api'
 import { can } from '../auth'
 import type {
-  AdminAgent, AdminDatabase, AdminMcp, AdminModel, AdminModelProvider, AdminPlugins,
+  AdminAgent, AdminDatabase, AdminMcp, AdminMcpTool, AdminModel, AdminModelProvider, AdminPlugins,
   AdminSkill, AdminTool, AgentSkillBinding, McpImportPreview, McpTestResult, MutationResult, ModelTestResult,
   SkillBindingMigration, SkillCatalogItem, SkillConflict,
   SkillDetail, SkillFileContent, SkillIntegrationSource, SkillTreeNode,
@@ -169,6 +169,48 @@ const mcpImportApplying = ref(false)
 const mcpImportError = ref('')
 const testingMcpDraft = ref(false)
 const mcpDraftTest = ref<McpTestResult | null>(null)
+
+/** 工具清单抽屉：展示某个 MCP 服务器可调用的方法与参数。 */
+const mcpToolsVisible = ref(false)
+const mcpToolsServer = ref('')
+const mcpToolsDescription = ref('')
+const mcpToolsList = ref<AdminMcpTool[]>([])
+const mcpToolsExpanded = ref<string[]>([])
+
+function openMcpTools(name: string, tools: AdminMcpTool[] = [], description = '') {
+  if (!tools.length) {
+    ElMessage.info(`「${name}」暂无工具清单：先点“测试”或启用服务器完成一次工具发现。`)
+    return
+  }
+
+  mcpToolsServer.value = name
+  mcpToolsDescription.value = description
+  mcpToolsList.value = tools
+  // 默认展开第一个工具，其余保持折叠，避免一次铺满整屏。
+  mcpToolsExpanded.value = tools.length ? [tools[0].name] : []
+  mcpToolsVisible.value = true
+}
+
+/** 把输入 schema 格式化成可读 JSON；解析失败时原样返回。 */
+function prettySchema(schema?: string | null) {
+  if (!schema) return '（该工具没有声明输入参数）'
+  try {
+    return JSON.stringify(JSON.parse(schema), null, 2)
+  } catch {
+    return schema
+  }
+}
+
+function mcpToolParamCount(tool: AdminMcpTool) {
+  if (!tool.inputSchema) return 0
+  try {
+    const parsed = JSON.parse(tool.inputSchema)
+    const properties = parsed?.properties
+    return properties && typeof properties === 'object' ? Object.keys(properties).length : 0
+  } catch {
+    return 0
+  }
+}
 
 const mcpImportExample = `{
   "mcpServers": {
@@ -2048,17 +2090,17 @@ async function testMcp(row: AdminMcp) {
   testingMcp.value = row.name
   try {
     const result = await api.testMcp(row.name)
-    const tools = (result.tools || []).slice(0, 6).join('、')
-    ElMessageBox.alert(
-      [
-        `传输：${result.transport || row.transport}`,
-        `耗时：${result.durationMs ?? '—'} ms`,
-        `工具：${result.toolCount ?? 0} 个${tools ? `（${tools}${(result.toolCount || 0) > 6 ? '…' : ''}）` : ''}`,
-        result.serverName ? `服务端：${result.serverName}${result.serverVersion ? ` ${result.serverVersion}` : ''}` : '',
-      ].filter(Boolean).join('\n'),
-      `「${row.name}」连接正常`,
-      { type: 'success', confirmButtonText: '知道了' },
-    ).catch(() => {})
+    const tools = result.tools || []
+    const summary = `耗时 ${result.durationMs ?? '—'} ms · 发现 ${result.toolCount ?? tools.length} 个工具`
+    if (tools.length) {
+      ElMessage.success(`「${row.name}」连接正常，${summary}`)
+      openMcpTools(row.name, tools, row.description || '')
+    } else {
+      ElMessage.warning(`「${row.name}」连接正常，但没有发现可调用工具`)
+    }
+
+    // 工具清单与状态由后端缓存，重新拉取一次让列表里的工具数同步。
+    loadAll()
   } catch (error) {
     fail(error)
   } finally {
@@ -2086,6 +2128,7 @@ async function testMcpDraft() {
 }
 
 function mcpStatusType(row: AdminMcp) {
+  if (row.status === 'needs_config') return 'warning'
   if (!row.enabled) return 'info'
   if (row.status === 'connected') return 'success'
   if (row.status === 'connecting') return 'warning'
@@ -2094,6 +2137,7 @@ function mcpStatusType(row: AdminMcp) {
 }
 
 function mcpStatusLabel(row: AdminMcp) {
+  if (row.status === 'needs_config') return '待配置'
   if (!row.enabled) return '已停用'
   return ({
     connected: '已连接',
@@ -2497,7 +2541,7 @@ function emptyDescription(kind: TabName) {
           v-loading="loading" element-loading-text="正在加载 MCP 服务器…" :data="pagedMcps"
           row-key="name" size="small" class="config-table" max-height="460"
         >
-          <el-table-column label="服务器" min-width="180">
+          <el-table-column label="服务器" min-width="160">
             <template #default="{ row }">
               <div class="cell-main">{{ row.name }}</div>
               <div class="cell-sub">
@@ -2505,31 +2549,43 @@ function emptyDescription(kind: TabName) {
                 <el-tag size="small" effect="plain" class="mcp-source-tag">{{ mcpSourceLabel(row) }}</el-tag>
               </div>
               <div v-if="row.description" class="cell-sub" :title="row.description">{{ row.description }}</div>
-              <div v-if="row.lastError" class="cell-sub mcp-error mcp-error-inline" :title="row.lastError">{{ row.lastError }}</div>
+              <div v-if="!isNarrow && row.lastError" class="cell-sub mcp-error mcp-error-inline" :title="row.lastError">{{ row.lastError }}</div>
             </template>
           </el-table-column>
-          <el-table-column label="状态" min-width="150">
+          <el-table-column label="状态" min-width="132">
             <template #default="{ row }">
               <div class="mcp-status-cell">
                 <el-tag size="small" :type="mcpStatusType(row)" effect="plain">{{ mcpStatusLabel(row) }}</el-tag>
                 <span v-if="row.enabled && row.status === 'connected'" class="cell-sub">{{ row.toolCount || 0 }} 个工具</span>
                 <span v-else-if="row.enabled && row.reconnectAttempts" class="cell-sub">重连 {{ row.reconnectAttempts }} 次</span>
+                <span v-if="row.missingEnv?.length" class="cell-sub mcp-error">
+                  缺 {{ row.missingEnv.join('、') }}
+                </span>
               </div>
             </template>
           </el-table-column>
-          <el-table-column label="最近错误" min-width="180">
+          <el-table-column label="工具" width="76" align="center">
+            <template #default="{ row }">
+              <el-button
+                v-if="row.tools?.length" text type="primary" size="small" class="mcp-tools-button"
+                @click="openMcpTools(row.name, row.tools, row.description || '')"
+              >{{ row.tools.length }} 个</el-button>
+              <span v-else class="cell-sub">{{ row.toolCount || 0 }}</span>
+            </template>
+          </el-table-column>
+          <el-table-column v-if="!isNarrow" label="最近错误" min-width="120">
             <template #default="{ row }">
               <span v-if="row.lastError" class="cell-sub mcp-error" :title="row.lastError">{{ row.lastError }}</span>
               <span v-else class="cell-sub">—</span>
             </template>
           </el-table-column>
-          <el-table-column label="连接目标" min-width="220">
+          <el-table-column v-if="!isNarrow" label="连接目标" min-width="170">
             <template #default="{ row }">
               <code class="cell-code" :title="row.transport === 'http' ? row.url || '' : [row.command, ...(row.args || [])].join(' ')">{{ row.transport === 'http' ? row.url : [row.command, ...(row.args || [])].join(' ') }}</code>
               <div v-if="row.cwd" class="cell-sub" :title="row.cwd">cwd: {{ row.cwd }}</div>
             </template>
           </el-table-column>
-          <el-table-column label="审批 / 必需" width="130">
+          <el-table-column v-if="!isNarrow" label="审批 / 必需" width="110">
             <template #default="{ row }">
               <el-tag size="small" effect="plain" :type="row.requireApproval ? 'warning' : 'info'">
                 {{ row.requireApproval ? '需审批' : '免审' }}
@@ -2537,7 +2593,7 @@ function emptyDescription(kind: TabName) {
               <el-tag v-if="row.required" size="small" type="danger" effect="plain" style="margin-left: 4px">必需</el-tag>
             </template>
           </el-table-column>
-          <el-table-column label="启用" width="78" align="center">
+          <el-table-column label="启用" width="66" align="center">
             <template #default="{ row }">
               <el-switch
                 :model-value="row.enabled" :loading="switching.has(`mcp:${row.name}`)"
@@ -2545,7 +2601,7 @@ function emptyDescription(kind: TabName) {
               />
             </template>
           </el-table-column>
-          <el-table-column label="操作" width="216" fixed="right" align="right">
+          <el-table-column label="操作" :width="isNarrow ? 168 : 186" :fixed="isNarrow ? false : 'right'" align="right">
             <template #default="{ row }">
               <PermissionButton
                 code="mcp.test" text size="small" :icon="Connection"
@@ -3547,7 +3603,13 @@ function emptyDescription(kind: TabName) {
                   <el-form-item label="草稿测试">
                     <div class="mcp-test-row">
                       <el-button :icon="Connection" :loading="testingMcpDraft" @click="testMcpDraft">测试连接</el-button>
-                      <span v-if="mcpDraftTest?.ok" class="cell-sub">成功：{{ mcpDraftTest.toolCount || 0 }} 个工具</span>
+                      <span v-if="mcpDraftTest?.ok" class="cell-sub">
+                        成功：{{ mcpDraftTest.toolCount || 0 }} 个工具
+                        <el-button
+                          v-if="mcpDraftTest.tools?.length" text type="primary" size="small"
+                          @click="openMcpTools(mcpForm.name || '草稿', mcpDraftTest.tools, '保存前草稿测试结果')"
+                        >查看</el-button>
+                      </span>
                       <span v-else-if="mcpDraftTest && !mcpDraftTest.ok" class="cell-sub mcp-error">{{ mcpDraftTest.error }}</span>
                     </div>
                   </el-form-item>
@@ -3918,6 +3980,49 @@ function emptyDescription(kind: TabName) {
         </el-button>
       </template>
     </el-dialog>
+
+    <el-drawer
+      v-model="mcpToolsVisible" class="mcp-tools-drawer"
+      :size="isNarrow ? '100%' : '620px'" :with-header="false" append-to-body destroy-on-close
+    >
+      <div class="drawer-shell">
+        <div class="drawer-head">
+          <div>
+            <div class="drawer-eyebrow">MCP 工具 · 共 {{ mcpToolsList.length }} 个</div>
+            <h2>{{ mcpToolsServer }}</h2>
+            <p class="cell-sub">{{ mcpToolsDescription || '连接成功后从 tools/list 读取的工具清单' }}</p>
+          </div>
+          <div class="drawer-head-actions">
+            <el-button text :icon="Close" @click="mcpToolsVisible = false">关闭</el-button>
+          </div>
+        </div>
+        <div class="drawer-body">
+          <el-alert
+            type="info" :closable="false" show-icon
+            title="工具名带服务器前缀，智能体绑定后按此名称调用；展开可查看说明与参数 schema。"
+          />
+          <el-collapse v-model="mcpToolsExpanded" class="mcp-tool-list">
+            <el-collapse-item v-for="tool in mcpToolsList" :key="tool.name" :name="tool.name">
+              <template #title>
+                <div class="mcp-tool-title">
+                  <code>{{ tool.exposedName }}</code>
+                  <span class="cell-sub">{{ mcpToolParamCount(tool) }} 个参数</span>
+                </div>
+              </template>
+              <div class="mcp-tool-body">
+                <div class="mcp-tool-meta">
+                  <span class="cell-sub">远端名</span>
+                  <code>{{ tool.name }}</code>
+                </div>
+                <p class="mcp-tool-desc">{{ tool.description || '（该工具未提供说明）' }}</p>
+                <div class="cell-sub">输入参数 schema</div>
+                <pre class="mcp-tool-schema">{{ prettySchema(tool.inputSchema) }}</pre>
+              </div>
+            </el-collapse-item>
+          </el-collapse>
+        </div>
+      </div>
+    </el-drawer>
 
     <el-dialog
       v-model="importVisible" class="import-dialog" width="min(600px, 94vw)"

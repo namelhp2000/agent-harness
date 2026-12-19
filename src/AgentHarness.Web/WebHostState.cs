@@ -134,6 +134,9 @@ public sealed class WebHostState : IAsyncDisposable
     /// <summary>共享 MCP 连接宿主（跨智能体复用、热重载按引用计数释放）。</summary>
     public McpServerHost McpHost => this._mcpHost;
 
+    /// <summary>MCP 工具清单展示缓存（连接/测试成功后写入，管理页读取）。</summary>
+    public McpToolCache McpTools { get; } = new();
+
     /// <summary>默认档案的模型连接（兼容旧调用方）。</summary>
     public ModelConnection Model => this._defaultEntry.Profile.Model;
 

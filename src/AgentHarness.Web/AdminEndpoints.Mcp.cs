@@ -43,7 +43,7 @@ public static partial class AdminApi
                 running,
                 npxAvailable = McpCommandResolver.IsAvailable("npx"),
                 npxPath = ResolveNpxPath(),
-                servers = rows.Select(row => ToDto(row, statuses)).ToList(),
+                servers = rows.Select(row => ToDto(row, state, statuses)).ToList(),
             });
         });
 
@@ -74,7 +74,7 @@ public static partial class AdminApi
 
             McpServerConfigEntity entity = BuildMcpEntity(request, existing: null, name, state.RepoRoot, "manual");
             await repo.InsertAsync(entity);
-            return await ApplyAndRespondAsync(state, "MCP 服务器已创建", ToDto(entity, BuildMcpStatuses(state).Statuses));
+            return await ApplyAndRespondAsync(state, "MCP 服务器已创建", ToDto(entity, state));
         });
 
         app.MapPut("/api/admin/mcp-servers/{name}", async (string name, McpServerUpsertRequest request) =>
@@ -100,7 +100,8 @@ public static partial class AdminApi
             McpServerConfigEntity entity = BuildMcpEntity(request, existing, name, state.RepoRoot, existing.Source);
             await repo.UpdateAsync(entity);
             state.McpHost.ClearFailures(name);
-            return await ApplyAndRespondAsync(state, "MCP 服务器已更新", ToDto(entity, BuildMcpStatuses(state).Statuses));
+            state.McpTools.Remove(name);
+            return await ApplyAndRespondAsync(state, "MCP 服务器已更新", ToDto(entity, state));
         });
 
         // 删除 MCP 服务器：先从数据库智能体的白名单移除，再删配置并热重载，
@@ -177,18 +178,33 @@ public static partial class AdminApi
                 return Results.NotFound(new { error = $"MCP 服务器 '{name}' 不存在。" });
             }
 
-            existing.Enabled = request.Enabled ?? !existing.Enabled;
+            bool target = request.Enabled ?? !existing.Enabled;
+            if (target)
+            {
+                // 缺必需环境变量时不允许启用：否则每次热重载都会拉起子进程并失败，状态与日志都不可读。
+                string? missingEnv = McpEnvironmentInspector.DescribeMissing(ToClientConfig(existing, state.RepoRoot));
+                if (missingEnv is not null)
+                {
+                    return Invalid(new List<string> { missingEnv, "请先在服务器配置中填写环境变量，或改回停用。" });
+                }
+            }
+
+            existing.Enabled = target;
             existing.UpdatedAt = DateTime.UtcNow;
             await repo.UpdateAsync(existing);
             if (existing.Enabled)
             {
                 state.McpHost.ClearFailures(name);
             }
+            else
+            {
+                state.McpTools.Remove(name);
+            }
 
             return await ApplyAndRespondAsync(
                 state,
                 existing.Enabled ? "MCP 服务器已启用，正在建立连接" : "MCP 服务器已禁用，连接与工具已释放",
-                ToDto(existing, BuildMcpStatuses(state).Statuses));
+                ToDto(existing, state));
         });
 
         // 测试已保存配置：直接建立一次连接并拉取工具清单，不写库。
@@ -210,7 +226,7 @@ public static partial class AdminApi
                 string.Equals(item.Name, name, StringComparison.OrdinalIgnoreCase)) ??
                 ToClientConfig(existing, state.RepoRoot);
             state.McpHost.ClearFailures(name);
-            return await TestMcpConnectionAsync(config, state.Logger, cancellationToken);
+            return await TestMcpConnectionAsync(state, config, state.Logger, cancellationToken);
         });
 
         // 表单草稿测试：保存前验证 command/args/cwd，不落库、不改变运行中的连接。
@@ -230,7 +246,7 @@ public static partial class AdminApi
 
             McpServerConfig config = ToClientConfig(BuildDraftEntity(request, name, state.RepoRoot), state.RepoRoot);
             state.McpHost.ClearFailures(name);
-            return await TestMcpConnectionAsync(config, state.Logger, cancellationToken);
+            return await TestMcpConnectionAsync(state, config, state.Logger, cancellationToken);
         });
 
         // mcpServers JSON 导入：先预览（校验名称/命令/参数/重名），确认后再批量写入。
@@ -351,12 +367,29 @@ public static partial class AdminApi
         => McpCommandResolver.TryResolve("npx", out string? path) ? path : null;
 
     private static async Task<IResult> TestMcpConnectionAsync(
+        WebHostState state,
         McpServerConfig config,
         AgentHarness.Core.Diagnostics.IHarnessLogger logger,
         CancellationToken cancellationToken)
     {
         int timeoutSeconds = Math.Clamp(config.TimeoutSeconds, 1, 3600);
         var stopwatch = System.Diagnostics.Stopwatch.StartNew();
+
+        // 缺必需环境变量时直接返回可读错误，不拉进程。
+        string? missingEnv = McpEnvironmentInspector.DescribeMissing(config);
+        if (missingEnv is not null)
+        {
+            return Results.Json(new
+            {
+                ok = false,
+                configured = false,
+                server = config.Name,
+                error = missingEnv,
+                missingEnv = McpEnvironmentInspector.FindMissing(config).Select(item => item.Key).ToList(),
+                durationMs = 0,
+            }, statusCode: StatusCodes.Status400BadRequest);
+        }
+
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         timeout.CancelAfter(TimeSpan.FromSeconds(timeoutSeconds));
         try
@@ -364,6 +397,7 @@ public static partial class AdminApi
             await using McpClient client = await McpClient.ConnectAsync(config, logger, timeout.Token);
             IReadOnlyList<McpToolInfo> tools = await client.ListToolsAsync(timeout.Token);
             stopwatch.Stop();
+            state.McpTools.Update(config.Name, tools);
             return Results.Ok(new
             {
                 ok = true,
@@ -371,10 +405,7 @@ public static partial class AdminApi
                 transport = config.Transport,
                 durationMs = (int)stopwatch.ElapsedMilliseconds,
                 toolCount = tools.Count,
-                tools = tools.Select(tool => tool.Name)
-                    .OrderBy(tool => tool, StringComparer.OrdinalIgnoreCase)
-                    .Take(50)
-                    .ToList(),
+                tools = BuildToolDtos(config.Name, tools),
                 serverName = client.ServerNameFromServer,
                 serverVersion = client.ServerVersion,
                 protocolVersion = client.ProtocolVersion,
@@ -402,6 +433,22 @@ public static partial class AdminApi
         }
     }
 
+    /// <summary>与运行时一致的暴露名 + 说明 + 输入 schema，供管理页展开查看。</summary>
+    private static List<AdminMcpToolDto> BuildToolDtos(string serverName, IEnumerable<McpToolInfo> tools)
+        => tools
+            .OrderBy(tool => tool.Name, StringComparer.OrdinalIgnoreCase)
+            .Select(tool => new AdminMcpToolDto(
+                tool.Name,
+                McpToolLoader.ExposedName(serverName, tool.Name),
+                tool.Description,
+                tool.InputSchema?.GetRawText()))
+            .ToList();
+
+    private static List<AdminMcpToolDto> BuildToolDtos(IEnumerable<McpToolSnapshot> tools)
+        => tools
+            .Select(tool => new AdminMcpToolDto(tool.Name, tool.ExposedName, tool.Description, tool.InputSchema))
+            .ToList();
+
     /// <summary>聚合所有档案与共享宿主里的连接，得到每个服务器的运行状态。</summary>
     private static (Dictionary<string, McpRuntimeStatus> Statuses, List<string> Running) BuildMcpStatuses(WebHostState state)
     {
@@ -410,6 +457,12 @@ public static partial class AdminApi
 
         void Add(string name, McpClient client)
         {
+            // 连接存活时同步工具清单到展示缓存；断线后仍能看到“上次发现的方法”。
+            if (client.Tools.Count > 0)
+            {
+                state.McpTools.Update(name, client.Tools);
+            }
+
             if (!statuses.TryGetValue(name, out McpRuntimeStatus? current) ||
                 current.Status != "connected")
             {
@@ -702,8 +755,12 @@ public static partial class AdminApi
     private static McpServerConfigEntity BuildDraftEntity(McpServerUpsertRequest request, string name, string repoRoot)
         => BuildMcpEntity(request, existing: null, name, repoRoot, "manual");
 
+    private static AdminMcpServerDto ToDto(McpServerConfigEntity entity, WebHostState state)
+        => ToDto(entity, state, BuildMcpStatuses(state).Statuses);
+
     private static AdminMcpServerDto ToDto(
         McpServerConfigEntity entity,
+        WebHostState state,
         IReadOnlyDictionary<string, McpRuntimeStatus> statuses)
     {
         Dictionary<string, string> env = Deserialize(
@@ -713,6 +770,26 @@ public static partial class AdminApi
             entity.HeadersJson,
             new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase));
         statuses.TryGetValue(entity.Name, out McpRuntimeStatus? status);
+
+        // 缺必需环境变量的服务器统一显示“待配置”，并给出缺哪个变量，而不是进程启动失败。
+        McpServerConfig config = ToClientConfig(entity, state.RepoRoot);
+        IReadOnlyList<McpEnvironmentInspector.MissingEnv> missing = McpEnvironmentInspector.FindMissing(config);
+        List<string> missingKeys = missing.Select(item => item.Key).ToList();
+        string? missingMessage = missing.Count == 0 ? null : McpEnvironmentInspector.DescribeMissing(config);
+        string statusText = status?.Status ?? (entity.Enabled ? "disconnected" : "stopped");
+        if (missing.Count > 0 && statusText != "connected")
+        {
+            statusText = "needs_config";
+        }
+
+        // 工具清单：优先进程内缓存（活着时每次列表都会刷新），其次运行状态里的数量。
+        List<AdminMcpToolDto> tools = BuildToolDtos(state.McpTools.Get(entity.Name));
+        int toolCount = status?.ToolCount ?? 0;
+        if (tools.Count > 0)
+        {
+            toolCount = tools.Count;
+        }
+
         return new AdminMcpServerDto(
             entity.Name,
             entity.Transport,
@@ -738,12 +815,15 @@ public static partial class AdminApi
             entity.ReconnectBaseDelayMs,
             entity.ReconnectMaxDelayMs,
             entity.MaxOutputChars,
-            status?.Status ?? (entity.Enabled ? "disconnected" : "stopped"),
-            status?.ToolCount ?? 0,
-            status?.LastError,
+            statusText,
+            toolCount,
+            status?.LastError ?? missingMessage,
             status?.LastConnectedAt,
             status?.ReconnectAttempts ?? 0,
-            entity.Description);
+            entity.Description,
+            missingKeys,
+            tools,
+            state.McpTools.GetUpdatedAt(entity.Name));
     }
 
     private static async Task<McpImportPreview> PreviewMcpImportAsync(WebHostState state, McpImportRequest request)

@@ -42,6 +42,13 @@ internal static partial class SelfTestRunner
         Assert(tools.Count >= 3, $"示例服务器应提供至少 3 个工具，实际 {tools.Count}");
         Assert(tools.Any(t => t.Name == "get_current_time"), "应包含 get_current_time 工具");
 
+        // 管理页依赖这次缓存的完整清单（名称 / 说明 / 参数 schema），不能只有数量。
+        Assert(client.Tools.Count == tools.Count, "客户端应缓存最新 tools/list 结果。");
+        McpToolInfo wordCount = client.Tools.First(tool => tool.Name == "word_count");
+        Assert(!string.IsNullOrWhiteSpace(wordCount.Description), "工具应带说明。");
+        Assert(wordCount.InputSchema is not null, "工具应带输入参数 schema。");
+        Assert(client.ToolsFetchedAt is not null, "应记录工具清单的发现时间。");
+
         McpToolResult result = await client.CallToolAsync(
             "word_count", JsonDocument.Parse("""{"text":"hello harness world"}""").RootElement.Clone());
         Assert(!result.IsError, $"word_count 调用失败：{result.Text}");
@@ -557,6 +564,131 @@ internal static partial class SelfTestRunner
         }
 
         Assert(cached, "连续装配同一失败配置应命中失败缓存，避免重复拉起进程。");
+    }
+
+    /// <summary>
+    /// Windows 命令解析：npx/npm 是 .cmd 垫片，必须按 PATHEXT 解析成 .cmd/.exe，
+    /// 不能返回无扩展名的同名文件；.cmd/.bat 需经 cmd.exe 包装。
+    /// 用注入的 isWindows/PATHEXT/存在性判断，任意宿主都能验证 Windows 语义。
+    /// </summary>
+    private static Task TestMcpCommandResolutionAsync()
+    {
+        // 模拟 Node 安装目录：同时存在无扩展名 npx（旧 bug 会选中它）与 npx.cmd。
+        var windowsFiles = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        {
+            @"C:\Program Files\nodejs\npx",
+            @"C:\Program Files\nodejs\npx.cmd",
+            @"C:\Program Files\nodejs\npx.ps1",
+            @"C:\other\npx.bat",
+        };
+        bool Exists(string path) => windowsFiles.Contains(path);
+        // 真实 Node 安装目录排在 PATH 前面；同一目录里 npx（无扩展名脚本）与 npx.cmd 并存。
+        const string PathValue = @"C:\Program Files\nodejs;C:\other";
+        const string PathExt = ".COM;.EXE;.BAT;.CMD";
+
+        bool ok = McpCommandResolver.TryResolveOnPlatform(
+            "npx", PathValue, isWindows: true, PathExt, Exists, out string? resolved);
+        Assert(ok, "Windows 下应解析到 npx 的批处理垫片。");
+        Assert(
+            string.Equals(resolved, @"C:\Program Files\nodejs\npx.cmd", StringComparison.OrdinalIgnoreCase),
+            $"应优先命中带空格目录下的 npx.cmd，实际 {resolved}");
+
+        // 显式扩展名只认自身：npx.ps1 不是可直接执行的批处理，应按给定名字返回。
+        ok = McpCommandResolver.TryResolveOnPlatform(
+            @"C:\Program Files\nodejs\npx.ps1", PathValue, true, PathExt, Exists, out resolved);
+        Assert(ok && resolved!.EndsWith("npx.ps1", StringComparison.OrdinalIgnoreCase),
+            $"显式扩展名应原样命中，实际 {resolved}");
+
+        // 显式路径缺扩展名时应按 PATHEXT 补齐（含空格目录）。
+        ok = McpCommandResolver.TryResolveOnPlatform(
+            @"C:\Program Files\nodejs\npx", PathValue, true, PathExt, Exists, out resolved);
+        Assert(ok && resolved!.EndsWith("npx.cmd", StringComparison.OrdinalIgnoreCase),
+            $"显式路径应补齐 .cmd，实际 {resolved}");
+
+        // 非 Windows 只接受原样命令，不追加扩展名。
+        ok = McpCommandResolver.TryResolveOnPlatform("npx", "/usr/local/bin", false, PathExt, Exists, out resolved);
+        Assert(!ok, "Linux/macOS 不应把 npx 解析成 Windows 扩展名。");
+
+        Assert(McpCommandResolver.RequiresCommandShell(@"C:\Program Files\nodejs\npx.cmd", true),
+            "Windows 下 .cmd 必须经 cmd.exe 启动。");
+        Assert(McpCommandResolver.RequiresCommandShell(@"C:\Program Files\nodejs\npx.bat", true), ".bat 同样需要 cmd.exe。");
+        Assert(!McpCommandResolver.RequiresCommandShell(@"C:\Program Files\nodejs\npx.exe", true), ".exe 应直接启动。");
+        Assert(!McpCommandResolver.RequiresCommandShell("/usr/bin/npx", false), "非 Windows 不需要命令解释器。");
+
+        string commandLine = McpCommandResolver.BuildCommandShellArguments(
+            @"C:\Program Files\nodejs\npx.cmd",
+            ["-y", "@modelcontextprotocol/server-memory"]);
+        Assert(
+            commandLine == "/d /v:off /s /c \"\"C:\\Program Files\\nodejs\\npx.cmd\" \"-y\" \"@modelcontextprotocol/server-memory\"\"",
+            $"cmd.exe 包装参数不符合预期：{commandLine}");
+
+        // %VAR% 会被 cmd 展开、引号会终止引用段，二者必须显式拒绝而不是静默拼接。
+        bool rejectedPercent = false;
+        try
+        {
+            McpCommandResolver.BuildCommandShellArguments(@"C:\nodejs\npx.cmd", ["%PATH%"]);
+        }
+        catch (InvalidOperationException ex)
+        {
+            rejectedPercent = ex.Message.Contains("百分号", StringComparison.Ordinal);
+        }
+
+        Assert(rejectedPercent, "含百分号的参数应被拒绝。");
+        bool rejectedQuote = false;
+        try
+        {
+            McpCommandResolver.BuildCommandShellArguments(@"C:\nodejs\npx.cmd", ["say \"hi\""]);
+        }
+        catch (InvalidOperationException ex)
+        {
+            rejectedQuote = ex.Message.Contains("双引号", StringComparison.Ordinal);
+        }
+
+        Assert(rejectedQuote, "含双引号的参数应被拒绝。");
+        return Task.CompletedTask;
+    }
+
+    /// <summary>缺必需 env：识别 ${VAR} 占位符，并在拉起进程前给出“缺少环境变量”的可读错误。</summary>
+    private static async Task TestMcpEnvironmentGuardAsync(IHarnessLogger logger)
+    {
+        var config = new McpServerConfig
+        {
+            Name = "slack-like",
+            Command = "npx",
+            Args = ["-y", "@modelcontextprotocol/server-slack"],
+            Env = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+            {
+                ["SLACK_BOT_TOKEN"] = "${HARNESS_TEST_MISSING_SLACK_TOKEN}",
+                ["SLACK_TEAM_ID"] = "${HARNESS_TEST_MISSING_SLACK_TEAM}",
+            },
+        };
+
+        IReadOnlyList<McpEnvironmentInspector.MissingEnv> missing = McpEnvironmentInspector.FindMissing(config);
+        Assert(missing.Count == 2, $"应识别 2 个缺失环境变量，实际 {missing.Count}");
+        Assert(missing.Any(item => item.Key == "HARNESS_TEST_MISSING_SLACK_TOKEN"), "应报告缺失的 token 变量");
+        string? description = McpEnvironmentInspector.DescribeMissing(config);
+        Assert(description is not null && description.Contains("缺少环境变量", StringComparison.Ordinal),
+            $"应给出可读的缺配置提示：{description}");
+
+        // 变量存在时不报缺；空值仍视为待配置。
+        IReadOnlyList<McpEnvironmentInspector.MissingEnv> present = McpEnvironmentInspector.FindMissing(
+            config, key => key == "HARNESS_TEST_MISSING_SLACK_TOKEN" ? "xoxb-present" : null);
+        Assert(present.Count == 1 && present[0].Key == "HARNESS_TEST_MISSING_SLACK_TEAM",
+            "已提供的变量不应再报缺失。");
+
+        // 真实连接路径：命令不存在也不应该走到“进程启动失败”，而是先报缺配置。
+        bool readable = false;
+        try
+        {
+            await McpClient.ConnectAsync(config, logger);
+        }
+        catch (McpConnectionException ex)
+        {
+            readable = ex.Message.Contains("缺少环境变量", StringComparison.Ordinal) &&
+                       ex.Message.Contains("HARNESS_TEST_MISSING_SLACK_TOKEN", StringComparison.Ordinal);
+        }
+
+        Assert(readable, "缺 required env 时应先给出缺配置错误，而不是进程启动错误。");
     }
 
     private static async Task WaitUntilAsync(Func<bool> condition, TimeSpan timeout)
