@@ -1812,3 +1812,41 @@ search.py (JSON ~1.4KB)
 2. 单条 spill 文件上限 1MB、捕获硬上限 2MB，超出部分仍会截断并标注；
 3. 外部搜索源可用性受网络/代理影响，失败时脚本返回 `count=0` 与 `error`（非截断问题）；
 4. 前端历史恢复只渲染结果文本（含元数据），不回填 `truncated/spillId` 徽标（下一轮可补）。
+
+## 34. 对话页交互层：终态一致性与信息层级（2026-12-19，起点 HEAD `8e3b53f`）
+
+本轮只改前端表现层与事件消费，不动 `/api/chat` 的 SSE 事件名、字段、持久化结构、主题变量与 RBAC。
+
+### 34.1 事件到 UI 状态
+
+| SSE 事件 | 前端状态 | 展示 |
+| --- | --- | --- |
+| `run_start` / `reasoning_delta` / `delta` | `timeline` 末尾 assistant 草稿 | 思考胶囊（运行中脉冲点，正文限高滚动）+ 正文 Markdown |
+| `tool_start` / `tool_end` | `timeline` 中 `type=tool` | 连续工具合并为 `ToolTimeline`；组头显示次数、工具名摘要、状态计数、≥100ms 才显示总耗时 |
+| `approval_required` | `approvalQueue`（仅 `running=true` 接收） | 审批弹窗；终态清空 |
+| `user_input_required` / `elicitation_required` | `elicitationQueue`（仅 `running=true` 接收） | 反问卡片；刷新恢复走 `restoreElicitation`，不受该限制 |
+| `error` / `cancelled` / `run_complete` | `finishRun` | 运行卡终态 + 错误 note（含“重试本轮”） |
+
+### 34.2 终态一致性规则
+
+1. `finishRun(status)` 统一清理 `approvalQueue`、`elicitationQueue`、草稿与提交中态，避免取消/失败后弹窗或卡片滞留。
+2. `send()` 与 `resumeAfterElicitation()` 的 `finally` 在流结束后再清一次，覆盖“取消与晚到挂起事件”的竞争窗口。
+3. `stop()` 先调 `/api/sessions/{id}/cancel`，再 abort 本地流，随后立即把 `running` 置 false；此后到达的 `approval_required` / `elicitation_required` 被直接丢弃。
+4. 审批弹窗只在 `running=true` 时可见；刷新恢复的待答问题仍通过会话详情回填。
+
+### 34.3 静态资源构建顺序（排障要点）
+
+`Program.cs:73` 把 `WebRootPath` 固定为 `AppContext.BaseDirectory/wwwroot`（即 `bin/Debug/net11.0/wwwroot`）。因此前端改动必须：
+
+```bash
+cd frontend && npm run build     # 产物写入 src/AgentHarness.Web/wwwroot
+dotnet build AgentHarness.sln    # 再复制到 bin/.../wwwroot
+```
+
+只 `npm run build` 而不 `dotnet build` 时，浏览器仍会拿到 bin 下的旧 bundle（本轮排障即由此发现）。
+
+### 34.4 不变项
+
+- SSE 事件名/字段、`/api/sessions`、`/api/approvals`、`/api/chat` 请求体均未变；
+- 主题（`html.dark` + CSS 变量）与 `web.chat.*` 开关行为未变；
+- 工具卡参数/结果、spill 徽标与 `read_tool_result` 语义未变。

@@ -5370,3 +5370,85 @@ C8 暴露并修复了一个真实不一致：MCP 服务器未置 `isError` 只�
 2. 第三方搜索引擎限流/代理不稳定导致 `count=0`（属外部可用性，不是截断）；
 3. HTML 正文抽取（当前只保证不丢内容，不把 `<script>` 清洗成语义正文）；
 4. 前端历史恢复不回填 `truncated/spillId` 徽标（结果文本内含元数据）。
+
+## 77. 对话页三轮 UI 验证（2026-12-19，起点 HEAD `8e3b53f`）
+
+环境：Linux，.NET SDK 11，Web `http://127.0.0.1:5170`，Playwright + Chromium 真实渲染。
+模型：Mock（`mock`，离线确定性）用于工具/审批/反问/spill/重试；本地 OpenAI 兼容 stub（`/tmp/stub_ui.py`，输出 reasoning + 代码块 + 表格）用于思考/长内容/暗色/窄屏。
+
+### 77.1 命令
+
+```bash
+cd frontend && npm run build
+dotnet build AgentHarness.sln
+
+# Mock 实例（审批超时 8s）
+HARNESS_ADMIN_PASSWORD='Admin12345!' \
+HARNESS_CFG__Seed__AdminMustChangePassword=false \
+HARNESS_CFG__Web__ApprovalTimeoutSeconds=8 \
+HARNESS_CFG__Database__ConnectionString='Data Source=/tmp/ui-visual.db' \
+  dotnet run --project src/AgentHarness.Web --no-build --urls http://127.0.0.1:5170
+
+python3 scripts/e2e_chat_ui.py --round 1   # Mock
+python3 scripts/e2e_chat_ui.py --round 2   # stub（代码块/表格）
+python3 scripts/e2e_chat_ui.py --round 3   # Mock
+python3 scripts/e2e_harness_v3.py --round 1|2|3
+```
+
+### 77.2 第一轮：功能主流程（15/15）
+
+| 用例 | 结果 | 说明 |
+| --- | --- | --- |
+| U01/U02 发送与流式 | PASS | 用户气泡 + 助手非空正文 |
+| U03/U04 工具组 | PASS | 收起态可见 `demo__get_current_time` 与“成功 1”，展开出卡片 |
+| U05/U06 审批 | PASS | 写文件触发弹窗；点“允许”后仅 1 张卡且状态成功 |
+| U07/U08 反问 | PASS | 选项渲染；提交后继续本轮并结束 |
+| U09/U10 附件 | PASS | 图片进入待发送列表，发送后消息渲染 |
+| U11 切换会话 | PASS | 标题与历史更新 |
+| U12/U13 滚动跟随 | PASS | 向上翻阅出现“回到底部”，点击恢复贴底 |
+| U14/U15 取消 | PASS | 停止后“已请求停止本轮运行” + 运行卡“已取消”；挂起反问/审批不残留 |
+
+### 77.3 第二轮：边界（12/12）
+
+| 用例 | 结果 | 说明 |
+| --- | --- | --- |
+| U20/U21 超长消息 | PASS | 2600+ 字出现“展开全文”，展开后变“收起” |
+| U22/U23 代码块 | PASS | 语言标签 + 复制按钮，点击反馈“已复制” |
+| U24 表格 | PASS | `.table-wrap` 可横向滚动，表格宽 644px（≥420px 最小宽） |
+| U25/U26 思考 | PASS | 默认 `aria-expanded=false` 胶囊；展开后正文可见 |
+| U27 快速切换 | PASS | 5 次来回切换无 console 错误 |
+| U28 暗色 | PASS | `html.dark` 生效 |
+| U29/U30/U31 390 窄屏 | PASS | 无横向溢出（390/390）；会话抽屉可开 |
+
+### 77.4 第三轮：全量回归（10/10）
+
+| 用例 | 结果 | 说明 |
+| --- | --- | --- |
+| U40 分页 | PASS | `/api/admin/users?page=1&pageSize=5` 返回 total/page/pageSize |
+| U41 历史回放 | PASS | 刷新后按标题检索并回放消息与工具组 |
+| U42/U43 断流重试 | PASS | 拦截 `/api/chat` 失败 → 错误 note + “重试本轮”；取消拦截后重试成功 |
+| U44/U45 spill | PASS | 320 个长文件名 → “可读取”徽标 + 原始/保留字符数说明 |
+| U46 通知 | PASS | 通知抽屉可打开 |
+| U47 主题 | PASS | 亮/暗切换均生效 |
+| U48/U49 RBAC | PASS | viewer 无“用户管理”，可进对话页 |
+
+### 77.5 harness 级回归
+
+`python3 scripts/e2e_harness_v3.py --round 1|2|3` 各 3/3（前缀稳定、spill 落盘、取消原因、断流终态、父取消传播、终态兼容、跨会话前缀、路径安全、并发取消）。
+
+### 77.6 本轮发现并修复的问题
+
+1. **取消后反问卡片残留**：晚到的 `elicitation_required` 在 `stop()` 之后重新入队。修复：终态与流结束统一清理 + 非运行中丢弃挂起事件（`App.vue`）。
+2. **审批弹窗可能在取消后重现**：同一原因；审批可见性增加 `running` 门槛。
+3. **工具组收起后无上下文**：组头只有次数/耗时/成功数；补工具名摘要，并对 <100ms 耗时降噪。
+4. **长会话标题被截成一句**：改两行截断 + 原文 tooltip。
+5. **窄屏表格被压扁**：表格最小宽度 420px，容器内横向滚动。
+6. **错误后无重试入口**：错误 note 增加“重试本轮”。
+7. **静态资源未更新**（排障）：`WebRootPath` 指向 `bin/.../wwwroot`，`npm run build` 后需再 `dotnet build`。
+
+### 77.7 未验证项（不计入通过）
+
+1. 真实模型（OpenAI/DeepSeek/Azure）下的思考格式、表格与代码块渲染差异（无凭据）；
+2. 第三方远程 MCP 与真实网络搜索在 UI 的延迟/错误表现；
+3. 极端长会话（>2000 条）下的滚动与渲染性能（未做压测）；
+4. 消息级“从某条重放/分支”重试（当前为重发上一条输入）。

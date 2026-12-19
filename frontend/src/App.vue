@@ -94,13 +94,16 @@ let elicitTimer: number | null = null
 let unreadTimer: number | null = null
 
 let assistantDraft: string | null = null
+/** 最近一次用户输入：断流/失败时用于“重试本轮”，避免用户重新输入。 */
+const retryText = ref('')
 let abortController: AbortController | null = null
 let sequence = 0
 let runStartedAt = 0
 let liveRunId: string | null = null
 const nowId = (prefix: string) => `${prefix}-${Date.now()}-${sequence++}`
 
-const activeApproval = computed(() => approvalQueue.value[0])
+/** 审批卡片：本轮运行中才展示，避免取消/断流后残留的审批请求继续弹窗。 */
+const activeApproval = computed(() => (running.value ? approvalQueue.value[0] : undefined))
 /** 反问卡片：一次只展示一个，按到达顺序排队。 */
 const activeElicitation = computed(() => elicitationQueue.value[0])
 /** 当前卡片的题目列表（1-5 题）。 */
@@ -838,6 +841,7 @@ async function send() {
   input.value = ''
   pendingImages.value = []
   imageError.value = ''
+  if (message) retryText.value = message
   timeline.value.push({ id: nowId('user'), type: 'user', text: message, images: images.length ? images : undefined })
   assistantDraft = null
   liveRunId = null
@@ -869,10 +873,19 @@ async function send() {
     running.value = false
     abortController = null
     assistantDraft = null
+    // 流已结束：晚到的挂起事件（取消/断流竞争）不再展示。
+    clearPendingInteractions()
     await refreshSessions()
     await refreshBackgroundTasks()
     void panelRef.value?.refreshCheckpoints()
   }
+}
+
+/** 断流/失败后的显式重试：用上一条用户输入重新发起同一会话的一轮运行。 */
+function retryLast() {
+  if (running.value || !retryText.value) return
+  input.value = retryText.value
+  void send()
 }
 
 function stop() {
@@ -882,6 +895,8 @@ function stop() {
   abortController?.abort()
   markRunningToolsCancelled()
   finishRun('cancelled')
+  // 立即结束运行态：晚到的挂起事件按“非运行中”丢弃。
+  running.value = false
   addNote('已请求停止本轮运行。', 'warning')
 }
 
@@ -894,8 +909,19 @@ function markRunningToolsCancelled() {
   }
 }
 
+/** 本轮终态：清空挂起的审批与反问，避免取消/失败后弹窗或卡片滞留。 */
+function clearPendingInteractions() {
+  if (approvalQueue.value.length) approvalQueue.value = []
+  if (elicitationQueue.value.length) elicitationQueue.value = []
+  elicitDrafts.value = {}
+  elicitationError.value = ''
+  elicitationSubmitting.value = false
+}
+
 /** 汇总本轮统计并写入时间线；同一轮重复调用（run_complete/error）会更新同一张卡片。 */
 function finishRun(status: string, error?: string) {
+  // 本轮结束：清掉挂起的审批/反问，避免取消或失败后弹窗残留。
+  clearPendingInteractions()
   // 本轮结束：思考过程回到一行细条，正文只保留结论。
   for (const entry of timeline.value) {
     if (entry.type === 'assistant' && entry.reasoning) entry.reasoningCollapsed = true
@@ -1057,6 +1083,8 @@ function handleEvent(event: string, data: Record<string, any>) {
       break
     }
     case 'approval_required':
+      // 已停止/已结束的轮次不再接收挂起审批，避免取消后弹窗重现。
+      if (!running.value) break
       approvalQueue.value.push({
         callId: data.callId,
         name: data.name,
@@ -1072,6 +1100,8 @@ function handleEvent(event: string, data: Record<string, any>) {
       break
     case 'user_input_required':
     case 'elicitation_required':
+      // 取消/断流后晚到的挂起问题不再展示（刷新恢复走 restoreElicitation）。
+      if (!running.value) break
       pushElicitation(normalizeElicitationPrompt(data))
       break
     case 'user_input_resolved':
@@ -1559,6 +1589,8 @@ async function resumeAfterElicitation(elicitationId: string) {
     running.value = false
     abortController = null
     assistantDraft = null
+    // 流已结束：晚到的挂起事件（取消/断流竞争）不再展示。
+    clearPendingInteractions()
     await refreshSessions()
     await refreshBackgroundTasks()
   }
@@ -1893,7 +1925,7 @@ function fail(error: unknown) {
               class="session-item" :class="{ active: item.sessionId === session?.sessionId }"
               @click="openSession(item.sessionId)"
             >
-              <div class="session-title">{{ item.title }}</div>
+              <div class="session-title" :title="item.title">{{ item.title }}</div>
               <div class="session-meta">
                 <span>
                   {{ item.messageCount }} 条
@@ -1929,7 +1961,10 @@ function fail(error: unknown) {
           <span v-else-if="!online" class="chat-head-offline">连接已断开</span>
         </div>
 
-        <div ref="chatScroll" class="chat-scroll" @scroll="onScroll">
+        <div
+          ref="chatScroll" class="chat-scroll" role="region" aria-label="对话消息流"
+          tabindex="0" @scroll="onScroll"
+        >
           <div class="chat-column">
             <div v-if="!timeline.length" class="empty-state">
               <el-icon :size="42" color="var(--accent)"><MagicStick /></el-icon>
@@ -1983,6 +2018,10 @@ function fail(error: unknown) {
                 </button>
                 <div v-else-if="group.item.type === 'system'" class="note" :class="group.item.noteKind">
                   {{ group.item.text }}
+                  <button
+                    v-if="group.item.noteKind === 'error' && retryText && !running"
+                    type="button" class="note-retry" @click="retryLast"
+                  >重试本轮</button>
                 </div>
               </template>
             </template>
@@ -2143,7 +2182,7 @@ function fail(error: unknown) {
           </div>
         </div>
 
-        <button v-if="showJump" type="button" class="jump-bottom" @click="scrollToBottom">
+        <button v-if="showJump" type="button" class="jump-bottom" aria-label="回到底部查看最新内容" @click="scrollToBottom">
           <el-icon><ArrowDown /></el-icon>
           回到底部
           <span v-if="pendingNewCount" class="jump-dot">新内容</span>

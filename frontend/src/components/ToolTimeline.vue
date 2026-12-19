@@ -26,9 +26,22 @@ const failCount = computed(() => props.items.filter((item) => item.status === 'e
 const deniedCount = computed(() => props.items.filter((item) => item.status === 'denied').length)
 const cancelledCount = computed(() => props.items.filter((item) => item.status === 'cancelled').length)
 const totalDurationMs = computed(() => props.items.reduce((sum, item) => sum + (item.durationMs || 0), 0))
+/** 亚百毫秒的耗时对用户没有信息量，收起态直接省略，减少头部噪音。 */
+const showDuration = computed(() => totalDurationMs.value >= 100)
 const durationText = computed(() => (totalDurationMs.value >= 1000
   ? `${(totalDurationMs.value / 1000).toFixed(2)} s`
   : `${Math.round(totalDurationMs.value)} ms`))
+
+/** 收起态也要能看出"调了哪些工具"，避免只剩次数与成功数。 */
+const nameSummary = computed(() => {
+  const names: string[] = []
+  for (const item of props.items) {
+    const name = (item.name || '未知工具').trim()
+    if (!names.includes(name)) names.push(name)
+  }
+  if (!names.length) return ''
+  return names.length <= 2 ? names.join('、') : `${names.slice(0, 2).join('、')} 等 ${names.length} 个`
+})
 
 const visibleItems = computed(() => {
   if (open.value) return props.items
@@ -57,11 +70,13 @@ function isDiff(item: TimelineItem) {
   <div class="tool-group">
     <button
       type="button" class="tool-group-head" :aria-expanded="open"
+      :aria-label="`工具调用 ${items.length} 次${nameSummary ? `：${nameSummary}` : ''}，${hintText}`"
       @click="open = !open"
     >
       <el-icon><Tools /></el-icon>
       <span class="tool-group-title">工具调用 · {{ items.length }} 次</span>
-      <span class="tool-group-duration">{{ durationText }}</span>
+      <span v-if="nameSummary" class="tool-group-names">{{ nameSummary }}</span>
+      <span v-if="showDuration" class="tool-group-duration">{{ durationText }}</span>
       <span v-if="okCount" class="tool-group-state ok">成功 {{ okCount }}</span>
       <span v-if="failCount" class="tool-group-state error">失败 {{ failCount }}</span>
       <span v-if="deniedCount" class="tool-group-state denied">拒绝 {{ deniedCount }}</span>

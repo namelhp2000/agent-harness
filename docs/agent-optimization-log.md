@@ -371,3 +371,34 @@ python3 scripts/e2e_full_chain.py --base http://localhost:5170
   旧实现丢 490,960 字符；修复后预览 2,000 字符、spill 全文可读）。
 
 **回滚**：还原提交即可；spill 关闭时行为回到原工具截断。
+
+---
+
+## 对话页 UI/IA 优化（2026-12-19，起点 HEAD `8e3b53f`）
+
+**输入**：用户截图（思考条过重、工具组噪音且无结果、计划正文/表格溢出、会话标题截断、审批入口不明显），以及 hermes-agent / deepseek-harness 对话 UI 对比。
+
+**对比结论**（详见 `docs/chat-ui-ia.md` 第 6 节）：
+- hermes-agent 的 Web 对话实际是 xterm.js 内嵌 TUI（`web/src/pages/ChatPage.tsx:2-17`），消息/工具/审批都在 TUI（`ui-tui/src/components/streamingAssistant.tsx:14-63`、`thinking.tsx:410-479`、`prompts.tsx:84-117`）；
+- deepseek-harness 是组件化消息流（`ChatView.tsx:65-86`、`ToolRow.tsx:337-458`、`ApprovalCard.tsx:18-64`、`use-chat-scroll.ts:66-108`），工具行有 `preparing/running/ok/error/stopped` 状态与 summary；
+- 本系统缺的是信息层级与终态一致性，不是消息流协议。
+
+**改动**：
+1. 思考过程改轻量胶囊（运行点 + 字数 + 箭头），去掉重复“展开”，`prefers-reduced-motion` 兼容；
+2. 工具组头补工具名摘要，<100ms 不显示耗时，补 `aria-label`；
+3. 消息级“复制”按钮（hover/聚焦/触屏可见）；
+4. 会话标题两行截断 + 原文 tooltip；
+5. 表格最小宽度 420px，窄屏容器内横向滚动；
+6. “回到底部”移到右下角并补 `aria-label`；
+7. 终态清理：`finishRun` / `finally` 清空审批与反问队列，`stop()` 立即结束运行态，非运行中丢弃晚到挂起事件；
+8. 错误 note 增加“重试本轮”（重发上一条输入）；
+9. 消息区 `role="region"` + `tabindex="0"`，支持键盘滚动与焦点可见；
+10. 新增 `scripts/e2e_chat_ui.py`（三轮 37 项）与截图 `docs/screenshots/chat-ui-*.png`。
+
+**验证**：
+- 构建 0 警告 0 错误；
+- UI 三轮：15/15、12/12、10/10；
+- harness 回归：`e2e_harness_v3.py` 三轮各 3/3；
+- 修复 7 个问题（取消后卡片残留、审批重现、工具组无上下文、标题截断、窄屏表格、无重试入口、静态资源构建顺序）。
+
+**回滚**：仅前端表现层与事件消费改动，还原提交即回到原界面；SSE/接口/主题/RBAC 未变。

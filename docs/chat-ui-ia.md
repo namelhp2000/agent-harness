@@ -112,3 +112,53 @@
 - `MetaDto` 新增 `ChatUi`（`showTokenUsage/showRunStats/collapseToolDetails`）。
 - SSE：`tool_end` 新增 `denied` 与 `category`；其余事件保持兼容。
 - 配置：`web.chat.*` 三个布尔项，缺省值保守（展示统计、折叠工具详情）。
+
+## 6. 与 hermes-agent / deepseek-harness 的对话 UI 对比（2026-12-19）
+
+参考实现（本地只读副本 `/workspace/oss-hermes-agent`、`/workspace/oss-deepseek-harness`）：
+
+- **hermes-agent**：Web 端 `/chat` 不自研消息流，而是把真实 TUI 用 xterm.js + PTY 嵌进浏览器（`web/src/pages/ChatPage.tsx:2-17`、`L520-547`）。因此“消息流/工具卡”主要落在 TUI：流式聚合 `ui-tui/src/components/streamingAssistant.tsx:14-63`、增量 Markdown `ui-tui/src/components/streamingMarkdown.tsx:87-158`、工具调用合并 `ui-tui/src/lib/liveProgress.ts:45-80`、思考/工具折叠 `ui-tui/src/components/thinking.tsx:410-479`、审批键盘与选项 `ui-tui/src/components/prompts.tsx:84-117`、`L119-211`。Web 侧只有会话切换器与结构化推理（`web/src/components/ChatSessionList.tsx:98-179`、`L251-295`；`web/src/components/StructuredReasoning.tsx:8-58`；`web/src/lib/reasoning-markup.ts:17-43`）。
+- **deepseek-harness**：纯组件化消息流。入口 `packages/client/ui-chat/src/client/chat/ChatView.tsx:65-86`、消息行 `MessageItem.tsx:193-220`、assistant 内容 `AssistantMarkdown.tsx:57-158`、流式 block 映射 `conversation-nodes/assistant.ts:77-157`；增量 Markdown 只重解析尾部 `packages/client/ui-primitives/src/client/markdown/incremental.ts:1-39`、代码块复制 `CodeBlock.tsx:131-243`、表格横向滚动 `MarkdownText.module.css:206-236`；工具行 `packages/client/ui-tool/src/client/tool/components/ToolRow.tsx:337-458` + 状态模型 `tool-call-model.ts:167-193`；审批状态机 `packages/client/ui-approval/src/client/ApprovalCard.tsx:18-64`；滚动跟随 `use-chat-scroll.ts:66-108`；模型重试 UI `MessageItem.tsx:74-159`。
+
+逐项对照与取舍：
+
+| 维度 | 本系统（改动前） | 开源做法 | 本次处理 |
+| --- | --- | --- | --- |
+| 消息流/流式 | SSE 增量拼接后整段重渲染 Markdown | hermes 只重解析未稳定尾部；ds 以 block 增量 | 不改协议（低风险）；保留整段渲染，长正文折叠 + 代码复制 |
+| 思考展示 | 虚线框 + “字数/展开”三段信息，视觉偏重 | 两家都是轻量行/折叠块（`thinking.tsx:410-479`、`AssistantMarkdown.tsx:57-158`） | 轻量胶囊：运行点 + “思考过程 · N 字” + 箭头；运行中脉冲点 |
+| 工具卡 | 组头只有“次数/耗时/成功数”，收起后看不出调了什么 | ds 行级 `preparing/running/ok/error/stopped` 且带 summary | 组头补工具名摘要（≤2 个全列，多了“等 N 个”），<100ms 不显示耗时 |
+| 审批 | 弹窗四按钮；取消后可能残留 | ds `answered/waiting/composing` + 失败恢复；hermes 数字键/Enter/Esc | 终态清空队列；非运行中丢弃晚到审批 |
+| 反问 | 多题、逐题校验、提交中/失败可重试、回答原位回插 | 与 ds 思路一致 | 保持；补终态清理 |
+| 会话列表 | 分组 + 搜索 + 重命名 + 空态，标题单行截断 | hermes 只做切换/新建 | 标题两行截断 + 原文 tooltip |
+| 输入区 | 图片、插话、斜杠命令、停止 | ds steering/停止同构 | 不变 |
+| 滚动跟随 | 贴底才自动跟随，向上翻阅显示“回到底部” | ds `use-chat-scroll` 同策略 | 保持；按钮移到右下，避免压住正文表格 |
+| 错误/重试 | 只有错误提示 | ds 有 retry 倒计时/状态 | 错误 note 增加“重试本轮”（重发上一条输入） |
+| 可访问性 | 原生按钮；消息区不可聚焦 | ds `aria-busy`、`role=status` | 消息区 `region + tabindex`，工具组/回到底部 aria-label，`prefers-reduced-motion` |
+
+结论：本系统缺的不是消息流协议，而是**信息层级与终态一致性**——思考条过重、工具组收起后无上下文、取消后挂起卡片残留、错误后无重试入口。本轮只做这些低风险项，不重写 SSE 与存储。
+
+## 7. 本轮改动（2026-12-19）
+
+1. **思考过程**（`ChatMessage.vue` + `styles.css`）：折叠态由虚线框改为轻量胶囊；去掉重复的“展开”文案，改用箭头 + `aria-expanded`；运行中显示脉冲点，`prefers-reduced-motion` 下停用动画；展开后在左侧细线内展示正文，限高滚动。
+2. **工具组**（`ToolTimeline.vue`）：组头新增工具名摘要；总耗时 <100ms 不展示；补 `aria-label` 描述次数、工具名与展开状态。
+3. **消息操作**（`ChatMessage.vue`）：新增整条消息“复制”（hover/聚焦可见，触屏常显），代码块复制保持原实现。
+4. **会话列表**（`styles.css` + `App.vue`）：标题改两行截断并保留 `title` 原文，长标题不再一句话被截没。
+5. **表格与长内容**（`styles.css`）：表格最小宽度 420px，窄屏在 `.table-wrap` 内横向滚动而不是压扁/裁切。
+6. **回到底部**：由居中改为右下角，减少对正文表格/代码的遮挡，并补 `aria-label`。
+7. **终态一致性**（`App.vue`）：`finishRun`、`send`/`resumeAfterElicitation` 的 `finally` 统一清理审批/反问队列；`stop()` 立即结束运行态；`approval_required` / `elicitation_required` 在非运行中直接丢弃，避免取消或断流后晚到事件让弹窗/卡片重现。
+8. **错误重试**（`App.vue`）：记录上一条用户输入，错误 note 内提供“重试本轮”。
+9. **可访问性**（`App.vue` + `styles.css`）：消息区 `role="region"` + `tabindex="0"` 支持键盘滚动与可见焦点；工具组、回到底部补 `aria-label`。
+10. **构建顺序**（见 `architecture.md` 34.3）：Web 的 `WebRootPath = AppContext.BaseDirectory/wwwroot`，`npm run build` 后必须再 `dotnet build`，否则运行的是 bin 下的旧静态资源。
+
+## 8. 验证（详见 `test-report.md` 第 77 节）
+
+- 新增 `scripts/e2e_chat_ui.py --round 1|2|3`：真实 Chromium 渲染，覆盖发送/流式/思考/工具/审批/反问/附件/切换/滚动/取消（15 项）；超长消息/代码块复制/表格滚动/快速切换/暗色/390 窄屏（12 项）；历史回放/断流重试/spill/RBAC/主题/分页/通知（10 项）。
+- 结果：15/15、12/12、10/10；harness 级 `scripts/e2e_harness_v3.py` 三轮各 3/3；`dotnet build` 0 警告 0 错误。
+- 截图：`docs/screenshots/chat-ui-*.png`（审批、反问、主流程、思考、暗色、窄屏、重试、spill、通知）。
+
+## 9. 限制
+
+1. 未接真实模型（无凭据），思考/代码块/表格用本地 OpenAI 兼容 stub 验证；Mock 与 stub 的 token 统计不代表真实模型。
+2. 未实现消息流增量渲染（仍整段重渲染 Markdown），超长会话的渲染成本高于 deepseek-harness 的增量方案。
+3. 重试是“重发上一条输入”，不是从任意消息分支重放；需要后端幂等/分支语义才能做消息级 retry。
+4. 会话标题两行截断在极窄屏（<360px）仍可能显示 3 行以上，属可接受的降级。

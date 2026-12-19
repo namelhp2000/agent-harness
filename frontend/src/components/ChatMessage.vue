@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed } from 'vue'
+import { computed, ref } from 'vue'
 import { ArrowDown, ArrowRight } from '@element-plus/icons-vue'
 import type { TimelineItem } from '../types'
 import MarkdownView from './MarkdownView.vue'
@@ -17,6 +17,33 @@ const emit = defineEmits<{ (e: 'toggle-reasoning'): void }>()
 const isUser = computed(() => props.item.type === 'user')
 const reasoningOpen = computed(() => Boolean(props.item.reasoning) && !props.item.reasoningCollapsed)
 const reasoningLabel = computed(() => (props.live && !props.item.text ? '思考中…' : '思考过程'))
+const copied = ref(false)
+
+/** 整条消息复制：代码块另有独立复制按钮，这里覆盖正文整体取用。 */
+async function copyMessage() {
+  const text = props.item.text || ''
+  if (!text) return
+  let ok = false
+  try {
+    await navigator.clipboard.writeText(text)
+    ok = true
+  } catch {
+    try {
+      const area = document.createElement('textarea')
+      area.value = text
+      area.style.position = 'fixed'
+      area.style.opacity = '0'
+      document.body.appendChild(area)
+      area.select()
+      ok = document.execCommand('copy')
+      document.body.removeChild(area)
+    } catch {
+      ok = false
+    }
+  }
+  copied.value = ok
+  window.setTimeout(() => { copied.value = false }, 1600)
+}
 
 function formatBytes(bytes?: number | null) {
   if (!bytes) return ''
@@ -35,12 +62,13 @@ function formatBytes(bytes?: number | null) {
       >
         <button
           class="reasoning-head" type="button" :aria-expanded="reasoningOpen"
+          :title="reasoningOpen ? '收起思考过程' : '展开思考过程'"
           @click="emit('toggle-reasoning')"
         >
-          <el-icon><component :is="reasoningOpen ? ArrowDown : ArrowRight" /></el-icon>
+          <span v-if="live" class="reasoning-dot" aria-hidden="true" />
           <span>{{ reasoningLabel }}</span>
           <span class="reasoning-meta">{{ item.reasoning.length }} 字</span>
-          <span class="reasoning-toggle">{{ reasoningOpen ? '收起' : '展开' }}</span>
+          <el-icon class="reasoning-chevron"><component :is="reasoningOpen ? ArrowDown : ArrowRight" /></el-icon>
         </button>
         <div v-show="reasoningOpen" class="reasoning-body">{{ item.reasoning }}</div>
       </div>
@@ -55,6 +83,11 @@ function formatBytes(bytes?: number | null) {
       </div>
       <div v-if="item.text" class="bubble">
         <MarkdownView :text="item.text" :collapsible="true" />
+      </div>
+      <div v-if="item.text" class="msg-actions">
+        <button type="button" class="msg-action" :aria-label="copied ? '已复制消息' : '复制消息'" @click="copyMessage">
+          {{ copied ? '已复制' : '复制' }}
+        </button>
       </div>
     </div>
   </div>
