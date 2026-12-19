@@ -4693,3 +4693,105 @@ Gitee Agent Harness、北京 天气预报。
 - `decode_body` 对“声明 GB 且正文也确实是 GB”的页面保持 GB18030；
   仅在 GB 解读出现明显乱码字且 UTF-8 严格解码成功时切换，极端混合页面仍可能需人工指定编码。
 - 搜索质量仍受 Bing 结果与网络影响，本次只修编码，不改检索与排序策略。
+
+## 68. MCP stdio 接入完善与三轮验收（2026-12-19，起点 HEAD `a6fcde1`）
+
+### 68.1 链路审计与根因
+
+| 链路环节 | 原状 | 问题 |
+| --- | --- | --- |
+| 配置实体 / 管理接口 | `ah_mcp_servers`：Transport/Command/ArgsJson/EnvJson/Timeout；GET 只返回 `running` | 无 cwd/来源/重连/输出上限；env 明文返回；无批量导入；无草稿测试；错误状态不可见 |
+| 配置存储 | `DatabaseConfigStore.ToServer` 直接反序列化 env | 敏感 env 明文落库；相对 cwd 未解析 |
+| stdio 客户端 | `McpStdioTransport` + `McpClient`；有 initialize/tools/resources/prompts | 只轮询 `HasExited`；无退出事件、无重连；stderr 只写 DEBUG；stdout/结果无上限 |
+| 工具注册 | `{server}__{tool}`，白/黑名单 | 跨服务器 sanitize 重名未处理 |
+| 智能体绑定 | `McpServersJson` + 工具过滤 | 每个档案各自拉起进程（4 个档案 = 4 个 demo 进程）；配置保存会重建全部运行时并断开全部 MCP |
+| 热重载 / 删除 | 重建运行时；删除被引用服务器直接 400 | 无法自动解绑；停用/删除依赖运行时释放，缺少进程树兜底 |
+| 失败重试 / 告警 | 失败仅 WARN 后跳过；技能源再次 WARN | 每个档案重复 WARN；进程崩溃后工具调用直接“连接已关闭”；启动日志清理与通知补写并发访问 SQLite，偶发 `Cannot access a disposed sqlite3_stmt` |
+| 内置 demo | `isSystem=true`，`skills_*` 黑名单 | 连接后立即关闭的观感来自多档案重复拉起 + 断开后无重连；停用/删除策略未明确 |
+
+根因结论：**不是 demo 服务器自身退出，而是宿主的生命周期设计缺失**——每个档案独立连接、配置保存全量重建、进程退出无检测/重连、失败日志按档案放大，导致“连接后立即关闭、每秒未连接/连接已关闭、技能来源跳过、通知队列报错”的连锁现象。
+
+### 68.2 改动
+
+- **Stdio 客户端重构**：[McpClient.cs](../src/AgentHarness.Core/Mcp/McpClient.cs)
+  - `Process.Exited` + stdout EOF 双通道退出检测；状态机 `Disconnected/Connecting/Connected/Reconnecting/Failed`。
+  - 指数退避重连：默认 1/2/4/8/16s，上限 30s、最多 5 次；仅首次与末次 WARN，其余 DEBUG。
+  - 请求前 `EnsureConnected`；只读请求（tools/list/resources/prompts）断线重连后自动重试一次，工具调用不重放副作用。
+  - stderr 环形缓冲（40 行 / 8KB）并入断开原因；`maxOutputChars` 截断工具/资源/提示词输出。
+  - 关闭 stdin 等 3 秒，未退出 `Kill(entireProcessTree: true)`；`ProcessStartInfo.ArgumentList` 分离命令/参数。
+- **共享连接宿主**：[McpServerHost.cs](../src/AgentHarness.Hosting/Mcp/McpServerHost.cs)
+  - 按“服务器名 + 配置指纹”复用客户端，4 个档案只启动 1 个子进程；引用计数归零才释放。
+  - 同一失败配置 8 秒内复用错误，避免多档案重复拉起；配置变化产生新指纹，旧连接等旧运行时释放后退出。
+- **工具与失败隔离**：[McpToolLoader.cs](../src/AgentHarness.Core/Mcp/McpToolLoader.cs)、[HarnessAgentFactory.cs](../src/AgentHarness.Core/Agent/HarnessAgentFactory.cs)
+  - 跨服务器工具名冲突跳过并 WARN；同服务器 sanitize 重名加 `_2` 序号。
+  - 单服务器失败只跳过自身工具，其他 MCP/内置工具与对话继续；跨档案只 WARN 一次，RuntimeIssue 仍逐档案记录供通知去重。
+  - MCP 技能源未连接日志降为 DEBUG，由装配阶段统一告警一次。
+- **配置与安全**：[Entities.cs](../src/AgentHarness.Data/Entities.cs)、[McpSecretProtector.cs](../src/AgentHarness.Hosting/Security/McpSecretProtector.cs)、[AdminEndpoints.Mcp.cs](../src/AgentHarness.Web/AdminEndpoints.Mcp.cs)
+  - 新增 `Cwd/Source/Reconnect*/MaxOutputChars`；schema 版本 17 → 18。
+  - env/headers 敏感键 AES-GCM 加密落库，接口返回 `******`，编辑保留占位符不覆盖原值。
+  - stdio 校验 command/args 换行/NUL、拒绝 shell 包装、cwd 必须存在且在仓库内。
+  - 管理接口新增草稿测试、`mcpServers` 导入预览/确认（skip/overwrite），删除时自动从数据库智能体解绑；内置 demo 只允许停用。
+- **管理页**：[ConfigCenter.vue](../frontend/src/components/ConfigCenter.vue)
+  - 列表新增状态、工具数、最近错误、来源；操作含测试/编辑/删除，启用开关即时热重载。
+  - 新增导入向导（粘贴 JSON → 校验预览 → 确认导入）、cwd 与重连/输出上限表单、保存前草稿测试。
+  - 亮/暗主题与 390px 窄屏适配，控制台 0 错误。
+- **启动稳定性**：[Program.cs](../src/AgentHarness.Web/Program.cs)
+  - 通知补写与启动告警完成后再启动日志中心，消除 SQLite 首次启动并发写库错误。
+- **Demo 服务器**：新增 `echo_text` 工具用于输出截断验证；工具总数 8（`skills_*` 被黑名单过滤后暴露 7 个 MCP 工具）。
+
+### 68.3 第一轮：导入 / 校验 / 测试连接
+
+| 项目 | 结果 |
+| --- | --- |
+| `mcpServers` 预览 | 1 项 `action=create`，`DEMO_TOKEN=******`、`DEMO_PLAIN=visible` |
+| 导入确认 | `新增 1，覆盖 0，跳过 0`，`source=import` |
+| 加密落库 | SQLite `EnvJson` 为 `enc:v1:...`，无明文 `round2-secret` |
+| 草稿测试 | `POST /test` 返回 `ok=true`、8 个工具、协议 `2024-11-05` |
+| 非法 cwd | `../..` → 400，提示必须位于仓库根目录内 |
+| shell 拼接 | `bash -c "echo hi"` → 400，提示禁止 shell 拼接 |
+| 重名预览 | 再次导入 `demo-import` → `conflicts=1`，`action=conflict` |
+| 重名覆盖 | `mode=overwrite` → `更新 1`，`source` 仍为 `import`，密文保持 |
+| 内置保护 | `DELETE /demo` → 400「内置演示 MCP 服务器，不允许删除」 |
+
+### 68.4 第二轮：连接 / 工具发现 / 智能体绑定 / 崩溃重连
+
+| 项目 | 结果 |
+| --- | --- |
+| 启动连接 | `demo` 与 `demo-import` 均 `connected`，2 个服务器只启动 **2** 个子进程（4 档案不再 ×4） |
+| 工具发现 | 每个服务器 8 个工具；命名空间 `demo__*` / `demo-import__*` |
+| 默认档案对话 | “统计词数：hello harness world” → 实际调用 `demo__word_count`，返回 `{"characters":24,"words":3,"lines":1}`，`toolCalls=1` |
+| 绑定档案 | 新建 `mcp-round`，`mcpServers=["demo-import"]`；`/api/meta` 仅含 `demo-import__word_count`，对话实际调用该工具 |
+| 进程崩溃 | `kill -9` demo 子进程 → 状态 `error`，最近错误含 `exit code 137` 与 stderr；约 1s 后第 1 次重连成功 |
+| 重连后调用 | 新 PID 生效，`tools/list` 重新同步，`word_count` 再次返回正确结果 |
+| 失败隔离 | 启用 `broken-server`（缺失 DLL）：状态 `error`，其他服务器 `connected`，对话仍调用 `demo__word_count` 成功 |
+| 日志抑制 | 坏配置 4 个档案只启动 1 次、只 WARN 1 次；8 秒内后续装配复用失败缓存 |
+| 技能来源 | `demo` 的 MCP 技能 `demo-mcp-skill` 正常加载，不再出现“未连接”刷屏 |
+
+### 68.5 第三轮：UI / 停用删除 / 回归
+
+| 项目 | 结果 |
+| --- | --- |
+| 列表 | 3 行：`broken-ui` 错误 + 最近错误、`demo` 内置种子 + 8 工具、`demo-import` 导入 + 8 工具 |
+| 导入向导 | 示例填充 → 预览表 1 行“可新增”，敏感 env 掩码提示；确认按钮按 invalid 禁用 |
+| 主题 | 亮色/暗色均正常，控制台 0 错误 |
+| 窄屏 | 390px 无文档级横向溢出（`scrollWidth=390`），工具栏换行、按钮完整、错误在服务器名下展示 |
+| 停用释放 | 停用 `demo-import`：进程 2 → 1；工具与状态立即消失 |
+| 删除释放 | 删除非内置服务器：自动解绑 `mcp-round`，进程保持 1；列表与运行时消失 |
+| 内置停用 | 停用 `demo`：进程 1 → 0，对话仍成功（无 MCP 工具）；重新启用后恢复 1 个进程 |
+| 构建 | `dotnet build AgentHarness.sln`：**0 警告 / 0 错误** |
+| 自测 | `--self-test`：**108/108 通过**（含新增重连/安全/加密/截断/共享宿主 5 项） |
+| 回归 | 模型、工具、技能、审批、字典、日志、通知自测全部通过；MCP 关闭时对话仍可用 |
+
+### 68.6 截图
+
+`screenshots/mcp-stdio-light-1440.png`、`screenshots/mcp-stdio-dark-1440.png`、
+`screenshots/mcp-stdio-390.png`、`screenshots/mcp-stdio-import-dialog.png`、
+`screenshots/mcp-stdio-import-preview.png`。
+
+### 68.7 限制与后续
+
+- MCP 服务器仍是部署方信任边界：只应配置可信命令；父进程已退出后，子进程组清理依赖 `Kill(entireProcessTree)` 的可达性。
+- SSE 端点映射到现有 Streamable HTTP 通道（兼容 JSON / `text/event-stream` 响应），未实现旧版双端点 SSE 会话。
+- 重连耗尽后进入 30 秒冷却，期间工具调用快速失败，避免持续拉起坏进程；管理页“测试连接”或停用/启用会清除失败缓存并立即重试。
+- MCP 工具在运行时重启后重新发现；服务器动态增删工具不会在会话中途热替换工具表（需保存配置或重连触发同步）。
+- 管理页删除 appsettings 中的智能体引用仍会拒绝并提示手动修改；数据库智能体引用会自动解绑。

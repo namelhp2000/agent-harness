@@ -126,13 +126,20 @@
 | `Transport` | varchar(16) | 否 | 'stdio' | — | 传输方式：stdio/http | ix_ah_mcp_servers_transport（普通） |
 | `Command` | varchar(256) | 是 | — | — | stdio 启动命令 | — |
 | `ArgsJson` | TEXT | 是 | — | — | 命令参数 JSON 数组 | — |
-| `EnvJson` | TEXT | 是 | — | — | 环境变量 JSON 对象 | — |
+| `EnvJson` | TEXT | 是 | — | — | 环境变量 JSON 对象；敏感键值为 `enc:v1:` 密文 | — |
+| `Cwd` | varchar(512) | 是 | — | — | stdio 工作目录（仓库相对路径） | — |
+| `Source` | varchar(16) | 否 | 'manual' | — | 配置来源：manual/import/seed/config | — |
 | `Url` | varchar(512) | 是 | — | — | HTTP 端点 | — |
-| `HeadersJson` | TEXT | 是 | — | — | HTTP 头 JSON 对象 | — |
+| `HeadersJson` | TEXT | 是 | — | — | HTTP 头 JSON 对象；敏感值加密 | — |
 | `Enabled` | bit | 否 | 1 | — | 是否启用 | ix_ah_mcp_servers_enabled（普通） |
 | `RequireApproval` | bit | 否 | 0 | — | 调用是否需要审批 | — |
 | `Required` | bit | 否 | 0 | — | 是否必需（失败阻断启动） | — |
-| `TimeoutSeconds` | integer | 否 | 60 | — | 调用超时（秒） | — |
+| `TimeoutSeconds` | integer | 否 | 60 | — | 握手/调用超时（秒） | — |
+| `ReconnectEnabled` | bit | 否 | 1 | — | 进程退出后自动重连 | — |
+| `MaxReconnectAttempts` | integer | 否 | 5 | — | 最大重连次数 | — |
+| `ReconnectBaseDelayMs` | integer | 否 | 1000 | — | 首次重连等待毫秒 | — |
+| `ReconnectMaxDelayMs` | integer | 否 | 30000 | — | 重连等待上限毫秒 | — |
+| `MaxOutputChars` | integer | 否 | 100000 | — | 单次工具输出上限字符 | — |
 | `ToolAllowJson` | TEXT | 是 | — | — | 工具白名单 JSON | — |
 | `ToolDenyJson` | TEXT | 是 | — | — | 工具黑名单 JSON | — |
 | `ExposeResourcesAsTools` | bit | 否 | 0 | — | 是否把资源暴露为工具 | — |

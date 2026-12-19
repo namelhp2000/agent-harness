@@ -92,6 +92,19 @@
 | L9 | HSTS 仅在应用看到 HTTPS 时发送，反代需转发协议头 | 部署清单补充 `X-Forwarded-Proto` |
 | L10 | zip/技能包无恶意软件扫描 | CI 或网关接入 ClamAV 类扫描 |
 
+## 5.1 MCP stdio 加固（本轮）
+
+| 控制 | 实现 |
+| --- | --- |
+| 命令注入 | `ProcessStartInfo.ArgumentList` 分离命令与参数，不经过 shell；拒绝 `sh -c` / `cmd /c` / `powershell -Command` 包装与含换行/NUL 的 token |
+| 工作目录 | `cwd` 必须存在且位于仓库根内，管理 API 与配置校验双重检查 |
+| 敏感配置 | env/headers 中 `*_KEY`、`*_TOKEN`、`*_SECRET`、`*_PASSWORD`、`AUTHORIZATION` 等键 AES-GCM 加密落库；接口只回显 `******`，编辑保留占位符不覆盖原值 |
+| 资源上限 | 参数最多 128 个/单个 8192 字符，env/headers 最多 64 项，stdout 单行 8 MB，工具输出 `maxOutputChars` 截断 |
+| 进程释放 | 停用/删除/热重载关闭 stdin，3 秒未退出则结束进程树；共享连接引用计数归零后释放 |
+| 日志安全 | 崩溃原因附带截断后的 stderr；重连仅首次/末次 WARN，避免日志放大 |
+
+残余风险：MCP 服务器仍是部署方信任的可执行文件，应只配置可信命令；父子进程组在父进程已退出后的清理依赖 `Kill(entireProcessTree)` 的可达性。
+
 ## 6. 稳定性与并发复核
 
 | 检查项 | 结论 |

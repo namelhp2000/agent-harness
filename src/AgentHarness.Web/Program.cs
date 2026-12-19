@@ -164,7 +164,6 @@ var logCenter = new LogCenter(
     database is null ? null : new SqlSugarLogStore(database),
     config.Logs,
     logger);
-logCenter.Start();
 
 app.UseHarnessRequestTrace();
 app.UseHarnessExceptionLogging(logCenter);
@@ -187,6 +186,9 @@ var notificationService = new NotificationService(database, repoRoot, logger);
 await notificationService.FlushPendingAsync();
 await RaiseStartupAlertsAsync(state, notificationService);
 app.MapNotificationApi(state);
+
+// 通知补写与启动告警完成后再启动日志后台队列/保留期清理，避免 SQLite 首次启动并发写库。
+logCenter.Start();
 
 // 字典配置 + 系统参数：登录可读的查询接口 + RBAC 管理接口（含缓存失效与热更新）。
 app.MapConfigurationApi(state);

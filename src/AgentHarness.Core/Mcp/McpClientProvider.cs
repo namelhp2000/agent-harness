@@ -16,6 +16,9 @@ public sealed class McpClientProvider : IMcpClientProvider, IAsyncDisposable
 {
     private readonly ConcurrentDictionary<string, McpClient> _clients = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, McpClient> _owned = new(StringComparer.OrdinalIgnoreCase);
+    private readonly IMcpClientFactory? _factory;
+
+    public McpClientProvider(IMcpClientFactory? factory = null) => this._factory = factory;
 
     public IReadOnlyList<McpClient> Clients => this._clients.Values.ToList();
 
@@ -55,7 +58,14 @@ public sealed class McpClientProvider : IMcpClientProvider, IAsyncDisposable
     {
         foreach (McpClient client in this._owned.Values.Distinct())
         {
-            await client.DisposeAsync().ConfigureAwait(false);
+            if (this._factory is null)
+            {
+                await client.DisposeAsync().ConfigureAwait(false);
+            }
+            else
+            {
+                await this._factory.ReleaseAsync(client).ConfigureAwait(false);
+            }
         }
 
         this._owned.Clear();

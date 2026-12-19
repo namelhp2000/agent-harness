@@ -297,6 +297,16 @@ public static class RbacMiddleware
                 return Any("mcp.view");
             }
 
+            if (value.StartsWith("/api/admin/mcp-servers/import", StringComparison.OrdinalIgnoreCase))
+            {
+                return Any("mcp.create");
+            }
+
+            if (value.Equals("/api/admin/mcp-servers/test", StringComparison.OrdinalIgnoreCase))
+            {
+                return Any("mcp.debug");
+            }
+
             if (value.EndsWith("/toggle", StringComparison.OrdinalIgnoreCase))
             {
                 return Any("mcp.toggle");

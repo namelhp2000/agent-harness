@@ -3,6 +3,7 @@ using AgentHarness.Core.Diagnostics;
 using AgentHarness.Core.Mcp;
 using AgentHarness.Data;
 using AgentHarness.Hosting.Configuration;
+using AgentHarness.Hosting.Security;
 using AgentHarness.Hosting.Seed;
 
 namespace AgentHarness.Hosting;
@@ -268,12 +269,20 @@ public static class DatabaseConfigStore
         }
 
         // 种子里的示例服务器用仓库相对路径保存；运行期解析为绝对路径（含 Debug/Release 兜底）。
+        SecretProtector? protector = null;
         config.McpServers = rows.Select(row =>
         {
-            McpServerConfig server = ToServer(row);
+            McpServerConfig server = ToServer(row, protector ??= SecretProtector.Create(repoRoot));
             server.Args = server.Args
                 .Select(argument => ConfigLoader.ResolveMcpArgument(repoRoot, argument))
                 .ToList();
+            if (!string.IsNullOrWhiteSpace(server.Cwd))
+            {
+                server.Cwd = Path.IsPathRooted(server.Cwd)
+                    ? Path.GetFullPath(server.Cwd)
+                    : Path.GetFullPath(Path.Combine(repoRoot, server.Cwd));
+            }
+
             return server;
         }).ToList();
     }
@@ -354,19 +363,29 @@ public static class DatabaseConfigStore
             ? server.Trim()
             : source.Path.Trim();
 
-    private static McpServerConfig ToServer(McpServerConfigEntity row) => new()
+    private static McpServerConfig ToServer(McpServerConfigEntity row, SecretProtector protector) => new()
     {
         Name = row.Name,
         Transport = row.Transport,
         Command = row.Command ?? "dotnet",
         Args = Deserialize(row.ArgsJson, new List<string>()),
-        Env = Deserialize(row.EnvJson, new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)),
+        Env = McpSecretProtector.Unprotect(
+            Deserialize(row.EnvJson, new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)),
+            protector),
+        Cwd = row.Cwd ?? string.Empty,
         Url = row.Url ?? string.Empty,
-        Headers = Deserialize(row.HeadersJson, new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)),
+        Headers = McpSecretProtector.Unprotect(
+            Deserialize(row.HeadersJson, new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)),
+            protector),
         Enabled = row.Enabled,
         RequireApproval = row.RequireApproval,
         Required = row.Required,
         TimeoutSeconds = row.TimeoutSeconds,
+        ReconnectEnabled = row.ReconnectEnabled,
+        MaxReconnectAttempts = row.MaxReconnectAttempts,
+        ReconnectBaseDelayMs = row.ReconnectBaseDelayMs,
+        ReconnectMaxDelayMs = row.ReconnectMaxDelayMs,
+        MaxOutputChars = row.MaxOutputChars,
         ToolAllow = Deserialize(row.ToolAllowJson, new List<string>()),
         ToolDeny = Deserialize(row.ToolDenyJson, new List<string>()),
         ExposeResourcesAsTools = row.ExposeResourcesAsTools,

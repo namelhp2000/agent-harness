@@ -11,6 +11,7 @@ using AgentHarness.Core.Sessions;
 using AgentHarness.Core.Skills;
 using AgentHarness.Data;
 using AgentHarness.Hosting;
+using AgentHarness.Hosting.Mcp;
 
 namespace AgentHarness.Web;
 
@@ -60,9 +61,11 @@ internal static class WebRuntimeComposer
         HarnessConfig config,
         IHarnessLogger logger,
         BackgroundAgentManager? backgroundAgents,
+        McpServerHost mcpHost,
         CancellationToken cancellationToken)
     {
         var entries = new Dictionary<string, AgentRuntimeEntry>(StringComparer.OrdinalIgnoreCase);
+        var mcpWarnings = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
         try
         {
@@ -72,6 +75,8 @@ internal static class WebRuntimeComposer
                 IChatClient chatClient = HarnessRuntimeBuilder.CreateChatClient(profile, logger);
                 HarnessOptions options = HarnessRuntimeBuilder.BuildOptions(profile, null, logger);
                 options.BackgroundAgentHost = backgroundAgents;
+                options.McpClientFactory = mcpHost;
+                options.McpWarnings = mcpWarnings;
                 HarnessRuntime runtime = await HarnessAgentFactory
                     .CreateAsync(chatClient, options, logger, cancellationToken)
                     .ConfigureAwait(false);

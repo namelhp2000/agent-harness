@@ -80,6 +80,11 @@ internal static partial class SelfTestRunner
             await RunTestAsync("多智能体隔离：MCP none 与按档案选择", TestMcpIsolationAsync);
             await RunTestAsync("MCP 工具白/黑名单 + 资源/提示词工具化", () => TestMcpSelectionAsync(repoRoot, workRoot, logger));
             await RunTestAsync("MCP Streamable HTTP 传输", () => TestMcpHttpAsync(logger));
+            await RunTestAsync("MCP 进程崩溃 → 状态检测 → 按需重连 → 工具再调用", () => TestMcpReconnectAsync(repoRoot, logger));
+            await RunTestAsync("MCP stdio 安全边界：shell/换行/cwd 校验", () => TestMcpCommandValidationAsync(logger));
+            await RunTestAsync("MCP 敏感 env：加密落库 / 接口掩码 / 占位符保留", () => TestMcpSecretProtectionAsync(logger));
+            await RunTestAsync("MCP 输出上限截断", () => TestMcpOutputTruncationAsync(repoRoot, logger));
+            await RunTestAsync("MCP 共享连接宿主：引用计数 + 失败缓存", () => TestMcpHostSharingAsync(repoRoot, logger));
             await RunTestAsync("摘要压缩：移除旧消息并插入摘要", () => TestSummarizingCompactionAsync(workRoot, logger));
             await RunTestAsync("工具结果压缩：优先裁剪冗长结果", () => TestToolResultCompactionAsync(workRoot, logger));
             await RunTestAsync("运行中消息注入 + 事件", () => TestMessageInjectionAsync(workRoot, logger));

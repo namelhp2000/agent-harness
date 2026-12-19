@@ -172,6 +172,13 @@ public sealed class McpServerConfigEntity
     [SugarColumn(ColumnName = nameof(EnvJson), ColumnDataType = "TEXT", IsNullable = true, ColumnDescription = "环境变量 JSON 对象")]
     public string? EnvJson { get; set; }
 
+    [SugarColumn(ColumnName = nameof(Cwd), Length = 512, IsNullable = true, ColumnDescription = "stdio 工作目录")]
+    public string? Cwd { get; set; }
+
+    /// <summary>配置来源：manual（管理页）/ import（mcpServers 导入）/ seed（内置种子）/ config（配置文件）。</summary>
+    [SugarColumn(ColumnName = nameof(Source), Length = 16, DefaultValue = "'manual'", ColumnDescription = "配置来源")]
+    public string Source { get; set; } = "manual";
+
     [SugarColumn(ColumnName = nameof(Url), Length = 512, IsNullable = true, ColumnDescription = "HTTP 端点")]
     public string? Url { get; set; }
 
@@ -189,6 +196,21 @@ public sealed class McpServerConfigEntity
 
     [SugarColumn(ColumnName = nameof(TimeoutSeconds), DefaultValue = "60", ColumnDescription = "调用超时（秒）")]
     public int TimeoutSeconds { get; set; } = 60;
+
+    [SugarColumn(ColumnName = nameof(ReconnectEnabled), DefaultValue = "1", ColumnDescription = "进程退出后自动重连")]
+    public bool ReconnectEnabled { get; set; } = true;
+
+    [SugarColumn(ColumnName = nameof(MaxReconnectAttempts), DefaultValue = "5", ColumnDescription = "最大重连次数")]
+    public int MaxReconnectAttempts { get; set; } = 5;
+
+    [SugarColumn(ColumnName = nameof(ReconnectBaseDelayMs), DefaultValue = "1000", ColumnDescription = "首次重连等待毫秒")]
+    public int ReconnectBaseDelayMs { get; set; } = 1000;
+
+    [SugarColumn(ColumnName = nameof(ReconnectMaxDelayMs), DefaultValue = "30000", ColumnDescription = "重连等待上限毫秒")]
+    public int ReconnectMaxDelayMs { get; set; } = 30000;
+
+    [SugarColumn(ColumnName = nameof(MaxOutputChars), DefaultValue = "100000", ColumnDescription = "工具输出最大字符数")]
+    public int MaxOutputChars { get; set; } = 100000;
 
     [SugarColumn(ColumnName = nameof(ToolAllowJson), ColumnDataType = "TEXT", IsNullable = true, ColumnDescription = "工具白名单 JSON")]
     public string? ToolAllowJson { get; set; }

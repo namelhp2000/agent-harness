@@ -165,12 +165,19 @@ CREATE TABLE [ah_mcp_servers](
 [Command] nvarchar(256) NULL  ,
 [ArgsJson] TEXT NULL  ,
 [EnvJson] TEXT NULL  ,
+[Cwd] nvarchar(512) NULL  ,
+[Source] nvarchar(16) NOT NULL  ,
 [Url] nvarchar(512) NULL  ,
 [HeadersJson] TEXT NULL  ,
 [Enabled] bit NOT NULL  ,
 [RequireApproval] bit NOT NULL  ,
 [Required] bit NOT NULL  ,
 [TimeoutSeconds] int NOT NULL  ,
+[ReconnectEnabled] bit NOT NULL  ,
+[MaxReconnectAttempts] int NOT NULL  ,
+[ReconnectBaseDelayMs] int NOT NULL  ,
+[ReconnectMaxDelayMs] int NOT NULL  ,
+[MaxOutputChars] int NOT NULL  ,
 [ToolAllowJson] TEXT NULL  ,
 [ToolDenyJson] TEXT NULL  ,
 [ExposeResourcesAsTools] bit NOT NULL  ,
@@ -179,10 +186,16 @@ CREATE TABLE [ah_mcp_servers](
 [SeedSource] nvarchar(192) NULL  ,
 [UpdatedAt] datetime NOT NULL  )
   alter table [ah_mcp_servers] ADD DEFAULT 'stdio' FOR [Transport];
+  alter table [ah_mcp_servers] ADD DEFAULT 'manual' FOR [Source];
   alter table [ah_mcp_servers] ADD DEFAULT '1' FOR [Enabled];
   alter table [ah_mcp_servers] ADD DEFAULT '0' FOR [RequireApproval];
   alter table [ah_mcp_servers] ADD DEFAULT '0' FOR [Required];
   alter table [ah_mcp_servers] ADD DEFAULT '60' FOR [TimeoutSeconds];
+  alter table [ah_mcp_servers] ADD DEFAULT '1' FOR [ReconnectEnabled];
+  alter table [ah_mcp_servers] ADD DEFAULT '5' FOR [MaxReconnectAttempts];
+  alter table [ah_mcp_servers] ADD DEFAULT '1000' FOR [ReconnectBaseDelayMs];
+  alter table [ah_mcp_servers] ADD DEFAULT '30000' FOR [ReconnectMaxDelayMs];
+  alter table [ah_mcp_servers] ADD DEFAULT '100000' FOR [MaxOutputChars];
   alter table [ah_mcp_servers] ADD DEFAULT '0' FOR [ExposeResourcesAsTools];
   alter table [ah_mcp_servers] ADD DEFAULT '0' FOR [ExposePromptsAsTools];
   alter table [ah_mcp_servers] ADD DEFAULT '0' FOR [IsSystem];
@@ -193,12 +206,19 @@ CREATE TABLE [ah_mcp_servers](
   EXECUTE sp_addextendedproperty N'MS_Description', N'stdio 启动命令', N'user', N'dbo', N'table', N'ah_mcp_servers', N'column', N'Command';
   EXECUTE sp_addextendedproperty N'MS_Description', N'命令参数 JSON 数组', N'user', N'dbo', N'table', N'ah_mcp_servers', N'column', N'ArgsJson';
   EXECUTE sp_addextendedproperty N'MS_Description', N'环境变量 JSON 对象', N'user', N'dbo', N'table', N'ah_mcp_servers', N'column', N'EnvJson';
+  EXECUTE sp_addextendedproperty N'MS_Description', N'stdio 工作目录（仓库相对路径）', N'user', N'dbo', N'table', N'ah_mcp_servers', N'column', N'Cwd';
+  EXECUTE sp_addextendedproperty N'MS_Description', N'配置来源：manual/import/seed/config', N'user', N'dbo', N'table', N'ah_mcp_servers', N'column', N'Source';
   EXECUTE sp_addextendedproperty N'MS_Description', N'HTTP 端点', N'user', N'dbo', N'table', N'ah_mcp_servers', N'column', N'Url';
   EXECUTE sp_addextendedproperty N'MS_Description', N'HTTP 头 JSON 对象', N'user', N'dbo', N'table', N'ah_mcp_servers', N'column', N'HeadersJson';
   EXECUTE sp_addextendedproperty N'MS_Description', N'是否启用', N'user', N'dbo', N'table', N'ah_mcp_servers', N'column', N'Enabled';
   EXECUTE sp_addextendedproperty N'MS_Description', N'调用是否需要审批', N'user', N'dbo', N'table', N'ah_mcp_servers', N'column', N'RequireApproval';
   EXECUTE sp_addextendedproperty N'MS_Description', N'是否必需（失败阻断启动）', N'user', N'dbo', N'table', N'ah_mcp_servers', N'column', N'Required';
   EXECUTE sp_addextendedproperty N'MS_Description', N'调用超时（秒）', N'user', N'dbo', N'table', N'ah_mcp_servers', N'column', N'TimeoutSeconds';
+  EXECUTE sp_addextendedproperty N'MS_Description', N'进程退出后自动重连', N'user', N'dbo', N'table', N'ah_mcp_servers', N'column', N'ReconnectEnabled';
+  EXECUTE sp_addextendedproperty N'MS_Description', N'最大重连次数', N'user', N'dbo', N'table', N'ah_mcp_servers', N'column', N'MaxReconnectAttempts';
+  EXECUTE sp_addextendedproperty N'MS_Description', N'首次重连等待毫秒', N'user', N'dbo', N'table', N'ah_mcp_servers', N'column', N'ReconnectBaseDelayMs';
+  EXECUTE sp_addextendedproperty N'MS_Description', N'重连等待上限毫秒', N'user', N'dbo', N'table', N'ah_mcp_servers', N'column', N'ReconnectMaxDelayMs';
+  EXECUTE sp_addextendedproperty N'MS_Description', N'单次工具输出上限字符', N'user', N'dbo', N'table', N'ah_mcp_servers', N'column', N'MaxOutputChars';
   EXECUTE sp_addextendedproperty N'MS_Description', N'工具白名单 JSON', N'user', N'dbo', N'table', N'ah_mcp_servers', N'column', N'ToolAllowJson';
   EXECUTE sp_addextendedproperty N'MS_Description', N'工具黑名单 JSON', N'user', N'dbo', N'table', N'ah_mcp_servers', N'column', N'ToolDenyJson';
   EXECUTE sp_addextendedproperty N'MS_Description', N'是否把资源暴露为工具', N'user', N'dbo', N'table', N'ah_mcp_servers', N'column', N'ExposeResourcesAsTools';

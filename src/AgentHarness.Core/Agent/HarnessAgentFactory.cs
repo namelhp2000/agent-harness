@@ -176,6 +176,18 @@ public sealed class HarnessOptions
     /// <summary>全部已配置的 MCP 服务器：MCP 技能来源可引用档案范围之外的服务器。</summary>
     public List<McpServerConfig> AllMcpServers { get; } = [];
 
+    /// <summary>
+    /// 可选的 MCP 连接工厂：Web 宿主用它让多个档案共享同一服务器进程；
+    /// 为空时每个工具集独占连接（CLI / 自测默认行为）。
+    /// </summary>
+    public IMcpClientFactory? McpClientFactory { get; set; }
+
+    /// <summary>
+    /// 跨档案共享的“已告警服务器”集合：同一个 MCP 失败在多档案装配时只记录一次 WARN，
+    /// 仍为每个运行时写入 RuntimeIssue 以便通知合并。
+    /// </summary>
+    public ISet<string>? McpWarnings { get; set; }
+
     public List<AITool> ExtraTools { get; } = [];
 
     /// <summary>后台智能体能力开关（全局 && 档案）。</summary>
@@ -389,14 +401,29 @@ public static class HarnessAgentFactory
 
         // 3. MCP：连接服务器并把远端工具适配为本地工具
         var toolsets = new List<McpToolset>();
-        var mcpClients = new McpClientProvider();
+        var mcpClients = new McpClientProvider(options.McpClientFactory);
+        var toolNames = new HashSet<string>(tools.Select(tool => tool.Name), StringComparer.OrdinalIgnoreCase);
         foreach (McpServerConfig serverConfig in options.McpServers.Where(c => c.Enabled))
         {
             try
             {
-                McpToolset toolset = await McpToolLoader.LoadAsync(serverConfig, logger, cancellationToken).ConfigureAwait(false);
+                McpToolset toolset = await McpToolLoader
+                    .LoadAsync(serverConfig, logger, cancellationToken, options.McpClientFactory)
+                    .ConfigureAwait(false);
                 toolsets.Add(toolset);
-                tools.AddRange(toolset.Tools);
+                foreach (AITool tool in toolset.Tools)
+                {
+                    // 跨服务器命名空间冲突时只保留第一个，避免同名工具互相覆盖。
+                    if (toolNames.Add(tool.Name))
+                    {
+                        tools.Add(tool);
+                    }
+                    else
+                    {
+                        logger.Warn("mcp", $"MCP 工具名 '{tool.Name}' 与已有工具冲突，已跳过（服务器 '{serverConfig.Name}'）。");
+                    }
+                }
+
                 mcpClients.Register(serverConfig.Name, toolset.Client);
             }
             catch (Exception ex) when (ex is not OperationCanceledException)
@@ -406,7 +433,10 @@ public static class HarnessAgentFactory
                     throw;
                 }
 
-                logger.Warn("mcp", $"MCP 服务器 '{serverConfig.Name}' 连接失败，已跳过：{ex.Message}");
+                if (options.McpWarnings?.Add($"connect:{serverConfig.Name}") != false)
+                {
+                    logger.Warn("mcp", $"MCP 服务器 '{serverConfig.Name}' 连接失败，已跳过：{ex.Message}");
+                }
                 options.RuntimeIssues.Add(new RuntimeIssue(
                     "mcp",
                     $"MCP 服务器 '{serverConfig.Name}' 连接失败：{ex.Message}",
@@ -629,19 +659,31 @@ public static class HarnessAgentFactory
                 server.Enabled && string.Equals(server.Name, serverName, StringComparison.OrdinalIgnoreCase));
             if (config is null)
             {
-                logger.Warn("skills", $"MCP 技能来源引用的服务器 '{serverName}' 不存在或已禁用。");
+                if (options.McpWarnings?.Add($"skills-missing:{serverName}") != false)
+                {
+                    logger.Warn("skills", $"MCP 技能来源引用的服务器 '{serverName}' 不存在或已禁用。");
+                }
+
                 continue;
             }
 
             try
             {
-                McpClient client = await McpClient.ConnectAsync(config, logger, cancellationToken).ConfigureAwait(false);
+                McpClient client = options.McpClientFactory is null
+                    ? await McpClient.ConnectAsync(config, logger, cancellationToken).ConfigureAwait(false)
+                    : await options.McpClientFactory.AcquireAsync(config, logger, cancellationToken).ConfigureAwait(false);
                 mcpClients.RegisterOwned(serverName, client);
-                logger.Info("skills", $"已为 MCP 技能来源连接服务器 '{serverName}'（不暴露其工具）。");
+                if (options.McpWarnings?.Add($"skills-ok:{serverName}") != false)
+                {
+                    logger.Info("skills", $"已为 MCP 技能来源连接服务器 '{serverName}'（不暴露其工具）。");
+                }
             }
             catch (Exception ex) when (ex is not OperationCanceledException)
             {
-                logger.Warn("skills", $"MCP 技能来源服务器 '{serverName}' 连接失败，相关技能将跳过：{ex.Message}");
+                if (options.McpWarnings?.Add($"skills-fail:{serverName}") != false)
+                {
+                    logger.Warn("skills", $"MCP 技能来源服务器 '{serverName}' 连接失败，相关技能将跳过：{ex.Message}");
+                }
             }
         }
     }

@@ -5,27 +5,49 @@ using AgentHarness.Core.Diagnostics;
 
 namespace AgentHarness.Core.Mcp;
 
+/// <summary>
+/// MCP 客户端工厂：Web 宿主用共享连接宿主实现它，使多个智能体档案复用同一服务器进程；
+/// CLI / 自测不传工厂时，每个工具集独占一个连接。
+/// </summary>
+public interface IMcpClientFactory
+{
+    Task<McpClient> AcquireAsync(McpServerConfig config, IHarnessLogger logger, CancellationToken cancellationToken);
+
+    ValueTask ReleaseAsync(McpClient client, CancellationToken cancellationToken = default);
+}
+
 /// <summary>MCP 工具集：把远端 MCP 工具适配成本地 <see cref="AITool"/>，并持有客户端生命周期。</summary>
 public sealed class McpToolset : IAsyncDisposable
 {
     private readonly Dictionary<string, string> _remoteNames = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Func<McpClient, ValueTask>? _release;
 
-    public McpToolset(McpClient client, IReadOnlyList<AITool> tools)
+    public McpToolset(McpClient client, IReadOnlyList<AITool> tools, Func<McpClient, ValueTask>? release = null)
     {
         this.Client = client;
         this.Tools = tools;
+        this._release = release;
     }
 
     public McpClient Client { get; }
 
     public IReadOnlyList<AITool> Tools { get; }
 
+    public string ServerName => this.Client.ServerName;
+
+    public McpConnectionState State => this.Client.State;
+
+    public int ToolCount => this.Client.ToolCount;
+
+    public string? LastError => this.Client.LastError;
+
     public string RemoteToolName(string exposedName)
         => this._remoteNames.TryGetValue(exposedName, out string? remote) ? remote : exposedName;
 
     internal void Map(string exposedName, string remoteName) => this._remoteNames[exposedName] = remoteName;
 
-    public ValueTask DisposeAsync() => this.Client.DisposeAsync();
+    public ValueTask DisposeAsync()
+        => this._release is null ? this.Client.DisposeAsync() : this._release(this.Client);
 }
 
 /// <summary>连接 MCP 服务器并把其工具 / 资源 / 提示词转换成 AITool。</summary>
@@ -34,17 +56,25 @@ public static class McpToolLoader
     public static async Task<McpToolset> LoadAsync(
         McpServerConfig config,
         IHarnessLogger? logger = null,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        IMcpClientFactory? clientFactory = null)
     {
         logger ??= new ConsoleHarnessLogger();
-        McpClient client = await McpClient.ConnectAsync(config, logger, cancellationToken).ConfigureAwait(false);
+        McpClient client = clientFactory is null
+            ? await McpClient.ConnectAsync(config, logger, cancellationToken).ConfigureAwait(false)
+            : await clientFactory.AcquireAsync(config, logger, cancellationToken).ConfigureAwait(false);
 
         try
         {
             IReadOnlyList<McpToolInfo> infos = await client.ListToolsAsync(cancellationToken).ConfigureAwait(false);
             var tools = new List<AITool>();
-            var toolset = new McpToolset(client, tools);
+            Func<McpClient, ValueTask>? release = clientFactory is null
+                ? null
+                : current => clientFactory.ReleaseAsync(current);
+            var toolset = new McpToolset(client, tools, release);
+            var exposedNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             int skipped = 0;
+            int renamed = 0;
 
             foreach (McpToolInfo info in infos)
             {
@@ -55,6 +85,19 @@ public static class McpToolLoader
                 }
 
                 string exposedName = Sanitize($"{config.Name}__{info.Name}");
+                if (!exposedNames.Add(exposedName))
+                {
+                    // 同一服务器内 sanitize 后重名：加序号保证工具名唯一，远端名仍按映射调用。
+                    string baseName = exposedName;
+                    int suffix = 2;
+                    while (!exposedNames.Add(exposedName = $"{baseName}_{suffix}"))
+                    {
+                        suffix++;
+                    }
+
+                    renamed++;
+                }
+
                 toolset.Map(exposedName, info.Name);
 
                 tools.Add(new AIFunction(
@@ -80,12 +123,21 @@ public static class McpToolLoader
                 "mcp",
                 $"'{config.Name}' 提供 {tools.Count} 个可用工具" +
                 (skipped > 0 ? $"（白/黑名单跳过 {skipped} 个）" : " ") +
+                (renamed > 0 ? $"（{renamed} 个重名工具已加序号）" : string.Empty) +
                 $"{string.Join(", ", tools.Select(t => t.Name))}");
             return toolset;
         }
         catch
         {
-            await client.DisposeAsync().ConfigureAwait(false);
+            if (clientFactory is null)
+            {
+                await client.DisposeAsync().ConfigureAwait(false);
+            }
+            else
+            {
+                await clientFactory.ReleaseAsync(client).ConfigureAwait(false);
+            }
+
             throw;
         }
     }

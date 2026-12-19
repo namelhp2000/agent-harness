@@ -26,7 +26,7 @@ internal static partial class SelfTestRunner
         }, directory);
         database.Initialize();
 
-        Assert(HarnessDatabase.SchemaVersion == 17, "模型密钥加密列上线后 schema 版本应为 17");
+        Assert(HarnessDatabase.SchemaVersion >= 18, "MCP 生命周期字段上线后 schema 版本应不低于 18");
         Assert(database.Db.DbMaintenance.IsAnyTable("ah_dict_types", false), "应创建 ah_dict_types");
         Assert(database.Db.DbMaintenance.IsAnyTable("ah_dict_items", false), "应创建 ah_dict_items");
         Assert(database.Db.DbMaintenance.IsAnyTable("ah_sys_params", false), "应创建 ah_sys_params");
@@ -143,7 +143,7 @@ internal static partial class SelfTestRunner
         database.SetMeta("schema.version", "14");
         database.Initialize();
         Assert(database.Db.DbMaintenance.IsAnyTable("ah_dict_types", false), "v14 → v16 应自动创建字典类型表");
-        Assert(await database.GetMetaAsync("schema.version") == "17", "升级后 schema.version 应为 17");
+        Assert(await database.GetMetaAsync("schema.version") == "18", "升级后 schema.version 应为 18");
         await DatabaseConfigStore.SeedAsync(database, config, repoRoot);
         service.Invalidate();
         Assert((await service.GetItemsAsync("notification.level")).Count >= 3,
@@ -159,7 +159,7 @@ internal static partial class SelfTestRunner
             .ExecuteCommand();
         database.SetMeta("schema.version", "15");
         database.Initialize();
-        Assert(await database.GetMetaAsync("schema.version") == "17", "v16 → v17 应更新 schema.version");
+        Assert(await database.GetMetaAsync("schema.version") == "18", "v15 → v18 应更新 schema.version");
         foreach (RoleEntity role in database.Db.Queryable<RoleEntity>()
                      .Where(item => item.Name == "operator" || item.Name == "viewer")
                      .ToList())

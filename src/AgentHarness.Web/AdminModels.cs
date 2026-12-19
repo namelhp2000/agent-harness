@@ -104,7 +104,19 @@ public sealed record AdminMcpServerDto(
     bool ExposeResourcesAsTools,
     bool ExposePromptsAsTools,
     DateTime UpdatedAt,
-    bool IsSystem = false);
+    bool IsSystem = false,
+    string? Cwd = null,
+    string Source = "manual",
+    bool ReconnectEnabled = true,
+    int MaxReconnectAttempts = 5,
+    int ReconnectBaseDelayMs = 1000,
+    int ReconnectMaxDelayMs = 30000,
+    int MaxOutputChars = 100000,
+    string Status = "stopped",
+    int ToolCount = 0,
+    string? LastError = null,
+    DateTimeOffset? LastConnectedAt = null,
+    int ReconnectAttempts = 0);
 
 public sealed record McpServerUpsertRequest(
     string? Name,
@@ -121,7 +133,39 @@ public sealed record McpServerUpsertRequest(
     List<string>? ToolAllow,
     List<string>? ToolDeny,
     bool? ExposeResourcesAsTools,
-    bool? ExposePromptsAsTools);
+    bool? ExposePromptsAsTools,
+    string? Cwd = null,
+    bool? ReconnectEnabled = null,
+    int? MaxReconnectAttempts = null,
+    int? ReconnectBaseDelayMs = null,
+    int? ReconnectMaxDelayMs = null,
+    int? MaxOutputChars = null);
+
+/// <summary>mcpServers JSON 导入（Claude Desktop / Cursor / Continue 兼容格式）。</summary>
+public sealed record McpImportRequest(string? Json, string? Mode = "skip");
+
+public sealed record McpImportPreviewItem(
+    string Name,
+    string Transport,
+    string? Command,
+    IReadOnlyList<string> Args,
+    Dictionary<string, string> Env,
+    string? Cwd,
+    string? Url,
+    int TimeoutSeconds,
+    bool Enabled,
+    string Action,
+    IReadOnlyList<string> Errors,
+    Dictionary<string, string>? Headers = null);
+
+public sealed record McpImportPreview(
+    bool Ok,
+    int Total,
+    int Creatable,
+    int Conflicts,
+    int Invalid,
+    IReadOnlyList<McpImportPreviewItem> Items,
+    string? Error = null);
 
 public sealed record AdminSkillDto(
     string Name,

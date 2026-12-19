@@ -2,7 +2,7 @@ import type {
   AdminAgent, AdminDatabase, AdminMcp, AdminModel, AdminModelProvider, AdminPlugins, AdminRole, AdminSkill, AdminTool,
   AdminUser, AgentProfile, AgentSkillBinding, AuthAuditEntry, AuthLoginSession, AuthMe, AuthSession, BackgroundTask,
   MenuCatalogResponse,
-  MenuNode, Meta, MutationResult, McpTestResult, ModelTestResult, NotificationItem, NotificationPage, AnnouncementInput, PermissionDef, RolePreview,
+  MenuNode, Meta, MutationResult, McpTestResult, McpImportPreview, ModelTestResult, NotificationItem, NotificationPage, AnnouncementInput, PermissionDef, RolePreview,
   SessionDetail, SessionSummary, SkillBindingMigration,
   SkillCatalogItem, SlashCommand,
   SkillConflict, SkillDetail, SkillFileContent, SkillIntegrationSource, SkillPreviewResult, SkillTreeNode,
@@ -357,6 +357,12 @@ export const api = {
     request<MutationResult>(`/api/admin/mcp-servers/${encodeURIComponent(name)}/toggle`, json({ enabled })),
   testMcp: (name: string) =>
     request<McpTestResult>(`/api/admin/mcp-servers/${encodeURIComponent(name)}/debug`, { method: 'POST' }),
+  testMcpDraft: (body: unknown) =>
+    request<McpTestResult>('/api/admin/mcp-servers/test', json(body)),
+  previewMcpImport: (body: unknown) =>
+    request<McpImportPreview>('/api/admin/mcp-servers/import/preview', json(body)),
+  importMcp: (body: unknown) =>
+    request<MutationResult>('/api/admin/mcp-servers/import', json(body)),
 
   adminSkills: () => request<{
     enabled: boolean

@@ -21,6 +21,7 @@ using AgentHarness.Core.Skills;
 using AgentHarness.Core.Tools;
 using AgentHarness.Data;
 using AgentHarness.Hosting;
+using AgentHarness.Hosting.Configuration;
 using AgentHarness.Hosting.Logging;
 using AgentHarness.Hosting.Seed;
 using AgentHarness.Hosting.Security;
@@ -343,6 +344,233 @@ internal static partial class SelfTestRunner
         }
 
         Assert(rejected, "未知 MCP 传输应抛出明确错误。");
+    }
+
+    /// <summary>进程崩溃后：状态变为断开，下一次调用自动重连；释放后子进程树消失。</summary>
+    private static async Task TestMcpReconnectAsync(string repoRoot, IHarnessLogger logger)
+    {
+        string dll = FindDemoServer(repoRoot) ?? throw new InvalidOperationException("未找到 DemoMcpServer 程序集。");
+        var config = new McpServerConfig
+        {
+            Name = "reconnect-demo",
+            Command = "dotnet",
+            ReconnectEnabled = true,
+            ReconnectBaseDelayMs = 5000,
+            MaxReconnectAttempts = 3,
+            TimeoutSeconds = 20,
+        };
+        config.Args.Add(dll);
+
+        await using McpClient client = await McpClient.ConnectAsync(config, logger);
+        int firstPid = client.ProcessId ?? throw new InvalidOperationException("stdio 客户端应暴露子进程 PID。");
+        Assert(client.IsAlive, "首次连接应存活。");
+        _ = await client.ListToolsAsync();
+
+        using (var process = System.Diagnostics.Process.GetProcessById(firstPid))
+        {
+            process.Kill(entireProcessTree: true);
+            await process.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(5));
+        }
+
+        await WaitUntilAsync(() => !client.IsAlive, TimeSpan.FromSeconds(3));
+        await WaitUntilAsync(() => !string.IsNullOrWhiteSpace(client.LastError), TimeSpan.FromSeconds(3));
+        Assert(!client.IsAlive, "子进程被击杀后连接应变为不可用。");
+        Assert(!string.IsNullOrWhiteSpace(client.LastError), "断开后应保留最近错误/退出原因。");
+
+        // 后台退避尚未到点，主动调用应触发一次按需重连并成功。
+        IReadOnlyList<McpToolInfo> tools = await client.ListToolsAsync();
+        Assert(tools.Any(tool => tool.Name == "word_count"), "重连后应重新同步 tools/list。");
+        Assert(client.IsAlive, "按需重连后连接应恢复。");
+        int secondPid = client.ProcessId ?? 0;
+        Assert(secondPid != firstPid, "重连应拉起新的子进程。");
+
+        McpToolResult result = await client.CallToolAsync(
+            "word_count", JsonDocument.Parse("""{"text":"reconnect ok"}""").RootElement.Clone());
+        Assert(!result.IsError && result.Text.Contains("\"words\":2", StringComparison.Ordinal), $"重连后工具调用失败：{result.Text}");
+
+        await client.DisposeAsync();
+        await WaitUntilAsync(() =>
+        {
+            try
+            {
+                using System.Diagnostics.Process probe = System.Diagnostics.Process.GetProcessById(secondPid);
+                return probe.HasExited;
+            }
+            catch (ArgumentException)
+            {
+                return true;
+            }
+        }, TimeSpan.FromSeconds(5));
+        Assert(!client.IsAlive, "释放后客户端应停止。");
+    }
+
+    /// <summary>stdio 安全边界：拒绝 shell 拼接、换行参数与不存在的工作目录。</summary>
+    private static async Task TestMcpCommandValidationAsync(IHarnessLogger logger)
+    {
+        await AssertThrowsMcpAsync(
+            new McpServerConfig { Name = "shell", Command = "bash", Args = ["-c", "echo pwned"] },
+            "禁止通过 shell 拼接",
+            logger);
+        await AssertThrowsMcpAsync(
+            new McpServerConfig { Name = "newline", Command = "dotnet", Args = ["a\nb"] },
+            "不能包含换行",
+            logger);
+        await AssertThrowsMcpAsync(
+            new McpServerConfig { Name = "cwd", Command = "dotnet", Args = ["--version"], Cwd = "/definitely/not/here" },
+            "工作目录不存在",
+            logger);
+    }
+
+    private static async Task AssertThrowsMcpAsync(McpServerConfig config, string expected, IHarnessLogger logger)
+    {
+        try
+        {
+            await McpClient.ConnectAsync(config, logger);
+            throw new InvalidOperationException($"配置 '{config.Name}' 本应被拒绝。");
+        }
+        catch (Exception ex) when (ex is InvalidOperationException or McpConnectionException &&
+                                   !ex.Message.Contains("本应被拒绝", StringComparison.Ordinal))
+        {
+            Assert(ex.Message.Contains(expected, StringComparison.Ordinal), $"错误信息应包含“{expected}”：{ex.Message}");
+        }
+    }
+
+    /// <summary>敏感 env：落库密文、接口掩码、占位符保存不覆盖原值。</summary>
+    private static Task TestMcpSecretProtectionAsync(IHarnessLogger logger)
+    {
+        string root = Path.Combine(Path.GetTempPath(), "harness-mcp-secret-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(root);
+        try
+        {
+            SecretProtector protector = SecretProtector.Create(root);
+            var plain = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+            {
+                ["DEMO_TOKEN"] = "super-secret",
+                ["DEMO_PLAIN"] = "visible",
+            };
+            Dictionary<string, string> protectedValues = McpSecretProtector.Protect(plain, protector);
+            Assert(!protectedValues["DEMO_TOKEN"].Contains("super-secret", StringComparison.Ordinal), "敏感值必须加密落库。");
+            Assert(protectedValues["DEMO_PLAIN"] == "visible", "非敏感值应保持明文。");
+            Assert(McpSecretProtector.IsSensitiveKey("DEMO_TOKEN"), "TOKEN 键应判定为敏感。");
+
+            Dictionary<string, string> masked = McpSecretProtector.Mask(protectedValues);
+            Assert(masked["DEMO_TOKEN"] == SecretProtector.Mask, "接口应只返回掩码。");
+            Assert(masked["DEMO_PLAIN"] == "visible", "非敏感值可回显。");
+
+            Dictionary<string, string> merged = McpSecretProtector.MergeMasked(masked, protectedValues);
+            Assert(merged["DEMO_TOKEN"] == protectedValues["DEMO_TOKEN"], "****** 保存应保留原密文。");
+            Dictionary<string, string> restored = McpSecretProtector.Unprotect(merged, protector);
+            Assert(restored["DEMO_TOKEN"] == "super-secret", "运行时应还原明文。");
+        }
+        finally
+        {
+            try
+            {
+                Directory.Delete(root, recursive: true);
+            }
+            catch (IOException)
+            {
+                // 临时目录清理失败不影响断言。
+            }
+        }
+
+        return Task.CompletedTask;
+    }
+
+    /// <summary>输出上限：超大工具结果被截断并标注，避免撑爆上下文。</summary>
+    private static async Task TestMcpOutputTruncationAsync(string repoRoot, IHarnessLogger logger)
+    {
+        string dll = FindDemoServer(repoRoot) ?? throw new InvalidOperationException("未找到 DemoMcpServer 程序集。");
+        var config = new McpServerConfig
+        {
+            Name = "truncate-demo",
+            Command = "dotnet",
+            MaxOutputChars = 1000,
+        };
+        config.Args.Add(dll);
+        await using McpClient client = await McpClient.ConnectAsync(config, logger);
+        string bigText = string.Join(' ', Enumerable.Repeat("harness", 4000));
+        McpToolResult result = await client.CallToolAsync(
+            "echo_text",
+            JsonDocument.Parse(JsonSerializer.Serialize(new { text = bigText })).RootElement.Clone());
+        Assert(!result.IsError, $"echo_text 调用失败：{result.Text}");
+        Assert(result.Text.Contains("已截断", StringComparison.Ordinal), "超限输出应带截断标记。");
+        Assert(result.Text.Length < 2000, $"截断后长度应受限，实际 {result.Text.Length}");
+    }
+
+    /// <summary>共享宿主：同一配置多档案复用同一客户端，引用归零后才释放。</summary>
+    private static async Task TestMcpHostSharingAsync(string repoRoot, IHarnessLogger logger)
+    {
+        string dll = FindDemoServer(repoRoot) ?? throw new InvalidOperationException("未找到 DemoMcpServer 程序集。");
+        var config = new McpServerConfig { Name = "shared-demo", Command = "dotnet" };
+        config.Args.Add(dll);
+        await using var host = new AgentHarness.Hosting.Mcp.McpServerHost(logger);
+        McpClient first = await host.AcquireAsync(config, logger, CancellationToken.None);
+        McpClient second = await host.AcquireAsync(config, logger, CancellationToken.None);
+        Assert(ReferenceEquals(first, second), "相同配置应复用同一 MCP 连接。");
+        Assert(host.Snapshot().Count == 1, "共享宿主应只有一条连接。");
+        Assert((host.Snapshot()[0].RefCount) == 2, "引用计数应为 2。");
+
+        McpClient[] concurrent = await Task.WhenAll(Enumerable.Range(0, 3)
+            .Select(_ => host.AcquireAsync(config, logger, CancellationToken.None)));
+        Assert(concurrent.All(client => ReferenceEquals(client, first)), "并发装配应复用同一次握手。");
+        Assert(host.Snapshot()[0].RefCount == 5, "并发等待者应各自计入引用。");
+
+        await host.ReleaseAsync(first);
+        await host.ReleaseAsync(second);
+        Assert(first.IsAlive, "仍有并发引用时连接应存活。");
+        foreach (McpClient client in concurrent)
+        {
+            await host.ReleaseAsync(client);
+        }
+
+        Assert(!first.IsAlive, "引用归零后连接应释放。");
+        Assert(host.Snapshot().Count == 0, "释放后共享宿主不应保留连接。");
+
+        // 失败缓存：同一坏配置连续装配只启动一次，第二次直接复用错误。
+        var broken = new McpServerConfig
+        {
+            Name = "shared-broken",
+            Command = "dotnet",
+            TimeoutSeconds = 5,
+        };
+        broken.Args.Add(Path.Combine(repoRoot, "missing-mcp-server.dll"));
+        bool firstFailed = false;
+        try
+        {
+            await host.AcquireAsync(broken, logger, CancellationToken.None);
+        }
+        catch (McpConnectionException ex)
+        {
+            firstFailed = ex.Message.Contains("连接失败", StringComparison.Ordinal);
+        }
+
+        Assert(firstFailed, "坏配置首次装配应连接失败。");
+        bool cached = false;
+        try
+        {
+            await host.AcquireAsync(broken, logger, CancellationToken.None);
+        }
+        catch (Exception ex) when (ex.Message.Contains("秒内不再重复尝试", StringComparison.Ordinal))
+        {
+            cached = true;
+        }
+
+        Assert(cached, "连续装配同一失败配置应命中失败缓存，避免重复拉起进程。");
+    }
+
+    private static async Task WaitUntilAsync(Func<bool> condition, TimeSpan timeout)
+    {
+        DateTimeOffset deadline = DateTimeOffset.UtcNow + timeout;
+        while (DateTimeOffset.UtcNow < deadline)
+        {
+            if (condition())
+            {
+                return;
+            }
+
+            await Task.Delay(100);
+        }
     }
 
 }

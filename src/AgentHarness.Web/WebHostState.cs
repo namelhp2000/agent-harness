@@ -14,6 +14,7 @@ using AgentHarness.Core.Tools;
 using AgentHarness.Data;
 using AgentHarness.Hosting;
 using AgentHarness.Hosting.Configuration;
+using AgentHarness.Hosting.Mcp;
 
 namespace AgentHarness.Web;
 
@@ -55,6 +56,7 @@ public sealed class WebHostState : IAsyncDisposable
     private readonly ConcurrentDictionary<string, MetaDto> _metaByAgent = new(StringComparer.OrdinalIgnoreCase);
     private readonly HarnessDatabase? _database;
     private readonly ApprovalRuleRepository? _ruleRepository;
+    private readonly McpServerHost _mcpHost;
     private Dictionary<string, AgentRuntimeEntry> _entries = new(StringComparer.OrdinalIgnoreCase);
     private AgentRuntimeEntry _defaultEntry;
     private HarnessConfig _config;
@@ -73,7 +75,8 @@ public sealed class WebHostState : IAsyncDisposable
         OtlpTelemetryExporter? otlp,
         IHarnessLogger logger,
         HarnessPluginHost? plugins = null,
-        BackgroundAgentManager? backgroundAgents = null)
+        BackgroundAgentManager? backgroundAgents = null,
+        McpServerHost? mcpHost = null)
     {
         this._config = config;
         this.RepoRoot = repoRoot;
@@ -86,6 +89,7 @@ public sealed class WebHostState : IAsyncDisposable
         this.Plugins = plugins;
         this._database = database;
         this._backgroundAgents = backgroundAgents;
+        this._mcpHost = mcpHost ?? new McpServerHost(logger);
         this._ruleRepository = database is null ? null : new ApprovalRuleRepository(database);
         this.Approvals = approvals;
         this.Elicitations = elicitations;
@@ -126,6 +130,9 @@ public sealed class WebHostState : IAsyncDisposable
 
     /// <summary>配置加载、校验与热重载协调器（管理端点使用）。</summary>
     public ConfigReloadService ConfigReload { get; }
+
+    /// <summary>共享 MCP 连接宿主（跨智能体复用、热重载按引用计数释放）。</summary>
+    public McpServerHost McpHost => this._mcpHost;
 
     /// <summary>默认档案的模型连接（兼容旧调用方）。</summary>
     public ModelConnection Model => this._defaultEntry.Profile.Model;
@@ -298,6 +305,7 @@ public sealed class WebHostState : IAsyncDisposable
 
         var approvals = new ApprovalBroker(config.Approval.ToMode(), config.Web.ApprovalTimeoutSeconds, rules);
         var elicitations = new ElicitationBroker(config.Elicitation.Enabled, logger);
+        var mcpHost = new McpServerHost(logger);
         BackgroundAgentManager? backgroundAgents = null;
         var entries = new Dictionary<string, AgentRuntimeEntry>(StringComparer.OrdinalIgnoreCase);
 
@@ -311,7 +319,7 @@ public sealed class WebHostState : IAsyncDisposable
         }
 
         (Dictionary<string, AgentRuntimeEntry> built, AgentRuntimeEntry defaultEntry) =
-            await WebRuntimeComposer.BuildEntriesAsync(config, logger, backgroundAgents, cancellationToken).ConfigureAwait(false);
+            await WebRuntimeComposer.BuildEntriesAsync(config, logger, backgroundAgents, mcpHost, cancellationToken).ConfigureAwait(false);
         entries = built;
 
         IAgentSessionStore store = HarnessRuntimeBuilder.CreateSessionStore(config, database);
@@ -328,7 +336,8 @@ public sealed class WebHostState : IAsyncDisposable
             WebRuntimeComposer.CreateOtlpExporter(config, logger),
             logger,
             plugins,
-            backgroundAgents);
+            backgroundAgents,
+            mcpHost);
 
         // 历史明文敏感参数就地加密（幂等）；密钥来自环境变量或 .harness/param-secret.key。
         await state.Params.EnsureEncryptedAsync(cancellationToken).ConfigureAwait(false);
@@ -415,7 +424,8 @@ public sealed class WebHostState : IAsyncDisposable
                         () => this.Approvals);
                 }
 
-                (entries, defaultEntry) = await WebRuntimeComposer.BuildEntriesAsync(config, this.Logger, newBackground, cancellationToken)
+                (entries, defaultEntry) = await WebRuntimeComposer
+                    .BuildEntriesAsync(config, this.Logger, newBackground, this._mcpHost, cancellationToken)
                     .ConfigureAwait(false);
                 newEntries = entries;
             }
@@ -1127,6 +1137,9 @@ public sealed class WebHostState : IAsyncDisposable
             await entry.Runtime.DisposeAsync().ConfigureAwait(false);
             entry.ChatClient.Dispose();
         }
+
+        // 运行时释放后再释放共享连接宿主，确保引用计数归零的连接被彻底结束进程树。
+        await this._mcpHost.DisposeAsync().ConfigureAwait(false);
 
         this._metaGate.Dispose();
         this._reloadGate.Dispose();

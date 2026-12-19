@@ -1749,3 +1749,40 @@ button, input, textarea { font-family: inherit; }
   .list-pager .el-pagination button,
   .list-pager .el-pager li { min-width: 26px; height: 26px; line-height: 26px; }
 }
+
+/* ---------------- MCP 管理：状态 / 导入 / 草稿测试 ---------------- */
+.mcp-status-cell { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.mcp-source-tag { margin-left: 6px; }
+.mcp-error {
+  color: var(--danger); max-width: 100%;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.mcp-test-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.mcp-import-body { display: flex; flex-direction: column; gap: 10px; }
+.mcp-import-json { font-family: var(--mono); font-size: 12px; }
+.mcp-import-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.mcp-import-summary { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; font-size: 12px; color: var(--muted); }
+.mcp-import-table { width: 100%; }
+.mcp-import-table .cell-code {
+  display: block; max-width: 100%; overflow: hidden; text-overflow: ellipsis;
+  white-space: nowrap; font-family: var(--mono); font-size: 11px;
+}
+@media (max-width: 720px) {
+  .mcp-import-dialog .el-dialog__body { padding: 10px; }
+  .mcp-import-actions { align-items: stretch; }
+  .mcp-import-actions .el-radio-group { width: 100%; display: flex; }
+  .mcp-import-actions .el-radio-button { flex: 1; }
+  .mcp-import-actions .el-radio-button__inner { width: 100%; }
+}
+.toolbar-actions .el-button { flex: 0 0 auto; white-space: nowrap; }
+@media (max-width: 720px) {
+  .toolbar-actions > * { max-width: 100%; }
+  .toolbar-actions .el-button { white-space: normal; }
+}
+.mcp-error-inline { display: none; }
+@media (max-width: 720px) {
+  .config-toolbar .toolbar-copy { min-width: 100%; flex: 1 1 100%; }
+  .config-toolbar .toolbar-actions { flex: 1 1 100%; width: 100%; }
+  .config-toolbar .toolbar-actions .el-button { flex: 1 1 auto; }
+  .mcp-error-inline { display: block; }
+}

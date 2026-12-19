@@ -144,6 +144,14 @@ public sealed class SelfTestMcpTransport : IMcpTransport
 {
     public bool IsAlive => false;
 
+    public string? LastError => "selftest transport unavailable";
+
+    public event EventHandler<McpTransportClosedEventArgs>? Closed
+    {
+        add { }
+        remove { }
+    }
+
     public Task<JsonElement> SendRequestAsync(string method, object? parameters, CancellationToken cancellationToken)
         => throw new NotSupportedException();
 

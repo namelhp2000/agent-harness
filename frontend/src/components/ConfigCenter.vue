@@ -9,7 +9,8 @@ import { api, ApiError } from '../api'
 import { can } from '../auth'
 import type {
   AdminAgent, AdminDatabase, AdminMcp, AdminModel, AdminModelProvider, AdminPlugins,
-  AdminSkill, AdminTool, AgentSkillBinding, MutationResult, ModelTestResult, SkillBindingMigration, SkillCatalogItem, SkillConflict,
+  AdminSkill, AdminTool, AgentSkillBinding, McpImportPreview, McpTestResult, MutationResult, ModelTestResult,
+  SkillBindingMigration, SkillCatalogItem, SkillConflict,
   SkillDetail, SkillFileContent, SkillIntegrationSource, SkillTreeNode,
 } from '../types'
 import PermissionButton from './PermissionButton.vue'
@@ -155,6 +156,30 @@ const agentForm = reactive<Record<string, any>>({})
 const modelForm = reactive<Record<string, any>>({})
 const toolForm = reactive<Record<string, any>>({})
 const mcpForm = reactive<Record<string, any>>({})
+
+/* MCP：批量导入与草稿连接测试 */
+const mcpImportVisible = ref(false)
+const mcpImportJson = ref('')
+const mcpImportMode = ref<'skip' | 'overwrite'>('skip')
+const mcpImportPreview = ref<McpImportPreview | null>(null)
+const mcpImportLoading = ref(false)
+const mcpImportApplying = ref(false)
+const mcpImportError = ref('')
+const testingMcpDraft = ref(false)
+const mcpDraftTest = ref<McpTestResult | null>(null)
+
+const mcpImportExample = `{
+  "mcpServers": {
+    "demo-stdio": {
+      "command": "dotnet",
+      "args": ["mcp-servers/AgentHarness.DemoMcpServer/bin/Debug/net11.0/AgentHarness.DemoMcpServer.dll"],
+      "env": { "DEMO_TOKEN": "请输入后保存，会自动加密" },
+      "cwd": ".",
+      "timeout": 60,
+      "enabled": true
+    }
+  }
+}`
 
 /** 模型连通性测试状态：草稿测试不写库，结果直接展示在抽屉内。 */
 const testingModel = ref(false)
@@ -1333,14 +1358,23 @@ function openMcp(row?: AdminMcp) {
       headersText: JSON.stringify(row.headers || {}, null, 2),
       toolAllowText: (row.toolAllow || []).join(', '),
       toolDenyText: (row.toolDeny || []).join(', '),
+      cwd: row.cwd || '',
+      reconnectEnabled: row.reconnectEnabled !== false,
+      maxReconnectAttempts: row.maxReconnectAttempts ?? 5,
+      reconnectBaseDelayMs: row.reconnectBaseDelayMs ?? 1000,
+      reconnectMaxDelayMs: row.reconnectMaxDelayMs ?? 30000,
+      maxOutputChars: row.maxOutputChars ?? 100000,
     })
   } else {
     Object.assign(mcpForm, {
-      name: '', transport: 'stdio', command: '', argsText: '', envText: '{}', url: '', headersText: '{}',
+      name: '', transport: 'stdio', command: '', argsText: '', envText: '{}', cwd: '', url: '', headersText: '{}',
       enabled: true, requireApproval: true, required: false, timeoutSeconds: 30,
+      reconnectEnabled: true, maxReconnectAttempts: 5, reconnectBaseDelayMs: 1000, reconnectMaxDelayMs: 30000,
+      maxOutputChars: 100000,
       toolAllowText: '', toolDenyText: '', exposeResourcesAsTools: false, exposePromptsAsTools: false,
     })
   }
+  mcpDraftTest.value = null
   editorVisible.value = true
 }
 
@@ -1623,17 +1657,33 @@ function validateTool(): boolean {
 
 function validateMcp(): boolean {
   clearErrors()
-  if (!/^[A-Za-z0-9_.*-]{1,64}$/.test(mcpForm.name || '')) {
-    errors.name = '名称只能包含字母、数字、下划线、点、星号与短横线（1-64）'
+  if (!/^[A-Za-z0-9_][A-Za-z0-9_.*-]{0,63}$/.test(mcpForm.name || '')) {
+    errors.name = '名称以字母/数字/下划线开头，可含点、星号与短横线（1-64）'
   }
   if (!['stdio', 'http'].includes(mcpForm.transport)) errors.transport = '传输只能是 stdio 或 http'
   if (mcpForm.transport === 'stdio' && !String(mcpForm.command || '').trim()) {
     errors.command = 'stdio 传输需要填写命令'
   }
+  if (mcpForm.transport === 'stdio' && /[\r\n\0]/.test(String(mcpForm.command || ''))) {
+    errors.command = '命令不能包含换行或 NUL 字符'
+  }
   if (mcpForm.transport === 'http' && !/^https?:\/\//.test(String(mcpForm.url || ''))) {
     errors.url = 'http 传输需要 http/https 绝对地址'
   }
+  const args = parseLines(mcpForm.argsText)
+  if (args.length > 128) errors.args = '参数最多 128 个'
+  else if (args.some((item) => /[\r\n\0]/.test(item))) errors.args = '参数不能包含换行或 NUL 字符'
+  if (String(mcpForm.cwd || '').trim() && mcpForm.cwd.includes('..')) {
+    errors.cwd = '工作目录需位于仓库内，不能使用 .. 跳出'
+  }
   checkNumber('timeoutSeconds', mcpForm.timeoutSeconds, 1, 3600, '超时时间')
+  checkNumber('maxReconnectAttempts', mcpForm.maxReconnectAttempts, 0, 50, '最大重连次数')
+  checkNumber('reconnectBaseDelayMs', mcpForm.reconnectBaseDelayMs, 200, 60000, '首次重连等待')
+  checkNumber('reconnectMaxDelayMs', mcpForm.reconnectMaxDelayMs, 200, 300000, '重连等待上限')
+  checkNumber('maxOutputChars', mcpForm.maxOutputChars, 1000, 10000000, '输出上限')
+  if (Number(mcpForm.reconnectBaseDelayMs) > Number(mcpForm.reconnectMaxDelayMs)) {
+    errors.reconnectMaxDelayMs = '重连等待上限不能小于首次等待'
+  }
   try {
     parseObject(mcpForm.envText, '环境变量')
   } catch (error) {
@@ -1785,12 +1835,18 @@ function mcpPayload() {
     command: mcpForm.command || null,
     args: parseLines(mcpForm.argsText),
     env: parseObject(mcpForm.envText, '环境变量'),
+    cwd: mcpForm.cwd || null,
     url: mcpForm.url || null,
     headers: parseObject(mcpForm.headersText, '请求头'),
     enabled: mcpForm.enabled,
     requireApproval: mcpForm.requireApproval,
     required: mcpForm.required,
     timeoutSeconds: mcpForm.timeoutSeconds,
+    reconnectEnabled: mcpForm.reconnectEnabled,
+    maxReconnectAttempts: mcpForm.maxReconnectAttempts,
+    reconnectBaseDelayMs: mcpForm.reconnectBaseDelayMs,
+    reconnectMaxDelayMs: mcpForm.reconnectMaxDelayMs,
+    maxOutputChars: mcpForm.maxOutputChars,
     toolAllow: parseList(mcpForm.toolAllowText),
     toolDeny: parseList(mcpForm.toolDenyText),
     exposeResourcesAsTools: mcpForm.exposeResourcesAsTools,
@@ -2004,6 +2060,112 @@ async function testMcp(row: AdminMcp) {
   }
 }
 
+/** 保存前测试草稿：沿用与保存一致的 command/args/cwd/env 校验，不落库。 */
+async function testMcpDraft() {
+  if (!validateMcp()) return
+  testingMcpDraft.value = true
+  mcpDraftTest.value = null
+  try {
+    mcpDraftTest.value = await api.testMcpDraft(mcpPayload())
+    ElMessage.success(`连接成功：发现 ${mcpDraftTest.value.toolCount ?? 0} 个工具`)
+  } catch (error) {
+    mcpDraftTest.value = {
+      ok: false,
+      error: error instanceof ApiError ? error.message : (error as Error).message,
+    }
+    fail(error)
+  } finally {
+    testingMcpDraft.value = false
+  }
+}
+
+function mcpStatusType(row: AdminMcp) {
+  if (!row.enabled) return 'info'
+  if (row.status === 'connected') return 'success'
+  if (row.status === 'connecting') return 'warning'
+  if (row.status === 'error') return 'danger'
+  return 'info'
+}
+
+function mcpStatusLabel(row: AdminMcp) {
+  if (!row.enabled) return '已停用'
+  return ({
+    connected: '已连接',
+    connecting: '连接中',
+    disconnected: '未连接',
+    error: '错误',
+    stopped: '已停止',
+  } as Record<string, string>)[row.status || ''] || '未连接'
+}
+
+function mcpSourceLabel(row: AdminMcp) {
+  if (row.isSystem) return '内置种子'
+  return ({ seed: '种子', import: '导入', manual: '手动', config: '配置文件' } as Record<string, string>)[row.source || ''] || row.source || '手动'
+}
+
+function openMcpImport() {
+  mcpImportJson.value = ''
+  mcpImportMode.value = 'skip'
+  mcpImportPreview.value = null
+  mcpImportError.value = ''
+  mcpImportVisible.value = true
+}
+
+async function previewMcpImport() {
+  mcpImportError.value = ''
+  mcpImportPreview.value = null
+  mcpImportLoading.value = true
+  try {
+    const preview = await api.previewMcpImport({ json: mcpImportJson.value, mode: mcpImportMode.value })
+    mcpImportPreview.value = preview
+    if (preview.error) mcpImportError.value = preview.error
+  } catch (error) {
+    mcpImportError.value = error instanceof ApiError ? error.message : (error as Error).message
+  } finally {
+    mcpImportLoading.value = false
+  }
+}
+
+async function applyMcpImport() {
+  if (!mcpImportPreview.value) {
+    await previewMcpImport()
+    if (!mcpImportPreview.value) return
+  }
+  const preview = mcpImportPreview.value
+  const importable = preview.items.filter((item) => item.errors.length === 0 &&
+    (mcpImportMode.value === 'overwrite' || item.action !== 'conflict'))
+  if (!importable.length) {
+    ElMessage.warning('没有可导入的服务器，请修正校验错误或改为覆盖冲突项')
+    return
+  }
+  try {
+    await ElMessageBox.confirm(
+      `将导入 ${importable.length} 个服务器，冲突项处理方式：${mcpImportMode.value === 'overwrite' ? '覆盖同名配置' : '跳过'}。\n` +
+      '导入后立即热重载运行时并连接新服务器。',
+      '确认导入 MCP 配置',
+      { type: 'warning', confirmButtonText: '确认导入', cancelButtonText: '再检查一下' },
+    )
+  } catch {
+    return
+  }
+
+  mcpImportApplying.value = true
+  try {
+    const result = await api.importMcp({
+      json: mcpImportJson.value,
+      mode: mcpImportMode.value,
+      confirm: true,
+    })
+    mcpImportVisible.value = false
+    report(result, 'MCP 配置已导入')
+    await loadAll()
+  } catch (error) {
+    fail(error)
+  } finally {
+    mcpImportApplying.value = false
+  }
+}
+
 async function makeDefault(row: AdminAgent) {
   try {
     report(await api.setDefaultAgent(row.id), '默认智能体已更新')
@@ -2105,6 +2267,12 @@ function emptyDescription(kind: TabName) {
             placeholder="搜索名称、模型或说明"
           />
           <el-button v-if="isCrudTab" :icon="Refresh" :loading="loading" @click="loadAll">刷新</el-button>
+          <PermissionButton
+            v-if="tab === 'mcp'" code="mcp.create" :icon="Upload" :disabled="!enabled.mcp"
+            @click="openMcpImport"
+          >
+            导入 mcpServers
+          </PermissionButton>
           <PermissionButton
             v-if="isCrudTab" :code="`${tab}.create`" type="primary" :icon="Plus" :disabled="!enabled[tab]" @click="openCreate"
           >
@@ -2320,12 +2488,32 @@ function emptyDescription(kind: TabName) {
           <el-table-column label="服务器" min-width="180">
             <template #default="{ row }">
               <div class="cell-main">{{ row.name }}</div>
-              <div class="cell-sub"><code>{{ row.transport }}</code></div>
+              <div class="cell-sub">
+                <code>{{ row.transport }}</code>
+                <el-tag size="small" effect="plain" class="mcp-source-tag">{{ mcpSourceLabel(row) }}</el-tag>
+              </div>
+              <div v-if="row.lastError" class="cell-sub mcp-error mcp-error-inline" :title="row.lastError">{{ row.lastError }}</div>
             </template>
           </el-table-column>
-          <el-table-column label="连接目标" min-width="250">
+          <el-table-column label="状态" min-width="150">
+            <template #default="{ row }">
+              <div class="mcp-status-cell">
+                <el-tag size="small" :type="mcpStatusType(row)" effect="plain">{{ mcpStatusLabel(row) }}</el-tag>
+                <span v-if="row.enabled && row.status === 'connected'" class="cell-sub">{{ row.toolCount || 0 }} 个工具</span>
+                <span v-else-if="row.enabled && row.reconnectAttempts" class="cell-sub">重连 {{ row.reconnectAttempts }} 次</span>
+              </div>
+            </template>
+          </el-table-column>
+          <el-table-column label="最近错误" min-width="180">
+            <template #default="{ row }">
+              <span v-if="row.lastError" class="cell-sub mcp-error" :title="row.lastError">{{ row.lastError }}</span>
+              <span v-else class="cell-sub">—</span>
+            </template>
+          </el-table-column>
+          <el-table-column label="连接目标" min-width="220">
             <template #default="{ row }">
               <code class="cell-code" :title="row.transport === 'http' ? row.url || '' : [row.command, ...(row.args || [])].join(' ')">{{ row.transport === 'http' ? row.url : [row.command, ...(row.args || [])].join(' ') }}</code>
+              <div v-if="row.cwd" class="cell-sub" :title="row.cwd">cwd: {{ row.cwd }}</div>
             </template>
           </el-table-column>
           <el-table-column label="审批 / 必需" width="130">
@@ -3277,11 +3465,18 @@ function emptyDescription(kind: TabName) {
                   <el-form-item label="命令" :error="errors.command">
                     <el-input v-model="mcpForm.command" placeholder="dotnet" @input="clearError('command')" />
                   </el-form-item>
-                  <el-form-item label="参数（每行一个）" class="full">
+                  <el-form-item label="工作目录（cwd）" :error="errors.cwd">
+                    <el-input v-model="mcpForm.cwd" placeholder="留空继承宿主目录；相对仓库根，如 ." @input="clearError('cwd')" />
+                  </el-form-item>
+                  <el-form-item label="参数（每行一个）" class="full" :error="errors.args">
                     <el-input v-model="mcpForm.argsText" type="textarea" :rows="4" class="code-input" placeholder="run&#10;--project&#10;mcp-servers/demo" />
                   </el-form-item>
                   <el-form-item label="环境变量（JSON）" class="full" :error="errors.env">
                     <el-input v-model="mcpForm.envText" type="textarea" :rows="4" class="code-input" />
+                    <div class="field-hint">
+                      敏感键（*_KEY / *_TOKEN / *_SECRET / *_PASSWORD / AUTHORIZATION）保存时加密，接口只回显
+                      <code>******</code>；保留该占位符表示不修改原值。
+                    </div>
                   </el-form-item>
                 </div>
                 <div v-else class="form-grid">
@@ -3310,6 +3505,39 @@ function emptyDescription(kind: TabName) {
                     <el-checkbox v-model="mcpForm.exposeResourcesAsTools">资源暴露为工具</el-checkbox>
                     <el-checkbox v-model="mcpForm.exposePromptsAsTools">提示词暴露为工具</el-checkbox>
                   </div>
+                </div>
+              </section>
+
+              <section class="config-section">
+                <div class="section-head">
+                  <span class="section-index">04</span>
+                  <div><h3>连接生命周期</h3><p>进程退出后按指数退避重连；输出超限自动截断。保存前可测试草稿连接。</p></div>
+                </div>
+                <div class="form-grid">
+                  <el-form-item label="自动重连">
+                    <div class="inline-switches">
+                      <el-switch v-model="mcpForm.reconnectEnabled" active-text="进程退出后重连" />
+                    </div>
+                  </el-form-item>
+                  <el-form-item label="最大重连次数" :error="errors.maxReconnectAttempts">
+                    <el-input-number v-model="mcpForm.maxReconnectAttempts" :min="0" :max="50" style="width: 100%" />
+                  </el-form-item>
+                  <el-form-item label="首次等待（毫秒）" :error="errors.reconnectBaseDelayMs">
+                    <el-input-number v-model="mcpForm.reconnectBaseDelayMs" :min="200" :max="60000" :step="500" style="width: 100%" />
+                  </el-form-item>
+                  <el-form-item label="等待上限（毫秒）" :error="errors.reconnectMaxDelayMs">
+                    <el-input-number v-model="mcpForm.reconnectMaxDelayMs" :min="200" :max="300000" :step="1000" style="width: 100%" />
+                  </el-form-item>
+                  <el-form-item label="输出上限（字符）" :error="errors.maxOutputChars">
+                    <el-input-number v-model="mcpForm.maxOutputChars" :min="1000" :max="10000000" :step="10000" style="width: 100%" />
+                  </el-form-item>
+                  <el-form-item label="草稿测试">
+                    <div class="mcp-test-row">
+                      <el-button :icon="Connection" :loading="testingMcpDraft" @click="testMcpDraft">测试连接</el-button>
+                      <span v-if="mcpDraftTest?.ok" class="cell-sub">成功：{{ mcpDraftTest.toolCount || 0 }} 个工具</span>
+                      <span v-else-if="mcpDraftTest && !mcpDraftTest.ok" class="cell-sub mcp-error">{{ mcpDraftTest.error }}</span>
+                    </div>
+                  </el-form-item>
                 </div>
               </section>
             </template>
@@ -3604,6 +3832,77 @@ function emptyDescription(kind: TabName) {
       </div>
       <template #footer>
         <el-button @click="effectiveVisible = false">关闭</el-button>
+      </template>
+    </el-dialog>
+
+    <el-dialog
+      v-model="mcpImportVisible" class="mcp-import-dialog" width="min(860px, 96vw)"
+      title="导入 mcpServers 配置" append-to-body destroy-on-close
+    >
+      <div class="mcp-import-body">
+        <el-alert
+          type="info" :closable="false" show-icon
+          title="兼容 Claude Desktop / Cursor / Continue 的 mcpServers 格式；先预览校验，再确认写入。"
+        />
+        <el-input
+          v-model="mcpImportJson" type="textarea" :rows="12" class="code-input mcp-import-json"
+          placeholder='粘贴 {"mcpServers": {"name": {"command": "...", "args": []}}}'
+        />
+        <div class="mcp-import-actions">
+          <el-button size="small" @click="mcpImportJson = mcpImportExample">填入示例</el-button>
+          <el-radio-group v-model="mcpImportMode" size="small">
+            <el-radio-button value="skip">重名跳过</el-radio-button>
+            <el-radio-button value="overwrite">重名覆盖</el-radio-button>
+          </el-radio-group>
+          <el-button type="primary" plain size="small" :loading="mcpImportLoading" @click="previewMcpImport">
+            校验并预览
+          </el-button>
+        </div>
+        <el-alert v-if="mcpImportError" type="error" :closable="false" show-icon :title="mcpImportError" />
+
+        <template v-if="mcpImportPreview">
+          <div class="mcp-import-summary">
+            <span>共 {{ mcpImportPreview.total }} 项</span>
+            <el-tag size="small" type="success" effect="plain">可新增 {{ mcpImportPreview.creatable }}</el-tag>
+            <el-tag size="small" type="warning" effect="plain">重名 {{ mcpImportPreview.conflicts }}</el-tag>
+            <el-tag size="small" type="danger" effect="plain">不合规 {{ mcpImportPreview.invalid }}</el-tag>
+          </div>
+          <el-table :data="mcpImportPreview.items" size="small" max-height="320" class="mcp-import-table">
+            <el-table-column label="服务器" min-width="130">
+              <template #default="{ row }">
+                <b>{{ row.name }}</b>
+                <div class="cell-sub"><code>{{ row.transport }}</code></div>
+              </template>
+            </el-table-column>
+            <el-table-column label="连接目标" min-width="210">
+              <template #default="{ row }">
+                <code class="cell-code">{{ row.transport === 'http' ? row.url : [row.command, ...(row.args || [])].join(' ') }}</code>
+                <div v-if="row.cwd" class="cell-sub">cwd: {{ row.cwd }}</div>
+              </template>
+            </el-table-column>
+            <el-table-column label="结果" width="150">
+              <template #default="{ row }">
+                <el-tag
+                  size="small" effect="plain"
+                  :type="row.errors.length ? 'danger' : row.action === 'conflict' ? 'warning' : 'success'"
+                >
+                  {{ row.errors.length ? '校验失败' : row.action === 'conflict' ? '已存在' : '可新增' }}
+                </el-tag>
+                <div v-if="row.errors.length" class="cell-sub mcp-error">{{ row.errors.join('；') }}</div>
+              </template>
+            </el-table-column>
+          </el-table>
+        </template>
+      </div>
+      <template #footer>
+        <span class="foot-hint">敏感 env 只显示掩码，导入后加密保存。</span>
+        <el-button @click="mcpImportVisible = false">取消</el-button>
+        <el-button
+          type="primary" :loading="mcpImportApplying" :disabled="!mcpImportPreview || mcpImportPreview.invalid > 0"
+          @click="applyMcpImport"
+        >
+          确认导入
+        </el-button>
       </template>
     </el-dialog>
 

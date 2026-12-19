@@ -360,17 +360,57 @@ export interface AdminMcp {
   command?: string | null
   args: string[]
   env: Record<string, string>
+  cwd?: string | null
   url?: string | null
   headers: Record<string, string>
   enabled: boolean
   requireApproval: boolean
   required: boolean
   timeoutSeconds: number
+  reconnectEnabled?: boolean
+  maxReconnectAttempts?: number
+  reconnectBaseDelayMs?: number
+  reconnectMaxDelayMs?: number
+  maxOutputChars?: number
   toolAllow: string[]
   toolDeny: string[]
   exposeResourcesAsTools: boolean
   exposePromptsAsTools: boolean
   updatedAt: string
+  isSystem?: boolean
+  source?: string
+  /** connected | connecting | disconnected | error | stopped */
+  status?: string
+  toolCount?: number
+  lastError?: string | null
+  lastConnectedAt?: string | null
+  reconnectAttempts?: number
+}
+
+export interface McpImportItem {
+  name: string
+  transport: string
+  command?: string | null
+  args: string[]
+  env: Record<string, string>
+  headers?: Record<string, string>
+  cwd?: string | null
+  url?: string | null
+  timeoutSeconds: number
+  enabled: boolean
+  /** create | conflict | invalid */
+  action: string
+  errors: string[]
+}
+
+export interface McpImportPreview {
+  ok: boolean
+  total: number
+  creatable: number
+  conflicts: number
+  invalid: number
+  items: McpImportItem[]
+  error?: string
 }
 
 export interface AdminSkill {

@@ -40,7 +40,8 @@ public sealed class McpSkillSource : ISkillSource
 
         if (context.McpClients is null || !context.McpClients.TryGet(server, out McpClient client))
         {
-            context.Logger.Warn("skills", $"MCP 技能来源引用的服务器 '{server}' 未连接，已跳过。");
+            // 连接/配置缺失已由装配阶段统一 WARN 一次；这里降为 DEBUG，避免多档案重复刷屏。
+            context.Logger.Debug("skills", $"MCP 技能来源引用的服务器 '{server}' 未连接，已跳过。");
             return [];
         }
 

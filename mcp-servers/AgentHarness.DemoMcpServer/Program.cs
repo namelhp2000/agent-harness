@@ -244,6 +244,20 @@ internal static class Program
             },
             new JsonObject
             {
+                ["name"] = "echo_text",
+                ["description"] = "原样返回输入文本，用于验证大输出截断与 stdio 调用链路。",
+                ["inputSchema"] = new JsonObject
+                {
+                    ["type"] = "object",
+                    ["properties"] = new JsonObject
+                    {
+                        ["text"] = new JsonObject { ["type"] = "string", ["description"] = "待回显的文本" },
+                    },
+                    ["required"] = new JsonArray("text"),
+                },
+            },
+            new JsonObject
+            {
                 ["name"] = "sum_numbers",
                 ["description"] = "计算一组数字的总和，用于验证结构化参数传递。",
                 ["inputSchema"] = new JsonObject
@@ -324,6 +338,7 @@ internal static class Program
         {
             "get_current_time" => TextResult(GetCurrentTime(arguments["timezone"]?.GetValue<string>())),
             "word_count" => TextResult(WordCount(arguments["text"]?.GetValue<string>() ?? string.Empty)),
+            "echo_text" => TextResult(arguments["text"]?.GetValue<string>() ?? string.Empty),
             "sum_numbers" => TextResult(SumNumbers(arguments["numbers"] as JsonArray)),
             "skills_list" => TextResult(SkillsList()),
             "skills_load" => TextResult(SkillBody(arguments["name"]?.GetValue<string>())),

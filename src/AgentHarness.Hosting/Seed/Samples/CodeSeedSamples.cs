@@ -77,6 +77,7 @@ public sealed class CodeDemoMcpSeedData : ISqlSugarEntitySeedData<McpServerConfi
             Command = "dotnet",
             ArgsJson = "[\"--version\"]",
             EnvJson = "{}",
+            Source = "seed",
             Enabled = false,
             RequireApproval = false,
             Required = false,

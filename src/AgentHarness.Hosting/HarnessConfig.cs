@@ -1708,11 +1708,15 @@ public static class ConfigLoader
         foreach (McpServerConfig server in config.McpServers)
         {
             server.Args = (server.Args ?? []).Select(arg => ResolveMcpArgument(repoRoot, arg)).ToList();
+            if (!string.IsNullOrWhiteSpace(server.Cwd))
+            {
+                server.Cwd = Absolute(repoRoot, server.Cwd);
+            }
         }
     }
 
     /// <summary>解析 MCP 参数中的相对 .dll 路径；数据库覆盖层（DatabaseConfigStore）也复用此逻辑。</summary>
-    internal static string ResolveMcpArgument(string repoRoot, string argument)
+    public static string ResolveMcpArgument(string repoRoot, string argument)
     {
         if (!argument.EndsWith(".dll", StringComparison.OrdinalIgnoreCase) || Path.IsPathRooted(argument))
         {
@@ -1876,7 +1880,7 @@ public static class ConfigValidator
         ValidateApproval(config.Approval, result);
         ValidateTools(config.Tools, result);
         ValidateSkills(config, result);
-        ValidateMcp(config.McpServers, result);
+        ValidateMcp(config.McpServers, repoRoot, result);
         ValidateMultimodal(config.Multimodal, result);
 
         if (!KnownCompactionStrategies.Contains(config.Compaction.Strategy))
@@ -2508,7 +2512,7 @@ public static class ConfigValidator
         }
     }
 
-    private static void ValidateMcp(List<McpServerConfig> servers, ConfigValidationResult result)
+    private static void ValidateMcp(List<McpServerConfig> servers, string repoRoot, ConfigValidationResult result)
     {
         var names = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         foreach (McpServerConfig server in servers)
@@ -2548,13 +2552,75 @@ public static class ConfigValidator
                 {
                     result.Errors.Add($"mcpServers.{server.Name}.command 不能为空。");
                 }
+                else
+                {
+                    try
+                    {
+                        server.ValidateForConnect();
+                    }
+                    catch (InvalidOperationException ex)
+                    {
+                        result.Errors.Add($"mcpServers.{server.Name}：{ex.Message}");
+                    }
+                }
+
+                if (!string.IsNullOrWhiteSpace(server.Cwd))
+                {
+                    string full;
+                    try
+                    {
+                        full = Path.GetFullPath(server.Cwd);
+                    }
+                    catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException)
+                    {
+                        result.Errors.Add($"mcpServers.{server.Name}.cwd 不是合法路径：{server.Cwd}");
+                        full = string.Empty;
+                    }
+
+                    if (full.Length > 0 && !Directory.Exists(full))
+                    {
+                        result.Errors.Add($"mcpServers.{server.Name}.cwd 不存在：{server.Cwd}");
+                    }
+                    else if (full.Length > 0 && !IsWithin(repoRoot, full))
+                    {
+                        result.Errors.Add($"mcpServers.{server.Name}.cwd 必须位于仓库根目录内：{server.Cwd}");
+                    }
+                }
             }
 
             if (server.TimeoutSeconds is < 1 or > 3600)
             {
                 result.Errors.Add($"mcpServers.{server.Name}.timeoutSeconds 必须在 1-3600 之间。");
             }
+
+            if (server.MaxReconnectAttempts is < 0 or > 50)
+            {
+                result.Errors.Add($"mcpServers.{server.Name}.maxReconnectAttempts 必须在 0-50 之间。");
+            }
+
+            if (server.ReconnectBaseDelayMs is < 200 or > 60000 ||
+                server.ReconnectMaxDelayMs is < 200 or > 300000 ||
+                server.ReconnectBaseDelayMs > server.ReconnectMaxDelayMs)
+            {
+                result.Errors.Add(
+                    $"mcpServers.{server.Name} 的重连等待需满足 200 <= base <= max <= 300000（当前 {server.ReconnectBaseDelayMs}/{server.ReconnectMaxDelayMs}）。");
+            }
+
+            if (server.MaxOutputChars is < 1000 or > 10_000_000)
+            {
+                result.Errors.Add($"mcpServers.{server.Name}.maxOutputChars 必须在 1000-10000000 之间。");
+            }
         }
+    }
+
+    private static bool IsWithin(string root, string path)
+    {
+        string normalizedRoot = Path.GetFullPath(root)
+            .TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar) + Path.DirectorySeparatorChar;
+        string normalized = Path.GetFullPath(path)
+            .TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar) + Path.DirectorySeparatorChar;
+        return normalized.Equals(normalizedRoot, StringComparison.OrdinalIgnoreCase) ||
+               normalized.StartsWith(normalizedRoot, StringComparison.OrdinalIgnoreCase);
     }
 
     private static bool IsKnownMode(string mode)

@@ -543,17 +543,59 @@ OTLP 导出为批量的 `POST {endpoint}/v1/traces`（JSON），span 来源为 `
 | `transport` | `stdio` | `stdio` / `http` |
 | `command` | `dotnet` | stdio 命令 |
 | `args` | `[]` | stdio 参数；相对 `.dll` 会解析到最新构建 |
-| `env` | `{}` | 子进程环境变量，支持 `${VAR}` |
+| `env` | `{}` | 子进程环境变量，支持 `${VAR}`；敏感键（`*_KEY`/`*_TOKEN`/`*_SECRET`/`*_PASSWORD`/`AUTHORIZATION`）落库加密、接口掩码 |
+| `cwd` | `""` | stdio 工作目录；相对仓库根解析，必须存在且不能跳出仓库 |
 | `url` | `""` | HTTP 端点（Streamable HTTP） |
-| `headers` | `{}` | HTTP 请求头 |
+| `headers` | `{}` | HTTP 请求头；敏感值同样加密与掩码 |
 | `enabled` | `true` | 是否连接 |
 | `requireApproval` | `false` | 该服务器工具是否需审批 |
-| `timeoutSeconds` | `60` | 请求超时 |
+| `timeoutSeconds` | `60` | 握手与请求超时（1-3600） |
 | `required` | `false` | 连接失败是否让启动失败 |
 | `toolAllow` | `[]` | 远端工具白名单（`*` 通配） |
 | `toolDeny` | `[]` | 远端工具黑名单 |
 | `exposeResourcesAsTools` | `false` | 把资源适配为 `{server}__resource__*` 工具 |
 | `exposePromptsAsTools` | `false` | 把提示词适配为 `{server}__prompt__*` 工具 |
+| `reconnectEnabled` | `true` | 子进程退出后自动重连 |
+| `maxReconnectAttempts` | `5` | 最大重连次数（0-50）；耗尽后进入 30 秒冷却，期间调用快速失败 |
+| `reconnectBaseDelayMs` | `1000` | 首次重连等待，之后每次翻倍 |
+| `reconnectMaxDelayMs` | `30000` | 单次等待上限 |
+| `maxOutputChars` | `100000` | 单次工具/资源输出上限，超出截断并标注 |
+
+### 14.1 连接生命周期与安全边界
+
+1. **握手**：stdio 子进程启动后发送 `initialize`（协议 `2024-11-05`），再发送 `notifications/initialized`，随后 `tools/list` 同步工具。
+2. **进程隔离**：命令与参数通过 `ProcessStartInfo.ArgumentList` 分离传递，不经过 shell；显式拒绝 `sh -c` / `cmd /c` / `powershell -Command` 形式、换行/NUL 参数。
+3. **工作目录**：`cwd` 必须是已存在目录且位于仓库根内，防止子进程读取任意路径。
+4. **退出检测**：同时监听 `Process.Exited` 与 stdout EOF；一次断开只记一条 WARN，读取已捕获的 stderr 尾部作为原因。
+5. **指数退避**：默认 1s → 2s → 4s → 8s → 16s（上限 30s，最多 5 次）；仅首次与最后一次 WARN，中间为 DEBUG，避免刷屏。
+6. **失败隔离**：单个服务器连接失败只跳过该服务器与 `{server}__*` 工具，其他 MCP、内置工具与对话继续可用；Web 宿主按配置指纹缓存失败 8 秒，避免 4 个档案重复拉起。
+7. **输出上限**：`tools/call`、`resources/read`、`prompts/get` 的文本统一截断到 `maxOutputChars`。
+8. **释放**：删除/停用/热重载时先关闭 stdin，3 秒未退出则 `Kill(entireProcessTree: true)`；共享连接宿主引用计数归零后释放。
+9. **内置 demo**：`demo` 为 `isSystem=true` 的 stdio 示例，允许停用/编辑/测试，不允许删除；停用后立即释放进程与 `demo__*` 工具，强制重置种子会恢复启用。
+
+### 14.2 `mcpServers` 批量导入
+
+管理页 MCP 页签支持粘贴 Claude Desktop / Cursor / Continue 风格的 JSON：
+
+```json
+{
+  "mcpServers": {
+    "demo-import": {
+      "command": "dotnet",
+      "args": ["mcp-servers/AgentHarness.DemoMcpServer/bin/Debug/net11.0/AgentHarness.DemoMcpServer.dll"],
+      "env": { "DEMO_TOKEN": "..." },
+      "cwd": ".",
+      "timeout": 60,
+      "enabled": true
+    }
+  }
+}
+```
+
+- 兼容 `args`/`arguments`、`type`/`transport`、`url`、`timeout`/`timeoutSeconds`；`sse`/`streamable-http` 映射到现有 HTTP 传输。
+- `POST /api/admin/mcp-servers/import/preview` 先逐项校验名称、命令/参数、cwd、超时、JSON 内重名与数据库重名，返回 `create|conflict|invalid` 和逐行错误；敏感 env 只返回掩码。
+- `POST /api/admin/mcp-servers/import` 需 `mode=skip|overwrite` 与 `confirm=true`；内置服务器不允许覆盖；成功后立即热重载。
+- 表单“测试连接”调用 `POST /api/admin/mcp-servers/test`（草稿，不落库）；列表“测试”调用 `POST /api/admin/mcp-servers/{name}/debug`（已保存配置）。
 
 ## 15. 其它环境变量
 

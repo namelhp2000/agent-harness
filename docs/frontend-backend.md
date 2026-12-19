@@ -129,10 +129,15 @@ seed 标记（`seed.agents` / `seed.models` / `seed.tools` / `seed.mcp` / `seed.
 | POST | `/api/admin/tools` | `kind=module` 仅允许 file/shell/http/time/todo；`kind=tool` 支持 `*` 通配 |
 | PUT | `/api/admin/tools/{name}` | 更新开关/参数 |
 | DELETE | `/api/admin/tools/{name}` | 内置模块不可删，只能禁用 |
-| GET | `/api/admin/mcp-servers` | `{enabled,running,servers[]}` |
-| POST | `/api/admin/mcp-servers` | stdio 需要 command；http 需要合法 URL |
-| PUT | `/api/admin/mcp-servers/{name}` | 更新 |
-| DELETE | `/api/admin/mcp-servers/{name}` | 被智能体引用时拒绝（400） |
+| GET | `/api/admin/mcp-servers` | `{enabled,running,servers[]}`；每项含 `status/toolCount/lastError/lastConnectedAt/reconnectAttempts/source` |
+| POST | `/api/admin/mcp-servers` | stdio 需要 command；http 需要合法 URL；敏感 env/headers 加密落库 |
+| PUT | `/api/admin/mcp-servers/{name}` | 更新；`******` 占位符保留原密文 |
+| DELETE | `/api/admin/mcp-servers/{name}` | 自动从数据库智能体解除绑定并删除；内置服务器只能停用（400） |
+| POST | `/api/admin/mcp-servers/{name}/toggle` | 启停并热重载；停用立即释放进程与工具 |
+| POST | `/api/admin/mcp-servers/{name}/debug` | 测试已保存配置（不落库、不改变运行连接） |
+| POST | `/api/admin/mcp-servers/test` | 测试表单草稿（保存前）；命令/参数/cwd/超时校验 |
+| POST | `/api/admin/mcp-servers/import/preview` | 解析 `mcpServers` JSON，逐项返回 `create/conflict/invalid` 与错误，敏感值掩码 |
+| POST | `/api/admin/mcp-servers/import` | 确认导入，`mode=skip|overwrite`；成功后热重载 |
 | GET | `/api/admin/skills` | `{enabled,skills[]}`；目录来源附带 `resolvedSkills` |
 | POST | `/api/admin/skills` | `kind=directory` 需要存在的目录；`inline` 需要 body |
 | PUT | `/api/admin/skills/{**name}` | 更新 |
