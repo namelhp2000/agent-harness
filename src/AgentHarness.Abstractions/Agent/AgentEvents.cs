@@ -35,6 +35,12 @@ public sealed record ModelRequestEvent(
 
     /// <summary>工具描述与 schema 估算 token。</summary>
     public int ToolTokens { get; init; }
+
+    /// <summary>第几次实际模型请求（溢出恢复/收尾调用会递增）。</summary>
+    public int Attempt { get; init; } = 1;
+
+    /// <summary>是否为达到迭代上限后追加的「不调用工具」收尾请求。</summary>
+    public bool GraceCall { get; init; }
 }
 
 public sealed record TextDeltaEvent(string Delta) : AgentEvent;
@@ -153,6 +159,9 @@ public sealed record CompactionEvent(int RemovedMessages, int RemainingMessages)
 
     /// <summary>本次压缩的目标 token 上限（不高于配置预算），用于解释“压缩到多少”。</summary>
     public int TargetTokens { get; init; }
+
+    /// <summary>是否为超限恢复触发的强制压缩（目标为预算的一半）。</summary>
+    public bool Forced { get; init; }
 }
 
 /// <summary>运行中注入的用户/系统消息（对应 MessageInjectingChatClient）。</summary>
@@ -173,6 +182,12 @@ public sealed record RunCompletedEvent(string AgentId, string? SessionId, int It
 
     /// <summary>各工具状态计数（仅统计失败态之后仍为 0 的项省略），用于运行统计与回归比对。</summary>
     public IReadOnlyDictionary<string, int> ToolStatusCounts { get; init; } = new Dictionary<string, int>(StringComparer.Ordinal);
+
+    /// <summary>本运行是否发生过「模型报告上下文超限 → 压缩 → 重试」的恢复。</summary>
+    public bool OverflowRecovered { get; init; }
+
+    /// <summary>本运行实际发生的压缩次数（运行中/结束/超限恢复）。</summary>
+    public int Compactions { get; init; }
 }
 
 /// <summary>事件接收器。</summary>

@@ -1582,3 +1582,80 @@ Task<ToolSandboxResult> ExecuteAsync(ToolSandboxRequest request, CancellationTok
 3. 自定义沙箱仅提供注册点，本仓库未内置容器实现；默认仍是进程级约束，不是 OS 级隔离。
 4. 沙箱配置热生效要求当前没有运行中的会话（与既有配置重载规则一致），运行中保存会返回失败。
 5. 迁移以会话为单位；单会话 payload 损坏无法自动修复，只能保留告警并跳过该会话。
+
+## 31. 第三轮 harness 优化：循环韧性、压缩完整性与取消终态
+
+本章对应 `docs/harness-benchmark-v2.md` 的落地项，目标是补齐与 hermes-agent / deepseek-harness
+在「上下文溢出恢复、迭代收尾、压缩结构、可观测与取消语义」上的差距，不改变既有事件/存储契约。
+
+### 31.1 上下文溢出恢复（reactive compaction）
+
+- 识别：`ContextOverflowDetector.IsContextOverflow` 按稳定标记（`context_length_exceeded`、
+  `maximum context length`、`上下文超限` 等）识别，支持内层异常；未识别时原样抛出，
+  不把限流/鉴权误判为可压缩。
+- 处理：`ChatClientAgent.TryRecoverFromContextOverflowAsync` 每个运行最多执行一次：
+  1) 先对历史中的超长工具结果做零模型调用的裁剪（阈值 `max(500, budget/8)`）；
+  2) 再用 `CompactionPreferences.Force` 强制压缩，目标为 `min(budget/2, currentTokens/2)`，
+     且强制模式下 `MinRetainedMessages` 降到 `min(2, 配置值)`；
+  3) 重建 `ApiMessages` 后只重试一次模型请求。
+- 边界：流式请求只在「尚未产出任何 delta/reasoning」时允许重试，避免重复文本；
+  压缩后 token 未下降或仍失败时保留原始模型异常。
+- 观测：`CompactionEvent.Reason=context_overflow`、`Forced=true`；`RunCompletedEvent`
+  增加 `OverflowRecovered` 与 `Compactions`；`ModelRequestEvent.Attempt` 从 1 递增。
+
+### 31.2 迭代上限后的收尾调用（grace call）
+
+`ShouldRunGraceCall` 仅在「已达到 `MaxIterations` 且上一轮确实产生工具调用」时成立，
+追加**一次**不携带工具的模型请求，让模型基于已有工具结果给出最终回答；`RunState.GraceCallUsed`
+保证不会重复。`ModelRequestEvent.GraceCall=true` 供前端/审计识别。
+收尾请求仍受运行级时间预算约束；若模型返回工具调用（理论上不应发生），本轮结束。
+
+### 31.3 压缩结构不变量
+
+`CompactionHelper.RemoveOldest` 现在保证：
+
+1. 开头的系统消息（含自动摘要）不参与移除；
+2. 移除后首个非系统消息必须是 `user`，否则继续移除，直到回到轮次边界或触达保留下限；
+3. 移除带工具调用的 assistant 时，成对移除其 tool 结果；同一 tool 消息里仍有有效结果时只删匹配项；
+4. 自动摘要头 `## 历史对话摘要（自动生成）` 在跨轮压缩时被读取，并并入下一次摘要请求；
+   摘要失败时回退为「旧摘要 + 失败说明」；
+5. 摘要长度做 shrink 校验与安全截断，避免压缩后反而变大。
+
+`CompactionPreferences.Force` 必须穿透 `ContextWindowCompactionStrategy`（已修复），
+否则窗口包装器会丢掉强制语义，导致溢出恢复空转。
+
+### 31.4 取消与 SSE 终态
+
+- 运行取消仍通过 `SessionEntry.CancelRun()` 与 linked token 传播；
+- SSE 写出只跟随 `HttpContext.RequestAborted`（客户端断开），不再跟随运行 token；
+  服务端主动取消时，`Program.cs` 仍能写入 `event: cancelled` 并完成通道；
+- 客户端断开时，写出失败回调继续调用 `CancelRun()`，保证 Gate/审批/反问被释放；
+- 取消原因仍只有 `cancelled` 一个终态（P1 差距：未区分 user/disconnect/shutdown/timeout）。
+
+### 31.5 技能脚本参数
+
+`SkillScriptRunner.ParseArguments` 优先解析 JSON 字符串数组；否则按 shell 风格处理
+单/双引号、反斜杠转义与空白分隔；不配对的引号按字面量保留。这样模型可以安全传递
+含空格、引号的参数，不再依赖 `Split(' ')`。
+
+### 31.6 安全截断
+
+新增/统一使用 `TextTruncation.Truncate`：
+- 压缩预览与摘要（`Compaction.cs`）；
+- 后台任务标题/结果（`BackgroundAgents.cs`）；
+- 会话事件预览（`SessionEventSink.cs`）。
+
+截断会避免切断 UTF-16 代理对，防止 JSON 序列化/前端渲染出现孤立代理字符。
+
+### 31.7 配置与回滚
+
+- 无新增配置项、无数据库 schema 变更；`Force` 是内部运行期参数。
+- 回滚方式：还原本轮提交即可；已写入的历史压缩结果仍是合法历史（不会破坏回放）。
+- 兼容性：新增 SSE/事件字段均为追加，旧前端忽略；`CompactionEvent.Forced` 缺省 false。
+
+### 31.8 已知限制
+
+1. 单条超大 user 消息导致溢出时，压缩没有可移除历史，仍会返回原错误；
+2. 强制压缩仍受 `MinRetainedMessages` 下限影响（强制模式最低 2 条）；
+3. 估算器对 CJK 仍为近似值，溢出恢复依赖模型侧错误标记；
+4. 取消原因未分类、后台子任务未随父取消、超长工具结果未 spill，仍列在 v2 文档 P1/P2。

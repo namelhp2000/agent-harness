@@ -232,8 +232,19 @@ public sealed class ChatClientAgent : AIAgent
         runActivity?.SetTag("gen_ai.conversation.id", state.Session.SessionId);
         ChatFinishReason? finishReason = null;
 
-        while (state.Iterations < state.MaxIterations)
+        while (state.Iterations < state.MaxIterations || this.ShouldRunGraceCall(state, finishReason))
         {
+            bool graceCall = state.Iterations >= state.MaxIterations;
+            if (graceCall)
+            {
+                state.GraceCallUsed = true;
+                state.Sink.Emit(new WarningEvent(
+                    $"达到最大模型迭代次数 {state.MaxIterations}，追加一次不调用工具的收尾请求。"));
+                // 收尾请求只让模型总结已有结果，不再开放工具，避免继续扩大副作用。
+                state.ChatOptions.Tools.Clear();
+                state.Tools.Clear();
+            }
+
             // 运行级时间预算：在模型调用与工具批次之间协作式检查，超时后正常收尾（保留历史与检查点）。
             if (this.IsRunBudgetExceeded(state, options?.MaxDuration))
             {
@@ -253,10 +264,25 @@ public sealed class ChatClientAgent : AIAgent
             this.InjectMessages(state);
             await this.EnsureContextBudgetAsync(state, cancellationToken).ConfigureAwait(false);
 
-            this.EmitModelRequest(state);
-            ChatResponse response = await this._chatClient
-                .GetResponseAsync(state.ApiMessages, state.ChatOptions, cancellationToken)
-                .ConfigureAwait(false);
+            ChatResponse response;
+            for (int attempt = 1; ; attempt++)
+            {
+                this.EmitModelRequest(state, attempt, graceCall);
+                try
+                {
+                    response = await this._chatClient
+                        .GetResponseAsync(state.ApiMessages, state.ChatOptions, cancellationToken)
+                        .ConfigureAwait(false);
+                    break;
+                }
+                catch (Exception ex) when (ex is not OperationCanceledException)
+                {
+                    if (!await this.TryRecoverFromContextOverflowAsync(state, ex, cancellationToken).ConfigureAwait(false))
+                    {
+                        throw;
+                    }
+                }
+            }
 
             state.Usage += response.Usage;
             ChatMessage assistant = response.Message;
@@ -288,7 +314,7 @@ public sealed class ChatClientAgent : AIAgent
             }
         }
 
-        if (state.Iterations >= state.MaxIterations)
+        if (state.Iterations >= state.MaxIterations && !state.GraceCallUsed)
         {
             state.Sink.Emit(new WarningEvent($"达到最大模型迭代次数 {state.MaxIterations}，强制结束本轮。"));
         }
@@ -316,8 +342,18 @@ public sealed class ChatClientAgent : AIAgent
         runActivity?.SetTag("gen_ai.conversation.id", state.Session.SessionId);
         ChatFinishReason? finishReason = null;
 
-        while (state.Iterations < state.MaxIterations)
+        while (state.Iterations < state.MaxIterations || this.ShouldRunGraceCall(state, finishReason))
         {
+            bool graceCall = state.Iterations >= state.MaxIterations;
+            if (graceCall)
+            {
+                state.GraceCallUsed = true;
+                state.Sink.Emit(new WarningEvent(
+                    $"达到最大模型迭代次数 {state.MaxIterations}，追加一次不调用工具的收尾请求。"));
+                state.ChatOptions.Tools.Clear();
+                state.Tools.Clear();
+            }
+
             // 运行级时间预算：在模型调用与工具批次之间协作式检查，超时后正常收尾（保留历史与检查点）。
             if (this.IsRunBudgetExceeded(state, options?.MaxDuration))
             {
@@ -337,50 +373,101 @@ public sealed class ChatClientAgent : AIAgent
             this.InjectMessages(state);
             await this.EnsureContextBudgetAsync(state, cancellationToken).ConfigureAwait(false);
 
-            this.EmitModelRequest(state);
-
             var updates = new List<ChatResponseUpdate>();
             var streamedText = new StringBuilder();
             var streamedReasoning = new StringBuilder();
-            bool streamCompleted = false;
-            try
+            int attempt = 0;
+            while (true)
             {
-                await foreach (ChatResponseUpdate update in this._chatClient
-                    .GetStreamingResponseAsync(state.ApiMessages, state.ChatOptions, cancellationToken)
-                    .WithCancellation(cancellationToken)
-                    .ConfigureAwait(false))
-                {
-                    updates.Add(update);
-                    string reasoning = update.Reasoning;
-                    if (reasoning.Length > 0)
-                    {
-                        streamedReasoning.Append(reasoning);
-                        state.Sink.Emit(new ReasoningDeltaEvent(reasoning));
-                        var reasoningOutput = new AgentResponseUpdate(ChatRole.Assistant);
-                        reasoningOutput.Contents.Add(new ReasoningContent(reasoning));
-                        yield return reasoningOutput;
-                    }
+                attempt++;
+                updates.Clear();
+                streamedText.Clear();
+                streamedReasoning.Clear();
+                bool streamCompleted = false;
+                bool retry = false;
+                this.EmitModelRequest(state, attempt, graceCall);
 
-                    string text = update.Text;
-                    if (text.Length > 0)
+                // C# 不允许在带 catch 的 try 中 yield：手动推进枚举器，
+                // 只把 MoveNext 放进 try，产出增量放在 catch 之外。
+                try
+                {
+                    await using (var enumerator = this._chatClient
+                        .GetStreamingResponseAsync(state.ApiMessages, state.ChatOptions, cancellationToken)
+                        .WithCancellation(cancellationToken)
+                        .GetAsyncEnumerator())
                     {
-                        streamedText.Append(text);
-                        state.Sink.Emit(new TextDeltaEvent(text));
-                        var output = new AgentResponseUpdate(ChatRole.Assistant);
-                        output.Contents.Add(new TextContent(text));
-                        yield return output;
+                        while (true)
+                        {
+                            ChatResponseUpdate update;
+                            try
+                            {
+                                if (!await enumerator.MoveNextAsync())
+                                {
+                                    streamCompleted = true;
+                                    break;
+                                }
+
+                                update = enumerator.Current;
+                            }
+                            catch (Exception ex) when (ex is not OperationCanceledException)
+                            {
+                                // 已经向前端产出内容后不能再重试，否则会出现重复文本；只处理「尚未产出」的超限。
+                                bool canRecover = updates.Count == 0 &&
+                                                  streamedText.Length == 0 &&
+                                                  streamedReasoning.Length == 0;
+                                if (!canRecover ||
+                                    !await this.TryRecoverFromContextOverflowAsync(state, ex, cancellationToken).ConfigureAwait(false))
+                                {
+                                    throw;
+                                }
+
+                                retry = true;
+                                break;
+                            }
+
+                            updates.Add(update);
+                            string reasoning = update.Reasoning;
+                            if (reasoning.Length > 0)
+                            {
+                                streamedReasoning.Append(reasoning);
+                                state.Sink.Emit(new ReasoningDeltaEvent(reasoning));
+                                var reasoningOutput = new AgentResponseUpdate(ChatRole.Assistant);
+                                reasoningOutput.Contents.Add(new ReasoningContent(reasoning));
+                                yield return reasoningOutput;
+                            }
+
+                            string text = update.Text;
+                            if (text.Length > 0)
+                            {
+                                streamedText.Append(text);
+                                state.Sink.Emit(new TextDeltaEvent(text));
+                                var output = new AgentResponseUpdate(ChatRole.Assistant);
+                                output.Contents.Add(new TextContent(text));
+                                yield return output;
+                            }
+                        }
+                    }
+                }
+                finally
+                {
+                    // 客户端停止/断流时把已输出的部分回复写回历史，避免界面有内容但刷新后丢失。
+                    if (!streamCompleted)
+                    {
+                        this.PersistPartialAssistant(state, streamedText, streamedReasoning);
                     }
                 }
 
-                streamCompleted = true;
-            }
-            finally
-            {
-                // 客户端停止/断流时把已输出的部分回复写回历史，避免界面有内容但刷新后丢失。
-                if (!streamCompleted)
+                if (streamCompleted)
                 {
-                    this.PersistPartialAssistant(state, streamedText, streamedReasoning);
+                    break;
                 }
+
+                if (retry)
+                {
+                    continue;
+                }
+
+                break;
             }
 
             ChatResponse response = ChatResponseUpdate.ToResponse(updates);
@@ -414,7 +501,7 @@ public sealed class ChatClientAgent : AIAgent
             }
         }
 
-        if (state.Iterations >= state.MaxIterations)
+        if (state.Iterations >= state.MaxIterations && !state.GraceCallUsed)
         {
             state.Sink.Emit(new WarningEvent($"达到最大模型迭代次数 {state.MaxIterations}，强制结束本轮。"));
         }
@@ -855,7 +942,7 @@ public sealed class ChatClientAgent : AIAgent
         // 1. 历史压缩，避免上下文无限增长
         if (this._options.EnableCompaction)
         {
-            await this.CompactAsync(state.Session, state.Sink, "run_end", cancellationToken).ConfigureAwait(false);
+            await this.CompactAsync(state.Session, state.Sink, "run_end", cancellationToken, state: state).ConfigureAwait(false);
         }
 
         var response = new AgentResponse(state.Produced, finishReason, state.Usage);
@@ -913,6 +1000,8 @@ public sealed class ChatClientAgent : AIAgent
             ContextBudget = this._contextBudget,
             TimedOut = state.TimedOut,
             ToolStatusCounts = state.Counter.Snapshot(),
+            OverflowRecovered = state.OverflowRecovered,
+            Compactions = state.Compactions,
         });
 
         this._logger.Debug(
@@ -966,7 +1055,7 @@ public sealed class ChatClientAgent : AIAgent
     }
 
     /// <summary>发出模型请求事件，并附带本轮上下文预算明细（前端与审计据此展示占用）。</summary>
-    private void EmitModelRequest(RunState state)
+    private void EmitModelRequest(RunState state, int attempt = 1, bool graceCall = false)
     {
         ContextUsage usage = this.MeasureRequest(state);
         state.Sink.Emit(new ModelRequestEvent(
@@ -980,7 +1069,62 @@ public sealed class ChatClientAgent : AIAgent
             MessageTokens = usage.Messages,
             InstructionsTokens = usage.Instructions,
             ToolTokens = usage.Tools,
+            Attempt = attempt,
+            GraceCall = graceCall,
         });
+    }
+
+    /// <summary>
+    /// 迭代上限后的唯一一次收尾调用：只有在上一轮确实产生了工具调用时才需要，
+    /// 让模型有机会基于已有工具结果给出最终答案（对应 hermes 的 one-turn grace call）。
+    /// </summary>
+    private bool ShouldRunGraceCall(RunState state, ChatFinishReason? finishReason)
+        => !state.GraceCallUsed &&
+           state.Iterations >= state.MaxIterations &&
+           finishReason == ChatFinishReason.ToolCalls;
+
+    /// <summary>
+    /// 模型明确返回上下文超限时：强制压缩一次并允许当前请求重试一次。
+    /// 只在可识别错误且压缩确实减少了上下文时返回 true，否则保留原异常向上抛出。
+    /// </summary>
+    private async Task<bool> TryRecoverFromContextOverflowAsync(
+        RunState state,
+        Exception error,
+        CancellationToken cancellationToken)
+    {
+        if (state.OverflowRecoveryUsed ||
+            !this._options.EnableCompaction ||
+            this._contextBudget <= 0 ||
+            !ContextOverflowDetector.IsContextOverflow(error))
+        {
+            return false;
+        }
+
+        state.OverflowRecoveryUsed = true;
+        int before = state.Session.EstimateTokenCount();
+        state.Sink.Emit(new WarningEvent(
+            $"模型报告上下文超限（约 {before} tokens），正在强制压缩历史并重试一次。"));
+
+        CompactionOutcome outcome = await this.CompactAsync(
+            state.Session,
+            state.Sink,
+            "context_overflow",
+            cancellationToken,
+            force: true,
+            state: state).ConfigureAwait(false);
+
+        if (state.Session.EstimateTokenCount() >= before && outcome.RemovedMessages == 0)
+        {
+            state.Sink.Emit(new WarningEvent("强制压缩未能缩减上下文，已放弃重试并返回原始模型错误。"));
+            return false;
+        }
+
+        state.OverflowRecovered = true;
+        // 请求视图必须与压缩后的持久化历史一致，避免重试再次发送旧消息。
+        state.ApiMessages = state.Session.ChatHistory.Select(message => message.Clone()).ToList();
+        state.Sink.Emit(new WarningEvent(
+            $"上下文已压缩到约 {state.Session.EstimateTokenCount()} tokens，正在重试模型请求。"));
+        return true;
     }
 
     /// <summary>
@@ -1003,7 +1147,7 @@ public sealed class ChatClientAgent : AIAgent
         int before = state.Session.ChatHistory.Count;
         state.Sink.Emit(new WarningEvent(
             $"上下文估算约 {estimate} tokens，超过预算 {this._contextBudget}，本次模型调用前先压缩历史。"));
-        await this.CompactAsync(state.Session, state.Sink, "context_budget", cancellationToken).ConfigureAwait(false);
+        await this.CompactAsync(state.Session, state.Sink, "context_budget", cancellationToken, state: state).ConfigureAwait(false);
 
         if (state.Session.ChatHistory.Count != before)
         {
@@ -1051,26 +1195,61 @@ public sealed class ChatClientAgent : AIAgent
         return trimmed;
     }
 
-    private async Task CompactAsync(
+    private async Task<CompactionOutcome> CompactAsync(
         AgentSession session,
         IAgentEventSink sink,
         string reason,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        bool force = false,
+        RunState? state = null)
     {
         int beforeMessages = session.ChatHistory.Count;
         int beforeTokens = session.EstimateTokenCount();
+
+        // 超限恢复先做一次不调用模型的工具结果裁剪，尽量用零成本方式把请求压回窗口。
+        if (force)
+        {
+            int pruned = CompactionHelper.PruneToolResults(
+                session,
+                Math.Max(500, this._contextBudget / 8));
+            if (pruned > 0)
+            {
+                sink.Emit(new WarningEvent($"已先压缩 {pruned} 条超长工具结果（未调用模型）。"));
+            }
+        }
+
+        CompactionPreferences preferences = force
+            ? new CompactionPreferences
+            {
+                TokenBudget = this._compactionPreferences.TokenBudget,
+                MinRetainedMessages = force
+                    ? Math.Min(2, this._compactionPreferences.MinRetainedMessages)
+                    : this._compactionPreferences.MinRetainedMessages,
+                MaxSummaryChars = this._compactionPreferences.MaxSummaryChars,
+                SummaryPrompt = this._compactionPreferences.SummaryPrompt,
+                ToolResultThreshold = this._compactionPreferences.ToolResultThreshold,
+                Force = true,
+            }
+            : this._compactionPreferences;
+
         CompactionOutcome outcome = await this._compactionStrategy
-            .CompactAsync(session, this._chatClient, this._compactionPreferences, cancellationToken)
+            .CompactAsync(session, this._chatClient, preferences, cancellationToken)
             .ConfigureAwait(false);
 
         if (outcome.RemovedMessages > 0)
         {
+            if (state is not null)
+            {
+                state.Compactions++;
+            }
+
             sink.Emit(new CompactionEvent(outcome.RemovedMessages, outcome.RemainingMessages)
             {
                 Reason = reason,
                 BeforeTokens = beforeTokens,
                 AfterTokens = session.EstimateTokenCount(),
                 TargetTokens = outcome.TargetTokens,
+                Forced = force,
             });
             this._logger.Info(
                 "compaction",
@@ -1082,6 +1261,8 @@ public sealed class ChatClientAgent : AIAgent
         {
             this._logger.Debug("compaction", "空历史，跳过压缩。");
         }
+
+        return outcome;
     }
 
     /// <summary>上下文预算明细（token）。</summary>
@@ -1173,6 +1354,18 @@ public sealed class ChatClientAgent : AIAgent
 
         /// <summary>是否因运行级时间预算提前收尾。</summary>
         public bool TimedOut { get; set; }
+
+        /// <summary>是否已经做过一次「上下文超限 → 强制压缩 → 重试」。</summary>
+        public bool OverflowRecoveryUsed { get; set; }
+
+        /// <summary>本次运行是否实际完成了超限恢复。</summary>
+        public bool OverflowRecovered { get; set; }
+
+        /// <summary>是否已经使用过迭代上限后的收尾调用。</summary>
+        public bool GraceCallUsed { get; set; }
+
+        /// <summary>本次运行实际执行的压缩次数。</summary>
+        public int Compactions { get; set; }
 
         /// <summary>工具状态计数（由 <see cref="CountingEventSink"/> 旁路统计）。</summary>
         public required ToolStatusCounter Counter { get; init; }

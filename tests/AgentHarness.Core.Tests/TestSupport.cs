@@ -15,11 +15,19 @@ internal sealed class ScriptedChatClient : IChatClient
 
     public List<IReadOnlyList<ChatMessage>> Requests { get; } = [];
 
+    public List<ChatOptions?> RequestOptions { get; } = [];
+
     public int CallCount { get; private set; }
 
     public ScriptedChatClient ThenText(string text)
     {
         this._script.Enqueue(() => new ChatResponse(ChatMessage.Assistant(text), ChatFinishReason.Stop));
+        return this;
+    }
+
+    public ScriptedChatClient ThenError(Exception error)
+    {
+        this._script.Enqueue(() => throw error);
         return this;
     }
 
@@ -50,6 +58,7 @@ internal sealed class ScriptedChatClient : IChatClient
         cancellationToken.ThrowIfCancellationRequested();
         this.CallCount++;
         this.Requests.Add(messages.Select(message => message.Clone()).ToList());
+        this.RequestOptions.Add(options);
         Func<ChatResponse> next = this._script.Count > 0
             ? this._script.Dequeue()
             : () => new ChatResponse(ChatMessage.Assistant("（脚本已用尽）"), ChatFinishReason.Stop);

@@ -701,7 +701,9 @@ app.MapPost("/api/chat", async (HttpContext context, ChatRequest request, Cancel
         Task writerTask = SseWriter.WriteAsync(
             context.Response,
             sink.Reader,
-            runToken,
+            // 只跟随「客户端断开」终止写出；服务端主动取消运行时要继续消费，
+            // 否则 cancelled 终态事件会被直接丢掉，前端只能看到半截事件流。
+            context.RequestAborted,
             () =>
             {
                 // 写出失败说明浏览器已离开；调用统一的停止入口，释放会话。

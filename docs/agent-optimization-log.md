@@ -251,3 +251,48 @@ python3 scripts/e2e_full_chain.py --base http://localhost:5170
 - 证据：`docs/evidence/optimization-*.txt`；截图 `docs/screenshots/09-chat-overview-final.png`、`10-chat-page-final.png`、`11-approval-scope-final.png`。
 - 可复现命令：`bash scripts/run_optimization_rounds.sh all`（或分别执行 1/2/3）。
 
+## P10. 第三轮开源对照：循环韧性、压缩完整性与取消终态（已优化）
+
+**对照来源**：hermes-agent `agent/conversation_loop.py`、`turn_tool_round.py`、
+`context_compressor.py`、`interrupt_control.py`；deepseek-harness `packages/core/tools/src/pipeline.ts`、
+`packages/compaction/compaction-basic/README.md`、`docs/subsystems/session.md`。
+完整拆解与差距分级见 [harness-benchmark-v2.md](harness-benchmark-v2.md)。
+
+**修改**：
+
+- `ContextOverflowDetector.cs`（新增）：识别模型侧上下文超限（英文/中文/内层异常），
+  未识别错误不重试。
+- `ChatClientAgent.cs`：
+  - `TryRecoverFromContextOverflowAsync`：先剪超长工具结果 → 强制压缩（目标
+    `min(budget/2, current/2)`，保留下限降到 2）→ 重建请求视图 → 只重试一次；
+  - 非流式/流式都接入；流式仅在零输出时重试；
+  - `ShouldRunGraceCall`：迭代上限后追加一次不携带工具的收尾请求；
+  - `CompactAsync` 支持 `force`，并累计 `Compactions` / `OverflowRecovered`。
+- `Compaction.cs`：
+  - `CompactionPreferences.Force`；
+  - `RemoveOldest` 保护开头系统摘要、强制回到 user 轮次边界、工具调用/结果成对移除；
+  - `ReadLeadingSummary/RemoveLeadingSummary`：跨轮摘要合并；
+  - `PruneToolResults` 统一抽取并使用 `TextTruncation`；
+  - `ContextWindowCompactionStrategy` 透传 `Force`（关键修复）。
+- `ChatClientAgent.EmitModelRequest`：新增 `Attempt` / `GraceCall`；
+  `RunCompletedEvent` 新增 `OverflowRecovered` / `Compactions`；SSE/会话事件同步。
+- `Program.cs`：SSE 写出改为只跟随 `RequestAborted`，服务端取消时保留 `cancelled` 终态。
+- `AgentSkillsProvider.ParseArguments`：JSON 数组 + shell 风格引号/转义解析。
+- `BackgroundAgents` / `SessionEventSink`：安全截断。
+- 新增 `scripts/e2e_boundary_rounds.py`、`scripts/compare_harness_v2.py`、`scripts/stub_model.py`；
+  新增 `tests/AgentHarness.Core.Tests/HarnessV2Tests.cs`（13 项）。
+
+**验证**：
+
+- 构建 0 警告 0 错误；单测 59/59；离线自测 115/115。
+- 功能：全链路 46/46；优化轮 1/2/3 = 14/14、10/10、28/28。
+- 边界：并发/取消/断流 3/3；重放/损坏事件 3/3；超大输入/工具结果/极小预算 3/3。
+- 前后比对：溢出从 `error` 变为 2 次请求后成功（forced 压缩 7809→3433）；
+  收尾调用从无最终回答变为 `GRACE_FINAL`；压缩首条从 assistant 变为 user。
+
+**风险与回滚**：
+
+- 默认行为变化：溢出多一次摘要/重试、迭代上限多一次收尾请求；都只在触发条件下发生。
+- 无 schema/配置变更；回滚还原本轮提交即可，已压缩历史仍合法。
+- 残留：单条超大消息无法压缩恢复；取消原因未分类；子任务不随父取消；未做 spill/OS 隔离。
+

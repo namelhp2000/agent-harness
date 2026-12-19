@@ -1,6 +1,7 @@
 using System.Text.Json;
 using AgentHarness.Abstractions.Agent;
 using AgentHarness.Core.Sessions;
+using AgentHarness.Core.Text;
 
 namespace AgentHarness.Web;
 
@@ -84,6 +85,8 @@ public sealed class SessionEventSink : IAgentEventSink
                         ["reason"] = compaction.Reason,
                         ["beforeTokens"] = compaction.BeforeTokens,
                         ["afterTokens"] = compaction.AfterTokens,
+                        ["targetTokens"] = compaction.TargetTokens,
+                        ["forced"] = compaction.Forced,
                     })));
                 break;
 
@@ -98,6 +101,8 @@ public sealed class SessionEventSink : IAgentEventSink
                         ["timedOut"] = run.TimedOut,
                         ["contextTokens"] = run.ContextTokens,
                         ["contextBudget"] = run.ContextBudget,
+                        ["overflowRecovered"] = run.OverflowRecovered,
+                        ["compactions"] = run.Compactions,
                     })));
                 break;
         }
@@ -107,5 +112,5 @@ public sealed class SessionEventSink : IAgentEventSink
         => JsonSerializer.Serialize(payload, AgentJson.Options);
 
     private static string Truncate(string? value, int max)
-        => string.IsNullOrEmpty(value) || value.Length <= max ? value ?? string.Empty : value[..max] + "…";
+        => string.IsNullOrEmpty(value) ? string.Empty : TextTruncation.Truncate(value, max, "…");
 }

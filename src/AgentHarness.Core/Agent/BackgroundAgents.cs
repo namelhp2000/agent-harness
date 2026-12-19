@@ -552,11 +552,11 @@ public sealed class BackgroundAgentManager : IBackgroundAgentHost, IAsyncDisposa
     private static string BuildTitle(string prompt)
     {
         string singleLine = prompt.Replace('\r', ' ').Replace('\n', ' ').Trim();
-        return singleLine.Length <= 40 ? singleLine : singleLine[..40] + "…";
+        return Text.TextTruncation.Truncate(singleLine, 40, "…");
     }
 
     private static string Truncate(string value, int maxChars)
-        => value.Length <= maxChars ? value : value[..maxChars] + "\n...[后台任务结果已截断]";
+        => Text.TextTruncation.Truncate(value, maxChars, "\n...[后台任务结果已截断]");
 
     public async ValueTask DisposeAsync()
     {

@@ -340,6 +340,8 @@ public sealed class SseEventSink : IAgentEventSink
             messageTokens = e.MessageTokens,
             instructionsTokens = e.InstructionsTokens,
             toolTokens = e.ToolTokens,
+            attempt = e.Attempt,
+            graceCall = e.GraceCall,
         }),
         TextDeltaEvent e => new SseMessage("delta", new { text = e.Delta }),
         // agent.showReasoning=false 时后端不向前端推送思考内容（会话历史仍会持久化）。
@@ -468,6 +470,7 @@ public sealed class SseEventSink : IAgentEventSink
             beforeTokens = e.BeforeTokens,
             afterTokens = e.AfterTokens,
             targetTokens = e.TargetTokens,
+            forced = e.Forced,
         }),
         WarningEvent e => new SseMessage("warning", new { message = e.Message }),
         RunCompletedEvent e => new SseMessage("run_complete", new
@@ -481,6 +484,8 @@ public sealed class SseEventSink : IAgentEventSink
             contextBudget = e.ContextBudget,
             timedOut = e.TimedOut,
             toolStatusCounts = e.ToolStatusCounts,
+            overflowRecovered = e.OverflowRecovered,
+            compactions = e.Compactions,
             usage = new
             {
                 input = e.Usage?.InputTokens ?? 0,

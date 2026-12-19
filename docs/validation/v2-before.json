@@ -1,0 +1,146 @@
+{
+  "model_switch": {
+    "status": 200,
+    "model": "stub",
+    "baseUrl": "http://127.0.0.1:5199/v1",
+    "body": {
+      "ok": true,
+      "saved": true,
+      "applied": true,
+      "message": "模型档案已更新",
+      "entity": {
+        "name": "default",
+        "provider": "openai",
+        "model": "stub",
+        "baseUrl": "http://127.0.0.1:5199/v1",
+        "apiVersion": "2024-10-21",
+        "timeoutSeconds": 60,
+        "maxRetries": 0,
+        "apiKeyEnv": "OPENAI_API_KEY",
+        "extraHeaders": {},
+        "description": null,
+        "enabled": true,
+        "isDefault": true,
+        "hasCredentials": true,
+        "keySource": "OPENAI_API_KEY",
+        "updatedAt": "2026-12-19T10:21:17.9789032Z",
+        "isSystem": false,
+        "supportsVision": null,
+        "hasApiKey": false,
+        "apiKeyMasked": null
+      }
+    }
+  },
+  "agent_config": {
+    "status": 200,
+    "maxIterations": 6,
+    "compactionTokenBudget": 3500
+  },
+  "overflow": {
+    "elapsed": 0.19,
+    "kinds": [
+      "run_start",
+      "warning",
+      "compaction",
+      "model_request",
+      "error"
+    ],
+    "run_completed": false,
+    "error": true,
+    "model_requests": 1,
+    "attempts": [
+      null
+    ],
+    "compactions": [
+      {
+        "reason": "context_budget",
+        "forced": null,
+        "beforeTokens": 11091,
+        "afterTokens": 7814
+      }
+    ],
+    "final_text": null
+  },
+  "grace": {
+    "kinds": [
+      "run_start",
+      "model_request",
+      "tool_start",
+      "tool_end",
+      "warning",
+      "run_complete",
+      "done"
+    ],
+    "run_completed": true,
+    "model_requests": 1,
+    "grace_flags": [
+      null
+    ],
+    "assistant_texts": [],
+    "final_text": ""
+  },
+  "compaction": {
+    "first_roles": [
+      "user",
+      "user",
+      "user",
+      "user",
+      "user",
+      "user",
+      "user",
+      "user"
+    ],
+    "assistant_first_runs": 0,
+    "compaction_count": 10,
+    "targets": [
+      1000,
+      1000,
+      1000,
+      1000,
+      1000,
+      1000,
+      1000,
+      1000,
+      1000,
+      1000
+    ],
+    "forced": [
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null
+    ],
+    "reasons": [
+      "context_budget",
+      "run_end",
+      "context_budget",
+      "run_end",
+      "context_budget",
+      "run_end",
+      "context_budget",
+      "run_end",
+      "context_budget",
+      "run_end"
+    ]
+  },
+  "compaction_structure": {
+    "first_role": "assistant",
+    "message_count": 14,
+    "compactions": [
+      {
+        "removedMessages": 1,
+        "remainingMessages": 8,
+        "reason": "context_budget",
+        "beforeTokens": 4050,
+        "afterTokens": 3045,
+        "targetTokens": 3500
+      }
+    ]
+  }
+}

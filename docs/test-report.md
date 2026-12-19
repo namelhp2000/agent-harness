@@ -5173,3 +5173,73 @@ C8 暴露并修复了一个真实不一致：MCP 服务器未置 `isError` 只�
 3. 默认沙箱仍是进程级约束；自定义实现只提供注册点，本仓库未内置容器实现。
 4. 有运行中会话时保存沙箱配置会应用失败并回滚（与既有配置重载规则一致）。
 5. 单会话 payload 损坏无法自动修复，迁移会告警并跳过；事件回放可兜底读取。
+
+## 74. 第三轮 harness 对照优化验证（2026-12-19）
+
+对应文档：[harness-benchmark-v2.md](harness-benchmark-v2.md)。本轮改动集中在
+上下文溢出恢复、迭代收尾、压缩结构、取消终态与安全截断。
+
+### 74.1 构建与单测
+
+| 项 | 命令 | 结果 |
+|---|---|---|
+| 后端构建 | `dotnet build AgentHarness.sln -v q --nologo` | **0 警告 / 0 错误** |
+| 单元测试 | `dotnet test tests/AgentHarness.Core.Tests/...` | **59/59**（新增 13 项） |
+| 离线自测 | `HARNESS_MODEL_PROVIDER=mock dotnet run --project src/AgentHarness.Cli --no-build -- --self-test` | **115/115** |
+
+新增回归（`HarnessV2Tests.cs`）：
+
+- 压缩：轮次边界、工具调用/结果配对、跨轮摘要合并、Force 绕过预算、ContextWindow 透传 Force、
+  工具结果代理对截断；
+- 溢出：非流式恢复、流式零输出恢复、未识别错误不重试、识别器英文/中文/内层异常；
+- 收尾：`MaxIterations=1` 后第二次请求 `graceCall=true` 且工具表为空；
+- 技能参数：JSON 数组、单引号、转义、未闭合引号；
+- 后台结果：截断不产生孤立代理字符。
+
+### 74.2 三轮功能验证
+
+服务：`HARNESS_MODEL_PROVIDER=mock`、端口 5170、库 `/tmp/harness-e2e-v3.db`。
+
+| 轮次 | 套件 | 覆盖 | 结果 |
+|---|---|---|---|
+| F1 | `e2e_full_chain.py` | 登录/RBAC、对话主循环、MCP、审批允许/拒绝/超时、反问/续跑、技能、子智能体、回滚、压缩、沙箱、审计、健康 | **46/46** |
+| F2 | `e2e_optimization_rounds.py --round 1` | 审批规则作用域、撤销、权限与审计 | **14/14** |
+| F2 | `e2e_optimization_rounds.py --round 2` | 小预算压缩、连续回滚、反问归属、并发、全局规则 | **10/10** |
+| F3 | `e2e_optimization_rounds.py --round 3` | 旧功能抽检、静态资源、健康、RBAC、分页 | **28/28** |
+
+### 74.3 三轮边界验证
+
+服务同上；脚本 `scripts/e2e_boundary_rounds.py`：
+
+| 轮次 | 覆盖 | 关键结果 |
+|---|---|---|
+| B1 | 审批挂起中取消 / 同会话三路并发 / 客户端断流 | 取消 200，SSE 0.0-0.1s 内出现 `cancelled`；并发 3/3 有终态；断流后新消息可完成 |
+| B2 | 事件重放确定性 / 损坏事件 / 损坏后追加 | 两次回放 `applied/skipped/messageCount` 一致；损坏 `user_message` 被跳过且 warning 明确；追加后仍可回放 |
+| B3 | 14 万字符输入 / 超大工具结果 / 最小压缩预算 1000 | 大输入 200 且收尾；工具结果 `truncated=true`；10 次压缩目标均为 1000 |
+
+结果：**B1 3/3、B2 3/3、B3 3/3**。B01 额外连续跑 3 次均通过。
+
+### 74.4 优化前后同基准比对
+
+脚本：`scripts/compare_harness_v2.py`；stub：`scripts/stub_model.py`。
+原始数据：[v2-before.json](validation/v2-before.json)、[v2-after.json](validation/v2-after.json)。
+
+| 场景 | 优化前 `0d79c9d` | 优化后 HEAD |
+|---|---|---|
+| 溢出恢复 | 1 次请求，`error`，整轮失败 | 2 次请求，`forced` 压缩 7809→3433，`run_complete` |
+| 迭代上限=1 | 1 次请求，无最终回答 | 2 次请求，`graceCall=true`，`GRACE_FINAL` |
+| 压缩结构 | 移除 1 条，首条 = assistant | 移除 2 条，首条 = user |
+
+### 74.5 截图
+
+- [v2-login.png](screenshots/v2-login.png)：登录页
+- [v2-chat-tool.png](screenshots/v2-chat-tool.png)：对话 + 工具时间线 + 运行统计
+- [v2-agent-config.png](screenshots/v2-agent-config.png)：智能体配置（迭代/压缩预算入口）
+
+### 74.6 未验证项（不计入通过）
+
+1. 真实模型密钥（OpenAI/DeepSeek）未使用；溢出场景由 OpenAI 兼容 stub 触发。
+2. 第三方远程 MCP 未接入，仅内置 stdio 与本地 HTTP MCP。
+3. OS 级隔离（容器/bubblewrap/Job Object）未验证。
+4. 单条超大 user 消息导致的溢出无法通过压缩恢复，仍返回原错误。
+5. 取消原因分类、后台子任务随父取消、工具结果 spill 未实施（v2 P1/P2）。

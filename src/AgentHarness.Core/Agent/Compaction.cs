@@ -1,6 +1,7 @@
 using System.Text;
 using AgentHarness.Abstractions.Agent;
 using AgentHarness.Abstractions.Chat;
+using AgentHarness.Core.Text;
 
 namespace AgentHarness.Core.Agent;
 
@@ -39,6 +40,12 @@ public sealed class CompactionPreferences
 
     /// <summary>工具结果压缩阈值（字符）。</summary>
     public int ToolResultThreshold { get; set; } = 2000;
+
+    /// <summary>
+    /// 强制压缩：忽略「当前 token 低于预算」的早退，并把目标降到预算的一半。
+    /// 用于模型明确返回上下文超限后的恢复重试，属于一次性的兜底动作。
+    /// </summary>
+    public bool Force { get; set; }
 }
 
 public static class CompactionStrategies
@@ -97,6 +104,7 @@ public sealed class PipelineCompactionStrategy : ICompactionStrategy
         CancellationToken cancellationToken = default)
     {
         int removed = 0;
+        int target = preferences.TokenBudget;
         bool summarized = false;
         foreach (ICompactionStrategy strategy in this._strategies)
         {
@@ -105,11 +113,15 @@ public sealed class PipelineCompactionStrategy : ICompactionStrategy
                 .ConfigureAwait(false);
             removed += outcome.RemovedMessages;
             summarized |= outcome.Summarized;
+            if (outcome.TargetTokens > 0)
+            {
+                target = Math.Min(target, outcome.TargetTokens);
+            }
         }
 
         return new CompactionOutcome(removed, session.ChatHistory.Count, summarized)
         {
-            TargetTokens = preferences.TokenBudget,
+            TargetTokens = target,
         };
     }
 }
@@ -158,6 +170,8 @@ public sealed class ContextWindowCompactionStrategy : ICompactionStrategy
             MaxSummaryChars = preferences.MaxSummaryChars,
             SummaryPrompt = preferences.SummaryPrompt,
             ToolResultThreshold = preferences.ToolResultThreshold,
+            // Force 必须透传：否则窗口包装器会丢掉「溢出恢复」的强制语义，压缩空转。
+            Force = preferences.Force,
         };
 
         return this._inner.CompactAsync(session, chatClient, adjusted, cancellationToken);
@@ -175,9 +189,12 @@ public sealed class SlidingWindowCompactionStrategy : ICompactionStrategy
         CompactionPreferences preferences,
         CancellationToken cancellationToken = default)
     {
+        int target = preferences.Force
+            ? CompactionHelper.ForceTarget(preferences.TokenBudget, session.EstimateTokenCount())
+            : preferences.TokenBudget;
         int removed = CompactionHelper.RemoveOldest(
             session,
-            preferences.TokenBudget,
+            target,
             preferences.MinRetainedMessages,
             stopAtRatio: 1.0);
 
@@ -186,7 +203,7 @@ public sealed class SlidingWindowCompactionStrategy : ICompactionStrategy
             session.ChatHistory.Count,
             Summarized: false)
         {
-            TargetTokens = preferences.TokenBudget,
+            TargetTokens = target,
         });
     }
 }
@@ -203,31 +220,15 @@ public sealed class ToolResultCompactionStrategy : ICompactionStrategy
         CancellationToken cancellationToken = default)
     {
         int threshold = Math.Max(200, preferences.ToolResultThreshold);
-        int compacted = 0;
+        CompactionHelper.PruneToolResults(session, threshold);
 
-        foreach (ChatMessage message in session.ChatHistory)
-        {
-            for (int i = 0; i < message.Contents.Count; i++)
-            {
-                if (message.Contents[i] is not FunctionResultContent result || result.Result.Length <= threshold)
-                {
-                    continue;
-                }
-
-                string preview = result.Result[..Math.Min(500, result.Result.Length)];
-                message.Contents[i] = new FunctionResultContent(
-                    result.CallId,
-                    result.Name,
-                    $"{preview}\n...[工具结果已压缩，原始长度 {result.Result.Length} 字符]",
-                    result.IsError);
-                compacted++;
-            }
-        }
-
-        int removed = session.EstimateTokenCount() > preferences.TokenBudget
+        int target = preferences.Force
+            ? CompactionHelper.ForceTarget(preferences.TokenBudget, session.EstimateTokenCount())
+            : preferences.TokenBudget;
+        int removed = session.EstimateTokenCount() > target
             ? CompactionHelper.RemoveOldest(
                 session,
-                preferences.TokenBudget,
+                target,
                 preferences.MinRetainedMessages,
                 stopAtRatio: 1.0)
             : 0;
@@ -237,7 +238,7 @@ public sealed class ToolResultCompactionStrategy : ICompactionStrategy
             session.ChatHistory.Count,
             Summarized: false)
         {
-            TargetTokens = preferences.TokenBudget,
+            TargetTokens = target,
         });
     }
 }
@@ -260,7 +261,7 @@ public sealed class SummarizingCompactionStrategy : ICompactionStrategy
         CancellationToken cancellationToken = default)
     {
         int budget = preferences.TokenBudget;
-        if (session.EstimateTokenCount() <= budget)
+        if (!preferences.Force && session.EstimateTokenCount() <= budget)
         {
             return new CompactionOutcome(0, session.ChatHistory.Count, Summarized: false);
         }
@@ -268,7 +269,11 @@ public sealed class SummarizingCompactionStrategy : ICompactionStrategy
         // 目标压到预算的 50%，避免每轮都触发摘要。
         // 严格保证 target <= budget：预算可能被管理端调到很小，固定下限会让目标高于预算，
         // 压缩后仍超预算、下一轮立即再次压缩（抖动/死循环）。
-        int target = budget <= 2 ? budget : Math.Max(1, Math.Min(budget / 2, budget - 1));
+        int target = CompactionHelper.ForceTarget(budget, session.EstimateTokenCount());
+
+        // 上一轮生成的摘要不能被当作普通旧消息丢掉，否则多轮压缩会遗忘更早的目标。
+        // 先读取摘要正文，确认确有消息可移除后再从历史中摘除，失败时回滚到原摘要。
+        string previousSummary = CompactionHelper.ReadLeadingSummary(session);
         var removedMessages = new List<ChatMessage>();
         int removed = CompactionHelper.RemoveOldest(
             session,
@@ -279,10 +284,23 @@ public sealed class SummarizingCompactionStrategy : ICompactionStrategy
 
         if (removed == 0)
         {
-            return new CompactionOutcome(0, session.ChatHistory.Count, Summarized: false);
+            return new CompactionOutcome(0, session.ChatHistory.Count, Summarized: false)
+            {
+                TargetTokens = target,
+            };
+        }
+
+        if (previousSummary.Length > 0)
+        {
+            CompactionHelper.RemoveLeadingSummary(session);
         }
 
         string transcript = CompactionHelper.BuildTranscript(removedMessages, maxChars: 24000);
+        if (previousSummary.Length > 0)
+        {
+            transcript = "[上一轮摘要]\n" + previousSummary + "\n\n" + transcript;
+        }
+
         string summary;
         bool summarized = false;
 
@@ -303,21 +321,28 @@ public sealed class SummarizingCompactionStrategy : ICompactionStrategy
             }
             catch (Exception ex) when (ex is not OperationCanceledException)
             {
-                summary = $"[摘要生成失败：{ex.Message}] 共压缩 {removed} 条历史消息。";
+                summary = previousSummary.Length > 0
+                    ? previousSummary + $"\n[新增摘要生成失败：{ex.Message}] 共压缩 {removed} 条历史消息。"
+                    : $"[摘要生成失败：{ex.Message}] 共压缩 {removed} 条历史消息。";
             }
         }
         else
         {
-            summary = $"共压缩 {removed} 条历史消息。";
+            summary = previousSummary.Length > 0
+                ? previousSummary
+                : $"共压缩 {removed} 条历史消息。";
+        }
+
+        // 摘要本身不能超过被移除内容的规模，否则压缩反而变大（dsh 的 shrink 校验）。
+        if (summarized && transcript.Length > 0 && summary.Length >= transcript.Length)
+        {
+            summary = TextTruncation.Truncate(summary, Math.Max(200, transcript.Length / 2), "…");
         }
 
         int maxSummary = Math.Max(200, preferences.MaxSummaryChars);
-        if (summary.Length > maxSummary)
-        {
-            summary = summary[..maxSummary] + "…";
-        }
+        summary = TextTruncation.Truncate(summary, maxSummary, "…");
 
-        session.ChatHistory.Insert(0, ChatMessage.System($"## 历史对话摘要（自动生成）\n{summary}"));
+        session.ChatHistory.Insert(0, ChatMessage.System($"{CompactionHelper.SummaryHeader}\n{summary}"));
 
         return new CompactionOutcome(removed, session.ChatHistory.Count, summarized)
         {
@@ -328,13 +353,95 @@ public sealed class SummarizingCompactionStrategy : ICompactionStrategy
 
 internal static class CompactionHelper
 {
-    /// <summary>从最旧消息开始移除，直到估算 token 降到目标以下且保留消息数不少于下限。</summary>
+    /// <summary>自动摘要消息的固定前缀；用于跨轮压缩时保留并合并上一轮摘要。</summary>
+    public const string SummaryHeader = "## 历史对话摘要（自动生成）";
+
+    /// <summary>
+    /// 强制压缩的目标：不超过预算的一半，同时不超过当前估算的一半。
+    /// 只用「预算的一半」在估算偏低（真实已溢出）时可能仍高于当前上下文，导致压缩空转；
+    /// 叠加当前值的一半才能保证一次强制压缩确实收缩。
+    /// </summary>
+    public static int ForceTarget(int budget, int currentTokens)
+        => Math.Max(1, Math.Min(Math.Max(1, budget / 2), Math.Max(1, currentTokens / 2)));
+
+    /// <summary>读取历史开头由本系统生成的摘要正文（不含标题）；没有时返回空串。</summary>
+    public static string ReadLeadingSummary(AgentSession session)
+    {
+        var parts = new List<string>();
+        foreach (ChatMessage message in session.ChatHistory)
+        {
+            if (message.Role != ChatRole.System)
+            {
+                break;
+            }
+
+            if (message.Text.StartsWith(SummaryHeader, StringComparison.Ordinal))
+            {
+                parts.Add(message.Text[SummaryHeader.Length..].Trim());
+            }
+        }
+
+        return string.Join("\n", parts.Where(part => part.Length > 0));
+    }
+
+    /// <summary>移除历史开头的自动摘要消息（仅在确认会写入新摘要后调用）。</summary>
+    public static int RemoveLeadingSummary(AgentSession session)
+    {
+        int removed = 0;
+        while (session.ChatHistory.Count > 0)
+        {
+            ChatMessage first = session.ChatHistory[0];
+            if (first.Role != ChatRole.System ||
+                !first.Text.StartsWith(SummaryHeader, StringComparison.Ordinal))
+            {
+                break;
+            }
+
+            session.ChatHistory.RemoveAt(0);
+            removed++;
+        }
+
+        return removed;
+    }
+
+    /// <summary>把超长工具结果替换为安全截断的预览；不调用模型，可单独用于溢出恢复。</summary>
+    public static int PruneToolResults(AgentSession session, int thresholdChars)
+    {
+        int compacted = 0;
+        foreach (ChatMessage message in session.ChatHistory)
+        {
+            for (int i = 0; i < message.Contents.Count; i++)
+            {
+                if (message.Contents[i] is not FunctionResultContent result || result.Result.Length <= thresholdChars)
+                {
+                    continue;
+                }
+
+                string preview = TextTruncation.Truncate(result.Result, 500);
+                message.Contents[i] = new FunctionResultContent(
+                    result.CallId,
+                    result.Name,
+                    $"{preview}\n...[工具结果已压缩，原始长度 {result.Result.Length} 字符]",
+                    result.IsError);
+                compacted++;
+            }
+        }
+
+        return compacted;
+    }
+
+    /// <summary>
+    /// 从最旧消息开始移除，直到估算 token 降到目标以下且保留消息数不少于下限。
+    /// 默认遵守两条结构不变量：开头的系统摘要不参与移除；移除后首个非系统消息必须是 user，
+    /// 避免产生「以 assistant/tool 开头」的历史（部分 Provider 会直接拒绝）。
+    /// </summary>
     public static int RemoveOldest(
         AgentSession session,
         int targetTokens,
         int minRetained,
         double stopAtRatio,
-        List<ChatMessage>? removedMessages = null)
+        List<ChatMessage>? removedMessages = null,
+        bool preserveTurnBoundary = true)
     {
         int target = (int)(targetTokens * stopAtRatio);
         int removed = 0;
@@ -345,29 +452,123 @@ internal static class CompactionHelper
                session.ChatHistory.Count > minRetained &&
                guard-- > 0)
         {
-            ChatMessage first = session.ChatHistory[0];
-            session.ChatHistory.RemoveAt(0);
+            int index = FindRemovableIndex(session);
+            if (index < 0)
+            {
+                break;
+            }
+
+            ChatMessage first = session.ChatHistory[index];
+            session.ChatHistory.RemoveAt(index);
             removedMessages?.Add(first);
             removed++;
+            RemovePairedToolResults(session, first, removedMessages, ref removed);
 
-            HashSet<string> callIds = first.FunctionCalls.Select(c => c.CallId).ToHashSet(StringComparer.Ordinal);
-            if (callIds.Count > 0)
+            if (preserveTurnBoundary)
             {
-                for (int i = session.ChatHistory.Count - 1; i >= 0; i--)
+                // 移除后新的首条非系统消息不是 user，说明拆散了一轮：继续移除，直到回到 user 边界。
+                while (session.ChatHistory.Count > minRetained)
                 {
-                    ChatMessage candidate = session.ChatHistory[i];
-                    if (candidate.Role == ChatRole.Tool &&
-                        candidate.FunctionResults.Any(r => callIds.Contains(r.CallId)))
+                    int boundaryIndex = FindFirstNonSystemIndex(session);
+                    if (boundaryIndex < 0 || session.ChatHistory[boundaryIndex].Role == ChatRole.User)
                     {
-                        session.ChatHistory.RemoveAt(i);
-                        removedMessages?.Add(candidate);
-                        removed++;
+                        break;
                     }
+
+                    ChatMessage orphan = session.ChatHistory[boundaryIndex];
+                    session.ChatHistory.RemoveAt(boundaryIndex);
+                    removedMessages?.Add(orphan);
+                    removed++;
+                    RemovePairedToolResults(session, orphan, removedMessages, ref removed);
                 }
             }
         }
 
         return removed;
+    }
+
+    /// <summary>找到可移除的下标：跳过开头的系统摘要/系统指令，保留最近消息下限。</summary>
+    private static int FindRemovableIndex(AgentSession session)
+    {
+        for (int i = 0; i < session.ChatHistory.Count; i++)
+        {
+            ChatMessage message = session.ChatHistory[i];
+            if (message.Role == ChatRole.System)
+            {
+                continue;
+            }
+
+            return i;
+        }
+
+        return -1;
+    }
+
+    private static int FindFirstNonSystemIndex(AgentSession session)
+    {
+        for (int i = 0; i < session.ChatHistory.Count; i++)
+        {
+            if (session.ChatHistory[i].Role != ChatRole.System)
+            {
+                return i;
+            }
+        }
+
+        return -1;
+    }
+
+    /// <summary>
+    /// 移除与给定助手消息配对、且已无对应调用的工具结果。
+    /// 只删除匹配的 content，保留同一 tool 消息里其它仍有效的调用结果。
+    /// </summary>
+    private static void RemovePairedToolResults(
+        AgentSession session,
+        ChatMessage removed,
+        List<ChatMessage>? removedMessages,
+        ref int removedCount)
+    {
+        HashSet<string> callIds = removed.FunctionCalls
+            .Select(call => call.CallId)
+            .Where(id => !string.IsNullOrEmpty(id))
+            .ToHashSet(StringComparer.Ordinal);
+        if (callIds.Count == 0)
+        {
+            return;
+        }
+
+        for (int i = session.ChatHistory.Count - 1; i >= 0; i--)
+        {
+            ChatMessage candidate = session.ChatHistory[i];
+            if (candidate.Role != ChatRole.Tool)
+            {
+                continue;
+            }
+
+            var matched = candidate.FunctionResults
+                .Where(result => callIds.Contains(result.CallId))
+                .ToList();
+            if (matched.Count == 0)
+            {
+                continue;
+            }
+
+            if (matched.Count == candidate.FunctionResults.Count())
+            {
+                session.ChatHistory.RemoveAt(i);
+                removedMessages?.Add(candidate);
+                removedCount++;
+                continue;
+            }
+
+            for (int contentIndex = candidate.Contents.Count - 1; contentIndex >= 0; contentIndex--)
+            {
+                if (candidate.Contents[contentIndex] is FunctionResultContent result &&
+                    callIds.Contains(result.CallId))
+                {
+                    candidate.Contents.RemoveAt(contentIndex);
+                }
+            }
+        }
     }
 
     public static string BuildTranscript(IReadOnlyList<ChatMessage> messages, int maxChars)
@@ -398,7 +599,9 @@ internal static class CompactionHelper
             }
         }
 
-        return sb.Length <= maxChars ? sb.ToString() : sb.ToString(0, maxChars);
+        return sb.Length <= maxChars
+            ? sb.ToString()
+            : TextTruncation.Truncate(sb.ToString(), maxChars, "…");
     }
 
     private static string RoleName(ChatRole role) => role switch
@@ -410,5 +613,5 @@ internal static class CompactionHelper
     };
 
     private static string Truncate(string value, int max)
-        => value.Length <= max ? value : value[..max] + "…";
+        => TextTruncation.Truncate(value, max, "…");
 }

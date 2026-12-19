@@ -341,7 +341,7 @@ public sealed class SkillScriptRunner
         }
 
         scriptArguments.Add(scriptPath);
-        scriptArguments.AddRange(SplitArguments(arguments));
+        scriptArguments.AddRange(ParseArguments(arguments));
 
         IToolSandbox sandbox = this._sandbox ?? this.CreateSkillSandbox(skill);
         // 共享沙箱通常以工作区为根，而技能目录可能在工作区之外（仓库内置 skills/ 就是如此）。
@@ -425,16 +425,114 @@ public sealed class SkillScriptRunner
         };
     }
 
-    private static IEnumerable<string> SplitArguments(string arguments)
+    /// <summary>
+    /// 解析技能脚本参数：优先接受 JSON 数组（便于模型传含空格的参数），
+    /// 否则按 shell 风格处理单/双引号与反斜杠转义；无法配对的引号按字面量保留，避免丢参数。
+    /// </summary>
+    public static IReadOnlyList<string> ParseArguments(string arguments)
     {
         if (string.IsNullOrWhiteSpace(arguments))
         {
-            yield break;
+            return [];
         }
 
-        foreach (string part in arguments.Split(' ', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+        string trimmed = arguments.Trim();
+        if (trimmed.StartsWith('['))
         {
-            yield return part.Trim('"');
+            try
+            {
+                List<string>? parsed = System.Text.Json.JsonSerializer.Deserialize<List<string>>(trimmed);
+                if (parsed is not null)
+                {
+                    return parsed;
+                }
+            }
+            catch (System.Text.Json.JsonException)
+            {
+                // 不是合法 JSON 数组：退化为 shell 风格解析，保持旧用法可用。
+            }
         }
+
+        var result = new List<string>();
+        var current = new StringBuilder();
+        bool hasToken = false;
+        bool inSingle = false;
+        bool inDouble = false;
+
+        for (int i = 0; i < arguments.Length; i++)
+        {
+            char c = arguments[i];
+            if (inSingle)
+            {
+                if (c == '\'')
+                {
+                    inSingle = false;
+                }
+                else
+                {
+                    current.Append(c);
+                }
+
+                continue;
+            }
+
+            if (inDouble)
+            {
+                if (c == '"')
+                {
+                    inDouble = false;
+                }
+                else if (c == '\\' && i + 1 < arguments.Length && (arguments[i + 1] == '"' || arguments[i + 1] == '\\'))
+                {
+                    current.Append(arguments[++i]);
+                }
+                else
+                {
+                    current.Append(c);
+                }
+
+                continue;
+            }
+
+            switch (c)
+            {
+                case '\'':
+                    inSingle = true;
+                    hasToken = true;
+                    break;
+                case '"':
+                    inDouble = true;
+                    hasToken = true;
+                    break;
+                case '\\' when i + 1 < arguments.Length:
+                    current.Append(arguments[++i]);
+                    hasToken = true;
+                    break;
+                default:
+                    if (char.IsWhiteSpace(c))
+                    {
+                        if (hasToken)
+                        {
+                            result.Add(current.ToString());
+                            current.Clear();
+                            hasToken = false;
+                        }
+                    }
+                    else
+                    {
+                        current.Append(c);
+                        hasToken = true;
+                    }
+
+                    break;
+            }
+        }
+
+        if (hasToken)
+        {
+            result.Add(current.ToString());
+        }
+
+        return result;
     }
 }

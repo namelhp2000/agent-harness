@@ -1,0 +1,165 @@
+{
+  "model_switch": {
+    "status": 200,
+    "model": "stub",
+    "baseUrl": "http://127.0.0.1:5199/v1",
+    "body": {
+      "ok": true,
+      "saved": true,
+      "applied": true,
+      "message": "模型档案已更新",
+      "entity": {
+        "name": "default",
+        "provider": "openai",
+        "model": "stub",
+        "baseUrl": "http://127.0.0.1:5199/v1",
+        "apiVersion": "2024-10-21",
+        "timeoutSeconds": 60,
+        "maxRetries": 0,
+        "apiKeyEnv": "OPENAI_API_KEY",
+        "extraHeaders": {},
+        "description": null,
+        "enabled": true,
+        "isDefault": true,
+        "hasCredentials": true,
+        "keySource": "OPENAI_API_KEY",
+        "updatedAt": "2026-12-19T10:22:11.9689803Z",
+        "isSystem": false,
+        "supportsVision": null,
+        "hasApiKey": false,
+        "apiKeyMasked": null
+      }
+    }
+  },
+  "agent_config": {
+    "status": 200,
+    "maxIterations": 6,
+    "compactionTokenBudget": 3500
+  },
+  "overflow": {
+    "elapsed": 0.22,
+    "kinds": [
+      "run_start",
+      "warning",
+      "compaction",
+      "model_request",
+      "warning",
+      "compaction",
+      "warning",
+      "model_request",
+      "delta",
+      "run_complete",
+      "done"
+    ],
+    "run_completed": true,
+    "error": false,
+    "model_requests": 2,
+    "attempts": [
+      1,
+      2
+    ],
+    "compactions": [
+      {
+        "reason": "context_budget",
+        "forced": false,
+        "beforeTokens": 11091,
+        "afterTokens": 7809
+      },
+      {
+        "reason": "context_overflow",
+        "forced": true,
+        "beforeTokens": 7809,
+        "afterTokens": 3433
+      }
+    ],
+    "final_text": null
+  },
+  "grace": {
+    "kinds": [
+      "run_start",
+      "model_request",
+      "tool_start",
+      "tool_end",
+      "warning",
+      "model_request",
+      "delta",
+      "run_complete",
+      "done"
+    ],
+    "run_completed": true,
+    "model_requests": 2,
+    "grace_flags": [
+      false,
+      true
+    ],
+    "assistant_texts": [
+      "GRACE_FINAL"
+    ],
+    "final_text": "GRACE_FINAL"
+  },
+  "compaction": {
+    "first_roles": [
+      "user",
+      "user",
+      "user",
+      "user",
+      "user",
+      "user",
+      "user",
+      "user"
+    ],
+    "assistant_first_runs": 0,
+    "compaction_count": 10,
+    "targets": [
+      1000,
+      1000,
+      1000,
+      1000,
+      1000,
+      1000,
+      1000,
+      1000,
+      1000,
+      1000
+    ],
+    "forced": [
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false
+    ],
+    "reasons": [
+      "context_budget",
+      "run_end",
+      "context_budget",
+      "run_end",
+      "context_budget",
+      "run_end",
+      "context_budget",
+      "run_end",
+      "context_budget",
+      "run_end"
+    ]
+  },
+  "compaction_structure": {
+    "first_role": "user",
+    "message_count": 13,
+    "compactions": [
+      {
+        "removedMessages": 2,
+        "remainingMessages": 7,
+        "reason": "context_budget",
+        "beforeTokens": 4050,
+        "afterTokens": 3040,
+        "targetTokens": 3500,
+        "forced": false
+      }
+    ]
+  }
+}
