@@ -1,0 +1,17 @@
+  正在确定要还原的项目…
+  所有项目均是最新的，无法还原。
+  AgentHarness.DemoMcpServer -> /workspace/agent-harness/mcp-servers/AgentHarness.DemoMcpServer/bin/Debug/net11.0/AgentHarness.DemoMcpServer.dll
+  AgentHarness.Abstractions -> /workspace/agent-harness/src/AgentHarness.Abstractions/bin/Debug/net11.0/AgentHarness.Abstractions.dll
+  AgentHarness.Core -> /workspace/agent-harness/src/AgentHarness.Core/bin/Debug/net11.0/AgentHarness.Core.dll
+  AgentHarness.Core.Tests -> /workspace/agent-harness/tests/AgentHarness.Core.Tests/bin/Debug/net11.0/AgentHarness.Core.Tests.dll
+  AgentHarness.Data -> /workspace/agent-harness/src/AgentHarness.Data/bin/Debug/net11.0/AgentHarness.Data.dll
+  AgentHarness.Hosting -> /workspace/agent-harness/src/AgentHarness.Hosting/bin/Debug/net11.0/AgentHarness.Hosting.dll
+  AgentHarness.SamplePlugin -> /workspace/agent-harness/plugins/AgentHarness.SamplePlugin/bin/Debug/net11.0/AgentHarness.SamplePlugin.dll
+  AgentHarness.Cli -> /workspace/agent-harness/src/AgentHarness.Cli/bin/Debug/net11.0/AgentHarness.Cli.dll
+  AgentHarness.Web -> /workspace/agent-harness/src/AgentHarness.Web/bin/Debug/net11.0/AgentHarness.Web.dll
+
+已成功生成。
+    0 个警告
+    0 个错误
+
+已用时间 00:00:04.21

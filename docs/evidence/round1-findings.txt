@@ -1,0 +1,36 @@
+第一轮（修复前）失败证据摘要
+================================
+
+环境：.NET 11 / 离线 Mock 模型 / readonly 审批 / 审批超时 8s / main@32a09da
+用例集：scripts/e2e_full_chain.py（46 项）
+
+1) B14 SSE 心跳与断流取消 —— FAIL
+   现象：反问挂起后关闭客户端连接，等待 8s 再查询会话，运行仍未结束；
+         后续回答返回 live=true，说明服务端等待槽仍在。
+   根因：SseWriter 在心跳超时后未取消上一轮 WaitToReadAsync，下一轮并发读
+         触发 Channel 异常并静默终止写出任务；此外写出失败未联动运行取消。
+
+2) B15 主动取消 —— FAIL
+   现象：服务端没有显式取消接口，取消只能依赖 TCP 断开；断流检测不稳定时
+         会话 Gate 会被一直占用到反问/审批超时（默认 300s）。
+   证据：代码中仅有 /api/sessions/{id}/inject 与 /api/chat，无 cancel 入口。
+
+3) B16 断流后回答 —— FAIL
+   现象：POST /api/sessions/{id}/elicitations/{eid} 返回
+         {"live": true, "resume": false}，但运行已结束，回答投递到无人消费的槽位。
+   根因：ElicitationTools 在 Begin 之后、WaitAsync 之前写检查点；取消发生在
+         检查点时直接抛出 OCE，未清理 broker 等待槽。
+
+4) B17/B18 断流续跑 —— FAIL
+   现象：resume=false，无法通过 /api/chat + resumeElicitationId 续跑；
+         会话 messageCount 停留在 2，回答未写入历史。
+
+5) B22 技能脚本执行 —— FAIL
+   现象：run_skill_script 返回
+         "错误：拒绝访问工作区之外的路径：/workspace/agent-harness/skills/web-search"
+   根因：HarnessAgentFactory 把以工作区为根的 ProcessToolSandbox 共享给
+         AgentSkillsProvider；技能目录在仓库 skills/ 下，位于工作区之外，
+         被 WorkspacePathGuard 拒绝。
+
+统计：46 项中 40 项通过、6 项失败（B14、B15、B16、B17、B18、B22）。
+修复后第二轮 46/46，第三轮回归 46/46，见 round2-e2e.txt / round3-regression.txt。

@@ -1,0 +1,6 @@
+BEFORE_RESTART {"session": "133503e930f2", "eid": "elicit_c1574afca360", "messageCount": 2, "pending": true, "doneSession": "8560382ef082"}
+AFTER_RESTART {"status": 200, "messageCount": 2, "pending": true, "items": 3}
+ANSWER {"accepted": true, "live": false, "dismissed": false, "resume": true, "sessionId": "133503e930f2"}
+RESUME_EVENTS ['run_start', 'model_request', 'delta', 'run_complete', 'done']
+FINAL {"messageCount": 4, "pending": false}
+REPLAY_COMPLETED {"session": "8560382ef082", "status": 200, "messageCount": 8, "items": 8}
