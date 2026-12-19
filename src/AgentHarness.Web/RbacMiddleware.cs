@@ -335,6 +335,13 @@ public static class RbacMiddleware
                 return Any("skills.create", "skills.import");
             }
 
+            // 导出是 GET，但会下载完整技能包，单独用 skills.export 控制，避免 skills.view 顺带获得导出权。
+            if (value.StartsWith("/api/admin/skills/", StringComparison.OrdinalIgnoreCase) &&
+                value.EndsWith("/export", StringComparison.OrdinalIgnoreCase))
+            {
+                return Any("skills.export");
+            }
+
             if (read)
             {
                 return Any("skills.view");

@@ -2,7 +2,7 @@ import type {
   AdminAgent, AdminDatabase, AdminMcp, AdminModel, AdminModelProvider, AdminPlugins, AdminRole, AdminSkill, AdminTool,
   AdminUser, AgentProfile, AgentSkillBinding, AuthAuditEntry, AuthLoginSession, AuthMe, AuthSession, BackgroundTask,
   MenuCatalogResponse,
-  MenuNode, Meta, MutationResult, ModelTestResult, NotificationItem, NotificationPage, AnnouncementInput, PermissionDef, RolePreview,
+  MenuNode, Meta, MutationResult, McpTestResult, ModelTestResult, NotificationItem, NotificationPage, AnnouncementInput, PermissionDef, RolePreview,
   SessionDetail, SessionSummary, SkillBindingMigration,
   SkillCatalogItem, SlashCommand,
   SkillConflict, SkillDetail, SkillFileContent, SkillIntegrationSource, SkillPreviewResult, SkillTreeNode,
@@ -105,6 +105,39 @@ async function request<T>(path: string, init?: RequestInit, allowRefresh = true)
 
 const json = (body: unknown): RequestInit => ({ method: 'POST', body: JSON.stringify(body) })
 const put = (body: unknown): RequestInit => ({ method: 'PUT', body: JSON.stringify(body) })
+
+/** 下载类接口：带令牌请求二进制并解析 Content-Disposition 文件名，401 时复用刷新逻辑。 */
+async function download(
+  path: string,
+  fallbackName: string,
+  allowRefresh = true,
+): Promise<{ blob: Blob; filename: string }> {
+  const token = getToken()
+  const response = await fetch(path, {
+    headers: token ? { Authorization: `Bearer ${token}` } : {},
+  })
+
+  if (!response.ok) {
+    let message = `请求失败（HTTP ${response.status}）`
+    try {
+      const data = await response.json()
+      message = data.error || data.message || message
+    } catch {
+      // 非 JSON 错误体保持默认消息。
+    }
+
+    if (response.status === 401 && allowRefresh && (await refreshAccessToken())) {
+      return download(path, fallbackName, false)
+    }
+
+    throw new ApiError(message, response.status)
+  }
+
+  const disposition = response.headers.get('Content-Disposition') || ''
+  const match = /filename\*=UTF-8''([^;]+)|filename="?([^";]+)"?/i.exec(disposition)
+  const resolved = match ? decodeURIComponent(match[1] || match[2] || '') : ''
+  return { blob: await response.blob(), filename: resolved || fallbackName }
+}
 
 export interface LogQueryParams {
   from?: string
@@ -322,6 +355,8 @@ export const api = {
   deleteMcp: (name: string) => request<MutationResult>(`/api/admin/mcp-servers/${encodeURIComponent(name)}`, { method: 'DELETE' }),
   toggleMcp: (name: string, enabled: boolean) =>
     request<MutationResult>(`/api/admin/mcp-servers/${encodeURIComponent(name)}/toggle`, json({ enabled })),
+  testMcp: (name: string) =>
+    request<McpTestResult>(`/api/admin/mcp-servers/${encodeURIComponent(name)}/debug`, { method: 'POST' }),
 
   adminSkills: () => request<{
     enabled: boolean
@@ -338,6 +373,8 @@ export const api = {
   createSkill: (body: unknown) => request<MutationResult>('/api/admin/skills', json(body)),
   updateSkill: (name: string, body: unknown) => request<MutationResult>(`/api/admin/skills/${encodeURIComponent(name)}`, put(body)),
   deleteSkill: (name: string) => request<MutationResult>(`/api/admin/skills/${encodeURIComponent(name)}`, { method: 'DELETE' }),
+  exportSkill: (name: string) =>
+    download(`/api/admin/skills/${encodeURIComponent(name)}/export`, `${name}.zip`),
   toggleSkill: (name: string, enabled: boolean) =>
     request<MutationResult>(`/api/admin/skills/toggle/${encodeURIComponent(name)}`, json({ enabled })),
   saveSkillBinding: (agentId: string, body: { mode: string; names: string[]; enableScripts?: boolean | null }) =>

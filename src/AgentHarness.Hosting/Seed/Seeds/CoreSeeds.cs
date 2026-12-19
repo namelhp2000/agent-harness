@@ -87,6 +87,8 @@ public sealed class CoreMenuSeed : ISqlSugarEntitySeedData<MenuEntity>
             description: "从 zip 包或 Git 仓库导入技能"),
         Menu("skills.browse", "浏览技能文件", MenuTypes.Button, "config.skills", sort: 6,
             description: "查看技能目录树与文件内容"),
+        Menu("skills.export", "导出技能", MenuTypes.Button, "config.skills", sort: 7,
+            description: "把技能打包为 zip（SKILL.md / scripts / resources / manifest）"),
 
         Menu("config.dicts", "字典管理", MenuTypes.Page, "config", route: "/config/dicts", component: "config",
             icon: "Collection", sort: 26, description: "字典类型与字典项：树形层级、标签色、启停与内置标记"),
@@ -302,13 +304,15 @@ public sealed class CoreRoleSeed : ISqlSugarEntitySeedData<RoleEntity>, ISeedRol
             changed = true;
             await repository.SetMenuCodesAsync(existing.Id, expected).ConfigureAwait(false);
         }
-        else if (string.Equals(existing.Name, "admin", StringComparison.OrdinalIgnoreCase))
+        else
         {
-            // missing-only 不覆盖管理员对内置角色的任何修改；
-            // 但 admin 是超级角色：新增的系统菜单必须补齐，否则升级后管理员会失去新功能入口。
+            // missing-only 不覆盖对内置角色的修改：只有“基本保持基线、仅缺少少量新增权限码”的角色
+            // 才自动补齐（例如升级后新增 skills.export）；被大幅裁剪或自定义过的角色保持原样。
             List<string> current = await repository.GetMenuCodesAsync(existing.Id).ConfigureAwait(false);
             List<string> missing = expected.Except(current, StringComparer.OrdinalIgnoreCase).ToList();
-            if (missing.Count > 0)
+            bool isAdmin = string.Equals(existing.Name, "admin", StringComparison.OrdinalIgnoreCase);
+            bool closeToBaseline = current.Count >= expected.Count / 2;
+            if (missing.Count > 0 && (isAdmin || (closeToBaseline && missing.Count <= 3)))
             {
                 await repository.SetMenuCodesAsync(existing.Id, [.. current, .. missing]).ConfigureAwait(false);
                 changed = true;
@@ -341,7 +345,7 @@ public sealed class CoreRoleSeed : ISqlSugarEntitySeedData<RoleEntity>, ISeedRol
             "tools.view", "tools.create", "tools.edit", "tools.delete", "tools.toggle",
             "mcp.view", "mcp.create", "mcp.edit", "mcp.delete", "mcp.toggle", "mcp.debug",
             "skills.view", "skills.create", "skills.edit", "skills.delete", "skills.toggle", "skills.import",
-            "skills.browse",
+            "skills.browse", "skills.export",
             "config.dicts", "config.params",
             "dicts.view", "dicts.create", "dicts.edit", "dicts.delete", "dicts.toggle",
             "params.view", "params.create", "params.edit", "params.delete",

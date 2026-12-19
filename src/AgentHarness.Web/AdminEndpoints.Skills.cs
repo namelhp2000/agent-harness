@@ -70,7 +70,9 @@ public static partial class AdminApi
                         state.Config.Skills.Include,
                         state.Config.Skills.Exclude) &&
                     (state.Config.Skills.BuiltinVisibleToAgents ||
-                     !string.Equals(skill.Origin, "builtin", StringComparison.OrdinalIgnoreCase))))
+                     !string.Equals(skill.Origin, "builtin", StringComparison.OrdinalIgnoreCase)),
+                    ReadSkillVersion(skill),
+                    ReadSkillUpdatedAt(skill)))
                 .OrderBy(item => item.Origin, StringComparer.OrdinalIgnoreCase)
                 .ThenBy(item => item.Name, StringComparer.OrdinalIgnoreCase)
                 .ToList();
@@ -150,21 +152,114 @@ public static partial class AdminApi
             return await ApplyAndRespondAsync(state, "技能配置已更新", ToDto(entity, state));
         });
 
-        app.MapDelete("/api/admin/skills/{**name}", async (string name) =>
+        // 删除技能：内置 / MCP / 类技能受保护；导入技能删目录，内联技能删元数据；
+        // 同一次操作里解除智能体绑定并热重载，保证运行时立即失效。
+        app.MapDelete("/api/admin/skills/{**name}", async (string name, CancellationToken cancellationToken) =>
         {
-            if (state.Database is null)
+            string target = (name ?? string.Empty).Trim().Trim('/');
+            if (target.Length == 0)
             {
-                return Results.BadRequest(new { error = "数据库未启用，无法管理配置。" });
+                return Invalid("技能名不能为空。");
             }
 
-            var repo = new SkillConfigRepository(state.Database);
-            if (!await repo.ExistsAsync(name))
+            (IReadOnlyList<AgentSkill> catalog, _) = await state.BuildSkillCatalogAsync(cancellationToken);
+            AgentSkill? skill = catalog.FirstOrDefault(item =>
+                string.Equals(item.Name, target, StringComparison.OrdinalIgnoreCase));
+
+            // 兼容只存在于配置表的来源行（历史数据/手工写入）：默认拒绝，避免误删目录来源。
+            if (skill is null)
             {
-                return Results.NotFound(new { error = $"技能配置 '{name}' 不存在。" });
+                if (state.Database is null)
+                {
+                    return Results.NotFound(new { error = $"技能 '{target}' 不存在。" });
+                }
+
+                var legacyRepo = new SkillConfigRepository(state.Database);
+                SkillConfigEntity? legacy = await legacyRepo.FindAsync(target);
+                if (legacy is null)
+                {
+                    return Results.NotFound(new { error = $"技能 '{target}' 不存在。" });
+                }
+
+                if (!legacy.IsSystem)
+                {
+                    await legacyRepo.DeleteAsync(target);
+                    return await ApplyAndRespondAsync(state, $"配置「{target}」已删除", new { name = target });
+                }
+
+                return Invalid($"「{target}」是内置配置，禁止删除。");
             }
 
-            await repo.DeleteAsync(name);
-            return await ApplyAndRespondAsync(state, "技能配置已删除", new { name });
+            SkillRemovalPlan plan = SkillLifecycle.Plan(skill, state.Config, catalog);
+            if (!plan.CanDelete)
+            {
+                return Invalid(plan.BlockedReason!);
+            }
+
+            SkillRemovalResult removal;
+            try
+            {
+                removal = SkillLifecycle.Remove(plan);
+            }
+            catch (InvalidOperationException ex)
+            {
+                return Invalid(ex.Message);
+            }
+
+            SkillDetachResult detach = await DetachSkillAsync(state, target);
+            string message = plan.Kind == SkillRemovalKind.Inline
+                ? $"内联技能「{target}」已删除"
+                : $"技能「{target}」已删除（{removal.DeletedFiles} 个文件）";
+            if (detach.Agents.Count > 0)
+            {
+                message += $"，已解除 {detach.Agents.Count} 个智能体绑定";
+            }
+
+            message += "，运行时已重新加载";
+            if (detach.Warnings.Count > 0)
+            {
+                message += "；" + string.Join("；", detach.Warnings);
+            }
+
+            return await ApplyAndRespondAsync(state, message, new
+            {
+                name = target,
+                kind = plan.KindLabel,
+                fileCount = plan.FileCount,
+                totalBytes = plan.TotalBytes,
+                deleted = removal,
+                detach,
+                warnings = removal.Warnings.Concat(detach.Warnings).ToList(),
+            });
+        });
+
+        // 导出技能：zip 内含 SKILL.md / scripts / resources / manifest.json，
+        // 文件名带名称与版本；体积与路径校验复用导入侧限制。
+        app.MapGet("/api/admin/skills/{name}/export", async (string name, CancellationToken cancellationToken) =>
+        {
+            string target = (name ?? string.Empty).Trim();
+            if (target.Length == 0)
+            {
+                return Invalid("技能名不能为空。");
+            }
+
+            (IReadOnlyList<AgentSkill> catalog, _) = await state.BuildSkillCatalogAsync(cancellationToken);
+            AgentSkill? skill = catalog.FirstOrDefault(item =>
+                string.Equals(item.Name, target, StringComparison.OrdinalIgnoreCase));
+            if (skill is null)
+            {
+                return Results.NotFound(new { error = $"技能 '{target}' 不存在，无法导出。" });
+            }
+
+            try
+            {
+                SkillExportResult export = SkillExporter.Export(skill);
+                return Results.File(export.Content, "application/zip", export.FileName);
+            }
+            catch (InvalidOperationException ex)
+            {
+                return Invalid(ex.Message);
+            }
         });
 
         app.MapPost("/api/admin/skills/toggle/{**name}", async (string name, ToggleRequest request) =>
@@ -538,6 +633,118 @@ public static partial class AdminApi
             missing,
             filteredAgents,
             scanPaths);
+    }
+
+    /// <summary>技能版本：取 frontmatter 的 version / metadata.version，仅用于展示与导出文件名。</summary>
+    private static string? ReadSkillVersion(AgentSkill skill)
+    {
+        foreach (string key in new[] { "version", "metadata.version" })
+        {
+            if (skill.Frontmatter.Metadata.TryGetValue(key, out string? value) &&
+                !string.IsNullOrWhiteSpace(value))
+            {
+                return value.Trim();
+            }
+        }
+
+        return null;
+    }
+
+    private static DateTime? ReadSkillUpdatedAt(AgentSkill skill)
+    {
+        if (skill.IsInline || string.IsNullOrWhiteSpace(skill.SkillFilePath))
+        {
+            return null;
+        }
+
+        try
+        {
+            return File.Exists(skill.SkillFilePath)
+                ? File.GetLastWriteTimeUtc(skill.SkillFilePath)
+                : null;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return null;
+        }
+    }
+
+    private sealed record SkillDetachResult(
+        List<string> Agents,
+        int ConfigRows,
+        List<string> Warnings);
+
+    /// <summary>
+    /// 删除技能后的元数据清理：从每个智能体的显式技能清单与旧 include/exclude 中移除该名称，
+    /// 并删除同名内联技能配置行；appsettings 中的智能体无法修改，改为返回告警。
+    /// </summary>
+    private static async Task<SkillDetachResult> DetachSkillAsync(WebHostState state, string name)
+    {
+        var agents = new List<string>();
+        var warnings = new List<string>();
+        int configRows = 0;
+        var databaseAgentIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        if (state.Database is not null)
+        {
+            var agentRepo = new AgentConfigRepository(state.Database);
+            foreach (AgentConfigEntity row in await agentRepo.GetAllAsync())
+            {
+                databaseAgentIds.Add(row.Id);
+                SkillSelectionSettings selection = Deserialize(row.SkillsJson, new SkillSelectionSettings());
+                selection.Names ??= [];
+                selection.Include ??= [];
+                selection.Exclude ??= [];
+                bool changed = selection.Names.RemoveAll(item =>
+                    string.Equals(item, name, StringComparison.OrdinalIgnoreCase)) > 0;
+                changed |= selection.Include.RemoveAll(item =>
+                    string.Equals(item, name, StringComparison.OrdinalIgnoreCase)) > 0;
+                changed |= selection.Exclude.RemoveAll(item =>
+                    string.Equals(item, name, StringComparison.OrdinalIgnoreCase)) > 0;
+                if (!changed)
+                {
+                    continue;
+                }
+
+                row.SkillsJson = JsonSerializer.Serialize(selection, JsonOptions);
+                await agentRepo.UpdateAsync(row);
+                agents.Add($"{row.Name}({row.Id})");
+            }
+
+            var skillRepo = new SkillConfigRepository(state.Database);
+            foreach (SkillConfigEntity configRow in await skillRepo.GetAllAsync())
+            {
+                if (!string.Equals(configRow.Kind, "inline", StringComparison.OrdinalIgnoreCase) ||
+                    !string.Equals(configRow.Name, name, StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+
+                await skillRepo.DeleteAsync(configRow.Name);
+                configRows++;
+                if (configRow.IsSystem)
+                {
+                    warnings.Add($"「{name}」是种子内联技能，已删除；执行 force 重新种子会恢复");
+                }
+            }
+        }
+
+        // 仅存在于 appsettings 的智能体（数据库中没有对应行）无法在页面修改，给出明确告警。
+        foreach ((string id, AgentProfileSettings profile) in state.Config.Agents)
+        {
+            if (databaseAgentIds.Contains(id))
+            {
+                continue;
+            }
+
+            List<string> include = profile.Skills?.Include ?? [];
+            if (include.Any(item => string.Equals(item, name, StringComparison.OrdinalIgnoreCase)))
+            {
+                warnings.Add($"appsettings 智能体「{profile.Name ?? id}」的技能 include 仍引用「{name}」，请手动调整配置文件");
+            }
+        }
+
+        return new SkillDetachResult(agents, configRows, warnings);
     }
 
     private static List<string> ValidateSkill(

@@ -2,7 +2,7 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { ElDialog, ElMessage, ElMessageBox } from 'element-plus'
 import {
-  Close, Cpu, Coin, Connection, Delete, Document, Edit, Files, FolderOpened, MagicStick,
+  Close, Cpu, Coin, Connection, Delete, Document, Download, Edit, Files, FolderOpened, MagicStick,
   Plus, Refresh, Search, Setting, Star, Tools, Upload, View,
 } from '@element-plus/icons-vue'
 import { api, ApiError } from '../api'
@@ -43,7 +43,7 @@ const tabs: { name: TabName; label: string; hint: string }[] = [
   { name: 'models', label: '模型', hint: '模型厂商、endpoint 与密钥环境变量' },
   { name: 'tools', label: '工具', hint: '内置模块参数与工具级开关' },
   { name: 'mcp', label: 'MCP', hint: 'stdio / HTTP 服务器连接' },
-  { name: 'skills', label: '技能', hint: '技能库、来源扫描与智能体绑定' },
+  { name: 'skills', label: '技能', hint: '技能列表、来源标记、导出与智能体绑定' },
 ]
 
 /** 每个页签对应一个页面权限码（后端菜单），无该码时页签不渲染、接口也会 403。 */
@@ -111,15 +111,10 @@ function openAddSkill(source: 'zip' | 'directory' | 'inline' = 'zip') {
 const skillMigration = ref<SkillBindingMigration | null>(null)
 /** 技能页视图：技能库（发现/浏览）与智能体绑定（谁能用）分开。 */
 const skillView = ref<'library' | 'bindings'>('library')
-/** 最近一次全量扫描时间（来源区展示，避免用户猜测“改动何时生效”）。 */
+/** 最近一次全量扫描时间（技能库顶部展示，避免用户猜测“改动何时生效”）。 */
 const skillScannedAt = ref<string | null>(null)
-/** 配置文件声明的只读接入来源（MCP / 类技能）。 */
-const skillIntegrations = ref<SkillIntegrationSource[]>([])
-/** 扫描与接入设置默认收起，异常时由提示条引导展开。 */
-const skillSettingsOpen = ref<string[]>([])
-const skillSettingsRef = ref<HTMLElement | null>(null)
-/** 新增目录来源时，名称是否仍跟随路径自动推导。 */
-const skillNameAuto = ref(true)
+/** 正在导出的技能名，用于按钮 loading。 */
+const exportingSkill = ref('')
 const builtinVisibleToAgents = ref(true)
 const enabled = ref<Record<TabName, boolean>>({ agents: true, models: true, tools: true, mcp: true, skills: true })
 const switching = reactive(new Set<string>())
@@ -160,7 +155,6 @@ const agentForm = reactive<Record<string, any>>({})
 const modelForm = reactive<Record<string, any>>({})
 const toolForm = reactive<Record<string, any>>({})
 const mcpForm = reactive<Record<string, any>>({})
-const skillForm = reactive<Record<string, any>>({})
 
 /** 模型连通性测试状态：草稿测试不写库，结果直接展示在抽屉内。 */
 const testingModel = ref(false)
@@ -352,16 +346,16 @@ function scopeLabel(values: string[]): string {
 
 /* ---------------- 技能来源分组与档案可见性预览 ---------------- */
 const ORIGIN_LABELS: Record<string, string> = {
-  builtin: '内置系统技能',
-  imported: '导入技能',
-  external: '外部来源技能',
-  inline: '内联技能',
-  mcp: 'MCP 技能',
+  builtin: '内置',
+  imported: '导入',
+  external: '目录',
+  inline: '内联',
+  mcp: 'MCP',
   class: '类技能',
 }
 
 function originLabel(origin?: string | null): string {
-  return ORIGIN_LABELS[(origin || '').toLowerCase()] || '外部来源技能'
+  return ORIGIN_LABELS[(origin || '').toLowerCase()] || '目录'
 }
 
 function originTagType(origin?: string | null): 'success' | 'warning' | 'info' | 'danger' {
@@ -611,36 +605,7 @@ const skillOriginStats = computed(() => ['builtin', 'imported', 'external', 'inl
   .map((key) => ({ key, label: ORIGIN_LABELS[key], count: skillCatalogStats.value[key] || 0 }))
   .filter((item) => item.count > 0))
 
-/* ---------------- 扫描与接入设置 ---------------- */
-
-const directorySources = computed(() => skills.value.filter((row) => row.kind === 'directory'))
-const mcpSources = computed(() => skills.value.filter((row) => row.kind === 'mcp'))
-const inlineSources = computed(() => skills.value.filter((row) => row.kind === 'inline'))
-
-/** 只提示需要处理的来源；用户主动停用的不算异常。 */
-const skillSourceIssues = computed(() => skills.value
-  .filter((row) => row.status && !['ok', 'disabled'].includes(row.status))
-  .map((row) => ({
-    name: row.name,
-    message: `${sourceKindLabel(row.kind)}「${row.name}」：${row.issue || '状态异常'}`,
-  })))
-
-function sourceKindLabel(kind?: string) {
-  return ({ directory: '目录来源', mcp: 'MCP 接入', inline: '内联技能' } as Record<string, string>)[kind || ''] || '来源'
-}
-
-function sourceStatusLabel(status?: string) {
-  return ({
-    ok: '有效', missing: '缺失', disabled: '已停用', empty: '未发现技能', invalid: '配置无效',
-  } as Record<string, string>)[status || ''] || '未知'
-}
-
-function sourceStatusType(status?: string): 'success' | 'danger' | 'info' | 'warning' {
-  if (status === 'ok') return 'success'
-  if (status === 'missing' || status === 'invalid') return 'danger'
-  if (status === 'disabled') return 'info'
-  return 'warning'
-}
+/* ---------------- 技能库：来源统计与展示辅助 ---------------- */
 
 const skillScannedLabel = computed(() => {
   if (!skillScannedAt.value) return '—'
@@ -648,17 +613,92 @@ const skillScannedLabel = computed(() => {
   return Number.isNaN(date.getTime()) ? '—' : date.toLocaleString('zh-CN', { hour12: false })
 })
 
-/** 目录路径候选：默认目录、导入目录、当前扫描路径与已有来源。 */
-const directoryPathOptions = computed(() => Array.from(new Set([
-  'skills',
-  'skills/imported',
-  ...skillScanPaths.value,
-  ...directorySources.value.map((row) => row.path || '').filter(Boolean),
-])).sort())
+/** 技能版本：来自 frontmatter，导出文件名也使用同一字段。 */
+function skillVersion(row: SkillCatalogItem): string {
+  return row.version || '—'
+}
 
-function openSkillSettings() {
-  skillSettingsOpen.value = ['sources']
-  void nextTick(() => skillSettingsRef.value?.scrollIntoView({ block: 'start', behavior: 'smooth' }))
+function skillUpdatedLabel(row: SkillCatalogItem): string {
+  if (!row.updatedAt) return '—'
+  const date = new Date(row.updatedAt)
+  return Number.isNaN(date.getTime()) ? '—' : date.toLocaleString('zh-CN', { hour12: false })
+}
+
+/** 内置 / MCP / 类技能不提供物理删除；与后端 SkillLifecycle 的判定保持一致。 */
+function skillDeleteHint(row: SkillCatalogItem): string {
+  const origin = (row.origin || '').toLowerCase()
+  if (origin === 'builtin') return '内置技能由仓库 skills/ 目录提供，禁止在页面删除'
+  if (origin === 'mcp') return 'MCP 技能请在「MCP」页签管理服务器'
+  if (origin === 'class') return '类技能由代码/插件提供，无法在页面删除'
+  if (origin === 'external') return '外部目录技能请在磁盘删除，页面不会删除用户目录'
+  return ''
+}
+
+function canDeleteSkill(row: SkillCatalogItem): boolean {
+  return !skillDeleteHint(row)
+}
+
+/** 删除影响：绑定数、文件数（SKILL.md + 资源 + 脚本）与同名冲突。 */
+function skillDeleteImpact(row: SkillCatalogItem): string {
+  const files = row.resources.length + row.scripts.length + 1
+  const conflict = conflictFor(row.name)
+  const lines = [
+    `来源：${originLabel(row.origin)}`,
+    `影响：解除 ${row.agents.length} 个智能体绑定，删除 ${files} 个文件`,
+  ]
+  if (conflict) {
+    lines.push(`同名冲突：当前生效 ${originLabel(conflict.keptOrigin)}，删除后由 ${originLabel(conflict.ignoredOrigin)} 接管`)
+  }
+  if ((row.origin || '').toLowerCase() === 'inline') {
+    lines.push('内联技能只删除配置元数据，没有磁盘文件。')
+  }
+  return lines.join('\n')
+}
+
+async function exportSkill(row: SkillCatalogItem) {
+  exportingSkill.value = row.name
+  try {
+    const { blob, filename } = await api.exportSkill(row.name)
+    const url = URL.createObjectURL(blob)
+    const link = document.createElement('a')
+    link.href = url
+    link.download = filename
+    document.body.appendChild(link)
+    link.click()
+    link.remove()
+    URL.revokeObjectURL(url)
+    ElMessage.success(`已导出 ${filename}`)
+  } catch (error) {
+    fail(error)
+  } finally {
+    exportingSkill.value = ''
+  }
+}
+
+async function deleteSkill(row: SkillCatalogItem) {
+  const hint = skillDeleteHint(row)
+  if (hint) {
+    ElMessage.warning(hint)
+    return
+  }
+
+  try {
+    await ElMessageBox.confirm(skillDeleteImpact(row), `删除技能「${row.name}」`, {
+      type: 'warning',
+      confirmButtonText: '删除',
+      cancelButtonText: '取消',
+      confirmButtonClass: 'el-button--danger',
+    })
+  } catch {
+    return
+  }
+
+  try {
+    const result = await api.deleteSkill(row.name)
+    report(result, '技能已删除')
+  } catch (error) {
+    fail(error)
+  }
 }
 
 const skillVisibilityPreview = computed(() => {
@@ -997,7 +1037,6 @@ async function loadAll() {
       skillConflicts.value = skillRes.value.conflicts || []
       skillScanPaths.value = skillRes.value.scanPaths || []
       skillScannedAt.value = skillRes.value.scannedAt || null
-      skillIntegrations.value = skillRes.value.integrations || []
       skillBindings.value = skillRes.value.bindings || []
       skillMigration.value = skillRes.value.migration || null
       builtinVisibleToAgents.value = skillRes.value.builtinVisibleToAgents !== false
@@ -1305,63 +1344,15 @@ function openMcp(row?: AdminMcp) {
   editorVisible.value = true
 }
 
-function openSkill(row?: AdminSkill, kind: 'directory' | 'mcp' | 'inline' = 'directory') {
-  clearErrors()
-  editingId.value = row?.name || ''
-  editorType.value = 'skills'
-  reset(skillForm)
-  skillNameAuto.value = !row
-  if (row) {
-    Object.assign(skillForm, { ...row })
-  } else {
-    Object.assign(skillForm, { name: '', kind, path: '', description: '', body: '', enabled: true })
-  }
-  editorVisible.value = true
-}
-
-/** 目录路径变化时给新来源推导名称；用户手动改过名称后不再覆盖。 */
-function onDirectoryPathChange(path: string) {
-  if (isEditing.value || !skillNameAuto.value) return
-  const name = (path || '').replace(/\\/g, '/').replace(/\/+$/, '').split('/').filter(Boolean).pop() || ''
-  skillForm.name = name
-}
-
-/** MCP 接入沿用服务器名，避免“来源名”和“技能名”混淆。 */
-function onMcpSourceChange(server: string) {
-  skillNameAuto.value = false
-  skillForm.name = server
-  if (!String(skillForm.description || '').trim()) {
-    const target = mcps.value.find((item) => item.name === server)
-    skillForm.description = target
-      ? `从 MCP 服务器 ${server} 发现技能（${target.transport === 'http' ? target.url || 'HTTP' : target.command || 'stdio'}）`
-      : `从 MCP 服务器 ${server} 发现技能`
-  }
-}
-
 function openCreate() {
   if (tab.value === 'agents') openAgent()
   else if (tab.value === 'models') openModel()
   else if (tab.value === 'tools') openTool()
   else if (tab.value === 'mcp') openMcp()
-  else openSkill()
+  else openAddSkill()
 }
 
 /* ---------------- skill browser ---------------- */
-
-async function openBrowser(row: AdminSkill) {
-  clearErrors()
-  browserCandidates.value = row.resolvedSkills?.length ? [...row.resolvedSkills] : (row.kind === 'inline' ? [row.name] : [])
-  browserVisible.value = true
-  browserTree.value = null
-  browserFile.value = null
-  browserFilePath.value = ''
-  browserSkill.value = ''
-  if (!browserCandidates.value.length) {
-    ElMessage.warning('该来源还没有加载到技能，请确认目录下存在 SKILL.md 并已保存生效。')
-    return
-  }
-  await selectBrowserSkill(browserCandidates.value[0])
-}
 
 async function selectBrowserSkill(name: string) {
   browserSkill.value = name
@@ -1498,10 +1489,6 @@ async function submitImport() {  if (importMode.value === 'zip' && !importFile.v
 }
 
 function editorTitle() {
-  if (editorType.value === 'skills') {
-    const label = ({ directory: '目录来源', mcp: 'MCP 接入', inline: '内联技能' } as Record<string, string>)[skillForm.kind] || '技能来源'
-    return `${isEditing.value ? '编辑' : '新增'}${label}`
-  }
   const label = ({ agents: '智能体', models: '模型档案', tools: '工具配置', mcp: 'MCP 服务器' } as Record<string, string>)[editorType.value]
   return `${isEditing.value ? '编辑' : '新增'}${label}`
 }
@@ -1512,7 +1499,7 @@ function editorSubtitle() {
     models: '厂商、模型名与 endpoint 独立配置；密钥加密保存且只回显掩码。',
     tools: '内置模块控制全局工具行为；工具覆盖按名称启用或禁用。',
     mcp: 'stdio 启动本地进程，HTTP 连接 Streamable MCP 服务。',
-    skills: '来源决定从哪里发现技能；智能体绑定只决定谁能用。',
+    skills: '技能来源与内联正文在「添加技能」向导中维护。',
   }[editorType.value]
 }
 
@@ -1656,27 +1643,6 @@ function validateMcp(): boolean {
     parseObject(mcpForm.headersText, '请求头')
   } catch (error) {
     errors.headers = (error as Error).message
-  }
-  return Object.keys(errors).length === 0
-}
-
-function validateSkill(): boolean {
-  clearErrors()
-  if (!/^[A-Za-z0-9_.*-]{1,64}$/.test(skillForm.name || '')) {
-    errors.name = '名称只能包含字母、数字、下划线、点、星号与短横线（1-64）'
-  }
-  if (!['directory', 'inline', 'mcp'].includes(skillForm.kind)) errors.kind = '类型只能是 directory、inline 或 mcp'
-  if (skillForm.kind === 'directory' && !String(skillForm.path || '').trim()) {
-    errors.path = '请选择或填写技能目录'
-  }
-  if (skillForm.kind === 'mcp') {
-    if (!String(skillForm.path || '').trim()) errors.path = '请选择 MCP 服务器'
-    else if (!mcps.value.some((item) => item.name === skillForm.path)) {
-      errors.path = 'MCP 服务器不存在，请先在「MCP」页签创建'
-    }
-  }
-  if (skillForm.kind === 'inline' && !String(skillForm.body || '').trim()) {
-    errors.body = '内联技能需要填写正文'
   }
   return Object.keys(errors).length === 0
 }
@@ -1832,23 +1798,11 @@ function mcpPayload() {
   }
 }
 
-function skillPayload() {
-  return {
-    name: skillForm.name,
-    kind: skillForm.kind,
-    path: ['directory', 'mcp'].includes(skillForm.kind) ? skillForm.path || '' : null,
-    description: skillForm.description || null,
-    body: skillForm.kind === 'inline' ? skillForm.body || '' : null,
-    enabled: skillForm.enabled,
-  }
-}
-
 async function submit() {
   const valid = editorType.value === 'agents' ? validateAgent()
     : editorType.value === 'models' ? validateModel()
       : editorType.value === 'tools' ? validateTool()
-        : editorType.value === 'mcp' ? validateMcp()
-          : validateSkill()
+        : validateMcp()
   if (!valid) {
     Object.keys(errors).forEach((key) => touched.add(key))
     ElMessage.error(Object.keys(errors).length
@@ -1896,14 +1850,10 @@ async function performSave() {
       result = editingId.value
         ? await api.updateTool(editingId.value, toolPayload())
         : await api.createTool(toolPayload())
-    } else if (editorType.value === 'mcp') {
+    } else {
       result = editingId.value
         ? await api.updateMcp(editingId.value, mcpPayload())
         : await api.createMcp(mcpPayload())
-    } else {
-      result = editingId.value
-        ? await api.updateSkill(editingId.value, skillPayload())
-        : await api.createSkill(skillPayload())
     }
     editorVisible.value = false
     report(result, '配置已保存')
@@ -2029,16 +1979,28 @@ async function toggleMcp(row: AdminMcp, value: boolean) {
   }
 }
 
-async function toggleSkill(row: AdminSkill, value: boolean) {
-  const key = `skill:${row.name}`
-  switching.add(key)
+/** MCP 测试连接：直接新建一次连接并拉取工具清单，不改配置。 */
+const testingMcp = ref('')
+
+async function testMcp(row: AdminMcp) {
+  testingMcp.value = row.name
   try {
-    report(await api.toggleSkill(row.name, value), '技能状态已更新')
+    const result = await api.testMcp(row.name)
+    const tools = (result.tools || []).slice(0, 6).join('、')
+    ElMessageBox.alert(
+      [
+        `传输：${result.transport || row.transport}`,
+        `耗时：${result.durationMs ?? '—'} ms`,
+        `工具：${result.toolCount ?? 0} 个${tools ? `（${tools}${(result.toolCount || 0) > 6 ? '…' : ''}）` : ''}`,
+        result.serverName ? `服务端：${result.serverName}${result.serverVersion ? ` ${result.serverVersion}` : ''}` : '',
+      ].filter(Boolean).join('\n'),
+      `「${row.name}」连接正常`,
+      { type: 'success', confirmButtonText: '知道了' },
+    ).catch(() => {})
   } catch (error) {
     fail(error)
-    loadAll()
   } finally {
-    switching.delete(key)
+    testingMcp.value = ''
   }
 }
 
@@ -2382,10 +2344,14 @@ function emptyDescription(kind: TabName) {
               />
             </template>
           </el-table-column>
-          <el-table-column label="操作" width="160" fixed="right" align="right">
+          <el-table-column label="操作" width="216" fixed="right" align="right">
             <template #default="{ row }">
+              <PermissionButton
+                code="mcp.debug" text size="small" :icon="Connection"
+                :loading="testingMcp === row.name" @click="testMcp(row)"
+              >测试</PermissionButton>
               <PermissionButton code="mcp.edit" text type="primary" :icon="Edit" @click="openMcp(row)">编辑</PermissionButton>
-              <PermissionButton code="mcp.delete" text type="danger" :icon="Delete" @click="remove('mcp', row.name)">删除</PermissionButton>
+              <PermissionButton code="mcp.delete" text type="danger" :icon="Delete" :disabled="row.isSystem" :title="row.isSystem ? '内置演示 MCP 服务器只允许停用' : ''" @click="remove('mcp', row.name)">删除</PermissionButton>
             </template>
           </el-table-column>
           <template #empty>
@@ -2467,16 +2433,6 @@ function emptyDescription(kind: TabName) {
           </div>
         </el-alert>
 
-        <el-alert
-          v-if="skillSourceIssues.length" type="warning" :closable="false" show-icon class="skill-source-alert"
-          :title="`${skillSourceIssues.length} 个来源需要处理`"
-        >
-          <div class="skill-error-body">
-            <span class="cell-ellipsis" :title="skillSourceIssues[0].message">{{ skillSourceIssues[0].message }}</span>
-            <el-button size="small" text @click="openSkillSettings">打开扫描与接入设置</el-button>
-          </div>
-        </el-alert>
-
         <div v-if="skillConflicts.length" class="skill-conflict-bar">
           <div class="skill-conflict-head">
             <b>同名冲突 {{ skillConflicts.length }}</b>
@@ -2490,55 +2446,69 @@ function emptyDescription(kind: TabName) {
             <span>生效：{{ originLabel(conflict.keptOrigin) }} · <code>{{ conflict.keptPath }}</code></span>
             <span>被覆盖：{{ originLabel(conflict.ignoredOrigin) }} · <code>{{ conflict.ignoredPath }}</code></span>
           </div>
-          <p v-if="skillConflicts.length > 3" class="field-hint">另有 {{ skillConflicts.length - 3 }} 个冲突，修改磁盘文件后重新加载即可消除。</p>
+          <p v-if="skillConflicts.length > 3" class="field-hint">另有 {{ skillConflicts.length - 3 }} 个冲突，删除被覆盖来源后重新加载即可消除。</p>
         </div>
 
         <el-table
           v-loading="loading" element-loading-text="正在扫描技能…" :data="pagedCatalog"
           row-key="name" size="small" class="config-table skill-table" max-height="420"
-          @row-click="openSkillDetail"
         >
-          <el-table-column label="技能" min-width="200">
+          <el-table-column label="技能" min-width="190">
             <template #default="{ row }">
               <div class="cell-main" :title="row.name">{{ row.name }}</div>
               <div class="cell-sub cell-ellipsis" :title="row.description || '（无描述）'">{{ row.description || '（无描述）' }}</div>
             </template>
           </el-table-column>
-          <el-table-column label="来源" width="132">
+          <el-table-column label="来源" width="96">
             <template #default="{ row }">
               <el-tag size="small" :type="originTagType(row.origin)" effect="plain">{{ originLabel(row.origin) }}</el-tag>
             </template>
           </el-table-column>
-          <el-table-column label="状态" width="176">
+          <el-table-column label="状态" width="150">
             <template #default="{ row }">
               <el-tag size="small" type="success" effect="plain">已加载</el-tag>
-              <el-tag v-if="conflictFor(row.name)" size="small" type="warning" effect="plain">冲突</el-tag>
-              <span v-if="!row.agents.length" class="skill-status-warn">无档案引用</span>
-              <span v-else class="cell-sub">{{ row.agents.length }} 个档案</span>
+              <el-tag v-if="conflictFor(row.name)" size="small" type="warning" effect="plain" style="margin-left: 4px">冲突</el-tag>
+              <div class="cell-sub">
+                {{ row.agents.length ? `${row.agents.length} 个档案引用` : '无档案引用' }}
+              </div>
             </template>
           </el-table-column>
-          <el-table-column label="资源 / 脚本" width="104" align="center">
+          <el-table-column label="资源 / 脚本" width="96" align="center">
             <template #default="{ row }">
               <span class="cell-sub">{{ row.resources.length }} / {{ row.scripts.length }}</span>
             </template>
           </el-table-column>
-          <el-table-column label="路径" min-width="180">
+          <el-table-column label="版本 / 路径" min-width="210">
             <template #default="{ row }">
+              <div class="cell-main">{{ skillVersion(row) }}</div>
               <code class="cell-code cell-ellipsis" :title="row.path">{{ row.path }}</code>
             </template>
           </el-table-column>
-          <el-table-column label="操作" width="96" align="right">
+          <el-table-column label="更新时间" width="150">
+            <template #default="{ row }">
+              <span class="cell-sub">{{ skillUpdatedLabel(row) }}</span>
+            </template>
+          </el-table-column>
+          <el-table-column label="操作" width="196" fixed="right" align="right">
             <template #default="{ row }">
               <el-button text type="primary" size="small" @click.stop="openSkillDetail(row)">详情</el-button>
+              <PermissionButton
+                code="skills.export" text size="small" :icon="Download"
+                :loading="exportingSkill === row.name" @click.stop="exportSkill(row)"
+              >导出</PermissionButton>
+              <PermissionButton
+                code="skills.delete" text type="danger" size="small" :icon="Delete"
+                :disabled="!canDeleteSkill(row)" :title="skillDeleteHint(row)"
+                @click.stop="deleteSkill(row)"
+              >删除</PermissionButton>
             </template>
           </el-table-column>
           <template #empty>
             <div class="config-empty">
               <el-icon :size="30"><Files /></el-icon>
-              <b>{{ skillCatalog.length ? '没有匹配的技能' : '还没有扫描到技能' }}</b>
+              <b>{{ skillCatalog.length ? '没有匹配的技能' : '还没有发现技能' }}</b>
               <span v-if="skillCatalog.length">清空搜索或来源筛选后再试。</span>
-              <span v-else-if="!skillScanPaths.length">还没有启用的目录来源。在下方「扫描与接入设置」中新增目录，或直接导入技能。</span>
-              <span v-else>扫描目录：{{ skillScanPaths.join('、') }}。请确认每个技能目录下存在 <code>SKILL.md</code>，或直接导入 zip / Git 技能包。</span>
+              <span v-else>点「添加技能」上传 zip、接入目录或直接写内联技能；目录来源也在向导里配置。</span>
               <PermissionButton code="skills.create" v-if="!skillCatalog.length" type="primary" plain size="small" :icon="Plus" @click="openAddSkill()">添加技能</PermissionButton>
             </div>
           </template>
@@ -2547,233 +2517,10 @@ function emptyDescription(kind: TabName) {
           v-model:page="configPage.skills" v-model:page-size="configPageSize"
           :total="configTotal('skills')" :page-sizes="[10, 20, 50]"
         />
-
-        <div ref="skillSettingsRef" class="skill-settings">
-          <el-collapse v-model="skillSettingsOpen">
-            <el-collapse-item name="sources">
-              <template #title>
-                <div class="skill-settings-title">
-                  <b>扫描与接入设置</b>
-                  <span class="cell-sub">来源决定从哪里发现技能，智能体绑定决定谁能用</span>
-                  <el-tag size="small" effect="plain">
-                    {{ directorySources.length }} 目录 / {{ mcpSources.length }} MCP / {{ inlineSources.length }} 内联
-                  </el-tag>
-                  <el-tag v-if="skillSourceIssues.length" size="small" type="warning" effect="plain">
-                    {{ skillSourceIssues.length }} 项待处理
-                  </el-tag>
-                </div>
-              </template>
-
-              <p class="skill-settings-note">
-                这里只负责“发现技能”：目录来源按 <code>SKILL.md</code> 扫描，MCP 接入从服务器拉取技能，内联技能直接写在配置里。
-                某个智能体能否使用某个技能，由「智能体 → 能力范围 → 技能」的 include/exclude 决定，与来源启停是两件事。
-                导入的 zip / Git 技能会写入 <code>skills/imported</code>，复用目录来源，无需单独新增。
-              </p>
-
-              <section class="source-group">
-                <div class="source-group-head">
-                  <div>
-                    <b>目录来源</b>
-                    <span>递归扫描目录下的 <code>&lt;技能名&gt;/SKILL.md</code>，符合 agentskills.io 约定 · 最近扫描 {{ skillScannedLabel }}</span>
-                  </div>
-                  <PermissionButton code="skills.create" size="small" :icon="Plus" @click="openAddSkill('directory')">添加目录来源</PermissionButton>
-                </div>
-                <el-table :data="directorySources" row-key="name" size="small" class="config-table source-table" max-height="280">
-                  <el-table-column label="名称" min-width="120">
-                    <template #default="{ row }">
-                      <div class="cell-main" :title="row.name">{{ row.name }}</div>
-                      <div v-if="row.issue" class="cell-sub source-issue" :title="row.issue">{{ row.issue }}</div>
-                    </template>
-                  </el-table-column>
-                  <el-table-column label="状态" width="96">
-                    <template #default="{ row }">
-                      <el-tag size="small" :type="sourceStatusType(row.status)" effect="plain">
-                        {{ sourceStatusLabel(row.status) }}
-                      </el-tag>
-                    </template>
-                  </el-table-column>
-                  <el-table-column label="目录" min-width="160">
-                    <template #default="{ row }">
-                      <code class="cell-code cell-ellipsis" :title="row.path || ''">{{ row.path }}</code>
-                    </template>
-                  </el-table-column>
-                  <el-table-column label="技能" width="56" align="center">
-                    <template #default="{ row }">
-                      <span class="cell-sub">{{ row.resolvedSkills.length }}</span>
-                    </template>
-                  </el-table-column>
-                  <el-table-column label="启用" width="56" align="center">
-                    <template #default="{ row }">
-                      <el-switch
-                        :model-value="row.enabled" :loading="switching.has(`skill:${row.name}`)"
-                        :disabled="!canToggle" @change="(v: any) => toggleSkill(row, Boolean(v))"
-                      />
-                    </template>
-                  </el-table-column>
-                  <el-table-column label="操作" width="200" :fixed="isNarrow ? false : 'right'" align="right">
-                    <template #default="{ row }">
-                      <PermissionButton code="skills.browse" text type="primary" :icon="FolderOpened" @click="openBrowser(row)">浏览</PermissionButton>
-                      <PermissionButton code="skills.edit" text type="primary" :icon="Edit" @click="openSkill(row)">编辑</PermissionButton>
-                      <PermissionButton code="skills.delete" text type="danger" :icon="Delete" @click="remove('skills', row.name)">删除</PermissionButton>
-                    </template>
-                  </el-table-column>
-                  <template #empty>
-                    <div class="config-empty">
-                      <el-icon :size="26"><FolderOpened /></el-icon>
-                      <b>还没有目录来源</b>
-                      <span>技能会落在 <code>skills/imported</code> 或磁盘目录中；新增目录来源后即可扫描。</span>
-                      <PermissionButton code="skills.create" type="primary" plain size="small" :icon="Plus" @click="openAddSkill('directory')">添加目录来源</PermissionButton>
-                    </div>
-                  </template>
-                </el-table>
-              </section>
-
-              <section class="source-group">
-                <div class="source-group-head">
-                  <div>
-                    <b>MCP 接入</b>
-                    <span>从 MCP 服务器发现技能：优先 <code>skills_list</code> 工具，回退 <code>skill://</code> 资源约定 · 最近扫描 {{ skillScannedLabel }}</span>
-                  </div>
-                  <PermissionButton code="skills.create" size="small" :icon="Plus" @click="openSkill(undefined, 'mcp')">接入 MCP 服务器</PermissionButton>
-                </div>
-                <el-table :data="mcpSources" row-key="name" size="small" class="config-table source-table" max-height="240">
-                  <el-table-column label="服务器" min-width="140">
-                    <template #default="{ row }">
-                      <div class="cell-main" :title="row.name">{{ row.path || row.name }}</div>
-                      <div v-if="row.issue" class="cell-sub source-issue" :title="row.issue">{{ row.issue }}</div>
-                    </template>
-                  </el-table-column>
-                  <el-table-column label="状态" width="96">
-                    <template #default="{ row }">
-                      <el-tag size="small" :type="sourceStatusType(row.status)" effect="plain">
-                        {{ sourceStatusLabel(row.status) }}
-                      </el-tag>
-                    </template>
-                  </el-table-column>
-                  <el-table-column label="已发现技能" min-width="180">
-                    <template #default="{ row }">
-                      <el-tag v-for="name in row.resolvedSkills" :key="name" size="small" effect="plain" style="margin: 0 4px 4px 0">
-                        {{ name }}
-                      </el-tag>
-                      <span v-if="!row.resolvedSkills.length" class="cell-sub">—</span>
-                    </template>
-                  </el-table-column>
-                  <el-table-column label="启用" width="56" align="center">
-                    <template #default="{ row }">
-                      <el-switch
-                        :model-value="row.enabled" :loading="switching.has(`skill:${row.name}`)"
-                        :disabled="!canToggle" @change="(v: any) => toggleSkill(row, Boolean(v))"
-                      />
-                    </template>
-                  </el-table-column>
-                  <el-table-column label="操作" width="150" :fixed="isNarrow ? false : 'right'" align="right">
-                    <template #default="{ row }">
-                      <PermissionButton code="skills.edit" text type="primary" :icon="Edit" @click="openSkill(row)">编辑</PermissionButton>
-                      <PermissionButton code="skills.delete" text type="danger" :icon="Delete" @click="remove('skills', row.name)">删除</PermissionButton>
-                    </template>
-                  </el-table-column>
-                  <template #empty>
-                    <div class="config-empty">
-                      <el-icon :size="26"><Connection /></el-icon>
-                      <b>没有 MCP 技能接入</b>
-                      <span>先在「MCP」页签配置服务器，再在这里选择服务器接入其技能。</span>
-                      <PermissionButton code="skills.create" type="primary" plain size="small" :icon="Plus" @click="openSkill(undefined, 'mcp')">接入 MCP 服务器</PermissionButton>
-                    </div>
-                  </template>
-                </el-table>
-              </section>
-
-              <section class="source-group">
-                <div class="source-group-head">
-                  <div>
-                    <b>内联技能</b>
-                    <span>正文直接写在配置里，不扫描目录；它们同样会出现在上方技能列表</span>
-                  </div>
-                  <PermissionButton code="skills.create" size="small" :icon="Plus" @click="openAddSkill('inline')">添加内联技能</PermissionButton>
-                </div>
-                <el-table :data="inlineSources" row-key="name" size="small" class="config-table source-table" max-height="220">
-                  <el-table-column label="技能" min-width="180">
-                    <template #default="{ row }">
-                      <div class="cell-main" :title="row.name">{{ row.name }}</div>
-                      <div class="cell-sub cell-ellipsis" :title="row.description || '（无描述）'">{{ row.description || '（无描述）' }}</div>
-                    </template>
-                  </el-table-column>
-                  <el-table-column label="状态" width="96">
-                    <template #default="{ row }">
-                      <el-tag size="small" :type="sourceStatusType(row.status)" effect="plain">
-                        {{ sourceStatusLabel(row.status) }}
-                      </el-tag>
-                    </template>
-                  </el-table-column>
-                  <el-table-column label="正文摘要" min-width="180">
-                    <template #default="{ row }">
-                      <span class="cell-sub cell-ellipsis" :title="row.body || ''">{{ (row.body || '').split('\n')[0] || '—' }}</span>
-                    </template>
-                  </el-table-column>
-                  <el-table-column label="启用" width="56" align="center">
-                    <template #default="{ row }">
-                      <el-switch
-                        :model-value="row.enabled" :loading="switching.has(`skill:${row.name}`)"
-                        :disabled="!canToggle" @change="(v: any) => toggleSkill(row, Boolean(v))"
-                      />
-                    </template>
-                  </el-table-column>
-                  <el-table-column label="操作" width="150" :fixed="isNarrow ? false : 'right'" align="right">
-                    <template #default="{ row }">
-                      <PermissionButton code="skills.edit" text type="primary" :icon="Edit" @click="openSkill(row)">编辑</PermissionButton>
-                      <PermissionButton code="skills.delete" text type="danger" :icon="Delete" @click="remove('skills', row.name)">删除</PermissionButton>
-                    </template>
-                  </el-table-column>
-                  <template #empty>
-                    <div class="config-empty">
-                      <el-icon :size="26"><Document /></el-icon>
-                      <b>没有内联技能</b>
-                      <span>轻量能力可以直接写正文，无需维护磁盘目录。</span>
-                      <PermissionButton code="skills.create" type="primary" plain size="small" :icon="Plus" @click="openAddSkill('inline')">添加内联技能</PermissionButton>
-                    </div>
-                  </template>
-                </el-table>
-              </section>
-
-              <section v-if="skillIntegrations.length" class="source-group">
-                <div class="source-group-head">
-                  <div>
-                    <b>配置文件接入（只读）</b>
-                    <span>来自 appsettings 的 MCP / 类技能来源；启停与参数在配置文件中维护</span>
-                  </div>
-                </div>
-                <el-table :data="skillIntegrations" size="small" class="config-table source-table" max-height="200">
-                  <el-table-column label="类型" width="100">
-                    <template #default="{ row }">
-                      <el-tag size="small" effect="plain">{{ row.type === 'mcp' ? 'MCP' : row.type === 'class' ? '类技能' : row.type }}</el-tag>
-                    </template>
-                  </el-table-column>
-                  <el-table-column label="目标" min-width="140">
-                    <template #default="{ row }">
-                      <code class="cell-code cell-ellipsis" :title="row.target || '—'">{{ row.target || '—' }}</code>
-                    </template>
-                  </el-table-column>
-                  <el-table-column label="已发现技能" min-width="180">
-                    <template #default="{ row }">
-                      <el-tag v-for="name in row.skills" :key="name" size="small" effect="plain" style="margin: 0 4px 4px 0">
-                        {{ name }}
-                      </el-tag>
-                      <span v-if="!row.skills.length" class="cell-sub">—</span>
-                    </template>
-                  </el-table-column>
-                  <el-table-column label="状态" width="130">
-                    <template #default="{ row }">
-                      <el-tag size="small" :type="sourceStatusType(row.status)" effect="plain">
-                        {{ sourceStatusLabel(row.status) }}
-                      </el-tag>
-                      <div v-if="row.issue" class="cell-sub source-issue" :title="row.issue">{{ row.issue }}</div>
-                    </template>
-                  </el-table-column>
-                </el-table>
-              </section>
-            </el-collapse-item>
-          </el-collapse>
-        </div>
+        <p class="skill-list-note">
+          技能调用链沿用 agent-framework：<code>SKILL.md</code> 按需加载，技能工具（list / load / read / run）由运行时注入；
+          本页只管理来源、导出与绑定，不改变调用语义。
+        </p>
         </template>
 
         <template v-else>
@@ -3567,92 +3314,6 @@ function emptyDescription(kind: TabName) {
               </section>
             </template>
 
-            <template v-else>
-              <section class="config-section">
-                <div class="section-head">
-                  <span class="section-index">01</span>
-                  <div><h3>基本信息</h3><p>来源类型决定“从哪里发现技能”，与智能体绑定无关。</p></div>
-                </div>
-                <div class="form-grid">
-                  <el-form-item label="类型" :error="errors.kind">
-                    <el-select
-                      v-model="skillForm.kind" style="width: 100%" :disabled="isEditing"
-                      @change="clearError('kind'); clearError('path'); clearError('body')"
-                    >
-                      <el-option label="目录来源 · 扫描 SKILL.md" value="directory" />
-                      <el-option label="MCP 接入 · 从服务器发现技能" value="mcp" />
-                      <el-option label="内联技能 · 直接写正文" value="inline" />
-                    </el-select>
-                    <p v-if="isEditing" class="field-hint">类型创建后不可修改；需要更换请新建后删除旧来源。</p>
-                  </el-form-item>
-                  <el-form-item label="名称" :error="errors.name">
-                    <el-input
-                      v-model="skillForm.name" :disabled="isEditing || skillForm.kind === 'mcp'"
-                      :placeholder="skillForm.kind === 'mcp' ? '选择服务器后自动填入' : '例如 workspace-inspector'"
-                      @input="skillNameAuto = false; clearError('name')"
-                    />
-                    <p v-if="skillForm.kind === 'mcp'" class="field-hint">MCP 接入沿用服务器名称，避免与技能名混淆。</p>
-                  </el-form-item>
-                  <el-form-item label="描述" class="full">
-                    <el-input v-model="skillForm.description" placeholder="一句话说明该来源/技能的用途" />
-                  </el-form-item>
-                  <el-form-item label="启用状态">
-                    <el-switch v-model="skillForm.enabled" />
-                    <p class="field-hint">停用后不参与扫描与加载；已绑定的智能体不会报错，只是看不到该来源的技能。</p>
-                  </el-form-item>
-                </div>
-              </section>
-
-              <section class="config-section">
-                <div class="section-head">
-                  <span class="section-index">02</span>
-                  <div>
-                    <h3>{{ skillForm.kind === 'directory' ? '扫描目录' : skillForm.kind === 'mcp' ? 'MCP 服务器' : '技能正文' }}</h3>
-                    <p>{{ skillForm.kind === 'directory'
-                      ? '按 agentskills.io 约定扫描目录下的 <技能名>/SKILL.md。'
-                      : skillForm.kind === 'mcp'
-                        ? '从已配置的 MCP 服务器发现技能，需提供 skills_list 或 skill:// 资源。'
-                        : '直接写入 Markdown，无需文件系统。' }}</p>
-                  </div>
-                </div>
-
-                <el-form-item v-if="skillForm.kind === 'directory'" label="技能目录" :error="errors.path" class="full">
-                  <el-select
-                    v-model="skillForm.path" filterable allow-create default-first-option
-                    style="width: 100%" placeholder="选择已有目录，或输入 skills/imported 这类相对路径"
-                    @change="onDirectoryPathChange"
-                  >
-                    <el-option v-for="path in directoryPathOptions" :key="path" :label="path" :value="path" />
-                  </el-select>
-                  <p class="field-hint">相对路径以仓库根为基准；保存时服务端会校验目录是否存在。</p>
-                </el-form-item>
-
-                <el-form-item v-else-if="skillForm.kind === 'mcp'" label="MCP 服务器" :error="errors.path" class="full">
-                  <el-select
-                    v-model="skillForm.path" filterable style="width: 100%"
-                    placeholder="选择「MCP」页签中已配置的服务器" @change="onMcpSourceChange"
-                  >
-                    <el-option v-for="server in mcps" :key="server.name" :label="server.name" :value="server.name">
-                      <div class="choice-option">
-                        <span>{{ server.name }}</span>
-                        <em>
-                          {{ server.transport === 'http' ? (server.url || 'HTTP') : (server.command || 'stdio') }}
-                          {{ server.enabled ? '' : ' · 已停用' }}
-                        </em>
-                      </div>
-                    </el-option>
-                  </el-select>
-                  <p class="field-hint">
-                    只列出「MCP」页签中的服务器；没有合适的服务器时先到该页签新增。
-                    选中的服务器需在智能体的 MCP 范围内，其技能才会进入该档案。
-                  </p>
-                </el-form-item>
-
-                <el-form-item v-else label="正文（Markdown）" :error="errors.body" class="full">
-                  <el-input v-model="skillForm.body" type="textarea" :rows="12" class="code-input" placeholder="## 技能说明&#10;&#10;在这里描述技能的使用方式。" @input="clearError('body')" />
-                </el-form-item>
-              </section>
-            </template>
           </el-form>
         </div>
 

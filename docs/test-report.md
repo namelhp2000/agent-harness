@@ -4512,3 +4512,109 @@ Gitee Agent Harness、北京 天气预报。
 - zip 导入落点仍是“第一个启用扫描目录/imported”，预览只展示该路径，不改变导入语义。
 - Git 仓库导入保留旧弹窗，未接入新的预览步骤（属既有功能，本轮未改语义）。
 - 用户管理暂无删除接口，权限验证复用已有只读账号 `round1viewer`，未新增测试账号。
+
+## 66. 技能页收敛为简单列表 + 导出/删除生命周期（2026-12-19，起点 HEAD `0949b53`）
+
+### 66.1 范围与约束
+
+- 只改配置中心「技能」页与技能/ MCP 的管理动作；技能调用链保持 agent-framework 方式不变：
+  `SKILL.md` 解析、渐进式披露、`list_skills / load_skill / read_skill_file / run_skill_script` 均未改动。
+- 主页移除「扫描与接入设置 / 目录来源 / MCP 接入 / 内联来源 / 配置文件接入」整块；目录来源配置并入
+  「添加技能」向导，MCP 相关能力统一留在「MCP」页签。
+- 来源字段由后端 `AgentSkill.Origin` 计算，前端只做展示与筛选，不猜测来源。
+
+### 66.2 后端改动
+
+- 新增 `SkillExporter`：把技能目录（或内联正文）打包为 zip，包含 `SKILL.md`、`scripts/`、`resources/`
+  与 `manifest.json`；文件名 `{name}-{version}.zip`（无版本用导出日期）；跳过 `.git`、`__pycache__`、
+  `node_modules`、`.tmp-*`、`*.pyc` 与符号链接，校验路径不越界，沿用 200 MB / 10000 文件上限。
+- 新增 `SkillLifecycle`：按来源判定删除策略——`builtin` 禁止物理删除；`mcp` / `class` 引导到对应模块；
+  `inline` 删除元数据；`imported`（位于 `<扫描目录>/imported/`）删除目录并报告嵌套技能；
+  `external` 不删除用户目录，只给出磁盘删除指引。删除前统计文件数/体积，拒绝符号链接与根目录。
+- `DELETE /api/admin/skills/{name}` 改为目录感知：执行删除、解除所有数据库智能体的显式清单与旧
+  `include/exclude` 引用、删除同名内联配置行，并在同一次 `ApplyEffectiveAsync` 中热重载，
+  运行时立即失效；appsettings 中的智能体引用改为返回告警。
+- 新增 `GET /api/admin/skills/{name}/export`：返回 zip 下载，`Content-Disposition` 带名称与版本。
+- `DELETE /api/admin/mcp-servers/{name}`：从数据库智能体的 MCP 白名单自动解绑后删除并热重载；
+  `IsSystem` 的内置演示服务器拒绝删除（只能停用）；appsettings 引用仍明确拒绝。
+- 新增 `POST /api/admin/mcp-servers/{name}/debug`：复用运行时配置（相对 dll 参数已解析为绝对路径）
+  建立一次连接并拉取工具清单，返回 `ok / toolCount / tools / durationMs`，失败返回 4xx 写失败日志。
+- 权限：新增 `skills.export` 按钮码，写入 admin/operator 种子与 `MenuCatalog.LegacyMap`；
+  RBAC 对 `GET /api/admin/skills/{name}/export` 要求 `skills.export`。
+  `CoreSeeds.OnExistingAsync` 对“基本保持基线、仅缺少 ≤3 个新增权限码”的内置角色做增量补齐，
+  admin 始终补齐；被大幅裁剪或自定义过的角色保持原样（自测 `missing-only 不得覆盖角色授权` 仍通过）。
+- `SkillCatalogDto` 新增 `version`（frontmatter `version` / `metadata.version`）与 `updatedAt`
+  （`SKILL.md` 磁盘修改时间），列表无需前端推断。
+
+### 66.3 前端改动
+
+- 技能页收敛为单表：技能（名称/描述）、来源、状态、资源/脚本、版本/路径、更新时间、操作；
+  保留来源统计标签、搜索、来源多选筛选、分页、空态与「添加技能」。
+- 操作列新增「导出」「删除」：导出走带令牌的 `fetch` + Blob 下载并复用 `Content-Disposition` 文件名；
+  删除二次确认展示来源、绑定数、文件数与同名冲突接管说明；内置/MCP/类/外部目录技能的删除按钮禁用并给出原因。
+- 移除主页整块扫描与接入设置及相关状态、告警与编辑器入口；`openCreate` 在技能页直接打开添加向导。
+- MCP 表格新增「测试」按钮，展示传输、耗时、工具数与服务端信息；内置演示服务器删除按钮禁用。
+- 技能页底部注明调用链沿用 agent-framework，不改 `SKILL.md` 与技能工具语义。
+- 新增 `.skill-list-note` 样式；390 窄屏下表格内部横向滚动，页面本身无横向溢出。
+
+### 66.4 三轮验证
+
+#### R1 · API 与生命周期（45 项，全部通过）
+
+| 项目 | 结果 |
+| --- | --- |
+| 列表字段 | 内置 `web-search` 带 `version=2.3.0` 与 `updatedAt`；来源区分 builtin/inline/mcp/class |
+| 导出内置技能 | 200，`web-search-2.3.0.zip`，含 `SKILL.md`、`scripts/`、`manifest.json` |
+| 导出内联技能 | 200，合成 `SKILL.md`（frontmatter + 正文），仅 `SKILL.md` + `manifest.json` |
+| 内置删除 | 400，「内置技能禁止物理删除」 |
+| 内联技能 | 创建 → 列表来源 inline → 导出 → 删除 → 列表消失 |
+| 导入技能 | zip 导入 → 来源 imported、版本 1.2.3 → 导出文件名带版本 → 绑定后删除 → 解绑、列表与运行时消失 |
+| 导出包回灌 | 导出 zip 可再次导入并回到列表 |
+| 权限 | operator 拥有 `skills.export`、可导出、删内置 400、可删导入；viewer 无 `skills.export`，导出/删除均 403 |
+| MCP | demo 测试连接成功（工具数 > 0）；内置删除 400；临时 MCP 绑定后删除自动解绑并从列表/运行时消失 |
+
+#### R2 · UI、主题与窄屏（35 项，全部通过，控制台错误 0）
+
+| 项目 | 结果 |
+| --- | --- |
+| 技能页 | 加载正常；不含「扫描与接入设置 / 目录来源 / MCP 接入」 |
+| 列 | 技能 / 来源 / 状态 / 资源脚本 / 版本路径 / 更新时间 / 操作 |
+| 行操作 | 内置行显示“内置”、版本 2.3.0；导出可下载；内置删除按钮禁用 |
+| 详情 | 抽屉展示 `SKILL.md` |
+| 搜索/筛选 | 搜索 `web-search` 仅 1 行；来源筛选“内置”后每行均为内置 |
+| 添加向导 | 含目录来源，不再出现 MCP 接入 |
+| 删除 | 确认框显示“影响：解除 N 个智能体绑定，删除 N 个文件”；确认后行消失并提示已删除 |
+| MCP 页 | 表格正常，测试连接弹窗显示“连接正常” |
+| 主题 | 暗色 `html.dark` 生效且列表正常 |
+| 宽度 | 1024 正常；390 无横向溢出（`scrollWidth - innerWidth = 0`） |
+
+#### R3 · 运行时、审计与回归（22 项，全部通过）
+
+| 项目 | 结果 |
+| --- | --- |
+| MCP 生命周期 | 新建可运行 MCP → 绑定额外档案 → `running` 包含该服务器 → `get_current_time` 调用成功 → 删除 → `running` 移除且调用 `ok=false` |
+| 技能运行时 | 绑定 `web-search` 后 `/api/skills/{name}` 与 `/tree` 可用；导入技能删除后同一接口 404 |
+| 操作日志 | `module=skills, action=export/delete`、`module=mcp + /debug` 均落库，含操作人；内置删除失败按 `success=false, statusCode=400` 记录 |
+| 内置回归 | `web-search`、`workspace-inspector`、`answer-format`、`demo-mcp-skill` 仍在 |
+| CLI 自测 | `dotnet run --project src/AgentHarness.Cli -- --self-test`：102/102 通过（含技能脚本边界、绑定、反问等） |
+
+### 66.5 构建
+
+- 后端 `dotnet build AgentHarness.sln`：0 警告，0 错误。
+- 前端 `npm run build`（`vue-tsc -b && vite build`）：通过，0 错误。
+
+### 66.6 截图
+
+`screenshots/skills-light-1440.png`、`skills-detail-light.png`、`skills-delete-confirm.png`、
+`skills-add-wizard.png`、`skills-dark-1440.png`、`skills-light-1024.png`、`skills-light-390.png`、
+`mcp-test-light.png`。
+
+### 66.7 限制
+
+- 导入技能只允许删除 `<扫描目录>/imported/` 下的目录；外部目录技能（含用户手工放入 `skills/` 之外的路径）
+  只提示、不物理删除，需要在磁盘处理。仓库 `skills/` 下的内容统一视为内置技能，页面禁止删除。
+- 删除导入技能会一并删除其子目录中的嵌套技能（确认框与返回值会列出数量）；不会自动重命名或备份。
+- 导出为同步内存打包，受 200 MB / 10000 文件上限约束；超大技能建议在磁盘直接打包。
+- 无版本元数据的技能，导出文件名使用导出日期（`name-yyyymmdd.zip`）。
+- MCP 测试连接会真实拉起一次 stdio 进程或 HTTP 会话，受 `timeoutSeconds` 限制；失败原因来自服务端进程输出。
+- 已有库中 operator/viewer 若曾大幅裁剪过权限，升级后不会自动补 `skills.export`，需管理员在角色管理中勾选。

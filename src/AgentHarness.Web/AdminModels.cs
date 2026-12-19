@@ -158,7 +158,9 @@ public sealed record SkillCatalogDto(
     IReadOnlyList<string> Resources,
     IReadOnlyList<string> Scripts,
     IReadOnlyList<string> Agents,
-    bool DefaultVisible = true);
+    bool DefaultVisible = true,
+    string? Version = null,
+    DateTime? UpdatedAt = null);
 
 /// <summary>同名技能冲突：Kept* 为实际生效版本，Ignored* 为被覆盖版本。</summary>
 public sealed record SkillConflictDto(

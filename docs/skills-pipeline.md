@@ -345,3 +345,57 @@ Anthropic Agent Skills 规范要点：
 - **安全**：http/https only、拒绝 localhost/内网（SSRF）、查询 ≤200 字符、无 shell 拼接、
   单次读取 ≤800 KB。
 - **交付**：`dist/web-search-skill.zip`（SKILL.md、manifest、scripts、tests、README、requirements）。
+
+## 11. 技能列表、导出与删除（2026-12-19）
+
+配置中心「技能」页只承担“发现结果 + 管理动作”，不再维护扫描设置：
+目录来源、zip/ Git 导入与内联编写统一收进「添加技能」向导；MCP 接入留在「MCP」页签。
+调用链仍是 agent-framework 方式（`SKILL.md` + 渐进式披露 + `list_skills / load_skill /
+read_skill_file / run_skill_script`），本页不改变任何调用语义。
+
+### 11.1 来源与删除策略
+
+| 来源（`AgentSkill.Origin`） | 判定 | 页面删除 | 处理方式 |
+| --- | --- | --- | --- |
+| `builtin` | 仓库 `skills/` 扫描目录下的技能 | 禁止 | 提示修改仓库文件；不做物理删除 |
+| `imported` | 位于 `<扫描目录>/imported/` 下 | 允许 | 删除技能目录（含嵌套技能），并解绑 |
+| `external` | 其它目录来源 / 插件目录 | 禁止 | 只提示“请在磁盘删除”，不碰用户目录 |
+| `inline` | 数据库内联技能 | 允许 | 删除 `ah_skills` 行；系统种子技能会提示 force 会恢复 |
+| `mcp` | MCP 服务器技能 | 禁止 | 引导到「MCP」页签停用/删除服务器 |
+| `class` | 代码/插件类技能 | 禁止 | 无页面删除入口 |
+
+删除一次完成三件事：文件/元数据删除 → 解除所有智能体绑定（`skillsJSON` 的 `names` 与旧
+`include/exclude` 精确匹配项）→ `ApplyEffectiveAsync` 热重载，运行时立即不再加载。
+appsettings 中的智能体无法在页面修改，删除结果会返回告警提示手工调整。
+
+### 11.2 导出
+
+`GET /api/admin/skills/{name}/export`（权限 `skills.export`）返回 zip：
+
+- 目录技能：按技能目录打包 `SKILL.md`、`scripts/`、`resources/` 及自定义结构；
+  跳过 `.git`、`__pycache__`、`node_modules`、`.venv`、`.tmp-*`、`*.pyc/*.pyo` 与符号链接。
+- 内联技能：没有磁盘目录，按当前正文合成 `SKILL.md`（含 frontmatter）后打包。
+- 附加 `manifest.json`：名称、描述、版本、来源、导出时间与文件清单。
+- 文件名 `{name}-{version}.zip`；无版本时用导出日期 `{name}-yyyymmdd.zip`。
+- 校验：所有条目必须位于技能目录内；上限 200 MB / 10000 文件；导出包可直接再次导入。
+
+### 11.3 列表字段
+
+技能名/描述、来源、状态（已加载 / 冲突 / 引用档案数）、资源/脚本数、
+版本与路径、更新时间（`SKILL.md` mtime）、操作（详情 / 导出 / 删除）。
+来源筛选与统计标签都由后端 `origin` 计算；版本取 frontmatter `version` 或 `metadata.version`。
+
+### 11.4 权限与审计
+
+- 新增按钮码 `skills.export`（admin 全量、operator 默认拥有、viewer 不含）。
+- 删除沿用 `skills.delete`；MCP 删除沿用 `mcp.delete`，测试连接沿用 `mcp.debug`。
+- 导出（`/export` 结尾的 GET）、删除、测试连接都会写入操作日志（模块 `skills` / `mcp`），
+  失败请求按 `success=false` 记录，便于审计。
+- 内置角色升级补齐规则：仅当角色权限集基本保持基线（≥ 基线一半）且只缺 ≤3 个新增码时自动补齐；
+  被大幅裁剪或自定义的角色不覆盖，需管理员在角色管理中手动勾选。
+
+### 11.5 约束
+
+- 同一技能目录内的嵌套技能会被一并删除，删除前确认框与返回值会列出数量。
+- 外部目录技能永不物理删除，避免误删用户数据；需要清理时请在磁盘操作。
+- 导出为内存打包，超大技能受 200 MB / 10000 文件限制。

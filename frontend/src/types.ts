@@ -415,6 +415,10 @@ export interface SkillCatalogItem {
   agents: string[]
   /** 按全局 include/exclude 与内置可见性规则，该技能是否默认对档案可见（用于初始化自定义绑定）。 */
   defaultVisible?: boolean
+  /** frontmatter 中的 version / metadata.version；没有则为 null。 */
+  version?: string | null
+  /** SKILL.md 的磁盘更新时间；内联技能为 null。 */
+  updatedAt?: string | null
 }
 
 /** 同名技能冲突：kept* 为实际生效版本，ignored* 为被覆盖版本。 */
@@ -516,6 +520,20 @@ export interface ModelTestResult {
   latencyMs?: number
   message?: string
   sample?: string
+  error?: string
+}
+
+/** MCP 测试连接结果（POST /api/admin/mcp-servers/{name}/debug）。 */
+export interface McpTestResult {
+  ok: boolean
+  server?: string
+  transport?: string
+  durationMs?: number
+  toolCount?: number
+  tools?: string[]
+  serverName?: string | null
+  serverVersion?: string | null
+  protocolVersion?: string | null
   error?: string
 }
 
