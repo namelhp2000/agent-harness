@@ -402,6 +402,7 @@ public sealed class ChatClientAgent : AIAgent
             var updates = new List<ChatResponseUpdate>();
             var streamedText = new StringBuilder();
             var streamedReasoning = new StringBuilder();
+            bool interrupted = false;
             int attempt = 0;
             while (true)
             {
@@ -410,6 +411,8 @@ public sealed class ChatClientAgent : AIAgent
                 streamedText.Clear();
                 streamedReasoning.Clear();
                 bool streamCompleted = false;
+                bool incompleteStream = false;
+                bool sawFinishReason = false;
                 bool retry = false;
                 this.EmitModelRequest(state, attempt, graceCall);
 
@@ -429,11 +432,19 @@ public sealed class ChatClientAgent : AIAgent
                             {
                                 if (!await enumerator.MoveNextAsync())
                                 {
-                                    streamCompleted = true;
+                                    // 只有收到 finish_reason 才算正常结束；EOF 而没有结束标记说明连接中断，
+                                    // 否则半截回答会被当作成功结果写回历史，用户无法察觉内容缺失。
+                                    if (!sawFinishReason && updates.Count > 0)
+                                    {
+                                        incompleteStream = true;
+                                    }
+
+                                    streamCompleted = !incompleteStream;
                                     break;
                                 }
 
                                 update = enumerator.Current;
+                                sawFinishReason |= update.FinishReason is not null;
                             }
                             catch (Exception ex) when (ex is not OperationCanceledException)
                             {
@@ -493,7 +504,15 @@ public sealed class ChatClientAgent : AIAgent
                     continue;
                 }
 
+                interrupted = incompleteStream;
                 break;
+            }
+
+            if (interrupted)
+            {
+                string message = "模型流式响应在收到结束标记前中断（连接可能已断开），已保留部分输出。";
+                state.Sink.Emit(new WarningEvent(message));
+                throw new InvalidOperationException(message);
             }
 
             ChatResponse response = ChatResponseUpdate.ToResponse(updates);
