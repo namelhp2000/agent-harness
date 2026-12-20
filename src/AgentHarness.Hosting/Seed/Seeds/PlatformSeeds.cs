@@ -146,7 +146,7 @@ public sealed class PlatformAgentSeed : ISqlSugarEntitySeedData<AgentConfigEntit
             id: "planner",
             name: "计划模式助手",
             description: "以 plan 模式启动：先只读分析并给出计划；切换到 execute 后获得完整工具（写/命令按审批执行）。",
-            model: "ollama",
+            model: "default",
             instructions: "你是一名规划助手。先输出可执行计划并等待用户同意；plan 模式下写文件、命令与技能脚本会被运行时拦截，切换到 execute 后即可按审批规则执行。",
             mode: "plan",
             enableMemory: false,

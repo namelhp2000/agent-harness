@@ -30,6 +30,13 @@ public static class HarnessRuntimeBuilder
         HarnessConfig config = profile.Config;
         AgentSettings agent = profile.Agent;
         logger ??= new ConsoleHarnessLogger();
+        if (profile.ModelFallbackFrom is { Length: > 0 } requestedModel)
+        {
+            logger.Warn(
+                "model",
+                $"档案 '{profile.Id}' 绑定的模型 '{requestedModel}' 不存在（可用：{string.Join(", ", config.Models.Keys)}），" +
+                $"已回退默认模型 '{profile.Model.Model}'。请在配置中心修正模型绑定。");
+        }
 
         var options = new HarnessOptions
         {

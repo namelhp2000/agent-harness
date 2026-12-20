@@ -69,6 +69,13 @@ public static class AgentProfileResolver
             ?? (string.IsNullOrWhiteSpace(config.Agent.Model) ? DefaultId : config.Agent.Model);
         ModelSettings modelSettings = ConfigLoader.ResolveModelSettings(config, modelName);
         ModelConnection model = ConfigLoader.ResolveModel(modelSettings);
+        string? fallbackFrom = null;
+        if (!string.IsNullOrWhiteSpace(modelName) &&
+            !modelName.Equals(DefaultId, StringComparison.OrdinalIgnoreCase) &&
+            !config.Models.ContainsKey(modelName))
+        {
+            fallbackFrom = modelName;
+        }
 
         string? instructions = ResolveInstructions(agent);
         agent.Instructions = instructions;
@@ -99,6 +106,7 @@ public static class AgentProfileResolver
             Agent = agent,
             ModelSettings = modelSettings,
             Model = model,
+            ModelFallbackFrom = fallbackFrom,
             McpServers = mcpServers,
             SkillPaths = skillPaths,
             EnableCompaction = enableCompaction,

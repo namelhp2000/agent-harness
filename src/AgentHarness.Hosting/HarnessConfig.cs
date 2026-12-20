@@ -1084,6 +1084,9 @@ public sealed class ResolvedProfile
 
     public required ModelConnection Model { get; init; }
 
+    /// <summary>档案引用了不存在的模型时记录原名称，便于宿主告警（已回退默认模型）。</summary>
+    public string? ModelFallbackFrom { get; init; }
+
     public required IReadOnlyList<McpServerConfig> McpServers { get; init; }
 
     public required IReadOnlyList<string> SkillPaths { get; init; }
