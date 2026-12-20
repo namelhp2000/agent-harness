@@ -3,6 +3,7 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using AgentHarness.Abstractions.Agent;
+using AgentHarness.Core.Concurrency;
 using AgentHarness.Core.Diagnostics;
 using AgentHarness.Core.MultiAgent;
 using AgentHarness.Data;
@@ -27,7 +28,7 @@ public sealed class TeamRunManager : IAsyncDisposable
     private readonly IHarnessLogger _logger;
     private readonly string _instanceId;
     private readonly ConcurrentDictionary<string, ActiveRun> _active = new(StringComparer.Ordinal);
-    private readonly ConcurrentDictionary<string, SemaphoreSlim> _eventGates = new(StringComparer.Ordinal);
+    private readonly KeyedSemaphoreGate _eventGates = new();
     private CancellationToken _stopping = CancellationToken.None;
     private Task? _reaper;
     private int _disposed;
@@ -262,6 +263,11 @@ public sealed class TeamRunManager : IAsyncDisposable
                     actor,
                 },
                 cancellationToken).ConfigureAwait(false);
+            if (active is null)
+            {
+                // queued 运行被取消时没有执行器收尾，这里负责回收事件闸门。
+                this._eventGates.Retire(runId);
+            }
         }
 
         return cancelled;
@@ -321,17 +327,11 @@ public sealed class TeamRunManager : IAsyncDisposable
         try
         {
             string json = JsonSerializer.Serialize(payload, TeamContracts.JsonOptions);
-            SemaphoreSlim gate = this._eventGates.GetOrAdd(runId, _ => new SemaphoreSlim(1, 1));
-            await gate.WaitAsync(cancellationToken).ConfigureAwait(false);
-            try
-            {
-                long seq = await this._runs.AppendEventAsync(runId, type, json, cancellationToken).ConfigureAwait(false);
-                this.Hub.Publish(runId, type, payload, seq);
-            }
-            finally
-            {
-                gate.Release();
-            }
+            using IDisposable gate = await this._eventGates
+                .AcquireAsync(runId, cancellationToken)
+                .ConfigureAwait(false);
+            long seq = await this._runs.AppendEventAsync(runId, type, json, cancellationToken).ConfigureAwait(false);
+            this.Hub.Publish(runId, type, payload, seq);
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
@@ -360,6 +360,7 @@ public sealed class TeamRunManager : IAsyncDisposable
                     cancelReason = "lease_expired",
                 },
                 CancellationToken.None).ConfigureAwait(false);
+            this._eventGates.Retire(runId);
         }
     }
 
@@ -373,6 +374,7 @@ public sealed class TeamRunManager : IAsyncDisposable
                 "team_run_recovered",
                 new { runId, resumedFromCheckpoint = true },
                 CancellationToken.None).ConfigureAwait(false);
+            this._eventGates.Retire(runId);
         }
     }
 
@@ -451,6 +453,7 @@ public sealed class TeamRunManager : IAsyncDisposable
             DateTime.UtcNow).ConfigureAwait(false);
         await this.PersistEventAsync(runId, "run_complete", new { runId, status = "failed", error })
             .ConfigureAwait(false);
+        this._eventGates.Retire(runId);
     }
 
     /// <summary>
@@ -695,6 +698,8 @@ public sealed class TeamRunManager : IAsyncDisposable
             }
 
             this._active.TryRemove(runId, out _);
+            // 运行终态已落库：回收事件闸门，避免长期运行的单实例按 runId 无界增长。
+            this._eventGates.Retire(runId);
         }
 
         return result;
