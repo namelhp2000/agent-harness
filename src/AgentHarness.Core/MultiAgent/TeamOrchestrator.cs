@@ -735,6 +735,7 @@ public sealed class SupervisorTeamStrategy : ITeamStrategy
             SupervisorDecision? decision = TeamExecutionContext.ParseSupervisorDecision(lastSupervisor.Text);
             TeamMemberDefinition? target = ResolveTarget(decision, workers, used);
             bool wantsDelegate = decision is not null && !decision.IsFinish;
+            bool fallbackTarget = false;
 
             if (decision is { IsFinish: true })
             {
@@ -742,9 +743,23 @@ public sealed class SupervisorTeamStrategy : ITeamStrategy
                 break;
             }
 
+            if (decision is null)
+            {
+                await context.Observer.OnEventAsync(
+                    "error",
+                    new
+                    {
+                        runId = context.RunId,
+                        code = "supervisor_decision_invalid",
+                        message = "监督者输出不是合法 JSON 决策，已回退到确定性成员选择。",
+                    },
+                    cancellationToken).ConfigureAwait(false);
+            }
+
             // 解析失败或指定成员不可用：回退到尚未使用的成员；全部用过则结束。
             if (target is null)
             {
+                fallbackTarget = true;
                 if (wantsDelegate)
                 {
                     await context.Observer.OnEventAsync(
@@ -778,7 +793,12 @@ public sealed class SupervisorTeamStrategy : ITeamStrategy
             string brief = string.IsNullOrWhiteSpace(decision?.Brief)
                 ? context.BuildBrief(target, prior)
                 : decision!.Brief!;
-            bool accepted = await context.RegisterHandoffAsync(supervisor, target, decision?.Reason ?? "监督者选择", brief, cancellationToken)
+            bool accepted = await context.RegisterHandoffAsync(
+                    supervisor,
+                    target,
+                    fallbackTarget ? "监督者未选择可用成员，编排器回退选择" : decision?.Reason ?? "监督者选择",
+                    brief,
+                    cancellationToken)
                 .ConfigureAwait(false);
             if (!accepted)
             {
@@ -829,7 +849,9 @@ public sealed class SupervisorTeamStrategy : ITeamStrategy
             string.Equals(member.MemberId, memberId, StringComparison.OrdinalIgnoreCase) ||
             string.Equals(member.AgentId, memberId, StringComparison.OrdinalIgnoreCase) ||
             string.Equals(member.Name, memberId, StringComparison.OrdinalIgnoreCase));
-        return target;
+
+        // 已交接过的成员不再接受显式选择，交由编排器回退到未使用成员，避免重复交接消耗预算。
+        return target is not null && !used.Contains(target.MemberId) ? target : null;
     }
 
     private static string BuildFallbackSummary(IReadOnlyList<TeamAgentResult> prior)

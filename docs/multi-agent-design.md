@@ -479,3 +479,38 @@ pending ──start──> running ──ok────────> completed
 
 未实现/保持预留：群聊与辩论策略、嵌套团队工具、跨实例逐 token 广播、按部门/团队的 ACL。
 这些取舍与验证边界见 `docs/multi-agent-five-round-report.md` 第 10 节。
+
+## 14. 内置团队种子（补充设计）
+
+### 14.1 设计目标
+
+- 开箱即用：三套策略各有可直接运行的演示团队；
+- 可幂等：全新库、旧库升级、重复执行、用户改动四种场景都不产生重复或覆盖；
+- 不复制配置：成员只引用内置 agent profile，不复制模型、密钥、工具、MCP；
+- 不自动运行：种子只定义团队，运行仍由 RBAC、预算、审批、租约约束。
+
+### 14.2 自然键与所有权
+
+| 实体 | 自然键 | 种子类 |
+| --- | --- | --- |
+| 团队 | `Id` | `DemoTeamSeed`（order 45） |
+| 成员 | `TeamId + MemberId` | `DemoTeamMemberSeed`（order 46） |
+
+两个种子类都使用 `[IgnoreUpdateSeed]`：missing-only 与 force 均只补缺失；用户改过的种子行不会被重置，`Source=manual` 的同名团队不会被触碰。种子行 `IsSystem=true`、`SeedSource=code:DemoTeamSeed`。
+
+### 14.3 三套编排
+
+| 团队 | 策略 | 成员（agent） | 关键预算 |
+| --- | --- | --- | --- |
+| demo-supervisor | supervisor | lead(default, supervisor) / researcher(researcher) / coder(coder) | 3 成员、并发 2、交接 4、50k tokens、300s |
+| demo-sequential | sequential | research(researcher) → writer(default) → reviewer(coder) | 3 成员、并发 1、60k tokens、600s |
+| demo-parallel | parallel | research-a/b/c(researcher) | 3 成员、并发 3、80k tokens、600s |
+
+### 14.4 种子校验
+
+种子测试覆盖：三套团队与策略、自然键唯一、成员引用现有 agent、定义/预算校验、顺序成员顺序、并行并发预算、监督者解析 lead 且有可交接 worker。详细清单见 `docs/multi-agent-seeds.md`。
+
+### 14.5 与真实模型的关系
+
+真实模型验证使用的临时 model/agent 不写入种子；测试后删除并恢复默认模型。种子团队本身在 Mock 与真实 Ollama 下均可运行；小模型可能误用工具或输出非法决策，后者由 `supervisor_decision_invalid` 事件与回退选择兜底。
+

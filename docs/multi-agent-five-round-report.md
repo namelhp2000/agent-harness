@@ -3,12 +3,12 @@
 - 起点：`main` HEAD `6eaef74991130df58ab9338a70fa1932eb93f375`
 - 分支：`feature/multi-agent`（只提交/推送该分支，不合并 main，不强推）
 - 环境：Linux / .NET 11 / ASP.NET Core / SqlSugar + SQLite（schema v25）/ Vue 3 + Vite
-- 实例：5170（离线 Mock，主验证）、5171（第二实例，验证跨实例读取与历史回放）、5172（OpenAI 兼容慢速 stub，验证墙钟/预算/并发/重启）
+- 实例：5170（离线 Mock，主验证）、5171（第二实例，验证跨实例读取与历史回放）、5172（真实 Ollama `qwen2.5:0.5b` + 本地 OpenAI 兼容桩，验证真实编排/墙钟/预算/并发/重启）
 - 账号：admin（全量）、operator1（可创建/运行、不可删除）、viewer1（只读）
 - 真实浏览器：Chrome（`/opt/google/chrome/chrome`），1440 / 1024 / 390 / 320，亮色与暗色
-- 结论：**自动化 97/97 通过；进程级恢复/租约 4/4 通过；单测 133/133 通过；UI 检查 7/7 通过；构建 0 警告 0 错误**
+- 结论：**最终全量自动化 103/103 通过；进程级恢复/租约 4/4 通过；单测 142/142 通过；UI 检查 7/7 通过；构建 0 警告 0 错误**（首次 97/97，补充种子与真实模型后第二次全量 103/103，见第 12 节）
 
-> 说明：本报告只记录实际执行过的验证。未能用真实厂商模型、跨机共享库或群聊/辩论策略验证的内容单列在“限制与未验证项”，不计入通过。
+> 说明：本报告只记录实际执行过的验证。真实厂商模型之外，本地 Ollama `qwen2.5:0.5b` 的真实编排数据单列在第 12 节；跨机共享库与群聊/辩论未验证的内容单列在“限制与未验证项”，不计入通过。
 
 ---
 
@@ -275,3 +275,92 @@ UI 指标：1440/1024/390/320 的 `scrollWidth - innerWidth` 均为 0；没有 c
 - 五轮测试最终全量通过；构建 0 警告 0 错误；单测 133/133。
 - 需要用户决策的取舍见设计文档第 12 节与上节限制。
 - 运行可见范围（已确认，保持现状）：viewer 只能查看本人发起的团队运行，代码行为不变。
+
+---
+
+## 12. 种子与真实模型复验（2026-12-20，第二次全量五轮）
+
+### 12.1 本轮变更
+
+- 新增三套可幂等内置团队种子：`demo-supervisor`、`demo-sequential`、`demo-parallel`（9 个成员，全部引用内置 agent profile）。
+- 补齐监督者可观测性：非法 JSON 决策落 `error/supervisor_decision_invalid`；显式选择已交接成员时回退到未使用成员，交接原因标记“编排器回退选择”。
+- 新增 `TeamSeedTests` 7 个用例；核心单测 142/142。
+- 真实模型使用本机 Ollama `qwen2.5:0.5b`（397 MB，支持 tools），临时档案/agent 测试后已删除。
+
+### 12.2 种子与升级验证
+
+| 场景 | 结果 |
+| --- | --- |
+| 全新库 | 插入 3 团队 / 9 成员；IsSystem=1、Enabled=1；schema v25 |
+| 旧库补种（删两套新种子） | 插入 2 团队 / 6 成员；`demo-supervisor` 不变 |
+| 用户改名 + 缺失并行种子 | 仅补并行；改名与自定义描述保留 |
+| missing-only 重复执行 | teams/teamMembers `inserted=0`、`updated=0` |
+| force 重跑 | 团队/成员仍 skipped，用户改动保留（`[IgnoreUpdateSeed]`） |
+| 自然键/成员唯一 | 单测与数据库唯一索引双重保证 |
+| RBAC | admin 全量；operator 可创建/运行/取消、删除 403；viewer 只读、运行 403、跨用户运行 403 |
+
+### 12.3 真实模型调用数据
+
+模型：`qwen2.5:0.5b`，provider=ollama，baseUrl=`http://127.0.0.1:11434`，连接测试 1.5s 通过。测试 agent 使用 `maxIterations=2`、`maxOutputTokens=96`、无工具。
+
+| 编排 | 成员/调用 | 墙钟 | input | output | total | 结果 |
+| --- | --- | --- | --- | --- | --- | --- |
+| sequential | 3 agent runs | 20.6s | 3,127 | 234 | 3,361 | completed，三成员均有输出 |
+| parallel | 2 agent runs（并发 2） | 13.7s | 1,902 | 192 | 2,094 | completed，两成员均有输出 |
+| supervisor | 5 agent runs / 2 交接 | 20.4s | 4,851 | 204 | 5,055 | completed，两 worker 各一次、无重复交接 |
+
+真实监督者曾输出 `"memberId":"lead"`（监督者自身）与 `"agent=ollama-worker"`（非 memberId），编排器均回退到未使用 worker；最终交接为 `lead→worker-a`、`lead→worker-b`，没有把回退结果计为“真实模型 JSON 成功”。
+
+### 12.4 格式错误与回退（桩，单独统计）
+
+- 桩模型固定返回 `not-a-json-decision`；监督者连续 3 次解析失败，每次落 `error/supervisor_decision_invalid`（curl SSE `afterSeq=0` 可回放 3 条），并回退到 `w1`、`w2`。
+- 两次交接原因均为“监督者未选择可用成员，编排器回退选择”；运行最终 `completed`，摘要来自 worker 结果。
+- 该组使用本地 OpenAI 兼容桩，不与 12.3 的真实模型成功数据合并。
+
+### 12.5 五轮统计（第二次全量）
+
+| 轮次 | 通过/总数 | 覆盖 |
+| --- | --- | --- |
+| R1 种子与配置 | 36/36 | 三套种子、幂等、成员/预算校验、CRUD、版本冲突、RBAC、分页、SSE 契约 |
+| R2 顺序与并行 | 20/20 | 种子/临时团队顺序与并行、真实模型部分失败（ollama-worker + 缺失模型）、慢速桩并发上限 2、usage 记账 |
+| R3 监督者与边界 | 18/18 | 监督者交接、交接预算、token/墙钟耗尽、取消树、暂停恢复、多实例历史 SSE、无效 JSON 回退 |
+| R4 权限与稳定性 | 16/16 | viewer/operator/admin、跨用户运行 403、工具边界、审批、窄屏/主题/键盘 |
+| R5 UI 与回归 | 13/13 | 团队/监控 UI、单智能体对话、工具、技能、MCP、通知、分页、8 并发、长稳 |
+| **合计** | **103/103** | 真实 HTTP/SSE + 两个实例 + 真实模型 + 桩 |
+
+进程级补充：
+
+| 检查 | 结果 |
+| --- | --- |
+| 运行中 SIGKILL 5170，租约过期后重启 | TeamRun=`interrupted`，子运行 `interrupted`，事件 `run_complete` 落库 |
+| 重启后健康 | 200，服务可继续接单 |
+| 同一运行重复 pause/resume/cancel | 终态 409，无悬挂子运行 |
+| 第二实例读取/回放 | 运行详情与历史 SSE 可读，权限口径一致 |
+
+### 12.6 本轮失败与修复
+
+1. 种子详情测试误读 `budget` 字段 → 改为团队 DTO 的 `maxConcurrency`。
+2. 慢速桩首轮请求在新临时 agent 热加载后超时 → 重启实例预构建运行时；属于测试装配问题，不是编排缺陷。
+3. 真实小模型输出非法 memberId 时无可观测证据 → 新增 `supervisor_decision_invalid` 事件（修复后复验）。
+4. 真实监督者重复选择已交接 worker → `ResolveTarget` 跳过已使用成员，回退原因改为“编排器回退选择”（修复后复验，交接数从 3 降为 2 且不重复）。
+5. 修复后整体重跑五轮，最终 103/103。
+
+### 12.7 截图
+
+- [团队列表（三套种子）](screenshots/multi-agent-01-teams.jpg)
+- [监督者运行监控](screenshots/multi-agent-02-run-monitor.jpg)
+- [1440 亮色](screenshots/multi-agent-03-1440-light.png)
+- [1440 运行历史](screenshots/multi-agent-04-runs-1440.png)
+- [1440 监控抽屉](screenshots/multi-agent-05-monitor-1440.png)
+- [390 移动端](screenshots/multi-agent-06-390-light.png)
+- [320 暗色](screenshots/multi-agent-07-320-dark.png)
+- [1440 暗色](screenshots/multi-agent-08-1440-dark.png)
+
+### 12.8 未验证/限制（不写成通过）
+
+- 未验证 OpenAI/DeepSeek 等厂商真实模型；本轮真实模型仅 Ollama `qwen2.5:0.5b`。
+- 真实模型只做了单轮 sequential/parallel/supervisor，没有做小时级长稳；小模型输出质量不代表大模型。
+- 小时级压力、跨机共享数据库、PostgreSQL/MySQL 未验证。
+- 群聊/辩论仍只有扩展点，无 UI/测试。
+- 团队成员继承 agent 全部工具时，小模型可能误调用写工具进入审批等待；生产配置应显式收窄成员工具。
+

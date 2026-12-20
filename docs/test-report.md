@@ -5685,3 +5685,53 @@ python3 scripts/e2e_harness_v3.py --round 1|2|3
 
 真实厂商模型与 usage 缺失、HTTP 级交接环注入、群聊/辩论、嵌套团队、跨机共享库、
 小时级压力、审批 session/agent/global 作用域，均未计为通过。
+
+## 13. 多智能体种子与真实模型五轮（2026-12-20，第二次全量）
+
+### 13.1 环境与方法
+
+- 分支 `feature/multi-agent`，5170（Mock）/5171（第二实例）/5172（真实 Ollama 临时实例）。
+- 真实模型：`qwen2.5:0.5b`（397 MB），临时 model/agent 测试后删除。
+- 慢速/无效 JSON 桩：本地 OpenAI 兼容 HTTP 桩，分别 6s 延迟与固定非 JSON。
+- 单测：`dotnet test tests/AgentHarness.Core.Tests` **142/142 通过**（新增 `TeamSeedTests` 7 个）。
+- 构建：`dotnet build AgentHarness.sln` **0 警告 0 错误**。
+
+### 13.2 种子验证
+
+| 场景 | 结果 |
+| --- | --- |
+| 全新库 | 3 团队 / 9 成员 |
+| 旧库升级 | 补 2 团队 / 6 成员，不覆盖已有 |
+| 重复 missing-only | inserted=0 / updated=0 |
+| force | 用户改动仍保留（IgnoreUpdateSeed） |
+| RBAC | admin/operator/viewer 口径符合预期 |
+
+### 13.3 五轮结果
+
+| 轮次 | 通过/总数 | 关键边界 |
+| --- | --- | --- |
+| R1 | 36/36 | 三套种子、幂等、校验、CRUD、版本冲突、SSE 契约 |
+| R2 | 20/20 | 顺序/并行、真实模型、部分失败、慢速并发上限、usage |
+| R3 | 18/18 | 监督者/交接、无效 JSON 回退、token/墙钟、取消、暂停、多实例 |
+| R4 | 16/16 | 权限、跨用户 403、工具边界、审批、窄屏/主题/键盘 |
+| R5 | 13/13 | 旧功能回归、8 并发、长稳、健康 |
+| **合计** | **103/103** | 两次失败修复后整体重跑 |
+
+进程级：运行中 SIGKILL 5170 → 租约过期 → 重启后 TeamRun/子运行 `interrupted` 且 `run_complete` 落库；重复终态操作 409。
+
+### 13.4 真实模型调用
+
+sequential 3 次调用 20.6s / 3,361 tokens；parallel 2 次 13.7s / 2,094 tokens；
+supervisor 5 次调用 + 2 次交接 20.4s / 5,055 tokens，均 completed 且有输出。
+真实小模型输出非法 memberId 时触发回退；无效 JSON 桩复验 `supervisor_decision_invalid`
+事件 3 条与回退交接，不与真实模型成功数据合并统计。
+
+### 13.5 本轮修复
+
+1. 非法 JSON 监督者现在落可观测 `error/supervisor_decision_invalid`。
+2. 显式选择已交接成员时回退到未使用成员，交接原因标记“编排器回退选择”，避免重复交接。
+3. 新增 `TeamSeedTests`；种子支持全新库、旧库补齐、重复执行 0 插入、用户改动保护。
+
+### 13.6 未验证
+
+真实厂商模型、小时级长稳、跨机数据库、群聊/辩论、嵌套团队、审批多作用域未计为通过。

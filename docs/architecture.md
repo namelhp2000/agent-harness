@@ -2338,6 +2338,11 @@ sequenceDiagram
 - 成员声明的工具/技能/MCP 必须是该 Agent 有效能力的子集，保存与运行前两次校验；
   执行期 `TeamToolBoundaryPolicy` 再次拒绝未声明工具；审批仍走 `ApprovalBroker`。
 - 审计写入 `ah_config_changes`（Kind=teams）：create/update/delete/run/cancel，含 actor、实例与摘要。
+- 内置团队种子（Seed order 45/46，`[IgnoreUpdateSeed]`）：
+  - `demo-supervisor`：lead(default) + researcher/coder，监督者+交接；
+  - `demo-sequential`：research(researcher) → writer(default) → reviewer(coder)；
+  - `demo-parallel`：三个 researcher worker 并行 fan-out/fan-in。
+  - 自然键为团队 `Id` 与 `TeamId|MemberId`；全新库插入 3/9，旧库只补缺失，重复执行 inserted=0，用户改动与 manual 同名团队不被覆盖；只定义不自动运行。详见 `docs/multi-agent-seeds.md`。
 
 ### 42.7 前端
 

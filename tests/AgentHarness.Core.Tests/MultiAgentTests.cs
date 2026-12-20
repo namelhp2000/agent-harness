@@ -1,4 +1,5 @@
 using AgentHarness.Core.MultiAgent;
+using System.Text.Json;
 
 namespace AgentHarness.Core.Tests;
 
@@ -438,6 +439,83 @@ public sealed class MultiAgentTests
     }
 
     [Fact]
+    public async Task Supervisor_DoesNotRepeatHandoffToUsedWorker()
+    {
+        var executor = new FakeExecutor((context, _) =>
+        {
+            if (context.Member.Role == TeamMemberRole.Supervisor)
+            {
+                return Task.FromResult(Completed(
+                    context,
+                    """{"action":"delegate","memberId":"worker-a","reason":"总是选 A","brief":"继续"}"""));
+            }
+
+            return Task.FromResult(Completed(context, "worker-" + context.Member.MemberId));
+        });
+        TeamDefinition team = new()
+        {
+            Id = "team-test",
+            Name = "重复交接",
+            Strategy = TeamStrategy.Supervisor,
+            FailurePolicy = TeamFailurePolicy.Continue,
+            MaxMembers = 4,
+            MaxConcurrency = 1,
+            MaxDepth = 1,
+            MaxTokens = 10_000,
+            MaxWallClockSeconds = 30,
+            MaxHandoffs = 3,
+            MaxRetries = 0,
+            SupervisorMemberId = "lead",
+            Enabled = true,
+            Members =
+            [
+                Member("lead", "supervisor", sort: 0),
+                Member("worker-a", sort: 10),
+                Member("worker-b", sort: 20),
+            ],
+        };
+
+        TeamRunResult result = await RunAsync(team, executor);
+
+        Assert.Equal(TeamRunStatus.Completed, result.Status);
+        Assert.Equal(2, result.Handoffs.Count);
+        Assert.Equal(2, result.Handoffs.Select(item => item.ToMemberId).Distinct(StringComparer.OrdinalIgnoreCase).Count());
+        Assert.Contains(result.Handoffs, item => item.ToMemberId == "worker-b");
+    }
+
+    [Fact]
+    public async Task Supervisor_InvalidJsonEmitsObservableFallbackEvent()
+    {
+        var observer = new RecordingObserver();
+        var executor = new FakeExecutor((context, _) => Task.FromResult(Completed(
+            context,
+            context.Member.Role == TeamMemberRole.Supervisor ? "不是 JSON 的建议" : "worker-result")));
+        TeamDefinition team = new()
+        {
+            Id = "team-test",
+            Name = "无效决策",
+            Strategy = TeamStrategy.Supervisor,
+            FailurePolicy = TeamFailurePolicy.Continue,
+            MaxMembers = 3,
+            MaxConcurrency = 1,
+            MaxDepth = 1,
+            MaxTokens = 10_000,
+            MaxWallClockSeconds = 30,
+            MaxHandoffs = 2,
+            MaxRetries = 0,
+            SupervisorMemberId = "lead",
+            Enabled = true,
+            Members = [Member("lead", "supervisor", sort: 0), Member("worker-a", sort: 10)],
+        };
+
+        TeamRunResult result = await RunAsync(team, executor, observer: observer);
+
+        Assert.Equal(TeamRunStatus.Completed, result.Status);
+        Assert.Contains(observer.Events, item => item.Type == "error" && item.Payload.Contains("supervisor_decision_invalid"));
+        Assert.Contains(result.Handoffs, item => item.Reason.Contains("回退", StringComparison.Ordinal));
+    }
+
+    [Fact]
     public async Task Supervisor_ParsesJsonDecisionAndFinishes()
     {
         int supervisorRuns = 0;
@@ -574,6 +652,29 @@ public sealed class MultiAgentTests
         {
             lock (this._gate) { this.Started.Add(context.Member.MemberId); }
             return this._handler(context, cancellationToken);
+        }
+    }
+
+    private sealed class RecordingObserver : ITeamRunObserver
+    {
+        public List<(string Type, string Payload)> Events { get; } = [];
+
+        public Task OnAgentQueuedAsync(TeamAgentResult result, string brief, CancellationToken cancellationToken = default)
+            => Task.CompletedTask;
+
+        public Task OnAgentStartedAsync(TeamAgentResult result, string brief, CancellationToken cancellationToken = default)
+            => Task.CompletedTask;
+
+        public Task OnAgentFinishedAsync(TeamAgentResult result, string brief, CancellationToken cancellationToken = default)
+            => Task.CompletedTask;
+
+        public Task OnHandoffAsync(TeamHandoff handoff, CancellationToken cancellationToken = default)
+            => Task.CompletedTask;
+
+        public Task OnEventAsync(string type, object payload, CancellationToken cancellationToken = default)
+        {
+            this.Events.Add((type, JsonSerializer.Serialize(payload)));
+            return Task.CompletedTask;
         }
     }
 

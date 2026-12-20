@@ -782,4 +782,17 @@ python3 scripts/e2e_full_chain.py --base http://localhost:5170
 
 群聊/辩论仅扩展点；嵌套团队工具未提供；跨实例逐 token delta 不广播；真实厂商模型、跨机共享库、
 小时级压力未验证。取舍与需用户决策项见设计文档第 12-13 节。
+
+### 27.6 种子与真实模型复验（2026-12-20）
+
+| 项 | 结果 |
+| --- | --- |
+| 内置团队种子 | 新增 3 套 / 9 成员；`[IgnoreUpdateSeed]`；全新库 3/9、旧库补 2/6、重复 inserted=0、用户改动保留 |
+| 种子单测 | `TeamSeedTests` 7 个；核心单测 142/142 |
+| 真实模型 | Ollama `qwen2.5:0.5b`；sequential 3 调用 / 20.6s / 3,361 tokens；parallel 2 调用 / 13.7s / 2,094 tokens；supervisor 5 调用 + 2 交接 / 20.4s / 5,055 tokens |
+| 无效 JSON | 桩返回非 JSON，落 `supervisor_decision_invalid` 事件并回退；不与真实模型成功数据合并 |
+| 重复交接 | 显式选择已用成员时回退到未使用成员，交接原因标注“编排器回退选择” |
+| 五轮 | 103/103；运行中 SIGKILL 后重启 `interrupted` + `run_complete` 落库 |
+| UI | 1440/1024/390/320、亮暗、键盘；无横向溢出、无控制台错误 |
+
 运行可见范围已确认（保持现状）：viewer 只能查看本人发起的团队运行。
