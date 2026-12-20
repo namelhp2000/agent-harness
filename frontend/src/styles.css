@@ -1311,7 +1311,7 @@ button, input, textarea { font-family: inherit; }
   color: var(--accent-strong-text);
 }
 .rail-child { padding-left: 22px; font-size: 12px; }
-.rail-item .el-icon, .rail-group-title .el-icon { color: var(--icon-muted); flex-shrink: 0; }
+.rail-item .el-icon, .rail-group-title .el-icon { color: var(--icon-muted); flex-shrink: 0; font-size: 13px; }
 .rail-label {
   min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
 }

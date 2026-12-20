@@ -1176,9 +1176,13 @@ public sealed class AuthService
         "^[a-z][a-z0-9._-]{0,63}$",
         RegexOptions.Compiled | RegexOptions.CultureInvariant);
 
+    /// <summary>
+    /// 页面组件白名单，必须覆盖全部种子页面（home/logs/notices/teams 缺一不可），
+    /// 否则编辑这些页面时后端会以“页面必须配置组件”拒绝保存，图标等字段也一并改不了。
+    /// </summary>
     private static readonly HashSet<string> PageComponents = new(StringComparer.OrdinalIgnoreCase)
     {
-        "chat", "config", "users", "menus", "roles", "maintenance", "profile",
+        "home", "chat", "teams", "config", "users", "menus", "roles", "maintenance", "logs", "notices", "profile",
     };
 
     /// <summary>

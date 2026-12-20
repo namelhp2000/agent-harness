@@ -409,6 +409,7 @@ const hostTabs = computed(() => tabs.value.filter((tab) => mountedKeys.value.inc
 watch(() => auth.menuTree, () => {
   if (!auth.token) return
   pruneTabs()
+  syncTabMeta()
   applyRoute()
 })
 
@@ -462,6 +463,25 @@ function pruneTabs() {
   tabs.value = next
   mountedKeys.value = mountedKeys.value.filter((key) => allowed.has(key))
   if (activeRemoved) activeKey.value = next[0]?.key || ''
+}
+
+/**
+ * 菜单被改名或换图标后，已打开页签的标题/图标同步为最新菜单定义，
+ * 避免页签停留在打开时的旧图标（权限过滤仍由 pruneTabs 负责）。
+ */
+function syncTabMeta() {
+  const byPath = new Map(routes.value.map((route) => [route.path, route]))
+  let changed = false
+  const next = tabs.value.map((tab) => {
+    const route = byPath.get(tab.key)
+    if (!route) return tab
+    const title = route.page.name
+    const icon = route.page.icon || ''
+    if (title === tab.title && icon === tab.icon) return tab
+    changed = true
+    return { ...tab, title, icon }
+  })
+  if (changed) tabs.value = next
 }
 
 onMounted(async () => {

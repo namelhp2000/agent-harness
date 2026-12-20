@@ -1,12 +1,9 @@
 <script setup lang="ts">
-import { computed, onMounted, reactive, ref } from 'vue'
+import { computed, nextTick, onMounted, reactive, ref } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
-import {
-  ChatDotRound, Coin, Connection, Cpu, DataAnalysis, Document, Folder, MagicStick,
-  Menu, Monitor, Setting, Tools, User, UserFilled,
-} from '@element-plus/icons-vue'
 import { api, ApiError } from '../api'
 import { refreshMe } from '../auth'
+import { iconCatalog, iconLabelOf, iconOf, isKnownIcon } from '../icons'
 import type { MenuNode, PermissionDef } from '../types'
 import PermissionButton from './PermissionButton.vue'
 import ListPager from './ListPager.vue'
@@ -41,21 +38,70 @@ const form = reactive({
   enabled: true,
 })
 
-const components = ['home', 'chat', 'config', 'users', 'menus', 'roles', 'maintenance', 'logs', 'notices', 'profile']
-const iconOptions = [
-  'ChatDotRound', 'Setting', 'Cpu', 'Coin', 'Tools', 'Connection', 'MagicStick',
-  'User', 'UserFilled', 'Monitor', 'Menu', 'DataAnalysis', 'Document', 'Folder',
-]
+const components = ['home', 'chat', 'config', 'teams', 'users', 'menus', 'roles', 'maintenance', 'logs', 'notices', 'profile']
 
 const typeLabel: Record<string, string> = { directory: '目录', page: '页面', button: '按钮' }
 const typeTag: Record<string, string> = { directory: 'warning', page: 'success', button: 'info' }
-const iconMap: Record<string, unknown> = {
-  ChatDotRound, Setting, Cpu, Coin, Tools, Connection, MagicStick, User, UserFilled, Monitor,
-  Menu, DataAnalysis, Document, Folder,
+
+/* 图标选择器：目录来自 src/icons.ts（与侧边栏/页签同一份），支持搜索与键盘操作。 */
+const iconPickerOpen = ref(false)
+const iconKeyword = ref('')
+const iconCursor = ref(-1)
+const iconSearchRef = ref<{ focus: () => void } | null>(null)
+const iconTriggerRef = ref<{ $el?: HTMLElement } | null>(null)
+
+const filteredIcons = computed(() => {
+  const keyword = iconKeyword.value.trim().toLowerCase()
+  if (!keyword) return iconCatalog
+  return iconCatalog.filter((item) => item.name.toLowerCase().includes(keyword) || item.label.includes(keyword))
+})
+
+/** 表单里的图标名是否未登记：未登记时运行时回退为 Setting，这里明确提示避免“看不出来”。 */
+const iconFallback = computed(() => Boolean(form.icon.trim()) && !isKnownIcon(form.icon.trim()))
+const iconCurrentLabel = computed(() => iconLabelOf(form.icon.trim()))
+
+function toggleIconPicker() {
+  if (iconPickerOpen.value) {
+    closeIconPicker()
+    return
+  }
+  iconPickerOpen.value = true
+  iconKeyword.value = ''
+  iconCursor.value = iconCatalog.findIndex((item) => item.name === form.icon.trim())
+  void nextTick(() => iconSearchRef.value?.focus())
 }
 
-function iconOf(row: PermissionDef) {
-  return iconMap[row.icon || ''] || Setting
+/** 关闭前先把焦点还给触发按钮：面板移除时不会把焦点丢到 body，键盘用户可继续操作。 */
+function closeIconPicker() {
+  iconTriggerRef.value?.$el?.focus()
+  iconPickerOpen.value = false
+}
+
+function pickIcon(name: string) {
+  form.icon = name
+  closeIconPicker()
+}
+
+/** 搜索框按键：上下移动候选、回车选中、Esc 关闭，避免只能用鼠标点。 */
+function onIconSearchKeydown(event: KeyboardEvent) {
+  const list = filteredIcons.value
+  if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+    event.preventDefault()
+    if (!list.length) return
+    const delta = event.key === 'ArrowDown' ? 1 : -1
+    iconCursor.value = (iconCursor.value + delta + list.length) % list.length
+  } else if (event.key === 'Enter') {
+    const index = iconCursor.value >= 0 && iconCursor.value < list.length ? iconCursor.value : 0
+    if (list[index]) {
+      event.preventDefault()
+      pickIcon(list[index].name)
+    }
+  } else if (event.key === 'Escape') {
+    // 只关闭图标选择器：阻止冒泡，避免同时把编辑弹窗一起关掉
+    event.preventDefault()
+    event.stopPropagation()
+    closeIconPicker()
+  }
 }
 
 const rows = computed<MenuRow[]>(() => {
@@ -102,6 +148,8 @@ function search() {
 }
 
 function resetForm(type: 'directory' | 'page' | 'button') {
+  iconPickerOpen.value = false
+  iconKeyword.value = ''
   form.code = ''
   form.name = ''
   form.type = type
@@ -132,6 +180,8 @@ function nextSort(parentCode: string) {
 }
 
 function openEdit(row: PermissionDef) {
+  iconPickerOpen.value = false
+  iconKeyword.value = ''
   editing.value = row
   form.code = row.code
   form.name = row.name
@@ -270,7 +320,12 @@ function fail(error: unknown) {
       <el-table-column label="名称" min-width="190">
         <template #default="{ row }">
           <span class="menu-name">
-            <el-icon v-if="row.icon"><component :is="iconOf(row)" /></el-icon>
+            <el-icon
+              v-if="row.icon" :class="{ 'is-unknown': !isKnownIcon(row.icon) }"
+              :title="`图标：${row.icon}${isKnownIcon(row.icon) ? `（${iconLabelOf(row.icon)}）` : '（未登记，回退为 Setting）'}`"
+            >
+              <component :is="iconOf(row.icon)" />
+            </el-icon>
             <span>{{ row.name }}</span>
             <el-tag v-if="row.isSystem" size="small" type="info" effect="plain">系统</el-tag>
           </span>
@@ -357,13 +412,58 @@ function fail(error: unknown) {
           </el-form-item>
         </template>
         <el-form-item label="图标">
-          <el-input v-model="form.icon" placeholder="Element Plus 图标名，如 Setting">
-            <template #append>
-              <el-select v-model="form.icon" placeholder="选择" style="width: 130px" clearable>
-                <el-option v-for="item in iconOptions" :key="item" :label="item" :value="item" />
-              </el-select>
-            </template>
-          </el-input>
+          <div class="icon-field">
+            <span
+              class="icon-preview" :class="{ 'is-empty': !form.icon.trim(), 'is-unknown': iconFallback }"
+              role="img"
+              :aria-label="form.icon.trim() ? `当前图标 ${form.icon.trim()}` : '未设置图标'"
+              :title="form.icon.trim() ? `当前图标：${form.icon.trim()}（${iconCurrentLabel}）` : '未设置图标'"
+            >
+              <el-icon :size="18"><component :is="iconOf(form.icon.trim())" /></el-icon>
+            </span>
+            <el-input
+              v-model="form.icon" class="icon-name" clearable maxlength="40"
+              placeholder="Element Plus 图标名，如 Grid" aria-label="图标名称"
+            />
+            <el-button
+              ref="iconTriggerRef" class="icon-pick-trigger"
+              :disabled="saving" :aria-expanded="iconPickerOpen" aria-haspopup="true"
+              aria-controls="menu-icon-picker" aria-label="打开图标选择器" title="从图标库中选择"
+              @click="toggleIconPicker"
+            >
+              {{ iconPickerOpen ? '收起图标' : '选择图标' }}
+            </el-button>
+          </div>
+          <div
+            v-if="iconPickerOpen" id="menu-icon-picker" class="icon-picker"
+            role="group" aria-label="图标选择器"
+          >
+            <el-input
+              ref="iconSearchRef" v-model="iconKeyword" size="small" clearable
+              placeholder="搜索图标名 / 别名" aria-label="搜索图标"
+              @keydown="onIconSearchKeydown"
+            />
+            <div class="icon-picker-grid" role="listbox" aria-label="可选图标">
+              <button
+                v-for="(item, index) in filteredIcons" :key="item.name" type="button" role="option"
+                class="icon-option"
+                :class="{ active: item.name === form.icon.trim(), cursor: index === iconCursor }"
+                :aria-selected="item.name === form.icon.trim()"
+                :aria-label="`${item.label} ${item.name}`" :title="`${item.name} · ${item.label}`"
+                @click="pickIcon(item.name)" @mouseenter="iconCursor = index"
+              >
+                <el-icon :size="18"><component :is="item.component" /></el-icon>
+                <span class="icon-option-label">{{ item.label }}</span>
+              </button>
+              <p v-if="!filteredIcons.length" class="icon-picker-empty">没有匹配的图标</p>
+            </div>
+            <p class="icon-picker-tip">共 {{ iconCatalog.length }} 个内置图标；未登记的名称运行时回退为 Setting</p>
+          </div>
+          <div class="icon-hint">
+            <span v-if="iconFallback" class="icon-warn">「{{ form.icon.trim() }}」未登记，将回退为 Setting</span>
+            <span v-else-if="form.icon.trim()">已选 {{ form.icon.trim() }}（{{ iconCurrentLabel }}）</span>
+            <span v-else>留空表示不显示图标</span>
+          </div>
         </el-form-item>
         <el-form-item label="排序">
           <el-input-number v-model="form.sort" :min="0" :max="100000" controls-position="right" />
@@ -394,5 +494,58 @@ function fail(error: unknown) {
 .admin-sub { margin-left: 8px; font-size: 12px; color: var(--muted); }
 .toolbar-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .menu-name { display: inline-flex; align-items: center; gap: 6px; }
+.menu-name .el-icon { color: var(--icon-muted); font-size: 13px; }
+.menu-name .el-icon.is-unknown { color: var(--warn); }
 .perm-code { font-family: var(--mono); font-size: 11px; color: var(--muted); }
+
+/* 图标字段：左侧预览（与侧边栏/页签同一图标源）+ 名称输入 + 图形选择器 */
+.icon-field { display: flex; align-items: center; gap: 8px; width: 100%; min-width: 0; }
+.icon-preview {
+  flex: 0 0 auto; display: grid; place-items: center;
+  width: 34px; height: 34px; border-radius: 9px;
+  border: 1px solid var(--line); background: var(--surface-solid-2);
+  color: var(--accent);
+}
+.icon-preview.is-empty { border-style: dashed; color: var(--muted-2); }
+.icon-preview.is-unknown { border-color: var(--warn); color: var(--warn); }
+.icon-name { flex: 1 1 120px; min-width: 0; }
+.icon-pick-trigger { flex: 0 0 auto; }
+.icon-hint { width: 100%; margin-top: 4px; font-size: 12px; color: var(--muted); }
+.icon-warn { color: var(--warn); }
+
+/* 窄屏（320/390）：预览与选择按钮一行，名称输入框换行占满，避免挤压或溢出 */
+@media (max-width: 480px) {
+  .icon-field { flex-wrap: wrap; }
+  .icon-name { order: 3; flex: 1 1 100%; }
+  .icon-pick-trigger { order: 2; margin-left: auto; }
+  .icon-picker-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+}
+
+.icon-picker {
+  display: flex; flex-direction: column; gap: 8px; width: 100%;
+  margin-top: 8px; padding: 10px;
+  border: 1px solid var(--line); border-radius: 10px;
+  background: var(--surface-solid-2);
+}
+.icon-picker-grid {
+  display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 6px;
+  max-height: 216px; overflow-y: auto; padding: 2px;
+}
+.icon-option {
+  display: flex; flex-direction: column; align-items: center; gap: 4px;
+  padding: 7px 4px; border-radius: 8px; cursor: pointer;
+  border: 1px solid var(--line); background: var(--surface-solid-2); color: var(--text-soft);
+  font-family: inherit; font-size: 11px; line-height: 1.2;
+}
+.icon-option:hover, .icon-option.cursor {
+  border-color: var(--accent); background: rgba(109, 124, 255, 0.1); color: var(--accent-strong-text);
+}
+.icon-option.active {
+  border-color: var(--accent); background: rgba(109, 124, 255, 0.16);
+  color: var(--accent-strong-text); font-weight: 600;
+}
+.icon-option:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.icon-option-label { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.icon-picker-empty { margin: 6px 0; font-size: 12px; color: var(--muted); text-align: center; }
+.icon-picker-tip { margin: 0; font-size: 11px; color: var(--muted); }
 </style>
