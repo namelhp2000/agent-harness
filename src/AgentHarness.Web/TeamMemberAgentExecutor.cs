@@ -198,6 +198,7 @@ public sealed class TeamMemberAgentExecutor : ITeamAgentExecutor
             }
 
             result.ChildSessionId = sessionEntry.Session.SessionId;
+            string childSessionId = sessionEntry.Session.SessionId;
             var sessionSink = new SessionEventSink(
                 draft => this._state.Sessions.EnqueueEvent(sessionEntry, draft),
                 this._state.ResolveToolCategory);
@@ -300,6 +301,72 @@ public sealed class TeamMemberAgentExecutor : ITeamAgentExecutor
                             });
                         break;
 
+                    // 反问与单智能体同构：团队事件流里给出问题与子会话 ID，
+                    // 前端据此渲染问题卡片，回答走 /api/sessions/{sessionId}/elicitations/{id}。
+                    case UserInputRequestedEvent asked:
+                        _ = this._manager.PersistEventAsync(
+                            this._runId,
+                            "user_input_required",
+                            new
+                            {
+                                runId = this._runId,
+                                agentRunId = context.AgentRunId,
+                                memberId = context.Member.MemberId,
+                                sessionId = childSessionId,
+                                id = asked.Id,
+                                title = asked.Title,
+                                source = asked.Source,
+                                callId = asked.CallId,
+                                timeoutSeconds = asked.TimeoutSeconds,
+                                question = asked.Question,
+                                questions = asked.Questions.Select(question => new
+                                {
+                                    id = question.Id,
+                                    question = question.Question,
+                                    type = question.Type,
+                                    options = question.Options.Select(option => new
+                                    {
+                                        value = option.Value,
+                                        label = option.Label,
+                                        description = option.Description,
+                                    }),
+                                    required = question.Required,
+                                    allowFreeText = question.AllowFreeText,
+                                    allowOther = question.AllowOther,
+                                }),
+                            });
+                        break;
+
+                    case UserInputResolvedEvent answered:
+                        _ = this._manager.PersistEventAsync(
+                            this._runId,
+                            "user_input_resolved",
+                            new
+                            {
+                                runId = this._runId,
+                                agentRunId = context.AgentRunId,
+                                memberId = context.Member.MemberId,
+                                sessionId = childSessionId,
+                                id = answered.Id,
+                                answer = answered.Answer,
+                            });
+                        break;
+
+                    case UserInputCancelledEvent cancelled:
+                        _ = this._manager.PersistEventAsync(
+                            this._runId,
+                            "user_input_cancelled",
+                            new
+                            {
+                                runId = this._runId,
+                                agentRunId = context.AgentRunId,
+                                memberId = context.Member.MemberId,
+                                sessionId = childSessionId,
+                                id = cancelled.Id,
+                                reason = cancelled.Reason,
+                            });
+                        break;
+
                     case WarningEvent warning:
                         this._manager.PublishTransient(
                             this._runId,
@@ -329,6 +396,17 @@ public sealed class TeamMemberAgentExecutor : ITeamAgentExecutor
                     ? (left <= TimeSpan.Zero ? TimeSpan.FromMilliseconds(1) : left)
                     : null,
                 CheckpointAsync = (_, token) => this._state.Sessions.SaveWithCheckpointAsync(sessionEntry, "team_agent", token),
+                // 团队子运行与单智能体共享同一套反问能力：成员缺信息时同样可以 ask_user，
+                // 问题通过团队事件流暴露给前端，回答走会话反问接口（子会话 owner 即运行发起人）。
+                Elicitation = this._state.Config.Elicitation.Enabled
+                    ? new ElicitationRunOptions
+                    {
+                        Broker = this._state.Elicitations,
+                        Preflight = false,
+                        Rules = HarnessRuntimeBuilder.BuildElicitationRules(this._state.Config),
+                        TimeoutSeconds = this._state.Config.Elicitation.TimeoutSeconds,
+                    }
+                    : null,
             };
 
             AgentResponse response = await runtime.Agent

@@ -1278,7 +1278,7 @@ app.MapPost("/api/sessions/{sessionId}/elicitations/{elicitationId}", async (
             return Results.Conflict(new { error = "该问题不属于当前会话。" });
         }
 
-        if (!CanAccessOwner(context, pending.OwnerUserId))
+        if (!CanModifyOwner(context, pending.OwnerUserId))
         {
             return Results.Json(new { error = "无权回答其他用户会话的问题。" }, statusCode: 403);
         }
@@ -1438,7 +1438,7 @@ app.MapPost("/api/sessions/{sessionId}/elicitations/{elicitationId}/dismiss", as
             return Results.Conflict(new { error = "该问题不属于当前会话。" });
         }
 
-        if (!CanAccessOwner(context, pending.OwnerUserId))
+        if (!CanModifyOwner(context, pending.OwnerUserId))
         {
             return Results.Json(new { error = "无权跳过其他用户会话的问题。" }, statusCode: 403);
         }
@@ -1498,7 +1498,7 @@ app.MapPost("/api/approvals/{callId}", async (string callId, ApprovalDecisionReq
     }
 
     state.Approvals.TryGetPending(callId, out PendingApproval? pending);
-    if (pending is not null && !CanAccessOwner(context, pending.OwnerUserId))
+    if (pending is not null && !CanModifyOwner(context, pending.OwnerUserId))
     {
         return Results.Json(new { error = "无权处理其他用户会话的审批。" }, statusCode: 403);
     }
@@ -2269,11 +2269,33 @@ static bool CanModifySession(HttpContext context, SessionEntry entry)
            string.Equals(owner, principal.User.Id, StringComparison.Ordinal);
 }
 
-/// <summary>已有归属的会话必须可访问；尚无归属的新会话允许当前用户认领。</summary>
+/// <summary>已有归属的会话：认领/续跑属于写操作，必须按 owner 严格判定，读范围（dataScope=all）不授予写权限。</summary>
 static bool CanClaimSession(HttpContext context, SessionEntry entry)
 {
     string? owner = entry.Session.StateBag.GetValue<string>("web_owner");
-    return string.IsNullOrEmpty(owner) || CanAccessSession(context, entry);
+    if (string.IsNullOrEmpty(owner))
+    {
+        return true;
+    }
+
+    return CanModifySession(context, entry);
+}
+
+/// <summary>写操作（回答反问、审批、跳过）按 owner 严格校验；读范围不放大写权限。</summary>
+static bool CanModifyOwner(HttpContext context, string? owner)
+{
+    if (string.IsNullOrEmpty(owner))
+    {
+        return true;
+    }
+
+    AuthPrincipal? principal = context.GetPrincipal();
+    if (principal is null || principal.IsAutomation)
+    {
+        return true;
+    }
+
+    return string.Equals(owner, principal.User.Id, StringComparison.Ordinal);
 }
 
 /// <summary>审批按所属会话的 owner 隔离；历史/自动化产生的无归属审批保持可见。</summary>

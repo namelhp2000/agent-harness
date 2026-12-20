@@ -57,9 +57,15 @@ public sealed class TeamRuntimeFactory
         HashSet<string> effective = new(StringComparer.OrdinalIgnoreCase);
         foreach (AITool tool in runtimeTools)
         {
-            if (declared is not null && !declared.Contains(tool.Name) && !mcpTools.Contains(tool.Name))
+            if (declared is not null && !declared.Contains(tool.Name))
             {
-                continue;
+                // 声明了 toolAllow 时，MCP 工具不得“顺带继承”：MCP 工具名会出现在 runtime.Tools 里，
+                // 若不额外要求显式 mcpAllow（或显式点名），只声明 read_file 的成员仍能调用继承来的
+                // MCP 写工具，等于成员白名单被静默放大。
+                if (!mcpTools.Contains(tool.Name) || allowedMcpServers is null)
+                {
+                    continue;
+                }
             }
 
             // 声明了技能（或继承技能）时，技能系统工具随技能一起放行，避免要求用户逐一声明内部工具名。

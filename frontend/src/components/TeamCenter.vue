@@ -101,7 +101,32 @@ const detail = ref<TeamRunDetail | null>(null)
 const activeRunId = ref('')
 const selectedAgentId = ref('')
 const liveOutputs = reactive<Record<string, string>>({})
-const timeline = ref<Array<{ type: string; at: string; title: string; detail?: string }>>([])
+interface TeamQuestion {
+  id: string
+  question: string
+  type?: string
+  options?: Array<{ value: string; label: string }>
+}
+
+interface TeamTimelineItem {
+  type: string
+  at: string
+  title: string
+  detail?: string
+  // 交接：同一 handoffId 会在 pending/accepted/completed 多次上报，按 ID 原地更新。
+  handoffId?: string
+  // 审批卡片
+  callId?: string
+  // 反问卡片
+  sessionId?: string
+  elicitationId?: string
+  questions?: TeamQuestion[]
+  answers?: Record<string, string | string[]>
+  resolved?: boolean
+}
+
+const timeline = ref<TeamTimelineItem[]>([])
+const handoffIndex: Record<string, number> = {}
 const lastSeq = ref(0)
 let streamAbort: AbortController | null = null
 let pollTimer: number | null = null
@@ -112,6 +137,7 @@ const canCreate = computed(() => can('teams.create'))
 const canEdit = computed(() => can('teams.edit'))
 const canDelete = computed(() => can('teams.delete'))
 const canRun = computed(() => can('teams.run'))
+const canApprove = computed(() => can('chat.approve'))
 const canCancel = computed(() => can('teams.cancel'))
 
 const activeAgents = computed(() => detail.value?.agents ?? [])
@@ -560,7 +586,7 @@ function handleEvent(event: string, data: any) {
       })
       break
     case 'handoff':
-      timeline.value.push({ type: 'handoff', at, title: `${data.fromMemberId} → ${data.toMemberId}`, detail: data.reason })
+      upsertHandoff(data, at)
       void refreshDetail()
       break
     case 'task_complete':
@@ -568,8 +594,43 @@ function handleEvent(event: string, data: any) {
       void refreshDetail()
       break
     case 'approval_required':
-      timeline.value.push({ type: 'approval', at, title: `${data.memberId} 等待审批：${data.name}`, detail: data.argumentsPreview })
+      timeline.value.push({ type: 'approval', at, title: `${data.memberId} 等待审批：${data.name}`, detail: data.argumentsPreview, callId: data.callId })
       break
+    case 'approval_decided': {
+      const target = [...timeline.value].reverse().find(item => item.type === 'approval' && item.callId === data.callId)
+      if (target) {
+        target.resolved = true
+        target.detail = `${data.approved ? '已批准' : '已拒绝'} · ${target.detail || ''}`
+      }
+      break
+    }
+    case 'user_input_required':
+      timeline.value.push({
+        type: 'ask', at,
+        title: `${data.memberId} 需要补充信息${data.title ? `：${data.title}` : ''}`,
+        detail: data.question || (data.questions || []).map((q: TeamQuestion) => q.question).join('；'),
+        sessionId: data.sessionId,
+        elicitationId: data.id,
+        questions: data.questions || [],
+        answers: {},
+      })
+      break
+    case 'user_input_resolved': {
+      const target = [...timeline.value].reverse().find(item => item.type === 'ask' && item.elicitationId === data.id)
+      if (target) {
+        target.resolved = true
+        target.detail = `已回答：${data.answer || ''}`
+      }
+      break
+    }
+    case 'user_input_cancelled': {
+      const target = [...timeline.value].reverse().find(item => item.type === 'ask' && item.elicitationId === data.id)
+      if (target) {
+        target.resolved = true
+        target.detail = `问题已取消：${data.reason || ''}`
+      }
+      break
+    }
     case 'team_budget_warning':
     case 'warning':
       timeline.value.push({ type: 'warn', at, title: data.message || `预算提示：${data.kind}`, detail: `${data.used ?? ''}/${data.limit ?? ''}` })
@@ -670,6 +731,72 @@ async function resumeRun() {
     await api.resumeTeamRun(activeRunId.value)
     ElMessage.success('已恢复')
     await refreshDetail()
+  } catch (error) { ElMessage.error(readError(error)) }
+}
+
+/** 交接会按 pending/accepted/completed 多次上报，同一 handoffId 原地更新，避免时间线重复。 */
+function upsertHandoff(data: any, at: string) {  const title = `${data.fromMemberId} → ${data.toMemberId}`
+  const detail = `${handoffStatusText(data.status || 'pending')}${data.reason ? ` · ${data.reason}` : ''}`
+  const existing = handoffIndex[data.handoffId]
+  if (existing !== undefined && timeline.value[existing]) {
+    timeline.value[existing].title = title
+    timeline.value[existing].detail = detail
+    return
+  }
+  timeline.value.push({ type: 'handoff', at, title, detail, handoffId: data.handoffId })
+  handoffIndex[data.handoffId] = timeline.value.length - 1
+}
+
+async function decideApprovalItem(item: TeamTimelineItem, approved: boolean) {
+  if (!item.callId || item.resolved) return
+  try {
+    await api.decideApproval(item.callId, approved, 'once')
+    item.resolved = true
+    item.detail = `${approved ? '已批准' : '已拒绝'} · ${item.detail || ''}`
+    ElMessage.success(approved ? '已批准该工具调用' : '已拒绝该工具调用')
+  } catch (error) { ElMessage.error(readError(error)) }
+}
+
+/** 团队内反问：按题目把选项/文本组装成 answers 契约，走会话反问接口唤醒成员。 */
+function setAnswer(item: TeamTimelineItem, questionId: string, value: string | string[]) {
+  if (!item.answers) item.answers = {}
+  item.answers[questionId] = value
+}
+
+async function answerQuestion(item: TeamTimelineItem) {
+  if (!item.sessionId || !item.elicitationId || item.resolved) return
+  const questions = item.questions || []
+  const answers = questions.map(question => {
+    const value = item.answers?.[question.id]
+    if (Array.isArray(value)) {
+      return { questionId: question.id, answer: '', selected: value }
+    }
+    const text = (value || '').trim()
+    return { questionId: question.id, answer: question.options?.length ? '' : text, selected: question.options?.length && text ? [text] : [] }
+  })
+  if (!answers.length) {
+    ElMessage.warning('没有可回答的问题')
+    return
+  }
+  try {
+    await api.answerElicitation(item.sessionId, item.elicitationId, {
+      answers,
+      answer: '',
+      selected: [],
+      dismissed: false,
+    })
+    item.resolved = true
+    item.detail = '已回答，成员继续执行'
+    ElMessage.success('已提交回答')
+  } catch (error) { ElMessage.error(readError(error)) }
+}
+
+async function dismissQuestion(item: TeamTimelineItem) {
+  if (!item.sessionId || !item.elicitationId || item.resolved) return
+  try {
+    await api.dismissElicitation(item.sessionId, item.elicitationId)
+    item.resolved = true
+    item.detail = '已跳过该问题（成员按默认继续）'
   } catch (error) { ElMessage.error(readError(error)) }
 }
 
@@ -1245,9 +1372,36 @@ function readError(error: unknown) {
               <div class="timeline">
                 <div v-for="(item, index) in timeline.slice(-120)" :key="index" class="timeline-item" :class="item.type">
                   <span class="timeline-dot" />
-                  <div>
+                  <div class="timeline-body">
                     <div class="timeline-title">{{ item.title }}</div>
                     <div v-if="item.detail" class="muted timeline-detail">{{ item.detail }}</div>
+                    <div v-if="item.type === 'approval' && !item.resolved" class="timeline-actions">
+                      <el-button size="small" type="primary" :disabled="!canApprove" @click="decideApprovalItem(item, true)">批准</el-button>
+                      <el-button size="small" :disabled="!canApprove" @click="decideApprovalItem(item, false)">拒绝</el-button>
+                    </div>
+                    <div v-if="item.type === 'ask' && !item.resolved" class="ask-form">
+                      <div v-for="question in item.questions" :key="question.id" class="ask-row">
+                        <div class="ask-label">{{ question.question }}</div>
+                        <el-select
+                          v-if="question.options && question.options.length"
+                          :model-value="item.answers?.[question.id]"
+                          size="small" :multiple="question.type === 'multi'" placeholder="请选择"
+                          @update:model-value="(value: any) => setAnswer(item, question.id, value)"
+                        >
+                          <el-option v-for="option in question.options" :key="option.value" :label="option.label" :value="option.value" />
+                        </el-select>
+                        <el-input
+                          v-else
+                          :model-value="String(item.answers?.[question.id] ?? '')"
+                          size="small" placeholder="请输入回答"
+                          @update:model-value="(value: any) => setAnswer(item, question.id, value)"
+                        />
+                      </div>
+                      <div class="timeline-actions">
+                        <el-button size="small" type="primary" @click="answerQuestion(item)">提交回答</el-button>
+                        <el-button size="small" @click="dismissQuestion(item)">跳过</el-button>
+                      </div>
+                    </div>
                   </div>
                 </div>
                 <div v-if="!timeline.length" class="muted empty-hint">事件会在开始后出现。</div>
@@ -1307,6 +1461,11 @@ function readError(error: unknown) {
 .timeline-item.handoff .timeline-dot { background: #7c3aed; }
 .timeline-title { font-size: 12px; }
 .timeline-detail { font-size: 11.5px; word-break: break-word; }
+.timeline-body { min-width: 0; display: flex; flex-direction: column; gap: 4px; }
+.timeline-actions { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 2px; }
+.ask-form { display: flex; flex-direction: column; gap: 6px; border: 1px solid var(--line); border-radius: 8px; padding: 8px; margin-top: 4px; }
+.ask-row { display: flex; flex-direction: column; gap: 4px; }
+.ask-label { font-size: 12px; color: var(--text-soft); }
 .empty-hint { font-size: 12px; padding: 8px; }
 .mobile-list { display: flex; flex-direction: column; gap: 10px; }
 .mobile-card {
