@@ -10,7 +10,7 @@ const props = defineProps<{
   showReasoning: boolean
   /** 本轮仍在流式输出的最后一条消息：思考区自动展开。 */
   live: boolean
-  /** 是否允许「从此处重试」（历史回放的用户消息、且当前没有运行）。 */
+  /** 是否允许「编辑重发」（历史回放的用户消息、且当前没有运行）。 */
   canRetry?: boolean
 }>()
 
@@ -95,8 +95,8 @@ function formatBytes(bytes?: number | null) {
         </button>
         <button
           v-if="isUser && canRetry" type="button" class="msg-action msg-retry"
-          aria-label="从此处重试：删除此消息之后的历史并重新发送" @click="emit('retry')"
-        >从此处重试</button>
+          aria-label="编辑重发：截断这条消息之后的历史并重新发送（原历史保存为分支）" @click="emit('retry')"
+        >编辑重发</button>
       </div>
     </div>
   </div>

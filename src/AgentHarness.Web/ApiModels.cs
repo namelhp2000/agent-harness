@@ -118,7 +118,9 @@ public sealed record RunStatsDto(
 public sealed record ChatUiInfoDto(
     bool ShowTokenUsage,
     bool ShowRunStats,
-    bool CollapseToolDetails);
+    bool CollapseToolDetails,
+    bool ApprovalKeyboardShortcuts = true,
+    int StreamIdleTimeoutSeconds = 45);
 
 public sealed record SessionDetailDto(
     string SessionId,
@@ -129,7 +131,16 @@ public sealed record SessionDetailDto(
     long TokenEstimate,
     IReadOnlyList<TimelineItemDto> Items,
     FileRollbackDto? Rollback = null,
-    PendingElicitationState? PendingElicitation = null);
+    PendingElicitationState? PendingElicitation = null,
+    IReadOnlyList<SessionBranchDto>? Branches = null);
+
+/// <summary>会话分支：编辑重发/切换时保存的历史快照（只含元数据，正文在服务端）。</summary>
+public sealed record SessionBranchDto(
+    string Id,
+    string Label,
+    int Anchor,
+    int MessageCount,
+    DateTimeOffset CreatedAt);
 
 public sealed record ToolInfoDto(
     string Name,

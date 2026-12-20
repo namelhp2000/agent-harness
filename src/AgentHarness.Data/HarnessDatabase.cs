@@ -24,7 +24,7 @@ public sealed record TransactionProbeResult(bool RolledBack, bool Committed, int
 /// </summary>
 public sealed class HarnessDatabase : IDisposable
 {
-    public const int SchemaVersion = 21;
+    public const int SchemaVersion = 22;
 
     private static readonly Regex PasswordPattern = new(
         @"(?i)\b(password|pwd)\s*=\s*[^;]*",
@@ -174,6 +174,7 @@ public sealed class HarnessDatabase : IDisposable
             typeof(NotificationEntity),
             typeof(NotificationReadEntity),
             typeof(BackgroundTaskEntity),
+            typeof(SessionBranchEntity),
             typeof(DictTypeEntity),
             typeof(DictItemEntity),
             typeof(SystemParameterEntity));
@@ -279,7 +280,31 @@ public sealed class HarnessDatabase : IDisposable
             this.BackfillVersion21();
         }
 
+        // v22：会话分支快照表上线（编辑重发/分支切换），旧会话无需回填。
+        if (previousVersion < 22)
+        {
+            this.Log?.Invoke("数据库已升级到 schema v22：会话分支快照表已就绪。");
+        }
+
         this.SetMeta("schema.version", SchemaVersion.ToString());
+    }
+
+    /// <summary>读取配置版本号（多实例轮询热重载用）；不存在时返回 0。</summary>
+    public async Task<long> GetConfigVersionAsync()
+    {
+        string? value = await this.GetMetaAsync("config.version").ConfigureAwait(false);
+        return long.TryParse(value, out long version) ? version : 0;
+    }
+
+    /// <summary>
+    /// 递增配置版本号。写操作串行度低，采用读改写；多实例极端并发下可能少记一次，
+    /// 但下一次配置变更仍会被轮询发现，不影响最终一致性。
+    /// </summary>
+    public async Task<long> BumpConfigVersionAsync()
+    {
+        long next = await this.GetConfigVersionAsync().ConfigureAwait(false) + 1;
+        this.SetMeta("config.version", next.ToString(System.Globalization.CultureInfo.InvariantCulture));
+        return next;
     }
 
     /// <summary>

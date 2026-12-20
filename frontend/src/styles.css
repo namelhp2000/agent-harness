@@ -1883,3 +1883,99 @@ button, input, textarea { font-family: inherit; }
   .config-toolbar .toolbar-actions .el-button { flex: 1 1 auto; }
   .mcp-error-inline { display: block; }
 }
+
+/* ---------------- 虚拟列表 / 分支 / 查找 / 审批键盘 ---------------- */
+
+.vlist { display: flex; flex-direction: column; width: 100%; }
+/* flow-root：让消息自身的 margin-bottom 计入行高，前缀和测量才准确。 */
+.vlist-row { display: flow-root; width: 100%; }
+.vlist-spacer { width: 100%; flex: none; }
+
+.branch-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 0 0 10px;
+  padding: 6px 10px;
+  border: 1px solid rgba(109, 124, 255, 0.28);
+  border-radius: 10px;
+  background: rgba(109, 124, 255, 0.08);
+  font-size: 12px;
+  color: var(--muted);
+}
+.branch-title { color: var(--text); font-weight: 600; }
+.branch-select { width: 210px; }
+.branch-busy { color: var(--accent-soft); }
+
+.chat-head-find {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  margin-left: 8px;
+  border: 1px solid rgba(148, 163, 184, 0.28);
+  border-radius: 8px;
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+}
+.chat-head-find:hover, .chat-head-find[aria-expanded="true"] { color: var(--accent-soft); border-color: rgba(109, 124, 255, 0.45); }
+
+.find-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 0 0 12px;
+  padding: 6px 10px;
+  border: 1px solid rgba(148, 163, 184, 0.24);
+  border-radius: 10px;
+  background: var(--surface, rgba(15, 23, 42, 0.55));
+}
+.find-input {
+  flex: 1;
+  min-width: 0;
+  border: none;
+  outline: none;
+  background: transparent;
+  color: var(--text);
+  font-size: 13px;
+}
+.find-count { font-size: 12px; color: var(--muted); white-space: nowrap; }
+.find-btn {
+  border: 1px solid rgba(148, 163, 184, 0.28);
+  border-radius: 6px;
+  background: transparent;
+  color: var(--muted);
+  font-size: 12px;
+  padding: 2px 8px;
+  cursor: pointer;
+}
+.find-btn:hover:not(:disabled) { color: var(--accent-soft); border-color: rgba(109, 124, 255, 0.45); }
+.find-btn:disabled { opacity: 0.5; cursor: not-allowed; }
+
+.approval-key-hint {
+  margin-bottom: 8px;
+  font-size: 12px;
+  color: var(--muted);
+  text-align: left;
+}
+.approval-actions { display: flex; justify-content: flex-end; flex-wrap: wrap; gap: 8px; }
+.approval-key {
+  display: inline-block;
+  min-width: 16px;
+  margin-right: 6px;
+  padding: 0 3px;
+  border-radius: 4px;
+  border: 1px solid rgba(148, 163, 184, 0.35);
+  font-size: 11px;
+  line-height: 15px;
+  color: var(--muted);
+}
+.el-button.is-key-selected { border-color: var(--accent-soft) !important; box-shadow: 0 0 0 2px rgba(109, 124, 255, 0.25); }
+.el-button.is-armed { border-color: var(--warn) !important; box-shadow: 0 0 0 2px rgba(245, 158, 11, 0.35); }
+
+@media (max-width: 720px) {
+  .branch-bar { flex-wrap: wrap; }
+  .branch-select { width: 100%; }
+}

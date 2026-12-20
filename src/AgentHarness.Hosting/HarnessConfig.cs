@@ -922,6 +922,11 @@ public sealed class WebSettings
 
     /// <summary>对话页展示开关（前端按 meta.chatUi 渲染，关闭时不下发空面板）。</summary>
     public ChatUiSettings Chat { get; set; } = new();
+
+    /// <summary>
+    /// 多实例配置轮询间隔（秒）。0 表示关闭；数据库中的配置版本变化且本实例无运行中会话时自动热重载。
+    /// </summary>
+    public int ConfigWatchSeconds { get; set; } = 5;
 }
 
 /// <summary>对话页内容展示开关：只影响展示，不改变后端采集与持久化。</summary>
@@ -935,6 +940,15 @@ public sealed class ChatUiSettings
 
     /// <summary>工具卡片明细默认折叠（展开后查看参数与结果）。</summary>
     public bool CollapseToolDetails { get; set; } = true;
+
+    /// <summary>
+    /// 审批弹窗键盘快捷键：数字键只高亮选项，Enter 需二次确认，Esc 取消（按拒绝处理）。
+    /// 输入框/文本域/富文本聚焦或输入法组合期间不响应，避免误触放行。
+    /// </summary>
+    public bool ApprovalKeyboardShortcuts { get; set; } = true;
+
+    /// <summary>SSE 空闲超时（秒）：超过该时间没有任何事件视为断流，前端中止并核对终态。</summary>
+    public int StreamIdleTimeoutSeconds { get; set; } = 45;
 }
 
 public sealed class MessageInjectionSettings

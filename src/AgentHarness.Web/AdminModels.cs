@@ -342,4 +342,4 @@ public sealed record AdminMutationResult(
 /// <summary>重新种子请求：confirm 必须为 true；force 还需要 confirmText=RESEED。</summary>
 public sealed record SeedRunRequest(string? Mode, bool? Confirm, string? ConfirmText, string? Profile);
 
-public sealed record AdminReloadRequest(bool? Seeds, bool? ValidateOnly);
+public sealed record AdminReloadRequest(bool? Seeds, bool? ValidateOnly, bool? Force = null);

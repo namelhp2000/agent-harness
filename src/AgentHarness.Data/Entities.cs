@@ -474,6 +474,35 @@ public sealed class BackgroundTaskEntity
     public DateTime UpdatedAt { get; set; } = DateTime.UtcNow;
 }
 
+/// <summary>
+/// 会话分支快照：编辑重发/切换分支时保存被截断的一段历史（整段会话 payload）。
+/// 只保存快照，不改变会话主表；切换时把快照恢复为当前历史。
+/// </summary>
+[SugarTable("ah_session_branches", "会话分支快照")]
+public sealed class SessionBranchEntity
+{
+    [SugarColumn(ColumnName = nameof(Id), Length = 64, IsPrimaryKey = true, ColumnDescription = "分支 ID（br-开头）")]
+    public string Id { get; set; } = string.Empty;
+
+    [SugarColumn(ColumnName = nameof(SessionId), Length = 64, ColumnDescription = "会话 ID")]
+    public string SessionId { get; set; } = string.Empty;
+
+    [SugarColumn(ColumnName = nameof(Label), Length = 120, ColumnDescription = "分支标签")]
+    public string Label { get; set; } = string.Empty;
+
+    [SugarColumn(ColumnName = nameof(Anchor), ColumnDescription = "分支起点（历史下标）")]
+    public int Anchor { get; set; }
+
+    [SugarColumn(ColumnName = nameof(MessageCount), ColumnDescription = "分支包含的消息数")]
+    public int MessageCount { get; set; }
+
+    [SugarColumn(ColumnName = nameof(Payload), ColumnDataType = "TEXT", ColumnDescription = "会话 payload（AgentSessionSerializer JSON）")]
+    public string Payload { get; set; } = string.Empty;
+
+    [SugarColumn(ColumnName = nameof(CreatedAt), ColumnDescription = "创建时间（UTC）")]
+    public DateTime CreatedAt { get; set; } = DateTime.UtcNow;
+}
+
 /// <summary>元数据表：schema 版本与各类配置的 seed 标记。</summary>
 [SugarTable("ah_meta", "元数据")]
 public sealed class MetaEntity

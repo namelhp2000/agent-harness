@@ -4,7 +4,7 @@ import type {
   AdminSandbox,
   MenuCatalogResponse,
   MenuNode, Meta, MutationResult, McpTestResult, McpImportPreview, ModelTestResult, NotificationItem, NotificationPage, AnnouncementInput, PermissionDef, RolePreview,
-  SessionDetail, SessionSummary, SkillBindingMigration,
+  SessionDetail, SessionSummary, SessionBranch, SkillBindingMigration,
   SkillCatalogItem, SlashCommand,
   SkillConflict, SkillDetail, SkillFileContent, SkillIntegrationSource, SkillPreviewResult, SkillTreeNode,
   LogPage, ErrorLogEntry, OperationLogEntry, LogCenterStats,
@@ -303,6 +303,13 @@ export const api = {
   /** 消息级重放：把历史截断到指定用户消息之前（含该消息），随后由前端重发。 */
   rewindSession: (id: string, historyIndex: number) =>
     request<SessionDetail>(`/api/sessions/${encodeURIComponent(id)}/rewind`, json({ historyIndex })),
+  /** 分支列表（编辑重发/切换后生成的历史快照）。 */
+  sessionBranches: (id: string) =>
+    request<{ branches: SessionBranch[] }>(`/api/sessions/${encodeURIComponent(id)}/branches`),
+  /** 切换分支：先把当前历史存为分支，再恢复目标分支。 */
+  switchBranch: (id: string, branchId: string) =>
+    request<{ switchedTo?: string; session: SessionDetail }>(
+      `/api/sessions/${encodeURIComponent(id)}/branches/${encodeURIComponent(branchId)}/switch`, { method: 'POST' }),
   sessionCheckpoints: (id: string) =>
     request<{ sessionId: string; checkpoints: { id: string; at: string; messageCount: number; reason: string }[] }>(
       `/api/sessions/${encodeURIComponent(id)}/checkpoints`),

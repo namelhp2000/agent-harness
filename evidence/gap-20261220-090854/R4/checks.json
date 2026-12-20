@@ -1,0 +1,72 @@
+[
+  {
+    "name": "R4 重启后 admin 可登录",
+    "status": "PASS",
+    "detail": "HTTP 200"
+  },
+  {
+    "name": "R4 重启后会话历史保留",
+    "status": "PASS",
+    "detail": "before=4, after=4"
+  },
+  {
+    "name": "R4 重启后分支目录保留",
+    "status": "PASS",
+    "detail": "before=1, after=1"
+  },
+  {
+    "name": "R4 损坏分支切换被 409 拒绝",
+    "status": "PASS",
+    "detail": "HTTP 409 {'error': '分支快照损坏，已保留当前会话。'}"
+  },
+  {
+    "name": "R4 损坏分支不影响当前会话",
+    "status": "PASS",
+    "detail": "messageCount=4"
+  },
+  {
+    "name": "R4 重启后 2100 条历史可打开",
+    "status": "PASS",
+    "detail": "total=2100"
+  },
+  {
+    "name": "R4 主实例创建共享配置",
+    "status": "PASS",
+    "detail": "HTTP 200"
+  },
+  {
+    "name": "R4 第二实例轮询到配置变更",
+    "status": "PASS",
+    "detail": "25s 内可见 r4-shared"
+  },
+  {
+    "name": "R4 第二实例可正常服务",
+    "status": "PASS",
+    "detail": "HTTP 200"
+  },
+  {
+    "name": "R4 运行中普通重载不应用（保留运行）",
+    "status": "PASS",
+    "detail": "HTTP 200, applied=False"
+  },
+  {
+    "name": "R4 运行中强制重载成功",
+    "status": "PASS",
+    "detail": "HTTP 200, applied=True"
+  },
+  {
+    "name": "R4 强制重载后审批弹窗清理",
+    "status": "PASS",
+    "detail": ""
+  },
+  {
+    "name": "R4 required MCP 失败自动回滚",
+    "status": "PASS",
+    "detail": "HTTP 400, rolledBack=True"
+  },
+  {
+    "name": "R4 回滚后无残留 MCP 配置",
+    "status": "PASS",
+    "detail": "servers=9"
+  }
+]

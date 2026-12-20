@@ -69,7 +69,11 @@ public static partial class AdminApi
         {
             try
             {
-                return Results.Ok(await state.ConfigReload.ApplyEffectiveAsync("配置已重新加载", null));
+                // force=true：先取消运行中的会话再重载（超长会话/运维场景）；默认仍拒绝。
+                return Results.Ok(await state.ConfigReload.ApplyEffectiveAsync(
+                    request?.Force == true ? "配置已强制重新加载（运行中会话已取消）" : "配置已重新加载",
+                    null,
+                    force: request?.Force == true));
             }
             catch (InvalidOperationException ex)
             {

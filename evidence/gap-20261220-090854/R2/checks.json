@@ -1,0 +1,67 @@
+[
+  {
+    "name": "R2 内置三角色存在",
+    "status": "PASS",
+    "detail": "roles=['admin', 'operator', 'viewer']"
+  },
+  {
+    "name": "R2 创建 operator 用户",
+    "status": "PASS",
+    "detail": "HTTP 200"
+  },
+  {
+    "name": "R2 创建 viewer 用户",
+    "status": "PASS",
+    "detail": "HTTP 200"
+  },
+  {
+    "name": "R2 operator/viewer 可登录",
+    "status": "PASS",
+    "detail": "viewer=200, operator=200"
+  },
+  {
+    "name": "R2 存在可测的他人会话",
+    "status": "PASS",
+    "detail": "sid=97ea32a9d6c7"
+  },
+  {
+    "name": "R2 viewer 可只读浏览他人分支（数据权限 all）",
+    "status": "PASS",
+    "detail": "HTTP 200"
+  },
+  {
+    "name": "R2 viewer 切换他人分支被拒绝",
+    "status": "PASS",
+    "detail": "HTTP 403"
+  },
+  {
+    "name": "R2 viewer 强制重载被拒绝",
+    "status": "PASS",
+    "detail": "HTTP 403"
+  },
+  {
+    "name": "R2 viewer 审批接口被拒绝",
+    "status": "PASS",
+    "detail": "HTTP 403"
+  },
+  {
+    "name": "R2 viewer 审批按钮全部禁用",
+    "status": "PASS",
+    "detail": "[True, True, True, True]"
+  },
+  {
+    "name": "R2 viewer 快捷键不能绕过权限",
+    "status": "PASS",
+    "detail": "数字键 1-4 选择，Enter 二次确认，Esc 取消（按拒绝处理）"
+  },
+  {
+    "name": "R2 operator 可审批工具调用",
+    "status": "PASS",
+    "detail": ""
+  },
+  {
+    "name": "R2 配置写操作有审计记录",
+    "status": "PASS",
+    "detail": "HTTP 200, actions=['agent.create']"
+  }
+]

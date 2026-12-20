@@ -71,9 +71,40 @@ public sealed class WebHostState : IAsyncDisposable
     private HarnessConfig _config;
     private BackgroundAgentManager? _backgroundAgents;
     private RuntimeApplyStatus? _lastApply;
+    private long _configVersion;
 
     /// <summary>最近一次配置应用到运行时的结果；从未应用时为 null（启动加载不算一次显式应用）。</summary>
     public RuntimeApplyStatus? LastApply => Volatile.Read(ref this._lastApply);
+
+    /// <summary>本实例已知的配置版本号；多实例轮询用它与数据库比较。</summary>
+    public long ConfigVersion => Interlocked.Read(ref this._configVersion);
+
+    /// <summary>启动时读取数据库中的配置版本（无数据库时为 0）。</summary>
+    public async Task InitializeConfigVersionAsync(CancellationToken cancellationToken = default)
+    {
+        if (this._database is null)
+        {
+            return;
+        }
+
+        Interlocked.Exchange(ref this._configVersion, await this._database.GetConfigVersionAsync().ConfigureAwait(false));
+    }
+
+    /// <summary>配置写操作成功后递增数据库版本，供其他实例轮询发现。</summary>
+    public async Task<long> BumpConfigVersionAsync(CancellationToken cancellationToken = default)
+    {
+        if (this._database is null)
+        {
+            return 0;
+        }
+
+        long version = await this._database.BumpConfigVersionAsync().ConfigureAwait(false);
+        Interlocked.Exchange(ref this._configVersion, version);
+        return version;
+    }
+
+    /// <summary>外部实例写入的版本已在本地应用：只更新已知版本，不再回写数据库。</summary>
+    public void MarkConfigVersion(long version) => Interlocked.Exchange(ref this._configVersion, version);
 
     private WebHostState(
         HarnessConfig config,
@@ -456,15 +487,30 @@ public sealed class WebHostState : IAsyncDisposable
     /// 有运行中的会话时拒绝重载，避免中断正在进行的工具调用。
     /// </summary>
     public Task ReloadAsync(CancellationToken cancellationToken = default)
-        => this.ApplyConfigAndReloadAsync(this._config, cancellationToken);
+        => this.ApplyConfigAndReloadAsync(this._config, force: false, cancellationToken);
 
 
-    /// <summary>应用一份新的生效配置并重建运行时；重建失败时保留旧配置与运行时。</summary>
-    public async Task ApplyConfigAndReloadAsync(HarnessConfig config, CancellationToken cancellationToken = default)
+    /// <summary>
+    /// 应用一份新的生效配置并重建运行时；重建失败时保留旧配置与运行时。
+    /// force=true 时先取消运行中的会话（等待其释放，最多 5 秒），用于超长会话/运维强制重载。
+    /// </summary>
+    public async Task ApplyConfigAndReloadAsync(
+        HarnessConfig config,
+        bool force = false,
+        CancellationToken cancellationToken = default)
     {
         await this._reloadGate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
+            if (force && this.Sessions.AnyRunning)
+            {
+                this.Sessions.CancelAllRuns(RunTerminationReasons.UserCancel);
+                for (int i = 0; i < 50 && this.Sessions.AnyRunning; i++)
+                {
+                    await Task.Delay(100, cancellationToken).ConfigureAwait(false);
+                }
+            }
+
             if (this.Sessions.AnyRunning)
             {
                 throw new InvalidOperationException("存在运行中的会话，请停止后再应用配置。");
@@ -802,7 +848,9 @@ public sealed class WebHostState : IAsyncDisposable
                 new ChatUiInfoDto(
                     this.Config.Web.Chat.ShowTokenUsage,
                     this.Config.Web.Chat.ShowRunStats,
-                    this.Config.Web.Chat.CollapseToolDetails),
+                    this.Config.Web.Chat.CollapseToolDetails,
+                    this.Config.Web.Chat.ApprovalKeyboardShortcuts,
+                    this.Config.Web.Chat.StreamIdleTimeoutSeconds),
                 projectRules is { Count: > 0 } ? projectRules : null,
                 repoMap,
                 hooksInfo,

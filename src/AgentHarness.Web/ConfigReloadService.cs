@@ -1,3 +1,4 @@
+using AgentHarness.Core.Diagnostics;
 using AgentHarness.Hosting;
 
 namespace AgentHarness.Web;
@@ -36,11 +37,23 @@ public sealed class ConfigReloadService
         HarnessConfig config,
         string message,
         object? entity,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        bool force = false)
     {
         try
         {
-            await this._state.ApplyConfigAndReloadAsync(config, cancellationToken).ConfigureAwait(false);
+            await this._state.ApplyConfigAndReloadAsync(config, force, cancellationToken).ConfigureAwait(false);
+            // 写操作成功后递增版本：其他实例的轮询据此发现变更并各自热重载。
+            try
+            {
+                await this._state.BumpConfigVersionAsync(cancellationToken).ConfigureAwait(false);
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                // 版本号写失败不影响本次应用结果，只影响其他实例的自动发现。
+                this._state.Logger.Warn("config", "配置版本号写入失败：" + ex.Message);
+            }
+
             return new AdminMutationResult(true, true, true, message, entity ?? this.BuildRuntimeSummary());
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
@@ -60,10 +73,11 @@ public sealed class ConfigReloadService
     public async Task<AdminMutationResult> ApplyEffectiveAsync(
         string message,
         object? entity,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        bool force = false)
     {
         HarnessConfig fresh = await this.LoadEffectiveAsync(cancellationToken).ConfigureAwait(false);
-        return await this.ApplyAsync(fresh, message, entity, cancellationToken).ConfigureAwait(false);
+        return await this.ApplyAsync(fresh, message, entity, cancellationToken, force).ConfigureAwait(false);
     }
 
     private object BuildRuntimeSummary() => new

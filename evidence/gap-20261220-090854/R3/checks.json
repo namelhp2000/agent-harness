@@ -1,0 +1,42 @@
+[
+  {
+    "name": "R3 admin 登录（低超时/关快捷键实例）",
+    "status": "PASS",
+    "detail": "HTTP 200"
+  },
+  {
+    "name": "R3 审批键盘开关关闭后不响应",
+    "status": "PASS",
+    "detail": "hints=0"
+  },
+  {
+    "name": "R3 SSE 空闲超时中止并提示",
+    "status": "PASS",
+    "detail": "4.0s"
+  },
+  {
+    "name": "R3 断流显示可重试错误",
+    "status": "PASS",
+    "detail": ""
+  },
+  {
+    "name": "R3 断流后重试恢复成功",
+    "status": "PASS",
+    "detail": ""
+  },
+  {
+    "name": "R3 重复绑定被 400 拒绝",
+    "status": "PASS",
+    "detail": "HTTP 400 {'error': \"tools.include 存在重复项 'read_file'。\", 'fields': [\"tools.include 存在重复项 'read_file'。\"]}"
+  },
+  {
+    "name": "R3 5 路并发保存全部 2xx",
+    "status": "PASS",
+    "detail": "[200, 200, 200, 200, 200]"
+  },
+  {
+    "name": "R3 并发后运行时仍 applied",
+    "status": "PASS",
+    "detail": "{'applied': True, 'at': '2026-12-20T01:10:13.3783844+00:00', 'error': None, 'agentCount': 10, 'toolCount': 183}"
+  }
+]

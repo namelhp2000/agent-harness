@@ -1,5 +1,6 @@
 using System.Security.Cryptography;
 using System.Text;
+using System.Text.Json;
 using AgentHarness.Abstractions.Agent;
 using AgentHarness.Abstractions.Chat;
 using AgentHarness.Abstractions.Tools;
@@ -102,6 +103,7 @@ try
     await state.MigrateSkillBindingsAsync(repoRoot, CancellationToken.None);
     // 事件溯源：旧会话幂等回填为初始快照事件（已迁移的会话直接跳过）。
     await state.MigrateSessionEventsAsync(CancellationToken.None);
+    await state.InitializeConfigVersionAsync(CancellationToken.None);
 }
 catch (Exception ex)
 {
@@ -113,6 +115,8 @@ catch (Exception ex)
 
 // 认证与 RBAC：数据库启用时强制登录；HARNESS_WEB_TOKEN 作为可选自动化令牌保留。
 // 实例在 Build 前创建并注册，管理端点才能注入 AuthService 写配置变更审计。
+SessionBranchRepository? branchRepository = database is null ? null : new SessionBranchRepository(database);
+const string BranchStateKey = "web_branches";
 string? webToken = Environment.GetEnvironmentVariable("HARNESS_WEB_TOKEN");
 var auth = new AuthService(
     database,
@@ -367,7 +371,7 @@ app.MapPost("/api/sessions/{sessionId}/rollback", async (string sessionId, Rollb
         return Results.NotFound(new { error = "会话不存在。" });
     }
 
-    if (!CanAccessSession(context, entry))
+    if (!CanModifySession(context, entry))
     {
         return Results.Json(new { error = "无权操作其他用户的会话。" }, statusCode: 403);
     }
@@ -424,7 +428,7 @@ app.MapPatch("/api/sessions/{sessionId}", async (string sessionId, RenameRequest
         return Results.NotFound(new { error = "会话不存在。" });
     }
 
-    if (!CanAccessSession(context, entry))
+    if (!CanModifySession(context, entry))
     {
         return Results.Json(new { error = "无权修改其他用户的会话。" }, statusCode: 403);
     }
@@ -455,7 +459,7 @@ app.MapPost("/api/sessions/{sessionId}/rewind", async (string sessionId, RewindR
         return Results.NotFound(new { error = "会话不存在。" });
     }
 
-    if (!CanAccessSession(context, entry))
+    if (!CanModifySession(context, entry))
     {
         return Results.Json(new { error = "无权操作其他用户的会话。" }, statusCode: 403);
     }
@@ -480,6 +484,14 @@ app.MapPost("/api/sessions/{sessionId}/rewind", async (string sessionId, RewindR
             return Results.BadRequest(new { error = "只能从用户消息处重放本轮。" });
         }
 
+        // 截断前保存整段会话快照：编辑重发不再不可逆，用户可切回原分支。
+        await SnapshotBranchAsync(
+            branchRepository,
+            entry,
+            $"编辑前 {DateTimeOffset.Now:HH:mm:ss}",
+            index,
+            cancellationToken).ConfigureAwait(false);
+
         int removed = entry.Session.ChatHistory.Count - index;
         entry.Session.ChatHistory.RemoveRange(index, removed);
         ChatRunStore.TrimAfter(entry.Session, index);
@@ -487,6 +499,135 @@ app.MapPost("/api/sessions/{sessionId}/rewind", async (string sessionId, RewindR
         entry.Session.UpdatedAt = DateTimeOffset.UtcNow;
         await state.Sessions.SaveAsync(entry, cancellationToken);
         return Results.Ok(BuildSessionDetail(entry));
+    }
+    finally
+    {
+        entry.Gate.Release();
+    }
+});
+
+// 分支列表：返回可切换的历史快照（正文在服务端，避免列表接口过大）。
+app.MapGet("/api/sessions/{sessionId}/branches", async (string sessionId, HttpContext context, CancellationToken cancellationToken) =>
+{
+    SessionEntry? entry = await state.Sessions.FindAsync(sessionId, cancellationToken);
+    if (entry is null)
+    {
+        return Results.NotFound(new { error = "会话不存在。" });
+    }
+
+    if (!CanAccessSession(context, entry))
+    {
+        return Results.Json(new { error = "无权访问其他用户的会话。" }, statusCode: 403);
+    }
+
+    return Results.Ok(new { branches = ReadBranches(entry.Session) });
+});
+
+// 切换分支：先把当前历史保存为分支，再恢复目标分支；切换本身可来回进行。
+app.MapPost("/api/sessions/{sessionId}/branches/{branchId}/switch", async (
+    string sessionId,
+    string branchId,
+    HttpContext context,
+    CancellationToken cancellationToken) =>
+{
+    if (!SessionManager.IsValidId(sessionId) || string.IsNullOrWhiteSpace(branchId))
+    {
+        return Results.BadRequest(new { error = "非法的会话或分支 ID。" });
+    }
+
+    SessionEntry? entry = await state.Sessions.FindAsync(sessionId, cancellationToken);
+    if (entry is null)
+    {
+        return Results.NotFound(new { error = "会话不存在。" });
+    }
+
+    if (!CanModifySession(context, entry))
+    {
+        return Results.Json(new { error = "无权操作其他用户的会话。" }, statusCode: 403);
+    }
+
+    if (entry.IsRunning)
+    {
+        return Results.Conflict(new { error = "会话正在运行，请先停止本轮运行再切换分支。" });
+    }
+
+    if (branchRepository is null)
+    {
+        return Results.Json(new { error = "当前未启用数据库，分支不可用。" }, statusCode: 409);
+    }
+
+    await entry.Gate.WaitAsync(cancellationToken);
+    try
+    {
+        string? payload = await branchRepository.GetPayloadAsync(sessionId, branchId, cancellationToken)
+            .ConfigureAwait(false);
+        if (string.IsNullOrWhiteSpace(payload))
+        {
+            return Results.NotFound(new { error = "分支不存在或已被切换。" });
+        }
+
+        AgentSession snapshot;
+        try
+        {
+            using JsonDocument document = JsonDocument.Parse(payload);
+            snapshot = AgentSessionSerializer.Deserialize(document.RootElement);
+        }
+        catch (Exception ex) when (ex is JsonException or InvalidOperationException)
+        {
+            return Results.Json(new { error = "分支快照损坏，已保留当前会话。" }, statusCode: 409);
+        }
+
+        if (!string.Equals(snapshot.SessionId, sessionId, StringComparison.Ordinal))
+        {
+            return Results.BadRequest(new { error = "分支快照与会话不匹配。" });
+        }
+
+        // 切走前保存当前分支，保证“切回去”仍然可用。
+        await SnapshotBranchAsync(
+            branchRepository,
+            entry,
+            $"切换前 {DateTimeOffset.Now:HH:mm:ss}",
+            0,
+            cancellationToken).ConfigureAwait(false);
+
+        IReadOnlyList<SessionBranchDto> catalog = ReadBranches(entry.Session);
+        entry.Session.ChatHistory.Clear();
+        foreach (ChatMessage message in snapshot.ChatHistory)
+        {
+            entry.Session.ChatHistory.Add(message.Clone());
+        }
+
+        // 状态袋整体恢复（运行统计/工具元数据/反问日志随分支隔离），但分支目录保留当前实例。
+        entry.Session.StateBag.Clear();
+        entry.Session.StateBag.SetValue(BranchStateKey, catalog);
+        foreach (KeyValuePair<string, JsonElement> pair in snapshot.StateBag.Values)
+        {
+            if (string.Equals(pair.Key, BranchStateKey, StringComparison.Ordinal) ||
+                string.Equals(pair.Key, ElicitationBroker.PendingStateKey, StringComparison.Ordinal) ||
+                string.Equals(pair.Key, ElicitationBroker.ResumeStateKey, StringComparison.Ordinal))
+            {
+                continue;
+            }
+
+            entry.Session.StateBag.SetValue(pair.Key, pair.Value);
+        }
+
+        // 目标分支已成为当前历史：从目录与快照表中移除。
+        SessionBranchDto? restored = catalog.FirstOrDefault(item =>
+            string.Equals(item.Id, branchId, StringComparison.Ordinal));
+        List<SessionBranchDto> remaining = catalog
+            .Where(item => !string.Equals(item.Id, branchId, StringComparison.Ordinal))
+            .ToList();
+        entry.Session.StateBag.SetValue(BranchStateKey, remaining);
+        await branchRepository.DeleteAsync(sessionId, branchId, cancellationToken).ConfigureAwait(false);
+
+        entry.Session.UpdatedAt = DateTimeOffset.UtcNow;
+        await state.Sessions.SaveAsync(entry, cancellationToken);
+        return Results.Ok(new
+        {
+            switchedTo = restored?.Label,
+            session = BuildSessionDetail(entry),
+        });
     }
     finally
     {
@@ -502,7 +643,7 @@ app.MapDelete("/api/sessions/{sessionId}", async (string sessionId, HttpContext 
     }
 
     SessionEntry? existing = await state.Sessions.FindAsync(sessionId, cancellationToken);
-    if (existing is not null && !CanAccessSession(context, existing))
+    if (existing is not null && !CanModifySession(context, existing))
     {
         return Results.Json(new { error = "无权删除其他用户的会话。" }, statusCode: 403);
     }
@@ -513,6 +654,12 @@ app.MapDelete("/api/sessions/{sessionId}", async (string sessionId, HttpContext 
     }
 
     bool deleted = await state.Sessions.DeleteAsync(sessionId, cancellationToken);
+    if (deleted && branchRepository is not null)
+    {
+        // 分支快照随会话删除，避免孤立快照占用存储。
+        await branchRepository.DeleteAllAsync(sessionId, cancellationToken).ConfigureAwait(false);
+    }
+
     return deleted ? Results.Ok(new { deleted }) : Results.NotFound(new { error = "会话不存在。" });
 });
 
@@ -542,7 +689,7 @@ app.MapPost("/api/sessions/{sessionId}/inject", async (string sessionId, InjectR
         return Results.NotFound(new { error = "会话不存在。" });
     }
 
-    if (!CanAccessSession(context, entry))
+    if (!CanModifySession(context, entry))
     {
         return Results.Json(new { error = "无权操作其他用户的会话。" }, statusCode: 403);
     }
@@ -573,7 +720,7 @@ app.MapPost("/api/sessions/{sessionId}/cancel", async (string sessionId, HttpCon
         return Results.NotFound(new { error = "会话不存在。" });
     }
 
-    if (!CanAccessSession(context, entry))
+    if (!CanModifySession(context, entry))
     {
         return Results.Json(new { error = "无权操作其他用户的会话。" }, statusCode: 403);
     }
@@ -645,7 +792,7 @@ app.MapPost("/api/chat", async (HttpContext context, ChatRequest request, Cancel
             return Results.NotFound(new { error = "会话不存在。" });
         }
 
-        if (!CanAccessSession(context, resumeEntry))
+        if (!CanModifySession(context, resumeEntry))
         {
             return Results.Json(new { error = "无权访问其他用户的会话。" }, statusCode: 403);
         }
@@ -1029,7 +1176,7 @@ app.MapPost("/api/sessions/{sessionId}/elicitations/{elicitationId}", async (
         return Results.NotFound(new { error = "会话不存在。" });
     }
 
-    if (!CanAccessSession(context, entry))
+    if (!CanModifySession(context, entry))
     {
         return Results.Json(new { error = "无权访问其他用户的会话。" }, statusCode: 403);
     }
@@ -1146,9 +1293,9 @@ app.MapPost("/api/sessions/{sessionId}/elicitations/{elicitationId}/dismiss", as
         return Results.NotFound(new { error = "会话不存在。" });
     }
 
-    if (!CanAccessSession(context, entry))
+    if (!CanModifySession(context, entry))
     {
-        return Results.Json(new { error = "无权访问其他用户的会话。" }, statusCode: 403);
+        return Results.Json(new { error = "无权跳过其他用户会话的问题。" }, statusCode: 403);
     }
 
     if (state.Elicitations.TryGetPending(elicitationId, out PendingElicitation? pending) && pending is not null)
@@ -1618,6 +1765,13 @@ app.Lifetime.ApplicationStarted.Register(() =>
 
 try
 {
+    using var configWatchCts = new CancellationTokenSource();
+    app.Lifetime.ApplicationStopping.Register(() => configWatchCts.Cancel());
+    app.Lifetime.ApplicationStarted.Register(() =>
+    {
+        _ = WatchExternalConfigAsync(state, database, logger, configWatchCts.Token);
+    });
+
     await app.RunAsync();
 }
 catch (IOException ex)
@@ -1662,7 +1816,49 @@ static SessionDetailDto BuildSessionDetail(SessionEntry entry, FileRollbackDto? 
             ChatRunStore.GetToolMeta(entry.Session),
             entry.Session.StateBag.GetValue<List<ElicitationLogEntry>>(ElicitationBroker.LogStateKey)),
         rollback,
-        ReadPendingElicitation(entry));
+        ReadPendingElicitation(entry),
+        ReadBranches(entry.Session));
+}
+
+/// <summary>读取会话分支目录（元数据随会话持久化，正文在 ah_session_branches）。</summary>
+static IReadOnlyList<SessionBranchDto> ReadBranches(AgentSession session)
+    => session.StateBag.GetValue<List<SessionBranchDto>>(BranchStateKey) ?? [];
+
+/// <summary>
+/// 把当前完整会话保存为分支快照，并在会话状态袋里登记目录。最多保留 20 个，
+/// 超出时删除最旧的分支正文；同一会话切换/编辑多次仍可来回切换。
+/// </summary>
+static async Task SnapshotBranchAsync(
+    SessionBranchRepository? repository,
+    SessionEntry entry,
+    string label,
+    int anchor,
+    CancellationToken cancellationToken)
+{
+    if (repository is null || entry.Session.ChatHistory.Count == 0)
+    {
+        return;
+    }
+
+    List<SessionBranchDto> catalog = ReadBranches(entry.Session).ToList();
+    string id = "br-" + Guid.NewGuid().ToString("N")[..8];
+    SessionBranchDto info = new(id, label, anchor, entry.Session.ChatHistory.Count, DateTimeOffset.UtcNow);
+    string payload = AgentSessionSerializer.Serialize(entry.Session).GetRawText();
+    await repository.SaveAsync(
+        entry.Session.SessionId,
+        new SessionBranchInfo(info.Id, info.Label, info.Anchor, info.MessageCount, info.CreatedAt),
+        payload,
+        cancellationToken).ConfigureAwait(false);
+
+    catalog.Add(info);
+    while (catalog.Count > 20)
+    {
+        SessionBranchDto oldest = catalog[0];
+        catalog.RemoveAt(0);
+        await repository.DeleteAsync(entry.Session.SessionId, oldest.Id, cancellationToken).ConfigureAwait(false);
+    }
+
+    entry.Session.StateBag.SetValue(BranchStateKey, catalog);
 }
 
 /// <summary>
@@ -1802,6 +1998,23 @@ static bool CanAccessSession(HttpContext context, SessionEntry entry)
            string.Equals(owner, principal.User.Id, StringComparison.Ordinal);
 }
 
+/// <summary>
+/// 会话写操作（重放/分支切换/改名/删除/取消/回答反问）的归属判断：
+/// 数据权限 all 只代表“可读”，不授予修改他人会话；自动化令牌与未认领会话除外。
+/// </summary>
+static bool CanModifySession(HttpContext context, SessionEntry entry)
+{
+    AuthPrincipal? principal = context.GetPrincipal();
+    if (principal is null || principal.IsAutomation)
+    {
+        return true;
+    }
+
+    string? owner = entry.Session.StateBag.GetValue<string>("web_owner");
+    return string.IsNullOrEmpty(owner) ||
+           string.Equals(owner, principal.User.Id, StringComparison.Ordinal);
+}
+
 /// <summary>已有归属的会话必须可访问；尚无归属的新会话允许当前用户认领。</summary>
 static bool CanClaimSession(HttpContext context, SessionEntry entry)
 {
@@ -1913,6 +2126,80 @@ static async Task<bool> CanAccessBackgroundTaskAsync(
 
     SessionEntry? entry = await state.Sessions.FindAsync(task.OwnerSessionId, cancellationToken).ConfigureAwait(false);
     return entry is not null && CanAccessSession(context, entry);
+}
+
+/// <summary>
+/// 多实例配置轮询：数据库中的配置版本变化（其他实例保存过配置）且本实例没有运行中会话时，
+/// 重新加载并应用配置；失败保留旧运行时，同一版本 30 秒内不重复尝试，避免日志刷屏。
+/// </summary>
+static async Task WatchExternalConfigAsync(
+    WebHostState state,
+    HarnessDatabase? database,
+    IHarnessLogger logger,
+    CancellationToken cancellationToken)
+{
+    if (database is null)
+    {
+        return;
+    }
+
+    long failedVersion = -1;
+    DateTimeOffset failedAt = DateTimeOffset.MinValue;
+    while (!cancellationToken.IsCancellationRequested)
+    {
+        int seconds = state.Config.Web.ConfigWatchSeconds;
+        if (seconds <= 0)
+        {
+            return;
+        }
+
+        try
+        {
+            await Task.Delay(TimeSpan.FromSeconds(Math.Clamp(seconds, 1, 300)), cancellationToken)
+                .ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+            return;
+        }
+
+        long databaseVersion = 0;
+        try
+        {
+            databaseVersion = await database.GetConfigVersionAsync().ConfigureAwait(false);
+            if (databaseVersion <= state.ConfigVersion)
+            {
+                continue;
+            }
+
+            if (databaseVersion == failedVersion &&
+                DateTimeOffset.UtcNow - failedAt < TimeSpan.FromSeconds(30))
+            {
+                continue;
+            }
+
+            // 有运行中的会话时推迟到下一轮，不打断正在执行的工具调用。
+            if (state.Sessions.AnyRunning)
+            {
+                continue;
+            }
+
+            HarnessConfig fresh = await state.ConfigReload.LoadEffectiveAsync(cancellationToken).ConfigureAwait(false);
+            await state.ApplyConfigAndReloadAsync(fresh, force: false, cancellationToken).ConfigureAwait(false);
+            state.MarkConfigVersion(databaseVersion);
+            logger.Info("config", $"检测到其他实例的配置变更（v{databaseVersion}），已热重载。");
+        }
+        catch (OperationCanceledException)
+        {
+            return;
+        }
+        catch (Exception ex)
+        {
+            failedVersion = databaseVersion;
+            failedAt = DateTimeOffset.UtcNow;
+            logger.Warn("config", $"外部配置热重载失败，保留当前运行时：{ex.Message}");
+        }
+    }
 }
 
 /// <summary>

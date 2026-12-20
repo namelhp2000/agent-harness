@@ -1,0 +1,39 @@
+{
+  "totals": {
+    "pass": 63,
+    "fail": 0,
+    "checks": 63
+  },
+  "rounds": [
+    {
+      "round": "R1",
+      "pass": 16,
+      "fail": 0,
+      "total": 16
+    },
+    {
+      "round": "R2",
+      "pass": 13,
+      "fail": 0,
+      "total": 13
+    },
+    {
+      "round": "R3",
+      "pass": 8,
+      "fail": 0,
+      "total": 8
+    },
+    {
+      "round": "R4",
+      "pass": 14,
+      "fail": 0,
+      "total": 14
+    },
+    {
+      "round": "R5",
+      "pass": 12,
+      "fail": 0,
+      "total": 12
+    }
+  ]
+}

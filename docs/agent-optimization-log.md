@@ -468,3 +468,74 @@ python3 scripts/e2e_full_chain.py --base http://localhost:5170
 **回滚**：新增诊断与预览为只读；保存校验只影响非法输入；审计失败不阻断配置写入；
 自动回滚只在运行期构建失败分支触发，正常运行路径不变。文档见
 `docs/agent-config-chain-analysis.md`、`docs/agent-config-five-round-report.md`、`docs/architecture.md` 第 36 节。
+
+---
+
+# 第四轮：未完善项闭环（2026-12-20）
+
+基线 `87ab598`，台账见 [agent-gap-register.md](agent-gap-register.md)，五轮报告见
+[agent-gap-five-round-report.md](agent-gap-five-round-report.md)。
+
+## 1. 审批键盘安全操作
+
+- `ChatUiSettings.ApprovalKeyboardShortcuts`（默认 true）→ `meta.chatUi` → 前端开关。
+- 数字键 1-4 只选中；Enter 首次进入 3s 二次确认；Esc 先撤销确认、再按按拒绝处理。
+- 输入框/文本域/富文本聚焦、IME 组合、Ctrl/Meta/Alt 修饰键不响应；无 `chat.approve` 直接不响应。
+- 修复命令：`src/AgentHarness.Hosting/HarnessConfig.cs`、`ApiModels.cs`、`WebHostState.cs`、
+  `frontend/src/App.vue`、`frontend/src/types.ts`。
+
+## 2. 编辑重发与分支
+
+- 新增 `SessionBranchEntity`（`ah_session_branches`，schema v22）与 `SessionBranchRepository`。
+- 重放前保存整段会话快照；切换分支时先保存当前、再恢复目标；分支目录写入 StateBag 随会话持久化。
+- 新增 `GET /api/sessions/{id}/branches`、`POST /api/sessions/{id}/branches/{bid}/switch`。
+- 删除会话时清理分支；每会话最多 20 个快照；损坏 payload 返回 409 且不改会话。
+- 前端：分支条 + 下拉切换；「从此处重试」改为「编辑重发」，确认文案说明原历史保存为分支。
+
+## 3. 真虚拟滚动
+
+- 新增 `frontend/src/components/VirtualTimeline.vue`：估算 + 实测高度前缀和、上下 overscan、
+  ResizeObserver、上方高度变化补偿、`stickBottom` 贴底策略、按会话重置高度缓存。
+- 替换 80 组窗口与“加载更早”；2100 条历史 DOM 约 10 行。
+- 修复干跑中发现的“测量回调强制回底”问题（仅贴底时跟随）。
+
+## 4. 离屏代码高亮
+
+- `markdown.ts` 围栏只输出转义文本 + `data-lang` + `data-highlight-pending`，新增 `highlightCodeElement`。
+- `MarkdownView.vue` 用 IntersectionObserver（200px 预取）在进入视口时高亮；复制仍读 data-copy 原文。
+- 指标 `window.__ahHighlight = {blocks, highlighted}` 供验证。
+
+## 5. 会话写权限收紧（干跑新发现）
+
+- 问题：`dataScope=all` 的 viewer 可删除/重放/切换/回答他人会话。
+- 修复：新增 `CanModifySession`，写操作要求会话归属；只读仍按 `CanAccessSession`。
+- 覆盖端点：回滚、改名、重放、分支切换、删除、插话、取消、反问回答/跳过、恢复运行。
+
+## 6. 多实例配置热重载
+
+- `HarnessDatabase` 新增 `GetConfigVersionAsync/BumpConfigVersionAsync`（meta `config.version`）。
+- `ConfigReloadService.ApplyAsync` 成功后递增版本；`WebHostState` 记录本实例已知版本。
+- 启动后运行 `WatchExternalConfigAsync`：默认每 5s（`web.configWatchSeconds`）比较版本；
+  无运行会话时重新加载并应用；失败保留旧运行时，同版本 30s 内不重试。
+
+## 7. 超长会话强制重载
+
+- `ApplyConfigAndReloadAsync(config, force)`：force 时先 `CancelAllRuns` 并最多等 5s。
+- `POST /api/admin/reload {force:true}`；普通重载仍返回 `applied=false` 并保留运行。
+
+## 8. 弱网/断流
+
+- `ChatUiSettings.StreamIdleTimeoutSeconds`（默认 45）→ 前端 1s 轮询，超时 abort。
+- 断流后按 0.5/1/2s 退避 GET 会话详情；服务端已写入 run 终态则直接同步，否则补“连接中断”。
+
+## 9. 测试与构建
+
+- 单测 104/104（新增 `GapRegressionTests` 3 项）。
+- 五轮 63/63：R1 16、R2 13、R3 8、R4 14、R5 12；证据 `evidence/gap-20261220-090854/`。
+- 后端 `-warnaserror` 0 警告 0 错误；前端构建通过。
+
+## 10. 回滚
+
+- 新增表与接口可单独还原；关闭 `approvalKeyboardShortcuts` 即回到纯鼠标审批；
+  前端可回退到窗口化列表（保留旧渲染结构）；配置轮询设 `web.configWatchSeconds=0` 即关闭。
+- 正常对话/配置路径不经过回滚与降级分支。

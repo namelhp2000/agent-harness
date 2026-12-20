@@ -1,0 +1,62 @@
+[
+  {
+    "name": "R5 本地 OpenAI 兼容桩长回答完成（非真实厂商）",
+    "status": "PASS",
+    "detail": ""
+  },
+  {
+    "name": "R5 长回答包含多个代码块",
+    "status": "PASS",
+    "detail": "blocks=8"
+  },
+  {
+    "name": "R5 离屏代码块延迟高亮",
+    "status": "PASS",
+    "detail": "{\"total\": 8, \"highlighted\": 3, \"pending\": 5}"
+  },
+  {
+    "name": "R5 滚动后新增代码块再高亮",
+    "status": "PASS",
+    "detail": "3 -> 4 ({\"total\": 8, \"highlighted\": 4, \"pending\": 4})"
+  },
+  {
+    "name": "R5 增量渲染与整段渲染 HTML 一致",
+    "status": "PASS",
+    "detail": ""
+  },
+  {
+    "name": "R5 全部页面可加载",
+    "status": "PASS",
+    "detail": "13/13"
+  },
+  {
+    "name": "R5 页面无 JS 运行时错误",
+    "status": "PASS",
+    "detail": "[]"
+  },
+  {
+    "name": "R5 320/390/1024/1440 无横向溢出",
+    "status": "PASS",
+    "detail": "[(1440, 0), (1024, 0), (390, 0), (320, 0)]"
+  },
+  {
+    "name": "R5 暗色主题生效",
+    "status": "PASS",
+    "detail": "theme=dark"
+  },
+  {
+    "name": "R5 Shift+Enter 只换行不发送",
+    "status": "PASS",
+    "detail": ""
+  },
+  {
+    "name": "R5 Enter 发送消息",
+    "status": "PASS",
+    "detail": ""
+  },
+  {
+    "name": "R5 2100 条会话接口 < 1500ms",
+    "status": "PASS",
+    "detail": "[20.5, 14.4, 14.9, 13.9, 14.3]"
+  }
+]

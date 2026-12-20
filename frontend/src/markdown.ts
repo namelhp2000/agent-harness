@@ -55,27 +55,50 @@ function resolveLanguage(raw: string): string {
   return hljs.getLanguage(mapped) ? mapped : ''
 }
 
-/** 代码块：语言标签 + 复制按钮 + 高亮；复制内容放在 data-code 里由组件委托处理。 */
+/** 代码高亮指标：用于验证“离屏代码块不 tokenize、进入视口才高亮”。 */
+export const highlightMetrics = { blocks: 0, highlighted: 0 }
+if (typeof globalThis !== 'undefined') {
+  (globalThis as unknown as { __ahHighlight?: typeof highlightMetrics }).__ahHighlight = highlightMetrics
+}
+
+/**
+ * 代码块：语言标签 + 复制按钮；高亮延迟到进入视口（IntersectionObserver 调用
+ * highlightCodeElement），长历史里离屏的大代码块不再在首屏做 tokenize。
+ * 复制内容放在 data-copy 里，保持原文，不受高亮影响。
+ */
 md.renderer.rules.fence = (tokens, idx) => {
   const token = tokens[idx]
   const raw = token.content || ''
   const language = resolveLanguage(token.info || '')
-  let highlighted: string
-  if (language) {
-    try {
-      highlighted = hljs.highlight(raw, { language, ignoreIllegals: true }).value
-    } catch {
-      highlighted = md.utils.escapeHtml(raw)
-    }
-  } else {
-    highlighted = md.utils.escapeHtml(raw)
-  }
   const label = language || (token.info || '').trim() || 'text'
   const encoded = encodeURIComponent(raw)
+  const escaped = md.utils.escapeHtml(raw)
+  const pending = language && raw.length > 0 ? ' data-highlight-pending="1"' : ''
+  if (language && raw.length > 0) highlightMetrics.blocks += 1
   return `<div class="code-block">`
     + `<div class="code-head"><span class="code-lang">${md.utils.escapeHtml(label)}</span>`
     + `<button type="button" class="code-copy" data-copy="${encoded}">复制</button></div>`
-    + `<pre class="hljs"><code>${highlighted}</code></pre></div>`
+    + `<pre class="hljs" data-lang="${language}"${pending}><code>${escaped}</code></pre></div>`
+}
+
+/**
+ * 高亮一个待处理代码块；已高亮/不支持的语言返回 false。
+ * 失败时保留转义纯文本，不影响复制与阅读。
+ */
+export function highlightCodeElement(pre: HTMLElement): boolean {
+  if (!pre.dataset.highlightPending) return false
+  const language = pre.dataset.lang || ''
+  const code = pre.querySelector('code')
+  delete pre.dataset.highlightPending
+  if (!code || !language) return false
+  try {
+    code.innerHTML = hljs.highlight(code.textContent || '', { language, ignoreIllegals: true }).value
+    pre.dataset.highlighted = '1'
+    highlightMetrics.highlighted += 1
+    return true
+  } catch {
+    return false
+  }
 }
 
 // 表格在窄屏可横向滚动，避免撑破气泡。

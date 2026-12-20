@@ -1974,3 +1974,65 @@ GET /api/admin/agents/{id}/effective
 - 单测 `ConfigBindingTests` 18 项；总计 101 项通过；构建 0 警告 0 错误。
 - 五轮浏览器 78/78 通过，证据 `evidence/config-chain-20261220-005536/`。
 - 回滚：新增组件可独立还原；正常运行路径不经过回滚分支；诊断/预览为只读，不影响 SSE、审批与工具执行。
+
+---
+
+## 37. 未完善项闭环（对话体验、分支与多实例）
+
+### 37.1 审批键盘
+
+`web.chat.approvalKeyboardShortcuts`（默认 true）随 `meta.chatUi` 下发。前端只把数字键当作
+“选中”，Enter 需要 3 秒内二次确认，Esc 先撤销确认、再按才按拒绝处理；输入框/文本域/富文本、
+IME 组合与带修饰键时不响应。无 `chat.approve` 的用户键盘完全不响应，按钮本身也禁用。
+Esc 的语义是“失败安全”：任何路径都不会因为键盘放行工具。
+
+### 37.2 会话分支
+
+`ah_session_branches`（schema v22）保存整段 `AgentSession` payload（`AgentSessionSerializer`）。
+编辑重发/切换分支前先写快照，目录（id/label/anchor/messageCount）写入 StateBag `web_branches`
+随会话持久化；切换时先把当前历史存为“切换前”分支，再恢复目标快照，随后删除目标快照记录。
+时间线、工具卡、运行统计来自消息与 StateBag，因此天然按分支隔离。每会话最多 20 个快照，
+删除会话时级联清理；损坏快照返回 409 且不修改当前会话。
+
+接口：
+
+- `GET /api/sessions/{id}/branches`
+- `POST /api/sessions/{id}/branches/{branchId}/switch`
+
+### 37.3 会话读写权限
+
+- 读：`CanAccessSession`（`dataScope=all` 可读全部会话）。
+- 写：新增 `CanModifySession`，要求 `web_owner` 与当前用户一致；自动化令牌与未认领会话除外。
+- 覆盖重放、分支切换、改名、删除、插话、取消、反问回答/跳过、恢复运行。
+
+### 37.4 虚拟时间线
+
+`VirtualTimeline.vue` 用估算高度占位、实测高度修正前缀和，按 `scrollTop ± overscan` 取窗口；
+`ResizeObserver` 更新行高，视口上方行高变化时补偿 `scrollTop`。只有 `stickBottom=true`
+（用户/程序在底部）时才跟随底部，避免测量回调把上翻的用户拉回。高度缓存按 `resetKey`
+（会话 ID）重置。会话内查找通过 `scrollToKey` 定位，代码复制不依赖渲染窗口。
+
+### 37.5 离屏代码高亮
+
+fence 先输出转义纯文本与 `data-lang/data-highlight-pending`；`MarkdownView` 用
+IntersectionObserver（200px 预取）在进入视口时调用 `highlightCodeElement`。折叠正文中被裁掉的
+代码块不会高亮（`isIntersecting=false`），展开/滚动后才 tokenize。
+
+### 37.6 多实例与强制重载
+
+- `ah_meta.config.version`：每次配置成功应用后递增；本实例记录已知版本。
+- 后台轮询（`web.configWatchSeconds`，默认 5s）：版本变化且本实例无运行会话时重新加载应用；
+  失败保留旧运行时，同版本 30s 内不重试；有运行会话时推迟。
+- `POST /api/admin/reload {force:true}`：先取消运行（最多等 5s）再重建；普通重载仅返回
+  `applied=false`，不打断运行。
+
+### 37.7 弱网与断流
+
+`web.chat.streamIdleTimeoutSeconds`（默认 45s）由前端 1s 轮询检测，超时 abort；断流后按
+0.5/1/2s 退避读取会话详情，若服务端已写入 run 终态则直接替换本地时间线，否则补“连接中断”终态
+并保留重试入口。
+
+### 37.8 验证
+
+- 单测 104/104；五轮浏览器 63/63（`evidence/gap-20261220-090854/`）。
+- 构建 0 警告 0 错误。

@@ -1,6 +1,6 @@
 <script setup lang="ts">
-import { computed, ref } from 'vue'
-import { createMarkdownStreamState, renderMarkdownIncremental } from '../markdown'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { createMarkdownStreamState, highlightCodeElement, renderMarkdownIncremental } from '../markdown'
 
 const props = withDefaults(defineProps<{
   text: string
@@ -14,10 +14,50 @@ const props = withDefaults(defineProps<{
 })
 
 const expanded = ref(false)
+const root = ref<HTMLElement | null>(null)
 // 每条消息一份增量渲染状态：流式追加时复用稳定前缀，只重解析尾部。
 const streamState = createMarkdownStreamState()
 const html = computed(() => renderMarkdownIncremental(streamState, props.text || ''))
 const foldable = computed(() => props.collapsible && (props.text || '').length > props.threshold)
+
+// 离屏代码块不 tokenize：只观察待高亮的 pre，进入视口（含 200px 预取）后再调用 highlight.js。
+let observer: IntersectionObserver | null = null
+const observed = new WeakSet<Element>()
+
+function scanCodeBlocks() {
+  if (!root.value) return
+  const blocks = root.value.querySelectorAll('pre[data-highlight-pending]')
+  blocks.forEach((block) => {
+    if (observer && !observed.has(block)) {
+      observed.add(block)
+      observer.observe(block)
+    }
+  })
+}
+
+function ensureObserver() {
+  if (observer || typeof IntersectionObserver === 'undefined') return
+  observer = new IntersectionObserver((entries) => {
+    for (const entry of entries) {
+      if (!entry.isIntersecting) continue
+      const pre = entry.target as HTMLElement
+      observer?.unobserve(pre)
+      highlightCodeElement(pre)
+    }
+  }, { rootMargin: '200px 0px' })
+}
+
+watch(html, () => { void nextTick(scanCodeBlocks) })
+
+onMounted(() => {
+  ensureObserver()
+  scanCodeBlocks()
+})
+
+onBeforeUnmount(() => {
+  observer?.disconnect()
+  observer = null
+})
 
 /** 代码块复制：事件委托，避免为每个代码块单独绑定。 */
 async function onClick(event: MouseEvent) {
@@ -54,7 +94,7 @@ async function copyText(text: string): Promise<boolean> {
 </script>
 
 <template>
-  <div class="markdown" :class="{ folded: foldable && !expanded }" @click="onClick">
+  <div ref="root" class="markdown" :class="{ folded: foldable && !expanded }" @click="onClick">
     <div class="markdown-body" v-html="html" />
     <button v-if="foldable" type="button" class="fold-toggle" @click.stop="expanded = !expanded">
       {{ expanded ? '收起' : `展开全文（${text.length} 字）` }}

@@ -131,6 +131,10 @@ export interface ChatUiInfo {
   showTokenUsage: boolean
   showRunStats: boolean
   collapseToolDetails: boolean
+  /** 审批键盘快捷键开关（数字键高亮、Enter 二次确认、Esc 取消） */
+  approvalKeyboardShortcuts?: boolean
+  /** SSE 空闲超时（秒） */
+  streamIdleTimeoutSeconds?: number
 }
 
 /** 单轮运行统计（流式实时 / 历史恢复）。 */
@@ -259,6 +263,17 @@ export interface SessionDetail {
     /** 「其他」的展示名，缺省为「其他」 */
     otherLabel?: string | null
   } | null
+  /** 可切换的历史分支（编辑重发/切换后产生） */
+  branches?: SessionBranch[] | null
+}
+
+/** 会话分支：编辑重发或切换分支时保存的历史快照。 */
+export interface SessionBranch {
+  id: string
+  label: string
+  anchor: number
+  messageCount: number
+  createdAt: string
 }
 
 export interface ApprovalRequest {

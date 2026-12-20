@@ -1,0 +1,82 @@
+[
+  {
+    "name": "R1 admin 登录",
+    "status": "PASS",
+    "detail": "HTTP 200"
+  },
+  {
+    "name": "R1 对话工具调用完成",
+    "status": "PASS",
+    "detail": ""
+  },
+  {
+    "name": "R1 时间线使用虚拟列表容器",
+    "status": "PASS",
+    "detail": "rows=4"
+  },
+  {
+    "name": "R1 数字键只选中不执行",
+    "status": "PASS",
+    "detail": "hint=已选中「允许」，按 Enter 确认, pending=1"
+  },
+  {
+    "name": "R1 Enter 首次只进入二次确认",
+    "status": "PASS",
+    "detail": "hint=再次按 Enter 确认「允许」"
+  },
+  {
+    "name": "R1 Esc 首次撤销确认不放行",
+    "status": "PASS",
+    "detail": "hint=已撤销确认"
+  },
+  {
+    "name": "R1 Esc 取消按拒绝处理",
+    "status": "PASS",
+    "detail": "pending=0"
+  },
+  {
+    "name": "R1 编辑重发生成分支快照",
+    "status": "PASS",
+    "detail": "HTTP 200, labels=['编辑前 09:09:24']"
+  },
+  {
+    "name": "R1 切回分支后仍保留历史",
+    "status": "PASS",
+    "detail": "labels=['切换前 09:09:25']"
+  },
+  {
+    "name": "R1 分支列表接口可读",
+    "status": "PASS",
+    "detail": "HTTP 200, n=1"
+  },
+  {
+    "name": "R1 2100 条历史只渲染视口窗口",
+    "status": "PASS",
+    "detail": "total=2100, rows=10"
+  },
+  {
+    "name": "R1 滚动到顶部仍保持窗口化且内容正确",
+    "status": "PASS",
+    "detail": "rows=10"
+  },
+  {
+    "name": "R1 代码块渲染为延迟高亮结构",
+    "status": "PASS",
+    "detail": "blocks=1"
+  },
+  {
+    "name": "R1 进入视口的代码块已高亮",
+    "status": "PASS",
+    "detail": "{\"blocks\": 53, \"highlighted\": 1}"
+  },
+  {
+    "name": "R1 虚拟滚动下代码复制可用",
+    "status": "PASS",
+    "detail": "已复制"
+  },
+  {
+    "name": "R1 会话内查找可定位到历史消息",
+    "status": "PASS",
+    "detail": "count=1/2"
+  }
+]

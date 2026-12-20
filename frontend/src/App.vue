@@ -18,6 +18,7 @@ import type {
 import ChatMessage from './components/ChatMessage.vue'
 import ChatComposer from './components/ChatComposer.vue'
 import ToolTimeline from './components/ToolTimeline.vue'
+import VirtualTimeline from './components/VirtualTimeline.vue'
 import ChatRightPanel from './components/ChatRightPanel.vue'
 import ConfigCenter from './components/ConfigCenter.vue'
 import DictAdmin from './components/DictAdmin.vue'
@@ -102,6 +103,9 @@ let runStartedAt = 0
 let liveRunId: string | null = null
 /** 本轮是否已经收到终态事件；SSE 被中断时用于补齐终态，避免工具卡永远停在“运行中”。 */
 let runSettled = false
+/** 最近一次 SSE 事件时间；用于空闲超时检测（45s 无任何事件视为断流）。 */
+let lastStreamEventAt = 0
+let streamTimedOut = false
 const nowId = (prefix: string) => `${prefix}-${Date.now()}-${sequence++}`
 
 /** 审批卡片：本轮运行中才展示，避免取消/断流后残留的审批请求继续弹窗。 */
@@ -136,6 +140,8 @@ const chatUi = computed(() => meta.value?.chatUi || {
   showTokenUsage: true,
   showRunStats: true,
   collapseToolDetails: true,
+  approvalKeyboardShortcuts: true,
+  streamIdleTimeoutSeconds: 45,
 })
 const canSend = computed(() => !running.value && Boolean(input.value.trim() || pendingImages.value.length))
 
@@ -192,23 +198,49 @@ const timelineGroups = computed<TimelineGroup[]>(() => {
 })
 
 /**
- * 长历史只渲染最近一段（默认 80 组），避免上千条消息一次性生成 Markdown/高亮。
- * 分组在完整时间线上计算，窗口按组切分，不会把一组工具调用撕成两半。
+ * 长历史使用变高虚拟列表（VirtualTimeline）：只渲染视口附近的消息组，
+ * 测量高度后做前缀和定位，2000+ 条仍保持常量级 DOM。
  */
-const RENDER_WINDOW = 80
-const renderWindow = ref(RENDER_WINDOW)
-const hiddenGroups = computed(() => Math.max(0, timelineGroups.value.length - renderWindow.value))
-const visibleGroups = computed(() =>
-  (hiddenGroups.value ? timelineGroups.value.slice(hiddenGroups.value) : timelineGroups.value))
+const virtualRef = ref<{
+  scrollToBottom: () => Promise<void>
+  scrollToIndex: (index: number) => Promise<void>
+  scrollToKey: (id: string) => void
+} | null>(null)
 
-/** 展开更早历史：先记录滚动高度，插入后回补 scrollTop，阅读位置不跳。 */
-async function showOlderGroups() {
-  const element = chatScroll.value
-  const previousHeight = element?.scrollHeight || 0
-  renderWindow.value += RENDER_WINDOW
-  await nextTick()
-  if (element) element.scrollTop += element.scrollHeight - previousHeight
-}
+/** 会话内查找：只在已加载的时间线里按纯文本匹配，定位到消息组。 */
+const findOpen = ref(false)
+const findText = ref('')
+const findCursor = ref(-1)
+const findMatches = computed<TimelineGroup[]>(() => {
+  const keyword = findText.value.trim().toLowerCase()
+  if (!keyword) return []
+  return timelineGroups.value.filter((group) => {
+    if (group.kind === 'tools') {
+      return (group.items || []).some((item) =>
+        `${item.name || ''} ${item.arguments || ''} ${item.result || ''}`.toLowerCase().includes(keyword))
+    }
+    const item = group.item
+    return Boolean(item && `${item.text || ''} ${item.reasoning || ''} ${item.name || ''}`
+      .toLowerCase().includes(keyword))
+  })
+})
+
+/** 分支：编辑重发/切换前的历史快照，切回时恢复消息与工具卡。 */
+const branches = computed(() => session.value?.branches || [])
+const branchBusy = ref(false)
+const selectedBranchId = ref('')
+
+/** 审批键盘：数字键只选中，Enter 二次确认，Esc 取消；默认不选中，避免 Enter 误放行。 */
+const approvalKeyIndex = ref(-1)
+const approvalArmed = ref(false)
+const approvalHint = ref('')
+let approvalArmTimer: number | null = null
+const approvalOptions = [
+  { label: '拒绝', approved: false, always: false },
+  { label: '本会话总是拒绝', approved: false, always: true },
+  { label: '本会话总是允许', approved: true, always: true },
+  { label: '允许', approved: true, always: false },
+]
 
 function formatDurationMs(ms?: number) {
   if (!ms) return '0 ms'
@@ -468,8 +500,9 @@ function onOffline() {
   ElMessage.warning('网络已断开，流式输出可能中断')
 }
 
-/** Esc 优先关闭覆盖层（审批弹窗打开时不抢占）。 */
+/** Esc 优先关闭覆盖层（审批弹窗打开时由审批键盘处理）。 */
 function onGlobalKeydown(event: KeyboardEvent) {
+  if (handleApprovalKey(event)) return
   if (event.key !== 'Escape' || activeApproval.value) return
   if (flyoutCode.value) {
     closeMenuFlyout()
@@ -620,7 +653,6 @@ async function newSession() {
     const detail = await api.createSession()
     session.value = detail
     timeline.value = []
-    renderWindow.value = RENDER_WINDOW
     elicitationQueue.value = []
     elicitDrafts.value = {}
     elicitationError.value = ''
@@ -642,7 +674,8 @@ async function openSession(id: string) {
     const detail = await api.session(id)
     session.value = detail
     timeline.value = detail.items.map(mapTimeline)
-    renderWindow.value = RENDER_WINDOW
+    selectedBranchId.value = ''
+    closeFind()
     liveRunId = null
     restoreElicitation(detail)
     sidebarOpen.value = false
@@ -883,6 +916,16 @@ async function send() {
   autoScroll.value = true
   stats.value = { iterations: 0, toolCalls: 0, durationMs: 0, input: 0, output: 0, contextTokens: 0, contextBudget: 0 }
   abortController = new AbortController()
+  streamTimedOut = false
+  lastStreamEventAt = Date.now()
+  // 空闲超时：代理/网络断流后 fetch 流可能永久悬挂，超过配置秒数无事件即中止并进入终态核对。
+  const idleSeconds = Math.max(2, chatUi.value.streamIdleTimeoutSeconds || 45)
+  const idleTimer = window.setInterval(() => {
+    if (Date.now() - lastStreamEventAt > idleSeconds * 1000) {
+      streamTimedOut = true
+      abortController?.abort()
+    }
+  }, 1000)
   await scrollToBottom()
 
   try {
@@ -901,19 +944,25 @@ async function send() {
       fail(error)
       addNote(String((error as Error)?.message || error), 'error')
       finishRun('error', String((error as Error)?.message || error))
+    } else if (streamTimedOut) {
+      addNote(`流式输出 ${Math.max(2, chatUi.value.streamIdleTimeoutSeconds || 45)} 秒无数据，已按断流处理。`, 'warning')
     }
   } finally {
+    window.clearInterval(idleTimer)
     running.value = false
     abortController = null
     assistantDraft = null
     // 流已结束：晚到的挂起事件（取消/断流竞争）不再展示。
     clearPendingInteractions()
-    // SSE 被中断（没有 run_complete/error/cancelled）：主动补齐终态，
-    // 否则工具卡会一直显示“运行中”，用户也看不到可重试的提示。
+    // SSE 被中断（没有 run_complete/error/cancelled）：按 0.5/1/2s 退避核对服务端终态，
+    // 服务端已结束时直接同步结果；仍无终态才补“连接中断”提示。
     if (!runSettled) {
-      markRunningToolsCancelled()
-      addNote('连接中断，本轮已中止（可重试）。', 'error')
-      finishRun('error', '连接中断')
+      const reconciled = await reconcileRunAfterDisconnect()
+      if (!reconciled) {
+        markRunningToolsCancelled()
+        addNote('连接中断，本轮已中止（可重试）。', 'error')
+        finishRun('error', '连接中断')
+      }
     }
     await refreshSessions()
     await refreshBackgroundTasks()
@@ -921,11 +970,194 @@ async function send() {
   }
 }
 
+/**
+ * 断流后的退避核对：GET 会话详情，若服务端已写入本轮运行统计（run 终态），
+ * 直接用服务端时间线替换本地，避免“界面显示失败/运行中，服务端其实已完成”。
+ */
+async function reconcileRunAfterDisconnect(): Promise<boolean> {
+  const id = session.value?.sessionId
+  if (!id) return false
+  for (const delay of [0, 500, 1000, 2000]) {
+    if (delay) await new Promise((resolve) => window.setTimeout(resolve, delay))
+    try {
+      const detail = await api.session(id)
+      const lastRun = [...detail.items].reverse().find((item) => item.type === 'run')?.run
+      if (!lastRun) continue
+      session.value = detail
+      timeline.value = detail.items.map(mapTimeline)
+      liveRunId = null
+      runSettled = true
+      clearPendingInteractions()
+      addNote(
+        lastRun.status === 'ok'
+          ? '连接中断，但本轮已在服务端完成，已同步结果。'
+          : `连接中断，本轮已在服务端结束（${lastRun.status}），已同步终态。`,
+        'info',
+      )
+      return true
+    } catch {
+      // 网络仍未恢复：继续退避，最终由调用方补断流终态。
+    }
+  }
+  return false
+}
+
 /** 断流/失败后的显式重试：用上一条用户输入重新发起同一会话的一轮运行。 */
 function retryLast() {
   if (running.value || !retryText.value) return
   input.value = retryText.value
   void send()
+}
+
+// ---------------- 会话内查找 ----------------
+
+function toggleFind() {
+  findOpen.value = !findOpen.value
+  if (findOpen.value) {
+    findCursor.value = 0
+    void nextTick(() => document.querySelector<HTMLInputElement>('.find-input')?.focus())
+  } else {
+    findText.value = ''
+  }
+}
+
+function closeFind() {
+  findOpen.value = false
+  findText.value = ''
+  findCursor.value = 0
+}
+
+/** 循环定位下一条匹配；命中后把消息组滚动到视口顶部。 */
+function findNext() {
+  if (!findMatches.value.length) return
+  findCursor.value = findCursor.value < 0 || findCursor.value >= findMatches.value.length - 1
+    ? 0
+    : findCursor.value + 1
+  const target = findMatches.value[findCursor.value]
+  virtualRef.value?.scrollToKey(target.id)
+}
+
+watch(findText, () => {
+  findCursor.value = -1
+  if (findMatches.value.length) findNext()
+})
+
+// ---------------- 会话分支 ----------------
+
+/** 切换分支：服务端先保存当前历史，再恢复目标快照；工具卡与运行统计随分支重建。 */
+async function switchBranch(branchId: string) {
+  if (!session.value || !branchId || running.value) return
+  branchBusy.value = true
+  try {
+    const result = await api.switchBranch(session.value.sessionId, branchId)
+    session.value = result.session
+    timeline.value = result.session.items.map(mapTimeline)
+    liveRunId = null
+    clearPendingInteractions()
+    selectedBranchId.value = ''
+    await refreshSessions()
+    await scrollToBottom()
+    ElMessage.success(result.switchedTo ? `已切换分支：${result.switchedTo}` : '已切换分支')
+  } catch (error) {
+    fail(error)
+  } finally {
+    branchBusy.value = false
+  }
+}
+
+// ---------------- 审批键盘 ----------------
+
+function resetApprovalKeyboard() {
+  approvalKeyIndex.value = -1
+  approvalArmed.value = false
+  approvalHint.value = ''
+  if (approvalArmTimer !== null) {
+    window.clearTimeout(approvalArmTimer)
+    approvalArmTimer = null
+  }
+}
+
+function approvalOptionLabel(index: number): string {
+  return approvalOptions[index]?.label || ''
+}
+
+/**
+ * 审批键盘安全操作：
+ * - 数字键 1-4 只“选中”，不执行；
+ * - Enter 第一次进入二次确认，3 秒内再次 Enter 才执行；
+ * - Esc 先撤销二次确认；未确认时按“拒绝”处理（失败安全）；
+ * - 输入框/文本域/富文本聚焦、IME 组合、带修饰键时不响应。
+ */
+function handleApprovalKey(event: KeyboardEvent): boolean {
+  const approval = activeApproval.value
+  if (!approval || chatUi.value.approvalKeyboardShortcuts === false) return false
+  // 无审批权限时不响应快捷键：按钮本身已禁用，键盘也不能绕过。
+  if (!can('chat.approve')) return false
+  if (event.isComposing || event.keyCode === 229) return false
+  if (event.ctrlKey || event.metaKey || event.altKey) return false
+  const target = event.target as HTMLElement | null
+  if (target && (target instanceof HTMLInputElement || target instanceof HTMLTextAreaElement ||
+    target instanceof HTMLSelectElement || target.isContentEditable)) {
+    return false
+  }
+
+  if (event.key >= '1' && event.key <= '4') {
+    event.preventDefault()
+    approvalKeyIndex.value = Number(event.key) - 1
+    approvalArmed.value = false
+    approvalHint.value = `已选中「${approvalOptionLabel(approvalKeyIndex.value)}」，按 Enter 确认`
+    return true
+  }
+
+  if (event.key === 'Enter') {
+    event.preventDefault()
+    if (!can('chat.approve')) {
+      approvalHint.value = '当前账号没有审批权限'
+      return true
+    }
+    if (approvalKeyIndex.value < 0) {
+      approvalHint.value = '先按 1-4 选择操作，再按 Enter'
+      return true
+    }
+    if (!approvalArmed.value) {
+      approvalArmed.value = true
+      approvalHint.value = `再次按 Enter 确认「${approvalOptionLabel(approvalKeyIndex.value)}」`
+      if (approvalArmTimer !== null) window.clearTimeout(approvalArmTimer)
+      approvalArmTimer = window.setTimeout(() => {
+        approvalArmed.value = false
+        approvalHint.value = ''
+        approvalArmTimer = null
+      }, 3000)
+      return true
+    }
+    void commitApprovalKey()
+    return true
+  }
+
+  if (event.key === 'Escape') {
+    event.preventDefault()
+    if (approvalArmed.value) {
+      approvalArmed.value = false
+      approvalHint.value = '已撤销确认'
+      if (approvalArmTimer !== null) {
+        window.clearTimeout(approvalArmTimer)
+        approvalArmTimer = null
+      }
+      return true
+    }
+    // 未确认时按拒绝处理：Esc 永远不会放行工具。
+    approvalHint.value = '已按 Esc 取消（拒绝本次）'
+    void decideApproval(false, false)
+    return true
+  }
+
+  return false
+}
+
+async function commitApprovalKey() {
+  const option = approvalOptions[approvalKeyIndex.value]
+  if (!option) return
+  await decideApproval(option.approved, option.always)
 }
 
 /**
@@ -936,9 +1168,9 @@ async function retryFromMessage(item: TimelineItem) {
   if (running.value || !session.value || item.index == null || !item.text) return
   try {
     await ElMessageBox.confirm(
-      '将删除这条消息及其之后的全部历史（工作区文件不回退），然后重新发送这条消息。是否继续？',
-      '从此处重试',
-      { type: 'warning', confirmButtonText: '重试', cancelButtonText: '取消' },
+      '将把历史截断到这条消息并重新发送；截断前的完整历史会保存为分支，可在分支条切回。工作区文件不回退。是否继续？',
+      '编辑重发',
+      { type: 'warning', confirmButtonText: '重发', cancelButtonText: '取消' },
     )
   } catch {
     return
@@ -947,7 +1179,6 @@ async function retryFromMessage(item: TimelineItem) {
     const detail = await api.rewindSession(session.value.sessionId, item.index)
     session.value = detail
     timeline.value = detail.items.map(mapTimeline)
-    renderWindow.value = RENDER_WINDOW
     liveRunId = null
     clearPendingInteractions()
     await refreshSessions()
@@ -986,6 +1217,7 @@ function clearPendingInteractions() {
   elicitDrafts.value = {}
   elicitationError.value = ''
   elicitationSubmitting.value = false
+  resetApprovalKeyboard()
 }
 
 /** 汇总本轮统计并写入时间线；同一轮重复调用（run_complete/error）会更新同一张卡片。 */
@@ -1088,6 +1320,7 @@ async function cancelBackgroundTask(task: BackgroundTask) {
 }
 
 function handleEvent(event: string, data: Record<string, any>) {
+  lastStreamEventAt = Date.now()
   switch (event) {
     case 'run_start':
       if (data.sessionId && session.value) session.value.sessionId = data.sessionId
@@ -1241,6 +1474,7 @@ function scheduleApprovalTimeout(callId: string, seconds: number) {
 async function decideApproval(approved: boolean, always: boolean) {
   const approval = activeApproval.value
   if (!approval) return
+  resetApprovalKeyboard()
   try {
     await api.decideApproval(approval.callId, approved, always ? 'always' : 'once')
     approvalQueue.value = approvalQueue.value.filter((item) => item.callId !== approval.callId)
@@ -1249,6 +1483,9 @@ async function decideApproval(approved: boolean, always: boolean) {
     fail(error)
   }
 }
+
+/** 审批卡片切换（队列前进）时清空键盘选中态，避免把上一条的选择带到下一条。 */
+watch(() => activeApproval.value?.callId, () => resetApprovalKeyboard())
 
 // ---------------- 反问 / 澄清（Elicitation） ----------------
 
@@ -1755,8 +1992,9 @@ function scheduleScroll() {
 
 async function scrollToBottom() {
   await nextTick()
+  await virtualRef.value?.scrollToBottom()
   const element = chatScroll.value
-  if (element) element.scrollTop = element.scrollHeight
+  if (element && !virtualRef.value) element.scrollTop = element.scrollHeight
   autoScroll.value = true
   showJump.value = false
   pendingNewCount.value = 0
@@ -2040,6 +2278,11 @@ function fail(error: unknown) {
             运行中 · 迭代 {{ stats.iterations }} · 工具 {{ stats.toolCalls }}
           </span>
           <span v-else-if="!online" class="chat-head-offline">连接已断开</span>
+          <button
+            v-if="timeline.length" type="button" class="chat-head-find"
+            :aria-expanded="findOpen" aria-label="在当前对话中查找"
+            @click="toggleFind"
+          ><el-icon><Search /></el-icon></button>
         </div>
 
         <div
@@ -2048,6 +2291,18 @@ function fail(error: unknown) {
         >
           <p class="sr-only" role="status" aria-live="polite">{{ liveAnnouncement }}</p>
           <div class="chat-column">
+            <div v-if="findOpen" class="find-bar" role="search">
+              <el-icon><Search /></el-icon>
+              <input
+                v-model="findText" class="find-input" placeholder="在当前对话中查找…"
+                aria-label="查找内容" @keydown.enter.prevent="findNext" @keydown.esc.prevent="closeFind"
+              />
+              <span class="find-count" role="status" aria-live="polite">
+                {{ findText.trim() ? (findMatches.length ? `${Math.max(findCursor, 0) + 1}/${findMatches.length}` : '无匹配') : '' }}
+              </span>
+              <button type="button" class="find-btn" :disabled="!findMatches.length" @click="findNext">下一条</button>
+              <button type="button" class="find-btn" @click="closeFind">关闭</button>
+            </div>
             <div v-if="!timeline.length" class="empty-state">
               <el-icon :size="42" color="var(--accent)"><MagicStick /></el-icon>
               <h2>开始一次智能体运行</h2>
@@ -2070,50 +2325,67 @@ function fail(error: unknown) {
               </div>
             </div>
 
-            <button
-              v-if="hiddenGroups" type="button" class="load-older"
-              @click="showOlderGroups"
-            >加载更早的 {{ Math.min(hiddenGroups, RENDER_WINDOW) }} 段（剩余 {{ hiddenGroups }} 段）</button>
-
-            <template v-for="group in visibleGroups" :key="group.id">
-              <ToolTimeline
-                v-if="group.kind === 'tools'"
-                :items="group.items || []"
-                :default-open="!chatUi.collapseToolDetails"
-              />
-              <template v-else-if="group.item">
-                <ChatMessage
-                  v-if="group.item.type === 'user' || group.item.type === 'assistant'"
-                  :item="group.item" :show-reasoning="showReasoning"
-                  :live="isLiveItem(group.item)"
-                  :can-retry="!running && group.item.type === 'user' && group.item.index != null"
-                  @toggle-reasoning="toggleReasoning(group.item)"
-                  @retry="retryFromMessage(group.item)"
+            <div v-if="branches.length" class="branch-bar" role="group" aria-label="会话分支">
+              <el-icon><Connection /></el-icon>
+              <span class="branch-title">分支</span>
+              <span class="branch-count">{{ branches.length }} 个历史快照</span>
+              <el-select
+                v-model="selectedBranchId" size="small" class="branch-select"
+                placeholder="切换到分支" :disabled="running || branchBusy"
+                @change="(value: string) => switchBranch(value)"
+              >
+                <el-option
+                  v-for="branch in branches" :key="branch.id"
+                  :label="`${branch.label} · ${branch.messageCount} 条`" :value="branch.id"
                 />
-                <button
-                  v-else-if="group.item.type === 'run' && group.item.run && chatUi.showRunStats"
-                  type="button" class="run-footer" :class="group.item.run.status"
-                  title="在右侧面板查看本轮运行统计"
-                  @click="openPanel('stats')"
-                >
-                  <el-icon><Clock /></el-icon>
-                  <span class="run-footer-title">本轮运行</span>
-                  <span class="run-footer-meta">
-                    迭代 {{ group.item.run.iterations }} · 工具 {{ group.item.run.toolCalls }} ·
-                    {{ formatDurationMs(group.item.run.durationMs) }}
-                  </span>
-                  <span class="run-footer-status">{{ runStatusText(group.item.run) }}</span>
-                  <span class="run-footer-link">详情</span>
-                </button>
-                <div v-else-if="group.item.type === 'system'" class="note" :class="group.item.noteKind">
-                  {{ group.item.text }}
+              </el-select>
+              <span v-if="branchBusy" class="branch-busy">切换中…</span>
+            </div>
+
+            <VirtualTimeline
+              ref="virtualRef" :items="timelineGroups" :scroll-element="chatScroll"
+              :reset-key="session?.sessionId || ''"
+            >
+              <template #default="{ item: group }">
+                <ToolTimeline
+                  v-if="group.kind === 'tools'"
+                  :items="group.items || []"
+                  :default-open="!chatUi.collapseToolDetails"
+                />
+                <template v-else-if="group.item">
+                  <ChatMessage
+                    v-if="group.item.type === 'user' || group.item.type === 'assistant'"
+                    :item="group.item" :show-reasoning="showReasoning"
+                    :live="isLiveItem(group.item)"
+                    :can-retry="!running && group.item.type === 'user' && group.item.index != null"
+                    @toggle-reasoning="toggleReasoning(group.item)"
+                    @retry="retryFromMessage(group.item)"
+                  />
                   <button
-                    v-if="group.item.noteKind === 'error' && retryText && !running"
-                    type="button" class="note-retry" @click="retryLast"
-                  >重试本轮</button>
-                </div>
+                    v-else-if="group.item.type === 'run' && group.item.run && chatUi.showRunStats"
+                    type="button" class="run-footer" :class="group.item.run.status"
+                    title="在右侧面板查看本轮运行统计"
+                    @click="openPanel('stats')"
+                  >
+                    <el-icon><Clock /></el-icon>
+                    <span class="run-footer-title">本轮运行</span>
+                    <span class="run-footer-meta">
+                      迭代 {{ group.item.run.iterations }} · 工具 {{ group.item.run.toolCalls }} ·
+                      {{ formatDurationMs(group.item.run.durationMs) }}
+                    </span>
+                    <span class="run-footer-status">{{ runStatusText(group.item.run) }}</span>
+                    <span class="run-footer-link">详情</span>
+                  </button>
+                  <div v-else-if="group.item.type === 'system'" class="note" :class="group.item.noteKind">
+                    {{ group.item.text }}
+                    <button
+                      v-if="group.item.noteKind === 'error' && retryText && !running"
+                      type="button" class="note-retry" @click="retryLast"
+                    >重试本轮</button>
+                  </div>
+                </template>
               </template>
-            </template>
+            </VirtualTimeline>
 
           <!-- 反问 / 澄清卡片：位于时间线之后、输入框之前，保持“问题就地回答”的位置 -->
           <div
@@ -2372,10 +2644,28 @@ function fail(error: unknown) {
         <pre class="approval-args">{{ approvalArgs }}</pre>
       </template>
       <template #footer>
-        <el-button :disabled="!can('chat.approve')" @click="decideApproval(false, false)">拒绝</el-button>
-        <el-button :disabled="!can('chat.approve')" @click="decideApproval(false, true)">本会话总是拒绝</el-button>
-        <el-button :disabled="!can('chat.approve')" @click="decideApproval(true, true)">本会话总是允许</el-button>
-        <el-button type="primary" :disabled="!can('chat.approve')" @click="decideApproval(true, false)">允许</el-button>
+        <div v-if="chatUi.approvalKeyboardShortcuts !== false" class="approval-key-hint" role="status" aria-live="polite">
+          {{ approvalHint || '数字键 1-4 选择，Enter 二次确认，Esc 取消（按拒绝处理）' }}
+        </div>
+        <div class="approval-actions">
+          <el-button
+            :class="{ 'is-key-selected': approvalKeyIndex === 0, 'is-armed': approvalArmed && approvalKeyIndex === 0 }"
+            :disabled="!can('chat.approve')" @click="decideApproval(false, false)"
+          ><span class="approval-key">1</span>拒绝</el-button>
+          <el-button
+            :class="{ 'is-key-selected': approvalKeyIndex === 1, 'is-armed': approvalArmed && approvalKeyIndex === 1 }"
+            :disabled="!can('chat.approve')" @click="decideApproval(false, true)"
+          ><span class="approval-key">2</span>本会话总是拒绝</el-button>
+          <el-button
+            :class="{ 'is-key-selected': approvalKeyIndex === 2, 'is-armed': approvalArmed && approvalKeyIndex === 2 }"
+            :disabled="!can('chat.approve')" @click="decideApproval(true, true)"
+          ><span class="approval-key">3</span>本会话总是允许</el-button>
+          <el-button
+            type="primary"
+            :class="{ 'is-key-selected': approvalKeyIndex === 3, 'is-armed': approvalArmed && approvalKeyIndex === 3 }"
+            :disabled="!can('chat.approve')" @click="decideApproval(true, false)"
+          ><span class="approval-key">4</span>允许</el-button>
+        </div>
       </template>
     </el-dialog>
     <el-dialog
