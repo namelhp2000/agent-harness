@@ -1630,6 +1630,8 @@ public static class ConfigLoader
             config.Agent.MaxToolCalls = maxToolCalls;
         }
 
+        ApplyAgentRuntimeOverrides(config);
+
         if (int.TryParse(Get("HARNESS_MAX_OUTPUT_TOKENS"), out int maxOutputTokens))
         {
             config.Agent.MaxOutputTokens = maxOutputTokens;
@@ -1773,7 +1775,20 @@ public static class ConfigLoader
     {
         ApplyModelEnvironmentOverrides(config);
         ApplyToolSwitchEnvironmentOverrides(config);
+        ApplyAgentRuntimeOverrides(config);
         NormalizeModelSettings(config.Model);
+    }
+
+    /// <summary>
+    /// 部署级并发开关：maxParallelToolCalls 不在智能体档案的管理端 DTO 里（不可通过界面编辑），
+    /// 若被数据库覆盖层吞掉就等于该能力在“有库”部署下不可配置，故跟随部署级覆盖一起重新应用。
+    /// </summary>
+    private static void ApplyAgentRuntimeOverrides(HarnessConfig config)
+    {
+        if (int.TryParse(Environment.GetEnvironmentVariable("HARNESS_MAX_PARALLEL_TOOL_CALLS"), out int parallel))
+        {
+            config.Agent.MaxParallelToolCalls = parallel;
+        }
     }
 
     private static void ApplyModelEnvironmentOverrides(HarnessConfig config)

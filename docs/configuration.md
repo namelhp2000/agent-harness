@@ -15,7 +15,8 @@
 
 > **部署级例外（高于数据库）**：模型端点与工具总开关属于部署环境事实，下列变量在数据库覆盖之后**再次生效**：
 > `HARNESS_MODEL_PROVIDER`、`HARNESS_MODEL`、`HARNESS_BASE_URL`、`HARNESS_API_VERSION`、
-> `HARNESS_ENABLE_SHELL`、`HARNESS_ENABLE_HTTP`、`HARNESS_ENABLE_TODO`、`HARNESS_ENABLE_AGENT_MODE`。
+> `HARNESS_ENABLE_SHELL`、`HARNESS_ENABLE_HTTP`、`HARNESS_ENABLE_TODO`、`HARNESS_ENABLE_AGENT_MODE`、
+> `HARNESS_MAX_PARALLEL_TOOL_CALLS`（该字段不在智能体档案的管理端 DTO 中，只能由部署配置决定）。
 > 其余 `HARNESS_CFG__*` / `HARNESS_*` 仍低于数据库，避免覆盖管理端的档案与工具编辑。
 > 实现见 `ConfigLoader.ApplyDeploymentOverrides`，Web 启动、配置热重载、管理端预览与 CLI 均在同一位置调用。
 
