@@ -24,7 +24,7 @@ public sealed record TransactionProbeResult(bool RolledBack, bool Committed, int
 /// </summary>
 public sealed class HarnessDatabase : IDisposable
 {
-    public const int SchemaVersion = 27;
+    public const int SchemaVersion = 28;
 
     private static readonly Regex PasswordPattern = new(
         @"(?i)\b(password|pwd)\s*=\s*[^;]*",
@@ -336,6 +336,12 @@ public sealed class HarnessDatabase : IDisposable
         if (previousVersion < 27)
         {
             this.BackfillVersion27();
+        }
+
+        // v28：团队运行支持独立的审批模式；旧运行保持 NULL（沿用进程默认）。
+        if (previousVersion < 28)
+        {
+            this.Log?.Invoke("数据库已升级到 schema v28：团队运行支持独立审批模式（旧运行沿用全局默认）。");
         }
 
         this.SetMeta("schema.version", SchemaVersion.ToString());

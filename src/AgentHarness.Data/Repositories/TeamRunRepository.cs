@@ -246,6 +246,19 @@ public sealed class TeamRunRepository
         return affected > 0;
     }
 
+    /// <summary>设置运行级审批模式（null 表示清除覆盖，回退进程默认）。</summary>
+    public async Task<bool> SetApprovalModeAsync(string runId, string? mode, CancellationToken cancellationToken = default)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        using SqlSugarClient db = this._database.CreateIsolatedClient();
+        int affected = await db.Updateable<TeamRunEntity>()
+            .SetColumns(row => new TeamRunEntity { ApprovalMode = mode, Version = row.Version + 1 })
+            .Where(row => row.Id == runId)
+            .ExecuteCommandAsync()
+            .ConfigureAwait(false);
+        return affected > 0;
+    }
+
     public async Task<bool> CancelAsync(string runId, string reason, DateTime now, CancellationToken cancellationToken = default)
     {
         cancellationToken.ThrowIfCancellationRequested();

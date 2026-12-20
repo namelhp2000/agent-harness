@@ -21,6 +21,7 @@ public sealed class TeamMemberAgentExecutor : ITeamAgentExecutor
     private readonly string? _ownerUserId;
     private readonly string? _parentAgentId;
     private readonly IReadOnlyList<TeamBudgetTracker> _ancestorBudgets;
+    private readonly ApprovalMode? _approvalMode;
 
     public TeamMemberAgentExecutor(
         TeamRunManager manager,
@@ -29,7 +30,8 @@ public sealed class TeamMemberAgentExecutor : ITeamAgentExecutor
         string runId,
         string? ownerUserId,
         string? parentAgentId,
-        IReadOnlyList<TeamBudgetTracker>? ancestorBudgets = null)
+        IReadOnlyList<TeamBudgetTracker>? ancestorBudgets = null,
+        ApprovalMode? approvalMode = null)
     {
         this._manager = manager;
         this._state = state;
@@ -38,6 +40,7 @@ public sealed class TeamMemberAgentExecutor : ITeamAgentExecutor
         this._ownerUserId = ownerUserId;
         this._parentAgentId = parentAgentId;
         this._ancestorBudgets = ancestorBudgets ?? [];
+        this._approvalMode = approvalMode;
     }
 
     /// <summary>嵌套团队成员：同步执行子团队，用量与结果回传给父成员。</summary>
@@ -196,6 +199,14 @@ public sealed class TeamMemberAgentExecutor : ITeamAgentExecutor
             sessionEntry = await this._state.Sessions.GetOrCreateAsync(null, cancellationToken).ConfigureAwait(false);
             sessionEntry.Session.StateBag.SetValue("web_owner", this._ownerUserId ?? string.Empty);
             sessionEntry.Session.StateBag.SetValue(ApprovalBroker.AgentStateKey, context.Member.AgentId);
+            if (this._approvalMode is { } runMode)
+            {
+                // 团队级审批模式落到每个子会话：成员共享同一策略，但与普通会话/其他团队隔离。
+                sessionEntry.Session.StateBag.SetValue(
+                    ApprovalBroker.SessionModeStateKey,
+                    ApprovalBroker.ToName(runMode));
+            }
+
             sessionEntry.Session.StateBag.SetValue("team_run_id", this._runId);
             sessionEntry.Session.StateBag.SetValue("team_agent_run_id", context.AgentRunId);
             sessionEntry.Session.StateBag.SetValue("team_member_id", context.Member.MemberId);

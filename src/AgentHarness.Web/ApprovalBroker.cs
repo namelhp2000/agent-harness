@@ -58,6 +58,9 @@ public sealed class ApprovalBroker : IToolApprovalPolicy
     /// <summary>当前运行使用的智能体档案 ID（会话 StateBag 键），供审批规则作用域匹配。</summary>
     public const string AgentStateKey = "web_agent";
 
+    /// <summary>会话级审批模式覆盖（会话 StateBag 键，随会话持久化）。</summary>
+    public const string SessionModeStateKey = "web_approval_mode";
+
     private readonly object _gate = new();
     private readonly Dictionary<string, PendingApproval> _pending = new(StringComparer.Ordinal);
     private readonly Dictionary<string, bool> _earlyDecisions = new(StringComparer.Ordinal);
@@ -104,20 +107,9 @@ public sealed class ApprovalBroker : IToolApprovalPolicy
 
     public bool TrySetMode(string? name)
     {
-        ApprovalMode mode;
-        switch (name?.Trim().ToLowerInvariant())
+        if (!TryParseModeName(name, out ApprovalMode mode))
         {
-            case "all" or "approveall" or "auto":
-                mode = ApprovalMode.ApproveAll;
-                break;
-            case "deny" or "denyall" or "strict":
-                mode = ApprovalMode.DenyAll;
-                break;
-            case "readonly" or "read-only":
-                mode = ApprovalMode.ReadOnly;
-                break;
-            default:
-                return false;
+            return false;
         }
 
         this._mode = mode;
@@ -140,10 +132,64 @@ public sealed class ApprovalBroker : IToolApprovalPolicy
         return true;
     }
 
-    /// <summary>当前模式下，该会话 / 工具调用是否真的需要弹窗确认。</summary>
-    public bool ShouldPrompt(string? sessionId, string? toolName = null, string? category = null, string? agentId = null)
+    /// <summary>解析审批模式名称；未知名称返回 false（不改变任何状态）。</summary>
+    public static bool TryParseModeName(string? name, out ApprovalMode mode)
     {
-        if (this._mode != ApprovalMode.ReadOnly)
+        switch (name?.Trim().ToLowerInvariant())
+        {
+            case "all" or "approveall" or "auto":
+                mode = ApprovalMode.ApproveAll;
+                return true;
+            case "deny" or "denyall" or "strict":
+                mode = ApprovalMode.DenyAll;
+                return true;
+            case "readonly" or "read-only":
+                mode = ApprovalMode.ReadOnly;
+                return true;
+            default:
+                mode = ApprovalMode.ReadOnly;
+                return false;
+        }
+    }
+
+    /// <summary>
+    /// 解析某会话实际生效的审批模式：会话 StateBag 覆盖优先，否则回退进程级默认。
+    /// 团队子会话由运行级模式写入该键，因此团队/会话可以各自独立，不再互相影响。
+    /// </summary>
+    public ApprovalMode ResolveMode(AgentSession? session)
+        => TryParseModeName(session?.StateBag.GetValue<string>(SessionModeStateKey), out ApprovalMode mode)
+            ? mode
+            : this._mode;
+
+    /// <summary>会话模式切换后立即了结该会话挂起的审批；返回受影响数量。</summary>
+    public int ResolvePendingForSession(string sessionId, bool approved)
+    {
+        List<PendingApproval> matched;
+        lock (this._gate)
+        {
+            matched = this._pending.Values
+                .Where(item => string.Equals(item.SessionId, sessionId, StringComparison.Ordinal))
+                .ToList();
+        }
+
+        foreach (PendingApproval approval in matched)
+        {
+            approval.Completion.TrySetResult(approved);
+        }
+
+        return matched.Count;
+    }
+
+    /// <summary>当前模式下，该会话 / 工具调用是否真的需要弹窗确认。</summary>
+    public bool ShouldPrompt(
+        string? sessionId,
+        string? toolName = null,
+        string? category = null,
+        string? agentId = null,
+        ApprovalMode? modeOverride = null)
+    {
+        ApprovalMode mode = modeOverride ?? this._mode;
+        if (mode != ApprovalMode.ReadOnly)
         {
             return false;
         }
@@ -189,12 +235,13 @@ public sealed class ApprovalBroker : IToolApprovalPolicy
             return ruleDecision.Value;
         }
 
-        if (this._mode == ApprovalMode.ApproveAll)
+        ApprovalMode mode = this.ResolveMode(request.Session);
+        if (mode == ApprovalMode.ApproveAll)
         {
             return ToolApprovalDecision.Approve;
         }
 
-        if (this._mode == ApprovalMode.DenyAll)
+        if (mode == ApprovalMode.DenyAll)
         {
             return ToolApprovalDecision.Deny;
         }

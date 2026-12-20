@@ -205,6 +205,10 @@ public sealed class TeamRunEntity
     [SugarColumn(ColumnName = nameof(CancelReason), Length = 32, IsNullable = true, ColumnDescription = "取消原因")]
     public string? CancelReason { get; set; }
 
+    /// <summary>运行级审批模式覆盖（readonly/all/deny）；为空时沿用进程默认。</summary>
+    [SugarColumn(ColumnName = nameof(ApprovalMode), Length = 16, IsNullable = true, ColumnDescription = "审批模式覆盖：readonly/all/deny")]
+    public string? ApprovalMode { get; set; }
+
     [SugarColumn(ColumnName = nameof(CreatedBy), Length = 64, IsNullable = true, ColumnDescription = "发起人")]
     public string? CreatedBy { get; set; }
 

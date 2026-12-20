@@ -1,6 +1,7 @@
 using System.Text;
 using System.Text.Json;
 using AgentHarness.Abstractions.Agent;
+using AgentHarness.Abstractions.Tools;
 using AgentHarness.Core.Diagnostics;
 using AgentHarness.Core.MultiAgent;
 using AgentHarness.Data;
@@ -298,6 +299,17 @@ public static class TeamApi
             }
 
             AuthPrincipal? principal = context.GetPrincipal();
+            string? approvalMode = null;
+            if (!string.IsNullOrWhiteSpace(request.ApprovalMode))
+            {
+                if (!ApprovalBroker.TryParseModeName(request.ApprovalMode, out ApprovalMode parsedMode))
+                {
+                    return Results.BadRequest(new { error = "未知审批模式，可选：readonly / all / deny。" });
+                }
+
+                approvalMode = ApprovalBroker.ToName(parsedMode);
+            }
+
             TeamRunEntity run;
             try
             {
@@ -308,7 +320,8 @@ public static class TeamApi
                     request.SessionId,
                     request.ParentAgentId,
                     principal?.User.Id,
-                    cancellationToken).ConfigureAwait(false);
+                    cancellationToken,
+                    approvalMode).ConfigureAwait(false);
             }
             catch (TeamValidationException ex)
             {
@@ -467,6 +480,50 @@ public static class TeamApi
 
             await RecordAuditAsync(state, "cancel", id, principal?.User.Id, "取消团队运行").ConfigureAwait(false);
             return Results.Ok(new { cancelled = true, id });
+        });
+
+        // 运行级审批模式：只影响该团队运行的成员子会话，不改动其他用户/其他团队。
+        app.MapPost("/api/team-runs/{id}/approval-mode", async (
+            string id,
+            ApprovalModeRequest request,
+            HttpContext context,
+            CancellationToken cancellationToken) =>
+        {
+            TeamRunEntity? run = await manager.Runs.GetAsync(id, cancellationToken).ConfigureAwait(false);
+            if (run is null)
+            {
+                return Results.NotFound(new { error = "运行不存在。", code = "run_not_found" });
+            }
+
+            AuthPrincipal? principal = context.GetPrincipal();
+            if (!CanAccess(run, principal))
+            {
+                return Results.Json(new { error = "无权访问该团队运行。", code = "run_forbidden" }, statusCode: StatusCodes.Status403Forbidden);
+            }
+
+            if (principal is null || !principal.User.Permissions.Contains("approval.mode", StringComparer.Ordinal))
+            {
+                return Results.Json(new { error = "缺少 approval.mode 权限，无法切换审批模式。", code = "mode_forbidden" }, statusCode: StatusCodes.Status403Forbidden);
+            }
+
+            if (TeamContracts.IsTerminal(run.Status))
+            {
+                return Results.Conflict(new { error = "运行已结束，无法修改审批模式。", code = "run_terminal" });
+            }
+
+            if (!ApprovalBroker.TryParseModeName(request.Mode, out ApprovalMode mode))
+            {
+                return Results.BadRequest(new { error = "未知审批模式，可选：readonly / all / deny。" });
+            }
+
+            string modeName = ApprovalBroker.ToName(mode);
+            if (!await manager.SetApprovalModeAsync(id, modeName, cancellationToken).ConfigureAwait(false))
+            {
+                return Results.Conflict(new { error = "审批模式写入失败。", code = "run_terminal" });
+            }
+
+            await RecordAuditAsync(state, "approval-mode", id, principal.User.Id, $"团队运行审批模式切换为 {modeName}").ConfigureAwait(false);
+            return Results.Ok(new { runId = id, mode = modeName, scope = "team" });
         });
 
         app.MapPost("/api/team-runs/{id}/pause", async (string id, HttpContext context, CancellationToken cancellationToken) =>

@@ -3,6 +3,7 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using AgentHarness.Abstractions.Agent;
+using AgentHarness.Abstractions.Tools;
 using AgentHarness.Core.Concurrency;
 using AgentHarness.Core.Diagnostics;
 using AgentHarness.Core.MultiAgent;
@@ -29,6 +30,7 @@ public sealed class TeamRunManager : IAsyncDisposable
     private readonly string _instanceId;
     private readonly ConcurrentDictionary<string, ActiveRun> _active = new(StringComparer.Ordinal);
     private readonly KeyedSemaphoreGate _eventGates = new();
+    private readonly ConcurrentDictionary<string, string> _runApprovalModes = new(StringComparer.Ordinal);
     private CancellationToken _stopping = CancellationToken.None;
     private Task? _reaper;
     private int _disposed;
@@ -150,7 +152,8 @@ public sealed class TeamRunManager : IAsyncDisposable
         string? ownerSessionId,
         string? parentAgentId,
         string? userId,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        string? approvalMode = null)
     {
         TeamValidationResult validation = TeamValidation.ValidateBeforeRun(team, 0);
         if (!validation.Ok)
@@ -177,6 +180,7 @@ public sealed class TeamRunManager : IAsyncDisposable
             ParentAgentId = parentAgentId,
             Depth = 0,
             CreatedBy = userId,
+            ApprovalMode = approvalMode,
             CreatedAt = now,
             Version = 0,
             TeamSnapshotJson = TeamContracts.SerializeDefinition(team),
@@ -194,6 +198,30 @@ public sealed class TeamRunManager : IAsyncDisposable
 
     public ActiveRun? GetActive(string runId)
         => this._active.TryGetValue(runId, out ActiveRun? active) ? active : null;
+
+    /// <summary>运行级审批模式：数据库快照 + 运行中热更新缓存；未设置时回退进程默认。</summary>
+    public ApprovalMode? ResolveApprovalMode(TeamRunEntity run)
+    {
+        string? name = this._runApprovalModes.TryGetValue(run.Id, out string? cached)
+            ? cached
+            : run.ApprovalMode;
+        return ApprovalBroker.TryParseModeName(name, out ApprovalMode mode) ? mode : null;
+    }
+
+    /// <summary>修改运行级审批模式；对同一运行后续启动的成员立即生效。</summary>
+    public async Task<bool> SetApprovalModeAsync(
+        string runId,
+        string modeName,
+        CancellationToken cancellationToken = default)
+    {
+        bool saved = await this._runs.SetApprovalModeAsync(runId, modeName, cancellationToken).ConfigureAwait(false);
+        if (saved)
+        {
+            this._runApprovalModes[runId] = modeName;
+        }
+
+        return saved;
+    }
 
     public async Task<bool> PauseAsync(string runId, CancellationToken cancellationToken = default)
     {
@@ -580,7 +608,8 @@ public sealed class TeamRunManager : IAsyncDisposable
                 runId,
                 run.OwnerUserId,
                 run.ParentAgentId,
-                ancestorBudgets);
+                ancestorBudgets,
+                this.ResolveApprovalMode(run));
             var orchestrator = new TeamOrchestrator();
             var sink = new RepositoryCheckpointSink(this, runId);
             await this.PersistEventAsync(
@@ -777,6 +806,8 @@ public sealed class TeamRunManager : IAsyncDisposable
 
         DateTime now = DateTime.UtcNow;
         string runId = $"tr-{now:yyyyMMddHHmmss}-{RandomSuffix()}";
+        // 子团队继承父运行的审批模式（未设置则继续回退进程默认），保证嵌套团队权限口径一致。
+        string? inheritedApprovalMode = (await this._runs.GetAsync(parentRunId, cancellationToken).ConfigureAwait(false))?.ApprovalMode;
         var child = new TeamRunEntity
         {
             Id = runId,
@@ -792,6 +823,7 @@ public sealed class TeamRunManager : IAsyncDisposable
             OwnerUserId = ownerUserId,
             ParentAgentId = parentAgentId,
             ParentRunId = parentRunId,
+            ApprovalMode = inheritedApprovalMode,
             Depth = depth,
             CreatedBy = ownerUserId,
             CreatedAt = now,
