@@ -10,6 +10,7 @@ namespace AgentHarness.Core.MultiAgent;
 public sealed class TeamExecutionContext
 {
     private readonly List<TeamAgentResult> _results = [];
+    private readonly object _resultsGate = new();
     private readonly List<TeamHandoff> _handoffs = [];
     private readonly List<TeamCheckpointMessage> _transcript = [];
     private readonly HashSet<string> _usedMembers = new(StringComparer.OrdinalIgnoreCase);
@@ -118,7 +119,16 @@ public sealed class TeamExecutionContext
     /// <summary>成员结束后是否自动写检查点；群聊/辩论按轮次写，避免半轮重复。</summary>
     public bool AutoCheckpoint { get; set; } = true;
 
-    public IReadOnlyList<TeamAgentResult> Results => this._results;
+    public IReadOnlyList<TeamAgentResult> Results
+    {
+        get
+        {
+            lock (this._resultsGate)
+            {
+                return this._results.ToList();
+            }
+        }
+    }
 
     public IReadOnlyList<TeamHandoff> Handoffs => this._handoffs;
 
@@ -131,8 +141,26 @@ public sealed class TeamExecutionContext
 
     public bool IsResumed => this.Restored is not null;
 
-    /// <summary>登记未启动的成员（fail_fast 跳过），不触发执行事件。</summary>
-    public void AddSkipped(TeamAgentResult result) => this._results.Add(result);
+    /// <summary>登记成员结果；并行 fan-out 的多个子运行会并发写，必须串行化。</summary>
+    public void AddResult(TeamAgentResult result)
+    {
+        lock (this._resultsGate)
+        {
+            this._results.Add(result);
+        }
+    }
+
+    /// <summary>该成员是否已经登记过结果（并行批次补记未启动成员前用于去重）。</summary>
+    public bool HasResultFor(string memberId)
+    {
+        lock (this._resultsGate)
+        {
+            return this._results.Any(item => string.Equals(item.MemberId, memberId, StringComparison.OrdinalIgnoreCase));
+        }
+    }
+
+    /// <summary>登记未启动的成员（fail_fast 跳过 / 团队取消），不触发执行事件。</summary>
+    public void AddSkipped(TeamAgentResult result) => this.AddResult(result);
 
     /// <summary>把成员标记为已交接，重启恢复后不再重复委派。</summary>
     public void MarkUsed(string memberId) => this._usedMembers.Add(memberId);
@@ -176,7 +204,7 @@ public sealed class TeamExecutionContext
                 Handoffs = this.Budget.Handoffs,
                 InputTokens = this.Budget.InputTokens,
                 OutputTokens = this.Budget.OutputTokens,
-                Members = this._results.Select(result => new TeamCheckpointMember
+                Members = this.Results.Select(result => new TeamCheckpointMember
                 {
                     MemberId = result.MemberId,
                     AgentRunId = result.AgentRunId,
@@ -243,7 +271,7 @@ public sealed class TeamExecutionContext
         await this.Control.WaitWhilePausedAsync(cancellationToken).ConfigureAwait(false);
         cancellationToken.ThrowIfCancellationRequested();
 
-        string agentRunId = $"ar-{this.RunId[(this.RunId.Length > 8 ? this.RunId.Length - 8 : 0)..]}-{++this._agentSequence:00}";
+        string agentRunId = $"ar-{this.RunId[(this.RunId.Length > 8 ? this.RunId.Length - 8 : 0)..]}-{Interlocked.Increment(ref this._agentSequence):00}";
         var result = new TeamAgentResult
         {
             AgentRunId = agentRunId,
@@ -270,7 +298,7 @@ public sealed class TeamExecutionContext
                 new { runId = this.RunId, kind = budgetReason, used = this.Budget.TotalTokens, limit = this.Budget.Budget.MaxTokens },
                 cancellationToken).ConfigureAwait(false);
             await this.Observer.OnAgentFinishedAsync(result, brief, cancellationToken).ConfigureAwait(false);
-            this._results.Add(result);
+            this.AddResult(result);
             await this.TryCheckpointAsync(cancellationToken).ConfigureAwait(false);
             return result;
         }
@@ -387,7 +415,7 @@ public sealed class TeamExecutionContext
         }
 
         await this.Observer.OnAgentFinishedAsync(result, brief, cancellationToken).ConfigureAwait(false);
-        this._results.Add(result);
+        this.AddResult(result);
         await this.TryCheckpointAsync(cancellationToken).ConfigureAwait(false);
         return result;
     }
@@ -698,14 +726,15 @@ public sealed class TeamExecutionContext
     public TeamRunResult BuildResult(TeamRunStatus status, string? error = null, string? summary = null)
     {
         TeamUsage usage = this.Budget.Snapshot();
+        IReadOnlyList<TeamAgentResult> results = this.Results;
         string? resolvedSummary = summary;
         if (string.IsNullOrWhiteSpace(resolvedSummary))
         {
             resolvedSummary = this.Team.Strategy == TeamStrategy.Sequential
-                ? this._results.LastOrDefault(item => item.Status == TeamAgentStatus.Completed)?.Text
+                ? results.LastOrDefault(item => item.Status == TeamAgentStatus.Completed)?.Text
                 : string.Join(
                     "\n",
-                    this._results
+                    results
                         .Where(item => !string.IsNullOrWhiteSpace(item.Text))
                         .Select(item => $"【{item.MemberId}】{Truncate(item.Text!, 800)}"));
         }
@@ -716,7 +745,7 @@ public sealed class TeamExecutionContext
             Status = status,
             Summary = resolvedSummary,
             Error = error,
-            Outputs = this._results.ToList(),
+            Outputs = results,
             Handoffs = this._handoffs.ToList(),
             Usage = usage,
             CancelReason = this.Control.CancelReason,
@@ -727,6 +756,7 @@ public sealed class TeamExecutionContext
     public TeamRunStatus ResolveStatus(bool failFastTriggered, out string? error)
     {
         error = null;
+        IReadOnlyList<TeamAgentResult> results = this.Results;
         if (this.Control.IsCancellationRequested)
         {
             if (this.Control.CancelReason == RunTerminationReasons.Timeout || this.Budget.WallClockExceeded)
@@ -740,29 +770,29 @@ public sealed class TeamExecutionContext
         }
 
         if (this.Budget.StopReason == TeamBudgetReasons.WallClock ||
-            (this.Budget.WallClockExceeded && this._results.Any(item => item.Status == TeamAgentStatus.TimedOut)))
+            (this.Budget.WallClockExceeded && results.Any(item => item.Status == TeamAgentStatus.TimedOut)))
         {
             error = "团队运行超过墙钟预算。";
             return TeamRunStatus.TimedOut;
         }
 
         if (this.Budget.StopReason is not null &&
-            this._results.Any(item => item.Status is TeamAgentStatus.BudgetExhausted or TeamAgentStatus.TimedOut))
+            results.Any(item => item.Status is TeamAgentStatus.BudgetExhausted or TeamAgentStatus.TimedOut))
         {
             error = $"预算耗尽（{this.Budget.StopReason}）。";
             return TeamRunStatus.BudgetExhausted;
         }
 
-        int completed = this._results.Count(item => item.Status == TeamAgentStatus.Completed);
-        int failed = this._results.Count(item =>
+        int completed = results.Count(item => item.Status == TeamAgentStatus.Completed);
+        int failed = results.Count(item =>
             item.Status is TeamAgentStatus.Failed or TeamAgentStatus.TimedOut or TeamAgentStatus.BudgetExhausted);
         if (failFastTriggered && failed > 0)
         {
-            error = this._results.FirstOrDefault(item => item.Status == TeamAgentStatus.Failed)?.Error ?? "成员执行失败（fail_fast）。";
+            error = results.FirstOrDefault(item => item.Status == TeamAgentStatus.Failed)?.Error ?? "成员执行失败（fail_fast）。";
             return TeamRunStatus.Failed;
         }
 
-        if (failed == 0 && this._results.Count > 0)
+        if (failed == 0 && results.Count > 0)
         {
             return TeamRunStatus.Completed;
         }
