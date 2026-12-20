@@ -45,6 +45,7 @@ try
         }
 
         await DatabaseConfigStore.ApplyAsync(database, config, repoRoot);
+        ConfigLoader.ApplyDeploymentOverrides(config);
     }
 
     // 插件必须先于校验加载：自定义 provider / 传输 / 技能来源需要参与配置校验。

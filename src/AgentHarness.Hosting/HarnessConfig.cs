@@ -1084,6 +1084,9 @@ public sealed class ResolvedProfile
 
     public required ModelConnection Model { get; init; }
 
+    /// <summary>档案引用了不存在的模型时记录原名称，便于宿主告警（已回退默认模型）。</summary>
+    public string? ModelFallbackFrom { get; init; }
+
     public required IReadOnlyList<McpServerConfig> McpServers { get; init; }
 
     public required IReadOnlyList<string> SkillPaths { get; init; }
@@ -1614,10 +1617,8 @@ public static class ConfigLoader
     {
         string? Get(string name) => Environment.GetEnvironmentVariable(name);
 
-        config.Model.Provider = Get("HARNESS_MODEL_PROVIDER") ?? config.Model.Provider;
-        config.Model.Model = Get("HARNESS_MODEL") ?? config.Model.Model;
-        config.Model.BaseUrl = Get("HARNESS_BASE_URL") ?? config.Model.BaseUrl;
-        config.Model.ApiVersion = Get("HARNESS_API_VERSION") ?? config.Model.ApiVersion;
+        ApplyModelEnvironmentOverrides(config);
+        ApplyToolSwitchEnvironmentOverrides(config);
 
         if (int.TryParse(Get("HARNESS_MAX_ITERATIONS"), out int maxIterations))
         {
@@ -1628,6 +1629,8 @@ public static class ConfigLoader
         {
             config.Agent.MaxToolCalls = maxToolCalls;
         }
+
+        ApplyAgentRuntimeOverrides(config);
 
         if (int.TryParse(Get("HARNESS_MAX_OUTPUT_TOKENS"), out int maxOutputTokens))
         {
@@ -1692,28 +1695,6 @@ public static class ConfigLoader
         if (int.TryParse(Get("HARNESS_APPROVAL_TIMEOUT"), out int approvalTimeout))
         {
             config.Web.ApprovalTimeoutSeconds = approvalTimeout;
-        }
-
-        if (Get("HARNESS_ENABLE_SHELL") is { Length: > 0 } shellFlag)
-        {
-            config.Tools.EnableShellTool = IsTrue(shellFlag);
-            config.Tools.Shell.Enabled = config.Tools.EnableShellTool;
-        }
-
-        if (Get("HARNESS_ENABLE_HTTP") is { Length: > 0 } httpFlag)
-        {
-            config.Tools.EnableHttpTool = IsTrue(httpFlag);
-            config.Tools.Http.Enabled = config.Tools.EnableHttpTool;
-        }
-
-        if (Get("HARNESS_ENABLE_TODO") is { Length: > 0 } todoFlag)
-        {
-            config.Tools.EnableTodo = IsTrue(todoFlag);
-        }
-
-        if (Get("HARNESS_ENABLE_AGENT_MODE") is { Length: > 0 } modeFlag)
-        {
-            config.Agent.EnableAgentMode = IsTrue(modeFlag);
         }
 
         if (Get("HARNESS_ENABLE_COMPACTION") is { Length: > 0 } compactionFlag)
@@ -1781,6 +1762,69 @@ public static class ConfigLoader
             config.Skills.Paths = skillPaths
                 .Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
                 .ToList();
+        }
+    }
+
+    /// <summary>
+    /// 部署级环境覆盖：数据库配置最后生效是既定设计（保护管理端修改），但模型端点、
+    /// 模型名、凭据来源与工具总开关属于「部署环境事实」，必须在数据库覆盖之后再次生效，
+    /// 否则已有数据库的实例无法通过 HARNESS_BASE_URL / HARNESS_MODEL / HARNESS_ENABLE_SHELL
+    /// 切换模型服务或开启命令工具。其余配置仍以数据库为准。
+    /// </summary>
+    public static void ApplyDeploymentOverrides(HarnessConfig config)
+    {
+        ApplyModelEnvironmentOverrides(config);
+        ApplyToolSwitchEnvironmentOverrides(config);
+        ApplyAgentRuntimeOverrides(config);
+        NormalizeModelSettings(config.Model);
+    }
+
+    /// <summary>
+    /// 部署级并发开关：maxParallelToolCalls 不在智能体档案的管理端 DTO 里（不可通过界面编辑），
+    /// 若被数据库覆盖层吞掉就等于该能力在“有库”部署下不可配置，故跟随部署级覆盖一起重新应用。
+    /// </summary>
+    private static void ApplyAgentRuntimeOverrides(HarnessConfig config)
+    {
+        if (int.TryParse(Environment.GetEnvironmentVariable("HARNESS_MAX_PARALLEL_TOOL_CALLS"), out int parallel))
+        {
+            config.Agent.MaxParallelToolCalls = parallel;
+        }
+    }
+
+    private static void ApplyModelEnvironmentOverrides(HarnessConfig config)
+    {
+        string? Get(string name) => Environment.GetEnvironmentVariable(name);
+
+        config.Model.Provider = Get("HARNESS_MODEL_PROVIDER") ?? config.Model.Provider;
+        config.Model.Model = Get("HARNESS_MODEL") ?? config.Model.Model;
+        config.Model.BaseUrl = Get("HARNESS_BASE_URL") ?? config.Model.BaseUrl;
+        config.Model.ApiVersion = Get("HARNESS_API_VERSION") ?? config.Model.ApiVersion;
+    }
+
+    private static void ApplyToolSwitchEnvironmentOverrides(HarnessConfig config)
+    {
+        string? Get(string name) => Environment.GetEnvironmentVariable(name);
+
+        if (Get("HARNESS_ENABLE_SHELL") is { Length: > 0 } shellFlag)
+        {
+            config.Tools.EnableShellTool = IsTrue(shellFlag);
+            config.Tools.Shell.Enabled = config.Tools.EnableShellTool;
+        }
+
+        if (Get("HARNESS_ENABLE_HTTP") is { Length: > 0 } httpFlag)
+        {
+            config.Tools.EnableHttpTool = IsTrue(httpFlag);
+            config.Tools.Http.Enabled = config.Tools.EnableHttpTool;
+        }
+
+        if (Get("HARNESS_ENABLE_TODO") is { Length: > 0 } todoFlag)
+        {
+            config.Tools.EnableTodo = IsTrue(todoFlag);
+        }
+
+        if (Get("HARNESS_ENABLE_AGENT_MODE") is { Length: > 0 } modeFlag)
+        {
+            config.Agent.EnableAgentMode = IsTrue(modeFlag);
         }
     }
 

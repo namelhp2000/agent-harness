@@ -480,6 +480,7 @@ public sealed class WebHostState : IAsyncDisposable
             }
 
             await DatabaseConfigStore.ApplyAsync(this._database, this._config, repoRoot).ConfigureAwait(false);
+            ConfigLoader.ApplyDeploymentOverrides(this._config);
             await this.ReloadAsync(cancellationToken).ConfigureAwait(false);
         }
         catch (Exception ex) when (ex is not OperationCanceledException)

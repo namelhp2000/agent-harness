@@ -77,6 +77,7 @@ public static partial class AdminApi
         }
 
         await DatabaseConfigStore.ApplyAsync(state.Database, baseline, state.RepoRoot);
+        ConfigLoader.ApplyDeploymentOverrides(baseline);
 
         try
         {
