@@ -50,9 +50,13 @@ public sealed class ToolExecutionMiddleware : IToolMiddleware
             // 终端与下游中间件只能拿到 context，令牌放在这里传递。
             context.CancellationToken = timeoutCts.Token;
 
+            // 工具调用可能同步阻塞（脚本/插件/第三方 SDK 不响应取消令牌）：
+            // 放到线程池上执行，超时由 WaitAsync 兜底，保证单次工具调用的墙钟上限可以被强制执行，
+            // 否则一个不配合的工具会把会话 Gate 永久占住，运行预算与停止按钮都失效。
+            Task<FunctionResultContent> downstream = Task.Run(() => next(context), CancellationToken.None);
             try
             {
-                await next(context).ConfigureAwait(false);
+                await downstream.WaitAsync(executionTimeout, cancellationToken).ConfigureAwait(false);
                 string text = context.ResultText ?? string.Empty;
                 context.Activity?.SetTag("harness.tool.attempts", attempt);
                 if (ToolErrorCodes.IsFailure(context.Status))
@@ -77,6 +81,20 @@ public sealed class ToolExecutionMiddleware : IToolMiddleware
                     attempt,
                     context.Truncated);
             }
+            catch (TimeoutException)
+            {
+                // 超时后不再等待也不再重试：放弃本次调用，避免与仍在运行的上一次调用并发写同一个 context。
+                string message =
+                    $"错误：工具 '{tool.Name}' 执行超时（{executionTimeout.TotalSeconds:0}s，工具未响应取消令牌，已放弃等待）。";
+                context.Activity?.SetTag("harness.tool.error", "timeout");
+                context.Logger.Warn("tool", message);
+                _ = downstream.ContinueWith(
+                    finished => _ = finished.Exception,
+                    CancellationToken.None,
+                    TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously,
+                    TaskScheduler.Default);
+                return ToolCallEmitter.Complete(context, ToolCallStatus.TimedOut, message, attempt, truncated: false);
+            }
             catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
             {
                 // 区分“工具级超时”（本层 CTS 到期）与“下游取消”（MCP/HTTP/脚本自身超时）。
@@ -100,6 +118,8 @@ public sealed class ToolExecutionMiddleware : IToolMiddleware
             catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
             {
                 // 调用方取消（客户端断开/停机）必须向上传播，不能伪装成工具错误继续对话。
+                // 同时取消本次尝试的令牌，让配合取消的下游尽快退出（已经放弃等待的阻塞调用无法被中断）。
+                timeoutCts.Cancel();
                 throw;
             }
             catch (Exception ex)
