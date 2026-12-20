@@ -30,6 +30,24 @@ public sealed class CoreMenuSeed : ISqlSugarEntitySeedData<MenuEntity>
         Menu("approval.rules", "维护审批规则", MenuTypes.Button, "chat", sort: 4,
             description: "新增或删除审批白/黑名单规则"),
 
+        Menu("multi-agent", "多智能体", MenuTypes.Directory, icon: "Share", sort: 15,
+            description: "团队编排与运行监控"),
+        Menu("multi-agent.teams", "团队与运行", MenuTypes.Page, "multi-agent", route: "/multi-agent",
+            component: "teams", icon: "Connection", sort: 16,
+            description: "定义团队、编排策略、预算与运行监控"),
+        Menu("teams.view", "查看团队", MenuTypes.Button, "multi-agent.teams", sort: 0,
+            description: "读取团队与运行列表、运行树与逐 Agent 输出"),
+        Menu("teams.create", "新建团队", MenuTypes.Button, "multi-agent.teams", sort: 1,
+            description: "创建团队与成员配置"),
+        Menu("teams.edit", "编辑团队", MenuTypes.Button, "multi-agent.teams", sort: 2,
+            description: "修改团队成员、策略与预算"),
+        Menu("teams.delete", "删除团队", MenuTypes.Button, "multi-agent.teams", sort: 3,
+            description: "删除团队（系统内置与运行中的团队受保护）"),
+        Menu("teams.run", "运行团队", MenuTypes.Button, "multi-agent.teams", sort: 4,
+            description: "启动、暂停与恢复团队运行"),
+        Menu("teams.cancel", "取消运行", MenuTypes.Button, "multi-agent.teams", sort: 5,
+            description: "取消团队运行并传播到全部子运行"),
+
         Menu("config", "配置中心", MenuTypes.Directory, icon: "Setting", sort: 20,
             description: "智能体、模型、工具、MCP 与技能配置"),
         Menu("config.agents", "智能体", MenuTypes.Page, "config", route: "/config/agents", component: "config",
@@ -314,7 +332,12 @@ public sealed class CoreRoleSeed : ISqlSugarEntitySeedData<RoleEntity>, ISeedRol
             List<string> missing = expected.Except(current, StringComparer.OrdinalIgnoreCase).ToList();
             bool isAdmin = string.Equals(existing.Name, "admin", StringComparison.OrdinalIgnoreCase);
             bool closeToBaseline = current.Count >= expected.Count / 2;
-            if (missing.Count > 0 && (isAdmin || (closeToBaseline && missing.Count <= 3)))
+            // 多智能体是新增功能包：只对多智能体相关权限码做追加式补齐，避免影响用户对既有权限的裁剪。
+            bool additiveFeature = missing.All(code =>
+                code.Equals("multi-agent", StringComparison.OrdinalIgnoreCase) ||
+                code.StartsWith("multi-agent.", StringComparison.OrdinalIgnoreCase) ||
+                code.StartsWith("teams.", StringComparison.OrdinalIgnoreCase));
+            if (missing.Count > 0 && (isAdmin || (closeToBaseline && (missing.Count <= 3 || additiveFeature))))
             {
                 await repository.SetMenuCodesAsync(existing.Id, [.. current, .. missing]).ConfigureAwait(false);
                 changed = true;
@@ -341,6 +364,7 @@ public sealed class CoreRoleSeed : ISqlSugarEntitySeedData<RoleEntity>, ISeedRol
         var operatorMenus = new List<string>
         {
             "home", "chat", "chat.use", "chat.approve", "approval.mode", "approval.rules", "profile",
+            "multi-agent", "multi-agent.teams", "teams.view", "teams.create", "teams.edit", "teams.run", "teams.cancel",
             "config", "config.agents", "config.models", "config.tools", "config.mcp", "config.skills",
             "agents.view", "agents.create", "agents.edit", "agents.delete", "agents.toggle", "agents.default",
             "models.view", "models.create", "models.edit", "models.delete", "models.toggle", "models.default",
@@ -356,6 +380,7 @@ public sealed class CoreRoleSeed : ISqlSugarEntitySeedData<RoleEntity>, ISeedRol
         var viewerMenus = new List<string>
         {
             "home", "chat", "chat.use", "profile",
+            "multi-agent", "multi-agent.teams", "teams.view",
             "config", "config.agents", "config.models", "config.tools", "config.mcp", "config.skills",
             "config.dicts", "config.params",
             "agents.view", "models.view", "tools.view", "mcp.view", "skills.view", "skills.browse",

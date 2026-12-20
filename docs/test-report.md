@@ -5646,3 +5646,40 @@ python3 scripts/e2e_harness_v3.py --round 1|2|3
 
 真实厂商模型、PostgreSQL/MySQL、容器/OS 隔离、真实手机、第三方远程 MCP 企业凭据、
 多机共享存储仍未具备，未计为通过。
+
+---
+
+## 12. 多智能体五轮验证（2026-12-20，feature/multi-agent，schema v25）
+
+完整报告：[multi-agent-five-round-report.md](./multi-agent-five-round-report.md)。
+
+### 12.1 环境与方法
+
+- 5170 离线 Mock（主）、5171 第二实例、5172 本地 OpenAI 兼容慢速 stub（每次 8s，usage=600+400）。
+- 真实 HTTP/SSE；真实 Chrome；kill -9 模拟实例崩溃；每轮失败修复后整体重跑五轮。
+- 账号：admin / operator1 / viewer1。
+
+### 12.2 五轮结果
+
+| 轮次 | 结果 | 关键断言 |
+| --- | --- | --- |
+| R1 | 32/32 | 团队 CRUD、版本冲突 409、9 类配置校验、顺序编排 m0→m1→m2、结构化聚合、3 个产物、独立子会话、6 类事件与 SSE id、分页、删除 404 |
+| R2 | 18/18 | 并行 fan-out 4 成员、并发上限 2 实测、监督者 2 次交接与汇总、交接预算耗尽、部分失败 partial、运行中删除 409、慢模型 2 批 16.8s |
+| R3 | 18/18 + 4/4 | 超深/超宽/超并发/超重试 400；token 1000 触发 budget_exhausted；墙钟 3s 触发 timedout；取消传播；暂停期间不启动；恢复完成；第二实例读取与历史回放；重启恢复 interrupted；queued Attempt 1→2；租约冲突 interrupted |
+| R4 | 16/16 + 7/7 | viewer/operator/admin 权限矩阵、viewer 跨用户运行 403、工具收窄后 write_file 未执行、写文件审批挂起→批准→完成、审计 5 类动作、四宽度无溢出、键盘 Enter 打开编辑、监控树/时间线/输出/预算 |
+| R5 | 13/13 | 单智能体对话/工具/技能/MCP/通知/分页回归；8 个并发团队运行全部完成；长稳暂停恢复取消；健康检查 |
+
+### 12.3 单测
+
+`dotnet test tests/AgentHarness.Core.Tests`：**133/133 通过**，其中多智能体 16 个用例覆盖校验、能力越权、
+顺序/并行/监督、交接回退、JSON 决策、预算 token/墙钟、取消、暂停、重试、交接环。
+
+### 12.4 本轮修复
+
+监督者唯一成员校验、weight=0 绕过、墙钟终态、租约周期回收、子运行 interrupted、403 JSON、
+租约接管终态事件、viewer 运行可见范围、事件 Seq 冲突、窄屏表格裁切。
+
+### 12.5 未验证
+
+真实厂商模型与 usage 缺失、HTTP 级交接环注入、群聊/辩论、嵌套团队、跨机共享库、
+小时级压力、审批 session/agent/global 作用域，均未计为通过。

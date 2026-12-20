@@ -1,0 +1,355 @@
+using System.Text.Json.Serialization;
+
+namespace AgentHarness.Core.MultiAgent;
+
+/// <summary>团队编排策略。新增策略只需实现 <see cref="ITeamStrategy"/> 并注册。</summary>
+[JsonConverter(typeof(JsonStringEnumConverter<TeamStrategy>))]
+public enum TeamStrategy
+{
+    Sequential,
+    Parallel,
+    Supervisor,
+}
+
+/// <summary>失败策略：快速失败会取消其余成员；继续则允许部分成功。</summary>
+[JsonConverter(typeof(JsonStringEnumConverter<TeamFailurePolicy>))]
+public enum TeamFailurePolicy
+{
+    FailFast,
+    Continue,
+}
+
+/// <summary>TeamRun 状态机（终态不可再迁移）。</summary>
+[JsonConverter(typeof(JsonStringEnumConverter<TeamRunStatus>))]
+public enum TeamRunStatus
+{
+    Queued,
+    Running,
+    Paused,
+    Completed,
+    Partial,
+    Failed,
+    Cancelled,
+    TimedOut,
+    BudgetExhausted,
+    Interrupted,
+}
+
+/// <summary>单个子智能体运行状态。</summary>
+[JsonConverter(typeof(JsonStringEnumConverter<TeamAgentStatus>))]
+public enum TeamAgentStatus
+{
+    Pending,
+    Running,
+    Completed,
+    Failed,
+    Cancelled,
+    Skipped,
+    TimedOut,
+    BudgetExhausted,
+    Interrupted,
+}
+
+/// <summary>团队成员角色；supervisor 只负责选择与汇总，不参与普通顺序编排的执行。</summary>
+[JsonConverter(typeof(JsonStringEnumConverter<TeamMemberRole>))]
+public enum TeamMemberRole
+{
+    Lead,
+    Worker,
+    Supervisor,
+    Reviewer,
+}
+
+[JsonConverter(typeof(JsonStringEnumConverter<TeamHandoffStatus>))]
+public enum TeamHandoffStatus
+{
+    Pending,
+    Accepted,
+    Completed,
+    Rejected,
+}
+
+/// <summary>团队成员定义：只引用现有 Agent 档案，声明可收窄的能力范围。</summary>
+public sealed class TeamMemberDefinition
+{
+    public required string MemberId { get; init; }
+
+    public required string AgentId { get; init; }
+
+    public required string Name { get; init; }
+
+    public TeamMemberRole Role { get; init; } = TeamMemberRole.Worker;
+
+    public int SortOrder { get; init; }
+
+    public int Weight { get; init; } = 1;
+
+    public bool Enabled { get; init; } = true;
+
+    /// <summary>工具白名单；null 表示继承 Agent 档案。</summary>
+    public IReadOnlyList<string>? ToolAllow { get; init; }
+
+    /// <summary>技能白名单；null 表示继承 Agent 档案。</summary>
+    public IReadOnlyList<string>? SkillAllow { get; init; }
+
+    /// <summary>MCP 服务器白名单；null 表示继承 Agent 档案。</summary>
+    public IReadOnlyList<string>? McpAllow { get; init; }
+
+    public string? Instructions { get; init; }
+}
+
+/// <summary>团队定义（持久化实体与运行时共享的领域模型）。</summary>
+public sealed class TeamDefinition
+{
+    public required string Id { get; init; }
+
+    public required string Name { get; init; }
+
+    public string? Description { get; init; }
+
+    public TeamStrategy Strategy { get; init; } = TeamStrategy.Sequential;
+
+    public TeamFailurePolicy FailurePolicy { get; init; } = TeamFailurePolicy.FailFast;
+
+    public int MaxMembers { get; init; } = 12;
+
+    public int MaxConcurrency { get; init; } = 3;
+
+    public int MaxDepth { get; init; } = 1;
+
+    public int MaxTokens { get; init; } = 100_000;
+
+    public int MaxWallClockSeconds { get; init; } = 900;
+
+    public int MaxHandoffs { get; init; } = 12;
+
+    public int MaxRetries { get; init; }
+
+    public string? SupervisorMemberId { get; init; }
+
+    public bool Enabled { get; init; } = true;
+
+    public IReadOnlyList<TeamMemberDefinition> Members { get; init; } = [];
+
+    /// <summary>可参与实际执行的成员（跳过禁用与监督者）。</summary>
+    public IReadOnlyList<TeamMemberDefinition> ExecutableMembers => this.Strategy == TeamStrategy.Supervisor
+        ? this.Members.Where(member => member.Enabled && member.Role != TeamMemberRole.Supervisor).ToList()
+        : this.Members.Where(member => member.Enabled).ToList();
+
+    /// <summary>监督者成员：显式配置优先，否则 Role=Supervisor，最后回退首个启用成员。</summary>
+    public TeamMemberDefinition? ResolveSupervisor()
+    {
+        if (!string.IsNullOrWhiteSpace(this.SupervisorMemberId))
+        {
+            return this.Members.FirstOrDefault(member =>
+                string.Equals(member.MemberId, this.SupervisorMemberId, StringComparison.OrdinalIgnoreCase));
+        }
+
+        return this.Members.FirstOrDefault(member => member.Enabled && member.Role == TeamMemberRole.Supervisor)
+            ?? this.Members.FirstOrDefault(member => member.Enabled);
+    }
+}
+
+/// <summary>预算快照：创建 run 时固化，运行中不可被配置热更新改变。</summary>
+public sealed record TeamBudgetSnapshot(
+    int MaxMembers,
+    int MaxConcurrency,
+    int MaxDepth,
+    int MaxTokens,
+    int MaxWallClockSeconds,
+    int MaxHandoffs,
+    int MaxRetries)
+{
+    public static TeamBudgetSnapshot From(TeamDefinition team) => new(
+        team.MaxMembers,
+        team.MaxConcurrency,
+        team.MaxDepth,
+        team.MaxTokens,
+        team.MaxWallClockSeconds,
+        team.MaxHandoffs,
+        team.MaxRetries);
+}
+
+/// <summary>一次成员执行的上下文（Core 不依赖 Web/DB）。</summary>
+public sealed class TeamAgentExecutionContext
+{
+    public required TeamDefinition Team { get; init; }
+
+    public required TeamMemberDefinition Member { get; init; }
+
+    public required string RunId { get; init; }
+
+    public required string AgentRunId { get; init; }
+
+    public required string Brief { get; init; }
+
+    public required TeamBudgetTracker Budget { get; init; }
+
+    public string? ParentAgentRunId { get; init; }
+
+    public string? HandoffFromMemberId { get; init; }
+
+    public int Attempt { get; init; }
+
+    public int Depth { get; init; }
+}
+
+/// <summary>成员执行结果（结构化，聚合与部分失败的基础）。</summary>
+public sealed class TeamAgentResult
+{
+    public required string AgentRunId { get; init; }
+
+    public required string MemberId { get; init; }
+
+    public required string AgentId { get; init; }
+
+    public TeamMemberRole Role { get; init; }
+
+    public TeamAgentStatus Status { get; set; }
+
+    public string? Text { get; set; }
+
+    public string? Error { get; set; }
+
+    public string? ChildSessionId { get; set; }
+
+    public string? ParentAgentRunId { get; init; }
+
+    public string? HandoffFromMemberId { get; init; }
+
+    public int Attempt { get; set; }
+
+    public int SortOrder { get; init; }
+
+    public long InputTokens { get; set; }
+
+    public long OutputTokens { get; set; }
+
+    public long DurationMs { get; set; }
+
+    public IReadOnlyList<TeamArtifact> Artifacts { get; set; } = [];
+
+    public static TeamAgentResult Create(TeamAgentExecutionContext context) => new()
+    {
+        AgentRunId = context.AgentRunId,
+        MemberId = context.Member.MemberId,
+        AgentId = context.Member.AgentId,
+        Role = context.Member.Role,
+        Status = TeamAgentStatus.Pending,
+        ParentAgentRunId = context.ParentAgentRunId,
+        HandoffFromMemberId = context.HandoffFromMemberId,
+        Attempt = context.Attempt,
+        SortOrder = context.Member.SortOrder,
+    };
+}
+
+/// <summary>文本/JSON 产物；子运行之间只通过显式产物引用传递。</summary>
+public sealed record TeamArtifact(
+    string Id,
+    string RunId,
+    string? AgentRunId,
+    string? MemberId,
+    string Name,
+    string Kind,
+    string Content,
+    string ContentHash,
+    int SizeChars);
+
+/// <summary>交接记录。</summary>
+public sealed record TeamHandoff(
+    string Id,
+    string RunId,
+    string FromMemberId,
+    string ToMemberId,
+    string Reason,
+    string Brief,
+    TeamHandoffStatus Status,
+    DateTimeOffset CreatedAt,
+    DateTimeOffset? CompletedAt = null);
+
+/// <summary>用量汇总。</summary>
+public sealed class TeamUsage
+{
+    public int AgentRuns { get; set; }
+
+    public int Handoffs { get; set; }
+
+    public long InputTokens { get; set; }
+
+    public long OutputTokens { get; set; }
+
+    public long WallClockMs { get; set; }
+
+    public long TotalTokens => this.InputTokens + this.OutputTokens;
+}
+
+/// <summary>TeamRun 聚合结果。</summary>
+public sealed class TeamRunResult
+{
+    public required string RunId { get; init; }
+
+    public required TeamRunStatus Status { get; set; }
+
+    public string? Summary { get; set; }
+
+    public string? Error { get; set; }
+
+    public IReadOnlyList<TeamAgentResult> Outputs { get; set; } = [];
+
+    public IReadOnlyList<TeamHandoff> Handoffs { get; set; } = [];
+
+    public TeamUsage Usage { get; set; } = new();
+
+    public string? CancelReason { get; set; }
+
+    public bool Partial => this.Status == TeamRunStatus.Partial;
+
+    public static TeamRunResult Empty(string runId) => new() { RunId = runId, Status = TeamRunStatus.Queued };
+}
+
+/// <summary>监督者决策：delegate 或 finish。解析失败时由编排器回退到确定性选择。</summary>
+public sealed record SupervisorDecision(string Action, string? MemberId, string? Reason, string? Brief, string? Summary)
+{
+    public bool IsFinish => string.Equals(this.Action, "finish", StringComparison.OrdinalIgnoreCase);
+}
+
+/// <summary>编排器观察者：Web 层用它落库、发 SSE、审计，不把持久化细节带进 Core。</summary>
+public interface ITeamRunObserver
+{
+    Task OnAgentQueuedAsync(TeamAgentResult result, string brief, CancellationToken cancellationToken = default);
+
+    Task OnAgentStartedAsync(TeamAgentResult result, string brief, CancellationToken cancellationToken = default);
+
+    Task OnAgentFinishedAsync(TeamAgentResult result, string brief, CancellationToken cancellationToken = default);
+
+    Task OnHandoffAsync(TeamHandoff handoff, CancellationToken cancellationToken = default);
+
+    Task OnEventAsync(string type, object payload, CancellationToken cancellationToken = default);
+}
+
+/// <summary>成员执行器：由宿主注入（构建收窄运行时、创建独立子会话、运行 Agent）。</summary>
+public interface ITeamAgentExecutor
+{
+    Task<TeamAgentResult> ExecuteAsync(TeamAgentExecutionContext context, CancellationToken cancellationToken = default);
+}
+
+/// <summary>空观察者：单测/CLI 可直接使用。</summary>
+public sealed class NullTeamRunObserver : ITeamRunObserver
+{
+    public static readonly NullTeamRunObserver Instance = new();
+
+    public Task OnAgentQueuedAsync(TeamAgentResult result, string brief, CancellationToken cancellationToken = default)
+        => Task.CompletedTask;
+
+    public Task OnAgentStartedAsync(TeamAgentResult result, string brief, CancellationToken cancellationToken = default)
+        => Task.CompletedTask;
+
+    public Task OnAgentFinishedAsync(TeamAgentResult result, string brief, CancellationToken cancellationToken = default)
+        => Task.CompletedTask;
+
+    public Task OnHandoffAsync(TeamHandoff handoff, CancellationToken cancellationToken = default)
+        => Task.CompletedTask;
+
+    public Task OnEventAsync(string type, object payload, CancellationToken cancellationToken = default)
+        => Task.CompletedTask;
+}

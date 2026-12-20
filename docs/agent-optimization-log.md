@@ -736,3 +736,49 @@ python3 scripts/e2e_full_chain.py --base http://localhost:5170
 - 后台重试是显式的新 Attempt，不自动重跑；进程被杀时 running 仍先标记 interrupted。
 - 保留清理默认保守（180 天事件、50 分支/会话、30 天检查点、7 天近期保护），需按业务调整。
 - 共享目录只验证同机可见；跨机 NFS/对象存储、PostgreSQL/MySQL、真实厂商模型仍为环境阻塞。
+
+---
+
+## 27. 多智能体核心模块：Team 编排、独立子运行与五轮验证（2026-12-20，起点 HEAD `6eaef74`，schema v25）
+
+### 27.1 目标
+
+在不复制 Agent 运行时的前提下，新增可用的多智能体闭环：团队定义、三种编排、运行树、独立子会话、
+预算/取消/暂停/恢复、租约恢复、RBAC/审计、API/SSE 与前端监控。
+
+### 27.2 实现
+
+| 层 | 内容 |
+| --- | --- |
+| Core | `TeamModels`、`TeamValidation`、`TeamBudget`/`TeamRunControl`、`TeamOrchestrator` + 三种策略 + 注册表 |
+| Data | 7 张表（teams/members/runs/agent_runs/handoffs/artifacts/events）；TeamRepository、TeamRunRepository；schema v25 |
+| Web | `TeamRuntimeFactory`（收窄运行时）、`TeamMemberAgentExecutor`（独立子会话）、`TeamRunManager`（租约/心跳/回收/暂停/取消）、`TeamApi`、`TeamRunHub` |
+| 前端 | `TeamCenter.vue`、`api.ts`、`types.ts`、`App.vue`；团队/运行双 Tab、监控抽屉、窄屏卡片、键盘可达 |
+| 安全/种子 | `teams.*` 权限与菜单、`demo-supervisor` 种子、审计 Kind=teams |
+
+### 27.3 验证
+
+- 构建 0 警告 0 错误；单测 133/133。
+- API/SSE 五轮 97/97（R1 32、R2 18、R3 18、R4 16、R5 13）。
+- 进程级 4/4：租约未过期重启 → interrupted；子运行同步 interrupted；queued 重新调度；租约冲突一致终态。
+- UI 7/7：1440/1024/390/320 无横向溢出，亮/暗，键盘 Enter 打开编辑，监控树/时间线/输出/预算。
+- 详见 [multi-agent-five-round-report.md](./multi-agent-five-round-report.md)。
+
+### 27.4 修复
+
+| 问题 | 修复 |
+| --- | --- |
+| 监督者可为唯一成员 | 校验增加“至少一个可交接的其他启用成员” |
+| weight=0 被静默归一 | 直接 400 |
+| 墙钟被判为 budget_exhausted | 墙钟优先 timedout |
+| 重启早于租约到期导致永久 running | 10s 周期回收器 |
+| 回收后子运行悬挂 | 同步 interrupted |
+| 无权限返回 500 | 显式 403 JSON |
+| 租约接管后终态事件冲突 | owner 写失败不广播，回收器补发 interrupted |
+| viewer 可读他人运行 | 需 `teams.run` + DataScope=all |
+| 事件 Seq 并发冲突 | 唯一冲突重试 + 每运行信号量 |
+
+### 27.5 未实现/边界
+
+群聊/辩论仅扩展点；嵌套团队工具未提供；跨实例逐 token delta 不广播；真实厂商模型、跨机共享库、
+小时级压力未验证。取舍与需用户决策项见设计文档第 12-13 节。

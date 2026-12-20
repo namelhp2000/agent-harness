@@ -1115,3 +1115,120 @@ export interface AdminParameterPage {
   valueTypes: string[]
   cache?: { version: number; loadedAt?: string | null; count: number }
 }
+
+/** 多智能体团队（与后端 TeamDto 对齐）。 */
+export interface TeamMemberDto {
+  memberId: string
+  agentId: string
+  name: string
+  role: 'lead' | 'worker' | 'supervisor' | 'reviewer'
+  sortOrder: number
+  weight: number
+  enabled: boolean
+  toolAllow?: string[] | null
+  skillAllow?: string[] | null
+  mcpAllow?: string[] | null
+  instructions?: string | null
+}
+
+export interface TeamRunSummary {
+  id: string
+  teamId: string
+  teamName: string
+  strategy: string
+  failurePolicy: string
+  status: string
+  goal: string
+  error?: string | null
+  summary?: string | null
+  ownerUserId?: string | null
+  createdBy?: string | null
+  agentCount: number
+  completedCount: number
+  failedCount: number
+  handoffCount: number
+  inputTokens: number
+  outputTokens: number
+  durationMs: number
+  createdAt: string
+  startedAt?: string | null
+  completedAt?: string | null
+}
+
+export interface TeamDto {
+  id: string
+  name: string
+  description?: string | null
+  strategy: 'sequential' | 'parallel' | 'supervisor' | string
+  failurePolicy: 'fail_fast' | 'continue' | string
+  maxMembers: number
+  maxConcurrency: number
+  maxDepth: number
+  maxTokens: number
+  maxWallClockSeconds: number
+  maxHandoffs: number
+  maxRetries: number
+  supervisorMemberId?: string | null
+  enabled: boolean
+  isSystem: boolean
+  version: number
+  createdBy?: string | null
+  createdAt: string
+  updatedAt: string
+  memberCount: number
+  members: TeamMemberDto[]
+  lastRun?: TeamRunSummary | null
+}
+
+export interface TeamAgentRunDto {
+  id: string
+  memberId: string
+  agentId: string
+  role: string
+  status: string
+  taskBrief?: string | null
+  outputText?: string | null
+  error?: string | null
+  childSessionId?: string | null
+  parentAgentRunId?: string | null
+  handoffFromMemberId?: string | null
+  attempt: number
+  sortOrder: number
+  inputTokens: number
+  outputTokens: number
+  durationMs: number
+  createdAt: string
+  startedAt?: string | null
+  completedAt?: string | null
+}
+
+export interface TeamHandoffDto {
+  id: string
+  fromMemberId: string
+  toMemberId: string
+  reason?: string | null
+  brief?: string | null
+  status: string
+  createdAt: string
+}
+
+export interface TeamArtifactDto {
+  id: string
+  agentRunId?: string | null
+  memberId?: string | null
+  name: string
+  kind: string
+  content: string
+  sizeChars: number
+  createdAt: string
+}
+
+export interface TeamRunDetail {
+  run: TeamRunSummary
+  budget?: { maxMembers: number; maxConcurrency: number; maxDepth: number; maxTokens: number; maxWallClockSeconds: number; maxHandoffs: number; maxRetries: number } | null
+  usage: { agentRuns: number; handoffs: number; inputTokens: number; outputTokens: number; wallClockMs: number; totalTokens: number }
+  agents: TeamAgentRunDto[]
+  handoffs: TeamHandoffDto[]
+  artifacts: TeamArtifactDto[]
+  result?: any
+}

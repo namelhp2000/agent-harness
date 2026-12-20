@@ -2268,3 +2268,87 @@ sequenceDiagram
 
 - SQLite 单写者、后台至多一次、多机共享存储、PostgreSQL/MySQL 未实测等限制不变；
   详见五轮报告第 7-8 节。
+
+---
+
+## 42. 多智能体团队：Team 定义、编排引擎与 TeamRun 运行宿主（2026-12-20，schema v25）
+
+> 分析：[multi-agent-analysis.md](./multi-agent-analysis.md)；设计：[multi-agent-design.md](./multi-agent-design.md)；
+> 五轮：[multi-agent-five-round-report.md](./multi-agent-five-round-report.md)（API/SSE 97/97，进程级 4/4，单测 133/133）。
+
+### 42.1 定位：复用现有 Agent 运行时，不做平行系统
+
+- 团队只保存“引用 + 角色 + 顺序/权重 + 预算 + 策略”，成员通过 `AgentId` 引用现有
+  `ah_agents` 档案；不复制指令、模型、工具配置。
+- 每个成员运行都由 `TeamRuntimeFactory` 基于现有 `HarnessRuntimeBuilder` 构建收窄运行时，
+  复用 `ChatClient`、工具、技能、MCP 连接、审批与 Session 事件；不注入 `BackgroundAgentHost`。
+- 每个成员使用独立 `AgentSession`，只接收 `TaskBrief`（目标、成员标识、显式输入、前序结果摘要），
+  父会话历史不回灌。
+
+### 42.2 数据模型（7 张新表）
+
+| 表 | 作用 | 关键列 |
+| --- | --- | --- |
+| `ah_agent_teams` | 团队定义 | Strategy、FailurePolicy、MaxMembers/Concurrency/Depth/Tokens/WallClock/Handoffs/Retries、SupervisorMemberId、Version |
+| `ah_agent_team_members` | 成员 | MemberId、AgentId、Role、SortOrder、Weight、Tool/Skill/McpAllowJson、Instructions |
+| `ah_team_runs` | 运行实例 | Status、TeamSnapshotJson、BudgetJson、UsageJson、ResultJson、LeaseOwner/LeaseUntil、OwnerSessionId、Attempt、Depth |
+| `ah_team_agent_runs` | 子运行 | AgentRunId、MemberId、Status、TaskBrief、OutputText、ChildSessionId、ParentAgentRunId、HandoffFromMemberId、Attempt、Token/Duration |
+| `ah_team_handoffs` | 交接 | From/To、Reason、Brief、Status、CreatedAt |
+| `ah_team_artifacts` | 产物 | AgentRunId、MemberId、Name、Kind、Content、Hash、SizeChars |
+| `ah_team_run_events` | 里程碑事件 | RunId+Seq 唯一、Type、PayloadJson、At |
+
+迁移：`HarnessDatabase.SchemaVersion = 25`，`InitTables` 幂等注册新实体；旧库原地升级，不改旧表语义。
+
+### 42.3 编排与状态机
+
+- 策略：`SequentialTeamStrategy`（按 SortOrder，前序结果作摘要）、`ParallelTeamStrategy`
+  （SemaphoreSlim 限制 MaxConcurrency，fail_fast 取消同批）、`SupervisorTeamStrategy`
+  （每轮结构化 JSON delegate/finish，失败回退确定性选择）。
+- 策略注册表 `TeamStrategyRegistry` 可替换/扩展；群聊/辩论预留 `ITeamStrategy`。
+- TeamRun 状态：`queued → running → completed/partial/failed/cancelled/timedout/budget_exhausted/interrupted`，
+  中间可 `paused`。
+- 预算：成员数/并发/深度在启动前校验；token/墙钟/交接运行中单调记账；墙钟优先 `timedout`，
+  token/交接耗尽 `budget_exhausted`。
+- 环控制：禁止自我交接；连续同一 `from->to` 超过 3 次判环；`MaxHandoffs` 硬上限。
+
+### 42.4 运行宿主与租约
+
+- `TeamRunManager`：`StartRunAsync` 写 `queued` 并异步派发；`TryClaimAsync` 条件 UPDATE 认领，
+  多实例只有一个成功；心跳 5s 续 30s 租约。
+- 启动恢复：回收过期 running / 无租约 paused → `interrupted`，同步把 pending/running 子运行
+  标记 `interrupted`，并补发 `run_complete(interrupted)`。
+- 周期回收器（10s）：解决“重启发生在租约到期前”导致永久 running 的问题，同时重新调度 queued。
+- 取消：CTS 树向全部子运行传播；父会话取消通过 `CancelByParentAsync` 传播到该会话发起的运行。
+- 暂停只阻止启动新成员，不强制中断正在执行的成员；恢复继续调度。
+- 终态写入要求 `LeaseOwner` 与状态条件；写失败时不广播终态，避免 SSE 与数据库冲突。
+
+### 42.5 API 与 SSE
+
+- `/api/teams`：列表（分页/过滤）、详情、options、创建、更新（版本冲突 409）、删除（系统团队/运行中保护）。
+- `/api/team-runs`：启动、列表（分页/状态/团队过滤）、详情（运行树/交接/产物/预算/用量）、
+  cancel/pause/resume、artifact、events。
+- 事件命名空间：`team_run_*`、`team_agent_*`、`handoff`、`task_complete`、`tool_start/end`、
+  `approval_required/decided`、`team_budget_warning`、`run_complete` 等；旧对话事件不变。
+- SSE：先按 `afterSeq` 回放持久化事件，再接实时 Hub；5s 心跳；终态退出；`id:` 为运行内 Seq。
+- 数据范围：拥有 `teams.run` 且 DataScope=all 可读全部运行；viewer 只读本人运行。
+
+### 42.6 权限、工具边界与审计
+
+- 权限码：`teams.view/create/edit/delete/run/cancel`；菜单 `multi-agent` / `multi-agent.teams`。
+- 成员声明的工具/技能/MCP 必须是该 Agent 有效能力的子集，保存与运行前两次校验；
+  执行期 `TeamToolBoundaryPolicy` 再次拒绝未声明工具；审批仍走 `ApprovalBroker`。
+- 审计写入 `ah_config_changes`（Kind=teams）：create/update/delete/run/cancel，含 actor、实例与摘要。
+
+### 42.7 前端
+
+- `TeamCenter.vue`：团队/运行双 Tab；团队 CRUD、成员与能力收窄、预算与失败策略；
+  运行监控抽屉（运行树、时间线、逐 Agent 输出、预算条、暂停/恢复/取消、失败与预算提示）。
+- 沿用配置中心风格；亮/暗/跟随系统；1440/1024/390/320 无横向溢出；窄屏卡片 `tabindex=0`，
+  Enter 打开编辑或监控；SSE 使用 `afterSeq` 续传，终态停止。
+
+### 42.8 边界
+
+- 群聊/辩论未实现（仅扩展点）；嵌套团队工具未提供，`MaxDepth` 当前不产生递归。
+- 逐 token delta 只在 owner 实例广播；跨实例依赖里程碑事件回放。
+- 租约恢复遵循“至多一次副作用”，已开始子运行不自动重放。
+- 真实厂商模型、跨机共享库、数据库替换未在本轮验证；详见五轮报告第 10 节。

@@ -211,6 +211,15 @@ app.UseHarnessConfigChangeTracking(state, database, logger);
 
 // 配置管理 API：智能体 / 工具 / MCP / 技能 CRUD + 数据库诊断。
 app.MapAdminApi(state);
+
+// 多智能体：团队 CRUD、运行调度、运行树与逐 Agent SSE。
+TeamRunManager? teamRuns = database is null ? null : new TeamRunManager(state, database, logger);
+if (teamRuns is not null)
+{
+    TeamApi.Map(app, state, teamRuns);
+    _ = teamRuns.StartAsync(app.Lifetime.ApplicationStopping);
+    app.Lifetime.ApplicationStopping.Register(() => _ = teamRuns.StopAsync());
+}
 LogEndpoints.Map(app, state, logCenter);
 AuthApi.Map(app, auth);
 
@@ -1124,6 +1133,13 @@ app.MapPost("/api/chat", async (HttpContext context, ChatRequest request, Cancel
                     {
                         await background
                             .CancelByParentAsync(entry.Session.SessionId, RunTerminationReasons.ParentCancel)
+                            .ConfigureAwait(false);
+                    }
+
+                    if (teamRuns is not null)
+                    {
+                        await teamRuns
+                            .CancelByParentAsync(entry.Session.SessionId, RunTerminationReasons.ParentCancel, CancellationToken.None)
                             .ConfigureAwait(false);
                     }
 

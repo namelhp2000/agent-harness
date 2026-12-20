@@ -207,6 +207,39 @@ public static class RbacMiddleware
             return HttpMethods.IsDelete(method) ? Any("roles.delete") : Any("roles.edit");
         }
 
+        // ---------------- 多智能体：团队配置与运行 ----------------
+        if (value.StartsWith("/api/teams", StringComparison.OrdinalIgnoreCase))
+        {
+            if (read)
+            {
+                return Any("teams.view");
+            }
+
+            if (HttpMethods.IsDelete(method))
+            {
+                return Any("teams.delete");
+            }
+
+            return post && value.Equals("/api/teams", StringComparison.OrdinalIgnoreCase)
+                ? Any("teams.create")
+                : Any("teams.edit");
+        }
+
+        if (value.StartsWith("/api/team-runs", StringComparison.OrdinalIgnoreCase))
+        {
+            if (read)
+            {
+                return Any("teams.view");
+            }
+
+            if (value.EndsWith("/cancel", StringComparison.OrdinalIgnoreCase))
+            {
+                return Any("teams.cancel");
+            }
+
+            return Any("teams.run");
+        }
+
         // ---------------- 配置中心：读=页面码，写=按钮码 ----------------
         if (value.StartsWith("/api/admin/sandbox", StringComparison.OrdinalIgnoreCase))
         {

@@ -10,6 +10,7 @@ import type {
   LogPage, ErrorLogEntry, OperationLogEntry, LogCenterStats,
   AdminDictItemPage, AdminDictTypePage, AdminParameter, AdminParameterPage, DictBundle, DictTreeNode, DictTypeView,
   UserInputAnswer,
+  TeamDto, TeamRunDetail, TeamRunSummary,
 } from './types'
 import { clearToken, getRefreshToken, getToken, setRefreshToken, setToken } from './token'
 
@@ -583,4 +584,47 @@ export const api = {
     request<{ deleted: number; detail: Record<string, number>; before: string; kind: string }>(
       '/api/admin/logs/cleanup', json(body)),
   probeLog: () => request<unknown>('/api/admin/logs/probe', { method: 'POST' }),
+
+  teams: (params?: { q?: string; enabled?: boolean; page?: number; pageSize?: number }) => {
+    const query = new URLSearchParams()
+    if (params?.q?.trim()) query.set('q', params.q.trim())
+    if (params?.enabled !== undefined) query.set('enabled', String(params.enabled))
+    if (params?.page) query.set('page', String(params.page))
+    if (params?.pageSize) query.set('pageSize', String(params.pageSize))
+    const suffix = query.toString() ? `?${query.toString()}` : ''
+    return request<{ enabled: boolean; items: TeamDto[]; total: number; page?: number; pageSize?: number }>(`/api/teams${suffix}`)
+  },
+  team: (id: string) => request<TeamDto>(`/api/teams/${encodeURIComponent(id)}`),
+  teamOptions: (id: string) => request<{
+    agents: Array<{
+      id: string; name: string; description?: string | null
+      tools: Array<{ name: string; category: string }>; skills: string[]; mcpServers: string[]
+    }>
+  }>(`/api/teams/${encodeURIComponent(id)}/options`),
+  createTeam: (body: unknown) => request<TeamDto>('/api/teams', json(body)),
+  updateTeam: (id: string, body: unknown) =>
+    request<TeamDto>(`/api/teams/${encodeURIComponent(id)}`, put(body)),
+  deleteTeam: (id: string) =>
+    request<{ deleted: boolean; id: string }>(`/api/teams/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  startTeamRun: (body: { teamId: string; goal: string; input?: string | null; sessionId?: string | null }) =>
+    request<TeamRunSummary>('/api/team-runs', json(body)),
+  teamRuns: (params?: { teamId?: string; status?: string; page?: number; pageSize?: number }) => {
+    const query = new URLSearchParams()
+    if (params?.teamId) query.set('teamId', params.teamId)
+    if (params?.status) query.set('status', params.status)
+    if (params?.page) query.set('page', String(params.page))
+    if (params?.pageSize) query.set('pageSize', String(params.pageSize))
+    const suffix = query.toString() ? `?${query.toString()}` : ''
+    return request<{ enabled: boolean; items: TeamRunSummary[]; total: number; page?: number; pageSize?: number }>(`/api/team-runs${suffix}`)
+  },
+  teamRun: (id: string) => request<TeamRunDetail>(`/api/team-runs/${encodeURIComponent(id)}`),
+  cancelTeamRun: (id: string) =>
+    request<{ cancelled: boolean }>(`/api/team-runs/${encodeURIComponent(id)}/cancel`, { method: 'POST' }),
+  pauseTeamRun: (id: string) =>
+    request<{ paused: boolean }>(`/api/team-runs/${encodeURIComponent(id)}/pause`, { method: 'POST' }),
+  resumeTeamRun: (id: string) =>
+    request<{ resumed: boolean }>(`/api/team-runs/${encodeURIComponent(id)}/resume`, { method: 'POST' }),
+  teamArtifact: (runId: string, artifactId: string) =>
+    request<{ id: string; content: string; name: string }>(
+      `/api/team-runs/${encodeURIComponent(runId)}/artifacts/${encodeURIComponent(artifactId)}`),
 }
