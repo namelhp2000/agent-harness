@@ -12,16 +12,12 @@ namespace AgentHarness.Core.Tests;
 /// </summary>
 public sealed class ToolAbandonmentGuardTests
 {
-    private static AIFunction Blocking(string name, int milliseconds)
+    private static AIFunction PendingTool(string name, TaskCompletionSource<object?> release)
         => new(
             name,
-            "不响应取消令牌的同步阻塞工具",
+            "等待一个永不完成的信号（模拟不响应取消令牌的下游）",
             JsonSchemaFactory.EmptyObjectSchema,
-            (_, _) =>
-            {
-                Thread.Sleep(milliseconds);
-                return new ValueTask<object?>("done");
-            },
+            (_, _) => new ValueTask<object?>(release.Task),
             category: "test");
 
     private static ToolInvoker Invoker()
@@ -41,12 +37,13 @@ public sealed class ToolAbandonmentGuardTests
         {
             ToolInvoker invoker = Invoker();
             var sink = new RecordingSink();
+            var release = new TaskCompletionSource<object?>(TaskCreationOptions.RunContinuationsAsynchronously);
 
             for (int i = 0; i < 2; i++)
             {
                 FunctionResultContent timedOut = await invoker.InvokeAsync(
                     TestTools.Call(name),
-                    [Blocking(name, 800)],
+                    [PendingTool(name, release)],
                     new AgentSession(),
                     sink);
                 Assert.True(timedOut.IsError);
@@ -61,7 +58,7 @@ public sealed class ToolAbandonmentGuardTests
             var stopwatch = Stopwatch.StartNew();
             FunctionResultContent tripped = await invoker.InvokeAsync(
                 TestTools.Call(name),
-                [Blocking(name, 800)],
+                [PendingTool(name, release)],
                 new AgentSession(),
                 sink);
             stopwatch.Stop();
@@ -74,8 +71,14 @@ public sealed class ToolAbandonmentGuardTests
                 stopwatch.Elapsed < TimeSpan.FromMilliseconds(100),
                 $"熔断后应快速失败，实际耗时 {stopwatch.ElapsedMilliseconds}ms");
 
-            // 后台线程最终结束后，活跃计数回落（熔断状态保留到冷却期结束）。
-            await Task.Delay(1000);
+            // 释放后台调用：活跃计数应回落（熔断状态保留到冷却期结束）。
+            release.TrySetResult("late");
+            DateTime deadline = DateTime.UtcNow.AddSeconds(2);
+            while (ToolAbandonmentGuard.ActiveAbandonedFor(name) > 0 && DateTime.UtcNow < deadline)
+            {
+                await Task.Delay(20);
+            }
+
             Assert.Equal(0, ToolAbandonmentGuard.ActiveAbandonedFor(name));
         }
         finally
