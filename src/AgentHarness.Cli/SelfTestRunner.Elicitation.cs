@@ -263,8 +263,8 @@ internal static partial class SelfTestRunner
             "超过最大长度应拒绝");
 
         var single = new ElicitationRequest("e2", "选一个", [new("a"), new("b")], false, 300);
-        Assert(ElicitationValidation.Validate(single, new ElicitationAnswer("e2", "", ["a", "b"])) is not null,
-            "单选问题不能提交多个选项");
+        Assert(ElicitationValidation.Validate(single, new ElicitationAnswer("e2", "", ["a", "zzz"])) is not null,
+            "单选不在候选内的选项应拒绝");
         Assert(ElicitationValidation.Validate(single, new ElicitationAnswer("e2", "自由文本", [])) is not null,
             "不允许自由输入时应拒绝任意文本");
         Assert(ElicitationValidation.Validate(single, new ElicitationAnswer("e2", "a", ["a"])) is null,
@@ -373,8 +373,8 @@ internal static partial class SelfTestRunner
 
         Assert(ElicitationValidation.Validate(
                 single,
-                new ElicitationAnswer("e4", "", ["a"]) { OtherSelected = true, OtherText = "混合云" }) is not null,
-            "单选问题里「其他」与选项不能同时选");
+                new ElicitationAnswer("e4", "", ["a"]) { OtherSelected = true, OtherText = "混合云" }) is null,
+            "单选问题里「其他」与选项同时提交时以自定义为准，不判成多选");
 
         var noOther = new ElicitationRequest("e5", "选一个", [new("a")], false, 300);
         Assert(ElicitationValidation.Validate(
@@ -384,7 +384,11 @@ internal static partial class SelfTestRunner
 
         Assert(ElicitationValidation.Validate(
                 single,
-                new ElicitationAnswer("e5", "") { OtherSelected = true, OtherText = new string('x', 201) }) is not null,
+                new ElicitationAnswer("e5", "")
+                {
+                    OtherSelected = true,
+                    OtherText = new string('x', ElicitationValidation.MaxOtherLength + 1),
+                }) is not null,
             "「其他」内容超过长度上限应拒绝");
 
         // 数量上限把「其他」计入：两项上限时「一个选项 + 其他」合法，两个选项 + 其他超限。
@@ -443,7 +447,7 @@ internal static partial class SelfTestRunner
             """{"question":"选目标","options":["修缺陷","加功能"],"allowFreeText":false,"multiple":false}""",
             string.Empty, ["加功能"], false, null, logger);
         Assert(!singleRequest.Multiple && singleRequest.MaxSelections == 1, "单选形态应限制为一个选项");
-        Assert(!singleRequest.AllowFreeText, "单选形态可以不接受自由输入");
+        Assert(singleRequest.AllowFreeText, "选择题始终允许自定义回答（自由输入）");
         Assert(singleResult.Contains("已选：加功能", StringComparison.Ordinal), "单选回答应回填选中项");
 
         (ElicitationRequest multiRequest, string multiResult) = await RunAskUserAsync(
@@ -463,11 +467,12 @@ internal static partial class SelfTestRunner
             string.Empty, null, true, null, logger);
         Assert(missingOtherResult.Contains("需要填写", StringComparison.Ordinal), "选了「其他」未填写应被工具拦截");
 
-        (_, string tooManyResult) = await RunAskUserAsync(
+        (_, string combinedResult) = await RunAskUserAsync(
             """{"question":"选环境","options":["测试","预发"],"allowOther":true}""",
             string.Empty, ["测试"], true, "混合云", logger);
-        Assert(tooManyResult.Contains("只允许选择一个选项", StringComparison.Ordinal),
-            "单选里选项与「其他」同时提交应被工具拦截");
+        Assert(combinedResult.Contains("已选：测试", StringComparison.Ordinal) &&
+               combinedResult.Contains("混合云", StringComparison.Ordinal),
+            "单选里选项与「其他」同时提交时应以自定义为准并回填两者");
 
         (ElicitationRequest noOptionOther, _) = await RunAskUserAsync(
             """{"question":"说明范围","allowOther":true,"allowFreeText":false}""",
@@ -633,8 +638,9 @@ internal static partial class SelfTestRunner
                 Enumerable.Range(0, ElicitationValidation.MaxQuestions + 1)
                     .Select(index => Question($"q{index}", "text"))
                     .ToList(),
-                out _)?.Contains("最多", StringComparison.Ordinal) == true,
-            "超过题目数量上限应拒绝");
+                out IReadOnlyList<ElicitationQuestion> truncated) is null &&
+            truncated.Count == ElicitationValidation.MaxQuestions,
+            "超过题目数量上限应截断到上限而不是整条拒绝");
         Assert(
             ElicitationValidation.ValidateDefinition(
                 [new ElicitationQuestion("q1", "题面", "single", [new("a")], DefaultValue: "b")],
