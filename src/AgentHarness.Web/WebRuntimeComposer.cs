@@ -62,18 +62,42 @@ internal static class WebRuntimeComposer
         IHarnessLogger logger,
         BackgroundAgentManager? backgroundAgents,
         McpServerHost mcpHost,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        IReadOnlyDictionary<string, AgentRuntimeEntry>? previous = null)
     {
         var entries = new Dictionary<string, AgentRuntimeEntry>(StringComparer.OrdinalIgnoreCase);
+        // 只记录本次新建的条目：构建失败时只能释放新建的运行时，
+        // 复用的旧运行时仍被当前 WebHostState 使用，误释放会让正在服务的请求崩溃。
+        var built = new List<AgentRuntimeEntry>();
         var mcpWarnings = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        string globalFingerprint = ConfigFingerprint.Global(config, logger);
+        var skillSignatures = new Dictionary<string, string>(StringComparer.Ordinal);
 
         try
         {
             foreach (string id in AgentProfileResolver.GetProfileIds(config))
             {
                 ResolvedProfile profile = AgentProfileResolver.Resolve(config, id);
-                IChatClient chatClient = HarnessRuntimeBuilder.CreateChatClient(profile, logger);
                 HarnessOptions options = HarnessRuntimeBuilder.BuildOptions(profile, null, logger);
+                string fingerprint = ConfigFingerprint.Profile(profile, options, globalFingerprint, skillSignatures, logger);
+
+                // 精确失效：只有“全局配置 / 该档案设置 / 该档案技能目录内容”变化时才重建这个档案。
+                if (previous is not null &&
+                    fingerprint.Length > 0 &&
+                    previous.TryGetValue(profile.Id, out AgentRuntimeEntry? reusable) &&
+                    string.Equals(reusable.Fingerprint, fingerprint, StringComparison.Ordinal))
+                {
+                    entries[profile.Id] = reusable;
+                    HarnessMetrics.Count("runtime.profile.reused");
+                    logger.Debug("runtime", $"复用档案 '{profile.Id}' 的运行时（配置与技能目录未变）。");
+                    continue;
+                }
+
+                logger.Debug(
+                    "runtime",
+                    $"重建档案 '{profile.Id}' 的运行时（指纹 {fingerprint[..Math.Min(12, fingerprint.Length)]}）。");
+
+                IChatClient chatClient = HarnessRuntimeBuilder.CreateChatClient(profile, logger);
                 options.BackgroundAgentHost = backgroundAgents;
                 options.McpClientFactory = mcpHost;
                 options.McpWarnings = mcpWarnings;
@@ -87,12 +111,15 @@ internal static class WebRuntimeComposer
                     ChatClient = chatClient,
                     Runtime = runtime,
                     RuntimeIssues = options.RuntimeIssues.ToList(),
+                    Fingerprint = fingerprint,
                 };
+                built.Add(entries[profile.Id]);
+                HarnessMetrics.Count("runtime.profile.built");
             }
         }
         catch
         {
-            await DisposeEntriesAsync(entries.Values).ConfigureAwait(false);
+            await DisposeEntriesAsync(built).ConfigureAwait(false);
             throw;
         }
 

@@ -39,6 +39,13 @@ public sealed class AgentRuntimeEntry
     public IReadOnlyList<RuntimeIssue> RuntimeIssues { get; init; } = [];
 
     /// <summary>
+    /// 装配指纹：全局配置 + 档案设置 + 技能目录签名的哈希。
+    /// 配置保存时指纹未变的档案直接复用旧运行时，避免每次都重建全部档案。
+    /// 空字符串表示无法判定（一律重建）。
+    /// </summary>
+    public string Fingerprint { get; init; } = string.Empty;
+
+    /// <summary>
     /// 是否接受图片输入：配置声明了视觉能力，或实际客户端是离线 Mock
     /// （缺少密钥时会回退 Mock，此时仍允许演示多模态链路）。
     /// </summary>
@@ -58,7 +65,8 @@ public sealed class AgentRuntimeEntry
 /// <summary>Web 宿主持有的全部运行时资产（与进程同生命周期）。</summary>
 public sealed class WebHostState : IAsyncDisposable
 {
-    private readonly SemaphoreSlim _metaGate = new(1, 1);
+    private readonly ConcurrentDictionary<string, SemaphoreSlim> _metaGates = new(StringComparer.OrdinalIgnoreCase);
+    private readonly ConcurrentDictionary<string, (DateTimeOffset At, IReadOnlyList<ProjectRuleDto>? Rules)> _projectRuleCache = new(StringComparer.OrdinalIgnoreCase);
     private readonly SemaphoreSlim _reloadGate = new(1, 1);
     private readonly ConcurrentDictionary<string, string> _toolCategories = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, MetaDto> _metaByAgent = new(StringComparer.OrdinalIgnoreCase);
@@ -147,6 +155,7 @@ public sealed class WebHostState : IAsyncDisposable
         {
             // 参数变更后清掉元信息缓存，下一次请求即按新值重建（不重启进程）。
             this._metaByAgent.Clear();
+            this._projectRuleCache.Clear();
             logger.Debug("params", $"系统参数已热更新：{key}");
         };
         this.JournalSink = journal is null
@@ -502,6 +511,8 @@ public sealed class WebHostState : IAsyncDisposable
         await this._reloadGate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
+            HarnessMetrics.Count("config.apply");
+            using HarnessMetrics.Scope applyScope = HarnessMetrics.Measure("config.apply.ms");
             if (force && this.Sessions.AnyRunning)
             {
                 this.Sessions.CancelAllRuns(RunTerminationReasons.UserCancel);
@@ -536,7 +547,7 @@ public sealed class WebHostState : IAsyncDisposable
                 }
 
                 (entries, defaultEntry) = await WebRuntimeComposer
-                    .BuildEntriesAsync(config, this.Logger, newBackground, this._mcpHost, cancellationToken)
+                    .BuildEntriesAsync(config, this.Logger, newBackground, this._mcpHost, cancellationToken, this._entries)
                     .ConfigureAwait(false);
                 newEntries = entries;
             }
@@ -570,6 +581,7 @@ public sealed class WebHostState : IAsyncDisposable
             this._backgroundAgents = newBackground;
 
             this._metaByAgent.Clear();
+            this._projectRuleCache.Clear();
             this._toolCategories.Clear();
             this.Sessions.UpdateConfig(config);
             this.Approvals.UpdateTimeout(config.Web.ApprovalTimeoutSeconds);
@@ -606,12 +618,14 @@ public sealed class WebHostState : IAsyncDisposable
                     : (await this._ruleRepository.GetAllAsync().ConfigureAwait(false))
                         .Select(ApprovalRuleRepository.ToRule)));
 
+            int builtTools = entries.Values.Sum(entry => entry.Runtime.Tools.Count(entry.Runtime.IsToolAllowed));
+            HarnessMetrics.Count("runtime.tool.built", builtTools);
             Volatile.Write(ref this._lastApply, new RuntimeApplyStatus(
                 Applied: true,
                 At: DateTimeOffset.UtcNow,
                 Error: null,
                 AgentCount: entries.Count,
-                ToolCount: entries.Values.Sum(entry => entry.Runtime.Tools.Count(entry.Runtime.IsToolAllowed))));
+                ToolCount: builtTools));
         }
         catch (Exception ex)
         {
@@ -705,20 +719,27 @@ public sealed class WebHostState : IAsyncDisposable
     {
         AgentRuntimeEntry entry = this.GetEntry(agentId);
         string key = entry.Profile.Id;
+        HarnessMetrics.Count("meta.request");
 
         if (this._metaByAgent.TryGetValue(key, out MetaDto? cached))
         {
+            HarnessMetrics.Count("meta.cache.hit");
             return this.WithDynamicApproval(cached) with { ProjectRules = this.DescribeProjectRules(entry) };
         }
 
-        await this._metaGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        // 每个档案一把锁：不同档案的冷构建可以并行；同一档案的并发请求只构建一次。
+        SemaphoreSlim gate = this._metaGates.GetOrAdd(key, static _ => new SemaphoreSlim(1, 1));
+        await gate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
             if (this._metaByAgent.TryGetValue(key, out cached))
             {
+                HarnessMetrics.Count("meta.cache.hit");
                 return this.WithDynamicApproval(cached) with { ProjectRules = this.DescribeProjectRules(entry) };
             }
 
+            HarnessMetrics.Count("meta.build");
+            using HarnessMetrics.Scope buildScope = HarnessMetrics.Measure("meta.build.ms");
             var tools = new List<ToolInfoDto>();
             var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
@@ -865,7 +886,7 @@ public sealed class WebHostState : IAsyncDisposable
         }
         finally
         {
-            this._metaGate.Release();
+            gate.Release();
         }
     }
 
@@ -878,6 +899,16 @@ public sealed class WebHostState : IAsyncDisposable
     /// <summary>刷新并返回项目规则来源清单（文件变化无需重启即可在 /api/meta 看到）。</summary>
     private IReadOnlyList<ProjectRuleDto>? DescribeProjectRules(AgentRuntimeEntry entry)
     {
+        // /api/meta 热路径每个请求都会走到这里；Refresh 会读规则文件做内容比对，
+        // 2 秒内复用同一结果，既能让前端快速看到文件变化，又不至于每次请求都读盘。
+        string cacheKey = entry.Profile.Id;
+        if (this._projectRuleCache.TryGetValue(cacheKey, out (DateTimeOffset At, IReadOnlyList<ProjectRuleDto>? Rules) hit) &&
+            DateTimeOffset.UtcNow - hit.At < TimeSpan.FromSeconds(2))
+        {
+            HarnessMetrics.Count("rules.cache.hit");
+            return hit.Rules;
+        }
+
         ProjectRulesProvider? provider = entry.Runtime.ContextProviders
             .OfType<ProjectRulesProvider>()
             .FirstOrDefault();
@@ -887,9 +918,12 @@ public sealed class WebHostState : IAsyncDisposable
         }
 
         List<ProjectRuleFile> files = provider.Refresh().ToList();
-        return files.Count == 0
+        HarnessMetrics.Count("rules.refresh");
+        IReadOnlyList<ProjectRuleDto>? rules = files.Count == 0
             ? null
             : files.Select(file => new ProjectRuleDto(file.RelativePath, file.Scope, file.Chars)).ToList();
+        this._projectRuleCache[cacheKey] = (DateTimeOffset.UtcNow, rules);
+        return rules;
     }
 
     private IReadOnlyList<AgentProfileDto> DescribeAgents()
@@ -1353,7 +1387,11 @@ public sealed class WebHostState : IAsyncDisposable
         // 运行时释放后再释放共享连接宿主，确保引用计数归零的连接被彻底结束进程树。
         await this._mcpHost.DisposeAsync().ConfigureAwait(false);
 
-        this._metaGate.Dispose();
+        foreach (SemaphoreSlim gate in this._metaGates.Values)
+        {
+            gate.Dispose();
+        }
+
         this._reloadGate.Dispose();
         this._database?.Dispose();
     }

@@ -5558,3 +5558,17 @@ python3 scripts/e2e_harness_v3.py --round 1|2|3
 
 真实厂商模型、第三方远程 MCP 鉴权、OS 容器隔离、真实手机/弱网、MySQL/PostgreSQL 与多节点锁。
 这些项不计入通过，详见 [agent-gap-register.md](agent-gap-register.md) §5。
+
+## 8. Harness 执行效率与新周期五轮（2026-12-20）
+
+- 构建：`dotnet build AgentHarness.sln -warnaserror` 0 警告 0 错误；前端 `npm run build` 通过。
+- 单测：110/110（新增 `SkillScanCacheTests` 6 项）。
+- 性能基准：`scripts/e2e_harness_perf.py`（同一脚本跑基线/优化后，计数器口径一致）。
+  - 单次保存重建档案 4 → 1；5 次保存 `factory.build` 20 → 5、`mcp.server.load` 20 → 5；
+  - `skills.scan` 20 → 10、实际读盘 20 → 1；60 次热 `/api/meta` 规则刷新 60 → 8；
+  - `PUT` 中位时延 218.6 → 194.5 ms；`/api/meta` 热 p50 8.69 → 8.36 ms；16 并发冷构建 66.1 → 66.3 ms。
+- 五轮 E2E：`scripts/e2e_harness_rounds.py`，Playwright 真实浏览器操作。
+  - R1 23/0/1、R2 14/0/0、R3 14/0/1、R4 13/0/1、R5 18/0/0，合计 **82 通过 / 0 失败 / 3 未验证**；
+  - 证据：`evidence/e2e-20261220-101020/`（每轮 `checks.json`、`steps.log`、截图、SSE 原文）。
+- 未验证：真实模型密钥、第三方远程 MCP、OS 级隔离、>1MB 工具输出、旧库迁移、界面“复制智能体”。
+- 详见 `docs/agent-e2e-harness-analysis.md`、`docs/agent-e2e-five-round-report.md`。

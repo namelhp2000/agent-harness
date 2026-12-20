@@ -21,6 +21,8 @@ public sealed class ConfigReloadService
     /// <summary>加载并校验生效配置；校验失败抛 InvalidOperationException。</summary>
     public async Task<HarnessConfig> LoadEffectiveAsync(CancellationToken cancellationToken = default)
     {
+        HarnessMetrics.Count("config.load");
+        using HarnessMetrics.Scope scope = HarnessMetrics.Measure("config.load.ms");
         HarnessConfig fresh = this.LoadFresh();
         if (this._state.Database is not null)
         {
@@ -46,7 +48,10 @@ public sealed class ConfigReloadService
             // 写操作成功后递增版本：其他实例的轮询据此发现变更并各自热重载。
             try
             {
-                await this._state.BumpConfigVersionAsync(cancellationToken).ConfigureAwait(false);
+                using (HarnessMetrics.Measure("config.version.ms"))
+                {
+                    await this._state.BumpConfigVersionAsync(cancellationToken).ConfigureAwait(false);
+                }
             }
             catch (Exception ex) when (ex is not OperationCanceledException)
             {

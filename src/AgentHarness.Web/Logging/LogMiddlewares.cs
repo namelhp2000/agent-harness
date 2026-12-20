@@ -74,6 +74,29 @@ public static class LogMiddlewares
         });
     }
 
+    /// <summary>请求级耗时计数：区分“服务端处理慢”与“客户端/网络慢”，供性能基线与 /api/admin/metrics 使用。</summary>
+    public static IApplicationBuilder UseHarnessRequestMetrics(this IApplicationBuilder app)
+    {
+        return app.Use(async (context, next) =>
+        {
+            long started = Stopwatch.GetTimestamp();
+            try
+            {
+                await next().ConfigureAwait(false);
+            }
+            finally
+            {
+                if (context.Request.Path.StartsWithSegments("/api"))
+                {
+                    AgentHarness.Core.Diagnostics.HarnessMetrics.Count("http.request");
+                    AgentHarness.Core.Diagnostics.HarnessMetrics.AddMicros(
+                        "http.ms",
+                        (long)(Stopwatch.GetElapsedTime(started).TotalMicroseconds));
+                }
+            }
+        });
+    }
+
     /// <summary>
     /// 全局异常处理：捕获未处理异常 → 写异常日志（脱敏参数/堆栈/耗时/IP/UA/用户）
     /// → 对外返回带 TraceId 的标准错误体。客户端断开与已开始响应的场景只记录不重写响应。

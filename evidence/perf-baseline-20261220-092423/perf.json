@@ -1,0 +1,150 @@
+{
+  "label": "baseline",
+  "stamp": "20261220-092423",
+  "port": 5170,
+  "startup_ms": 6245.5,
+  "agents": [
+    "default",
+    "coder",
+    "planner",
+    "researcher"
+  ],
+  "meta_cold": {
+    "default": {
+      "ms": 55.9,
+      "status": 200,
+      "tools": 37
+    },
+    "coder": {
+      "ms": 11.5,
+      "status": 200,
+      "tools": 36
+    },
+    "planner": {
+      "ms": 9.6,
+      "status": 200,
+      "tools": 34
+    },
+    "researcher": {
+      "ms": 10.4,
+      "status": 200,
+      "tools": 26
+    }
+  },
+  "meta_warm": {
+    "n": 40,
+    "p50_ms": 8.69,
+    "p95_ms": 12.34,
+    "max_ms": 17.13
+  },
+  "meta_concurrent": {
+    "reload_status": 200,
+    "reload_ms_builds": 4,
+    "burst16_ms": 66.1,
+    "meta_build": 0,
+    "total_meta_build": 8
+  },
+  "config_save": {
+    "runs": [
+      {
+        "ms": 96.8,
+        "status": 200,
+        "applied": true
+      },
+      {
+        "ms": 251.7,
+        "status": 200,
+        "applied": true
+      },
+      {
+        "ms": 218.9,
+        "status": 200,
+        "applied": true
+      },
+      {
+        "ms": 218.6,
+        "status": 200,
+        "applied": true
+      },
+      {
+        "ms": 215.3,
+        "status": 200,
+        "applied": true
+      }
+    ],
+    "median_ms": 218.6,
+    "factory_build": 20,
+    "skill_scans": 20,
+    "mcp_loads": 20,
+    "profiles_built": 20,
+    "config_apply": 5,
+    "apply_ms_total": 136.0,
+    "factory_ms_total": 375.4,
+    "skills_scan_ms_total": 69.0,
+    "mcp_load_ms_total": 199.6
+  },
+  "chat": [
+    {
+      "first_event_ms": 80.0,
+      "total_ms": 266.9,
+      "frames": 7,
+      "done": true,
+      "sse_flushes": 7,
+      "sse_bytes": 10530
+    },
+    {
+      "first_event_ms": 13.5,
+      "total_ms": 65.8,
+      "frames": 7,
+      "done": true,
+      "sse_flushes": 7,
+      "sse_bytes": 10530
+    },
+    {
+      "first_event_ms": 11.1,
+      "total_ms": 66.8,
+      "frames": 7,
+      "done": true,
+      "sse_flushes": 7,
+      "sse_bytes": 10530
+    }
+  ],
+  "process": {
+    "workingSetBytes": 200355840,
+    "privateMemoryBytes": 279482368,
+    "gcHeapBytes": 13119944,
+    "threadCount": 30,
+    "gen0": 9,
+    "gen1": 3,
+    "gen2": 1,
+    "uptimeSeconds": 6
+  },
+  "counters_final": {
+    "config.apply": 6,
+    "meta.request": 60,
+    "skills.scan": 29,
+    "sse.flush": 21,
+    "mcp.server.load": 28,
+    "rules.refresh": 60,
+    "meta.build": 8,
+    "runtime.tool.built": 414,
+    "meta.cache.hit": 52,
+    "factory.build": 28,
+    "runtime.profile.built": 24,
+    "sse.bytes": 31590
+  },
+  "runtime": {
+    "configVersion": 6,
+    "lastApply": {
+      "applied": true,
+      "at": "2026-12-20T01:24:32.726112+00:00",
+      "error": null,
+      "agentCount": 4,
+      "toolCount": 69
+    },
+    "agents": 4,
+    "defaultAgent": "default",
+    "tools": 19
+  },
+  "banner_startup_ms": "地址    : http://localhost:5170/   启动: 2977 ms"
+}

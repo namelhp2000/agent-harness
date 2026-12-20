@@ -539,3 +539,46 @@ python3 scripts/e2e_full_chain.py --base http://localhost:5170
 - 新增表与接口可单独还原；关闭 `approvalKeyboardShortcuts` 即回到纯鼠标审批；
   前端可回退到窗口化列表（保留旧渲染结构）；配置轮询设 `web.configWatchSeconds=0` 即关闭。
 - 正常对话/配置路径不经过回滚与降级分支。
+
+## 11. Harness 执行效率（新周期，起点 HEAD `b8e5b483`）
+
+本轮先加“中性计数器”再改代码，保证基线与优化后同口径可复现（`/api/admin/metrics`）。
+
+### 11.1 改动
+
+| 编号 | 内容 | 位置 |
+| --- | --- | --- |
+| O1 | 档案级装配指纹：全局配置（去掉 agents/agent/defaultAgent）+ 解析后档案 + 技能目录签名；指纹未变复用旧运行时 | `WebRuntimeComposer.cs`、`ConfigFingerprint.cs`、`WebHostState.AgentRuntimeEntry.Fingerprint` |
+| O2 | 技能扫描缓存：SKILL.md 路径/mtime/size + 技能目录与 scripts 目录 mtime 生成签名，签名不变复用已解析技能 | `Skills/SkillScanCache.cs`、`Skills/SkillSources.cs` |
+| O3 | MCP 并行加载：同一档案内多服务器并行连接与 `tools/list`，结果按配置顺序合并；必需服务器失败时释放已加载连接 | `Agent/HarnessAgentFactory.cs` |
+| O4 | `/api/meta` 按档案加锁（替换全局锁）；项目规则 2s TTL 缓存，配置应用/参数变更时清空 | `WebHostState.cs` |
+| O5 | SSE 批量写出：一次取完当前就绪事件后合并 flush | `ApprovalBroker.cs`（SseWriter） |
+| O6 | 已是默认档案时跳过 `SetDefaultAsync` 的双写事务 | `AdminEndpoints.Agents.cs` |
+
+配套度量：`HarnessMetrics`（Core）+ `GET /api/admin/metrics`（`system.database` 权限）+ 请求级 `http.ms`
++ `agent.put.dbwrite.ms`，用于区分“服务端装配慢”与“SQLite 写慢”。
+
+### 11.2 数据（同脚本、同机器）
+
+| 指标 | 基线 | 优化后 |
+| --- | --- | --- |
+| 单次保存重建档案 | 4 | 1 |
+| 5 次保存 `factory.build` | 20 | 5 |
+| 5 次保存 `mcp.server.load` | 20 | 5 |
+| 5 次保存 `skills.scan` / 读盘 | 20 / 20 | 10 / 1 |
+| 60 次热 `/api/meta` 规则刷新 | 60 | 8 |
+| `PUT` 中位时延 | 218.6 ms | 194.5 ms |
+| `/api/meta` 热 p50 | 8.69 ms | 8.52→8.36 ms |
+
+### 11.3 正确性与回滚
+
+- 指纹计算失败（序列化异常）返回空串 → 一律全量重建，绝不误复用。
+- 复用条目不计入失败清理列表；仅释放本次新建的运行时，避免误释放正在服务的连接。
+- 技能缓存签名包含 `SKILL.md` 与目录/scripts mtime，内容或脚本变化都会失效；容量上限 64 个目录。
+- 回滚方式：删除 `SkillScanCache` 调用、去掉指纹复用分支、MCP 改回串行、SSE 改回逐帧写，
+  四处互不依赖，可单点还原；不影响存储结构与接口契约。
+
+### 11.4 测试
+
+- 单测 110/110（新增 `SkillScanCacheTests` 6 项：签名稳定性、内容/脚本变化失效、缓存复用、缺失目录、计数器）。
+- 五轮 82/85（0 失败、3 项未验证），见 `docs/agent-e2e-five-round-report.md`。

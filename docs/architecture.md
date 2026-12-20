@@ -2036,3 +2036,67 @@ IntersectionObserver（200px 预取）在进入视口时调用 `highlightCodeEle
 
 - 单测 104/104；五轮浏览器 63/63（`evidence/gap-20261220-090854/`）。
 - 构建 0 警告 0 错误。
+
+## 38. Harness 执行效率：装配指纹、技能缓存、MCP 并行与 SSE 批量（2026-12-20，起点 HEAD `b8e5b483`）
+
+本节描述运行时装配层的执行效率设计，语义与绑定规则不变（见 §36、§37）。
+
+### 38.1 装配指纹与精确失效
+
+每个档案装配完成后记录 `AgentRuntimeEntry.Fingerprint`：
+
+```
+指纹 = SHA256(
+  全局配置(去掉 agents / agent / defaultAgent)
++ 解析后的档案(Agent / ModelSettings / Model / MCP 列表 / SkillPaths / 特性开关 / LoopAgent)
++ 该档案实际使用的每个技能目录签名
+)
+```
+
+配置保存时先算指纹，与上一个 `entries` 中的同名档案比较：
+
+- 相同 → 直接复用旧 `AgentRuntimeEntry`（ChatClient + HarnessRuntime + MCP 引用计数全部保留），
+  计入 `runtime.profile.reused`；
+- 不同 → 仅重建该档案，计入 `runtime.profile.built`；
+- 指纹计算失败 → 空串，退化为全量重建（宁慢勿错）。
+
+技能目录签名由 `SkillScanCache` 计算（SKILL.md 的路径/修改时间/大小 + 技能目录与 scripts 目录 mtime），
+因此“改技能文件”会让对应档案失效，而“只改某个档案的描述/绑定”不会连带重建其他档案。
+
+### 38.2 技能扫描缓存
+
+`DirectorySkillSource.LoadAsync` 先枚举 `SKILL.md` 并计算签名：
+
+- 命中（目录 + origin + 签名一致）→ 直接返回已解析的 `AgentSkill` 列表（只读共享），跳过读正文与
+  递归枚举资源/脚本；
+- 未命中或签名变化 → 重新解析并写回缓存（容量上限 64 个目录，超限整体清空）。
+
+### 38.3 MCP 并行加载
+
+`HarnessAgentFactory` 对同一档案内启用的服务器并行 `McpToolLoader.LoadAsync`，结果按配置顺序合并，
+保证工具表可复现；非必需服务器失败记 `RuntimeIssue` + `McpWarnings`，必需服务器失败则先释放已加载的
+工具集再抛错，避免残留子进程与引用计数。
+
+### 38.4 `/api/meta` 并发与规则缓存
+
+- 元信息缓存按档案维度；锁粒度从“全局一把锁”改为“每档案一把锁”，不同档案的冷构建可并行，
+  同一档案的并发请求仍只构建一次。
+- 项目规则来源清单增加 2 秒 TTL 缓存：热路径不再每个请求读规则文件；配置应用与系统参数变更时清空。
+
+### 38.5 SSE 批量写出
+
+`SseWriter` 每次被唤醒时先取完通道中所有就绪事件，合并为一次 `WriteAsync + FlushAsync`；
+没有更多事件时立即返回，不引入额外等待。
+
+### 38.6 可观测性
+
+`GET /api/admin/metrics`（`system.database`）输出：
+
+- `counters`：`meta.request/build/cache.hit`、`config.apply/load`、`runtime.profile.built/reused`、
+  `runtime.tool.built`、`factory.build`、`skills.scan/load/cache.hit`、`mcp.server.load`、
+  `rules.refresh/cache.hit`、`sse.frame/batch/flush/bytes`、`http.request`、`agent.put.dbwrite`；
+- `timersMicros`：上述阶段的累计微秒（`*.ms`）；
+- `process`：工作集、私有内存、托管堆、线程数、GC 次数、运行时长；
+- `runtime`：配置版本、最近一次应用结果、档案数、默认档案、工具数、每档案指纹前缀。
+
+该接口只读、不含配置正文与密钥，用于基线与优化后对比以及线上定位“慢在装配还是慢在存储”。

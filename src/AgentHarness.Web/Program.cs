@@ -188,6 +188,7 @@ var logCenter = new LogCenter(
     logger);
 
 app.UseHarnessRequestTrace();
+app.UseHarnessRequestMetrics();
 app.UseHarnessExceptionLogging(logCenter);
 
 app.UseDefaultFiles();
@@ -222,6 +223,41 @@ app.MapHealthEndpoints(
     () => Volatile.Read(ref stopping) == 1,
     () => Volatile.Read(ref startupMs),
     notificationService);
+
+app.MapGet("/api/admin/metrics", () =>
+{
+    // 性能计数与运行时快照：给基线/优化对比与线上排查用，不含任何配置正文或密钥。
+    using var process = System.Diagnostics.Process.GetCurrentProcess();
+    process.Refresh();
+    return Results.Ok(new
+    {
+        counters = HarnessMetrics.CounterSnapshot(),
+        timersMicros = HarnessMetrics.TimerSnapshot(),
+        process = new
+        {
+            workingSetBytes = process.WorkingSet64,
+            privateMemoryBytes = process.PrivateMemorySize64,
+            gcHeapBytes = GC.GetTotalMemory(false),
+            threadCount = process.Threads.Count,
+            gen0 = GC.CollectionCount(0),
+            gen1 = GC.CollectionCount(1),
+            gen2 = GC.CollectionCount(2),
+            uptimeSeconds = (int)(DateTimeOffset.UtcNow - startedAt).TotalSeconds,
+        },
+        runtime = new
+        {
+            configVersion = state.ConfigVersion,
+            lastApply = state.LastApply,
+            agents = state.Entries.Count,
+            defaultAgent = state.DefaultProfile.Id,
+            tools = state.Runtime.Tools.Count(state.Runtime.IsToolAllowed),
+            fingerprints = state.Entries.ToDictionary(
+                entry => entry.Profile.Id,
+                entry => entry.Fingerprint[..Math.Min(12, entry.Fingerprint.Length)],
+                StringComparer.OrdinalIgnoreCase),
+        },
+    });
+});
 
 app.MapGet("/api/agents", () => Results.Ok(new
 {

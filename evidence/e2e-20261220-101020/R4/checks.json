@@ -1,0 +1,72 @@
+[
+  {
+    "name": "R4 admin 登录",
+    "status": "PASS",
+    "detail": ""
+  },
+  {
+    "name": "R4 非必需 MCP 连接失败仍保存并热重载",
+    "status": "PASS",
+    "detail": "HTTP 200 {'ok': True, 'saved': True, 'applied': True, 'message': 'MCP 服务器已创建', 'entity': {'name': 'bad-cmd', 'transport': 'stdio', 'command': '/bin/false', 'args': [], 'env': {}, 'url': '', 'headers': {}, 'ena"
+  },
+  {
+    "name": "R4 MCP 连接失败后运行时仍可用",
+    "status": "PASS",
+    "detail": "HTTP 200"
+  },
+  {
+    "name": "R4 必需 MCP 失败时保存被回滚",
+    "status": "PASS",
+    "detail": "HTTP 400 {'error': \"运行期应用失败，已自动回滚：MCP 服务器已更新；配置已保存，运行期应用失败：MCP 服务器 'bad-cmd' 连接失败：进程已退出（exit code 1）\", 'saved': False, 'applied': False, 'rolledBack': True, 'message': '数据库已恢复到上一版本，旧运行时继续服务'}"
+  },
+  {
+    "name": "R4 回滚后运行时配置与之前一致",
+    "status": "PASS",
+    "detail": "HTTP 200"
+  },
+  {
+    "name": "R4 MCP 超时在超时上限附近返回而不是无限等待",
+    "status": "PASS",
+    "detail": "HTTP 200, 4084ms"
+  },
+  {
+    "name": "R4 技能脚本失败被捕获并回填",
+    "status": "PASS",
+    "detail": "done=True, frames=12"
+  },
+  {
+    "name": "R4 第二实例启动并可登录",
+    "status": "PASS",
+    "detail": ""
+  },
+  {
+    "name": "R4 第二实例在轮询窗口内热重载",
+    "status": "PASS",
+    "detail": "PUT=200, v1=19, v2=19, body={'ok': True, 'saved': True, 'applied': True, 'message': '智能体已更新', 'entity': {'id': 'default', 'name': 'HarnessAgent', 'description': 'R4 双实例热重载', 'model': 'default', 'instructions': None, 'mode': 'exe"
+  },
+  {
+    "name": "R4 准备持久化档案",
+    "status": "PASS",
+    "detail": "HTTP 200"
+  },
+  {
+    "name": "R4 重启后配置持久化",
+    "status": "PASS",
+    "detail": "HTTP 200, agents=['default', 'coder', 'planner', 'r1-copy', 'r1-matrix', 'r1-off', 'r3-big-desc', 'r3-category']"
+  },
+  {
+    "name": "R4 重启后能力装配一致",
+    "status": "PASS",
+    "detail": "tools=32"
+  },
+  {
+    "name": "R4 重启后审计仍可查询",
+    "status": "PASS",
+    "detail": ""
+  },
+  {
+    "name": "R4 数据库 schema 迁移",
+    "status": "SKIP",
+    "detail": "本轮使用全新数据库（schema 已是最新），旧库升级路径由启动日志与既往版本覆盖"
+  }
+]

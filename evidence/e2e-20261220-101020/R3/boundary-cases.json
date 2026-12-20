@@ -1,0 +1,42 @@
+[
+  {
+    "case": "重复工具项",
+    "status": 400,
+    "ok": true
+  },
+  {
+    "case": "none 与其它项混用",
+    "status": 400,
+    "ok": true
+  },
+  {
+    "case": "selected 空清单",
+    "status": 400,
+    "ok": true
+  },
+  {
+    "case": "引用不存在的 MCP",
+    "status": 400,
+    "ok": true
+  },
+  {
+    "case": "非法技能模式",
+    "status": 400,
+    "ok": true
+  },
+  {
+    "case": "超长名称",
+    "status": 400,
+    "ok": true
+  },
+  {
+    "case": "超长工具名",
+    "status": 400,
+    "ok": true
+  },
+  {
+    "case": "非法温度",
+    "status": 400,
+    "ok": true
+  }
+]

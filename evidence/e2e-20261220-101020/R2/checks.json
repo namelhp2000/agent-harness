@@ -1,0 +1,72 @@
+[
+  {
+    "name": "R2 admin 登录",
+    "status": "PASS",
+    "detail": ""
+  },
+  {
+    "name": "R2 对话触发工具调用 list_directory",
+    "status": "PASS",
+    "detail": "elapsed=838ms"
+  },
+  {
+    "name": "R2 工具结果回填并给出最终回答",
+    "status": "PASS",
+    "detail": "elapsed=838ms"
+  },
+  {
+    "name": "R2 SSE 返回 done 终态",
+    "status": "PASS",
+    "detail": "frames=9, first=71.8ms, total=108.8ms"
+  },
+  {
+    "name": "R2 首事件时延 < 5s",
+    "status": "PASS",
+    "detail": "71.8ms"
+  },
+  {
+    "name": "R2 SSE 包含工具事件",
+    "status": "PASS",
+    "detail": "event: run_start data: {\"agentId\":\"07218621d1b3\",\"sessionId\":\"4ea0606ad8e5\",\"historyCount\":0} event: system_prompt data: {\"prefixHash\":\"6acfd5c780d9\",\"prefixChanged\":false,\"stableChars\":288,\"dynamicCh"
+  },
+  {
+    "name": "R2 注入 300 条历史会话",
+    "status": "PASS",
+    "detail": "session={\"sessionId\": \"c2f39ddb7de6\", \"messages\": 300, \"title\": \"R2 长历史 300\", \"payloadBytes\": 57517}, rc=0"
+  },
+  {
+    "name": "R2 长会话使用虚拟滚动（只渲染窗口内消息）",
+    "status": "PASS",
+    "detail": "rows=9, total=300"
+  },
+  {
+    "name": "R2 长会话时间线可滚动",
+    "status": "PASS",
+    "detail": "scrollDelta=35999"
+  },
+  {
+    "name": "R2 断流测试读到事件",
+    "status": "PASS",
+    "detail": "frames=5"
+  },
+  {
+    "name": "R2 断流后仍可开启新一轮对话",
+    "status": "PASS",
+    "detail": "done=True, first=68.5ms"
+  },
+  {
+    "name": "R2 /api/meta 缓存命中生效",
+    "status": "PASS",
+    "detail": "{\"meta.request\": 19, \"meta.build\": 14, \"meta.cache.hit\": 5}"
+  },
+  {
+    "name": "R2 SSE 写出批量统计存在",
+    "status": "PASS",
+    "detail": "{\"sse.frame\": 34, \"sse.flush\": 35, \"sse.batch\": 34, \"sse.bytes\": 13945}"
+  },
+  {
+    "name": "R2 配置保存只重建受影响档案",
+    "status": "PASS",
+    "detail": "{\"runtime.profile.reused\": 27, \"runtime.profile.built\": 31}"
+  }
+]

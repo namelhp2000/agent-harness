@@ -1,6 +1,8 @@
+using System.Text;
 using System.Text.Json;
 using AgentHarness.Abstractions.Agent;
 using AgentHarness.Abstractions.Tools;
+using AgentHarness.Core.Diagnostics;
 
 namespace AgentHarness.Web;
 
@@ -562,11 +564,20 @@ public static class SseWriter
                     break;
                 }
 
+                // 一次取出当前所有待发事件合并写出：模型快速产出时减少 write/flush 系统调用，
+                // 同时不引入额外等待（没有更多事件就立刻 flush）。
+                var batch = new StringBuilder();
                 while (reader.TryRead(out SseMessage? message))
                 {
                     string json = JsonSerializer.Serialize(message.Data, JsonOptions);
-                    string frame = $"event: {message.Event}\ndata: {json}\n\n";
-                    await WriteRawAsync(response, frame, cancellationToken).ConfigureAwait(false);
+                    batch.Append("event: ").Append(message.Event).Append("\ndata: ").Append(json).Append("\n\n");
+                    HarnessMetrics.Count("sse.frame");
+                }
+
+                if (batch.Length > 0)
+                {
+                    HarnessMetrics.Count("sse.batch");
+                    await WriteRawAsync(response, batch.ToString(), cancellationToken).ConfigureAwait(false);
                 }
             }
         }
@@ -588,6 +599,8 @@ public static class SseWriter
 
     private static async Task WriteRawAsync(HttpResponse response, string text, CancellationToken cancellationToken)
     {
+        HarnessMetrics.Count("sse.flush");
+        HarnessMetrics.Count("sse.bytes", Encoding.UTF8.GetByteCount(text));
         await response.WriteAsync(text, cancellationToken).ConfigureAwait(false);
         await response.Body.FlushAsync(cancellationToken).ConfigureAwait(false);
     }
