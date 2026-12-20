@@ -1,0 +1,122 @@
+[
+  {
+    "name": "R1 admin 登录并取得令牌",
+    "status": "PASS",
+    "detail": ""
+  },
+  {
+    "name": "R1 准备第二台 MCP 服务器 demo2",
+    "status": "PASS",
+    "detail": "HTTP 200"
+  },
+  {
+    "name": "R1 工具/技能/MCP 绑定按 UI 选择落库",
+    "status": "PASS",
+    "detail": "{\"tools\": {\"include\": [\"read_file\", \"list_directory\"], \"exclude\": [], \"excludeCategories\": []}, \"skills\": {\"include\": [], \"exclude\": [], \"additionalPaths\": [], \"enableScripts\": null, \"mcpSources\": [], \"mode\": \"selected\", \"names\": [\"web-search\"]}, \"mcp\": [\"demo\", \"demo2\"]}"
+  },
+  {
+    "name": "R1 生效预览包含工具 read_file",
+    "status": "PASS",
+    "detail": ""
+  },
+  {
+    "name": "R1 生效预览包含工具 list_directory",
+    "status": "PASS",
+    "detail": ""
+  },
+  {
+    "name": "R1 生效预览包含技能 web-search",
+    "status": "PASS",
+    "detail": ""
+  },
+  {
+    "name": "R1 生效预览包含MCP demo",
+    "status": "PASS",
+    "detail": ""
+  },
+  {
+    "name": "R1 生效预览包含MCP demo2",
+    "status": "PASS",
+    "detail": ""
+  },
+  {
+    "name": "R1 生效配置接口无错误诊断",
+    "status": "PASS",
+    "detail": "{\"errors\": 0, \"warnings\": 0, \"infos\": 1}"
+  },
+  {
+    "name": "R1 白名单模式：MCP 工具按白名单语义被过滤",
+    "status": "PASS",
+    "detail": "tools=7, mcp=[]"
+  },
+  {
+    "name": "R1 /api/meta 技能为该档案选中项",
+    "status": "PASS",
+    "detail": "[\"web-search\"]"
+  },
+  {
+    "name": "R1 清空白名单后两台 MCP 工具同时生效",
+    "status": "PASS",
+    "detail": "tools=45, mcp=['demo2__echo_text', 'demo2__get_current_time', 'demo2__skills_list', 'demo2__skills_load', 'demo2__skills_resource', 'demo2__skills_script', 'demo2__sum_numbers', 'demo2__word_count', 'demo__echo_text', 'demo__get_current_time', 'demo__prompt__code_review', 'demo__resource__harness-handbook', 'demo__resource__server-status', 'demo__sum_numbers', 'demo__word_count']"
+  },
+  {
+    "name": "R1 编辑后技能切换为全部可用（多于 1 个）",
+    "status": "PASS",
+    "detail": "skills=5"
+  },
+  {
+    "name": "R1 配置保存只重建受影响档案（精确失效）",
+    "status": "PASS",
+    "detail": "agents=5, built=1, reused=4, skillsScan=2, skillLoad=0"
+  },
+  {
+    "name": "R1 停用后 /api/meta 拒绝该档案",
+    "status": "PASS",
+    "detail": "HTTP 400"
+  },
+  {
+    "name": "R1 停用后对话接口拒绝该档案",
+    "status": "PASS",
+    "detail": "HTTP 400"
+  },
+  {
+    "name": "R1 重新启用后 /api/meta 恢复",
+    "status": "PASS",
+    "detail": "HTTP 200"
+  },
+  {
+    "name": "R1 skills=off 时不注入任何技能工具",
+    "status": "PASS",
+    "detail": "skills=0, tools=2"
+  },
+  {
+    "name": "R1 mcpServers=none 时无 MCP 工具",
+    "status": "PASS",
+    "detail": "[\"ask_user\", \"read_file\"]"
+  },
+  {
+    "name": "R1 停用 demo2 后该服务器工具消失",
+    "status": "PASS",
+    "detail": "HTTP 200, mcp=['demo__echo_text', 'demo__get_current_time', 'demo__prompt__code_review', 'demo__resource__harness-handbook', 'demo__resource__server-status', 'demo__sum_numbers', 'demo__word_count']"
+  },
+  {
+    "name": "R1 删除 demo2 后智能体绑定被解除",
+    "status": "PASS",
+    "detail": "HTTP 200, mcp=['demo']"
+  },
+  {
+    "name": "R1 删除 demo2 后 /api/meta 不再出现其工具",
+    "status": "PASS",
+    "detail": ""
+  },
+  {
+    "name": "R1 复制语义（相同绑定新建）能力一致",
+    "status": "PASS",
+    "detail": "HTTP 200"
+  },
+  {
+    "name": "R1 界面“复制智能体”按钮",
+    "status": "SKIP",
+    "detail": "系统未提供复制接口/按钮（非本轮引入），以相同绑定的新建语义验证"
+  }
+]

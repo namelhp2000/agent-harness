@@ -1,0 +1,92 @@
+[
+  {
+    "name": "R5 admin 登录",
+    "status": "PASS",
+    "detail": ""
+  },
+  {
+    "name": "R5 准备 operator 账号",
+    "status": "PASS",
+    "detail": "HTTP 200"
+  },
+  {
+    "name": "R5 准备 viewer 账号",
+    "status": "PASS",
+    "detail": "HTTP 200"
+  },
+  {
+    "name": "R5 全页面可打开且内容非空",
+    "status": "PASS",
+    "detail": "failed=[]"
+  },
+  {
+    "name": "R5 320/390/1024/1440 无横向溢出",
+    "status": "PASS",
+    "detail": "{\"320\": 0, \"390\": 0, \"1024\": 0, \"1440\": 0}"
+  },
+  {
+    "name": "R5 亮/暗主题切换生效",
+    "status": "PASS",
+    "detail": "dark=True, light=True"
+  },
+  {
+    "name": "R5 通知抽屉可打开",
+    "status": "PASS",
+    "detail": "count=1"
+  },
+  {
+    "name": "R5 Esc 可关闭生效配置弹窗",
+    "status": "PASS",
+    "detail": "opened=1, closed=0"
+  },
+  {
+    "name": "R5 viewer 只读：新增禁用",
+    "status": "PASS",
+    "detail": "{\"t\": \"新增智能体\", \"d\": true}"
+  },
+  {
+    "name": "R5 viewer 只读：编辑/删除禁用",
+    "status": "PASS",
+    "detail": "count=28"
+  },
+  {
+    "name": "R5 编辑重发生成会话分支",
+    "status": "PASS",
+    "detail": "session=934fc993245c, branches=1"
+  },
+  {
+    "name": "R5 分支切换后页面仍可用",
+    "status": "PASS",
+    "detail": "errors=[]"
+  },
+  {
+    "name": "R5 审批 deny 模式拒绝脚本执行并收尾",
+    "status": "PASS",
+    "detail": "（离线 Mock 模型）工具 `run_skill_script` 已执行完毕，结果如下：  错误：该工具调用需要用户审批，但被拒绝。请不要重复尝试，改为向用户说明需要授权或选择只读方案。  这条链路演示了：模型请求工具 → harness 审批/执行 → 结果回填 → 模型总结。配置真实模型后即可获得自然语言推理。"
+  },
+  {
+    "name": "R5 审批 all 模式自动放行脚本执行",
+    "status": "PASS",
+    "detail": "（离线 Mock 模型）工具 `run_skill_script` 已执行完毕，结果如下：  exit_code=0 --- stdout --- {\"query\":\"AI 最新资讯\",\"count\":5,\"elapsed_ms\":247,\"sources\":[{\"name\":\"https://cn.bing.com\",\"http_status\":200,\"elapsed_ms\":245,\"cou"
+  },
+  {
+    "name": "R5 用户列表分页返回不同页数据",
+    "status": "PASS",
+    "detail": "p1=['e19fd7d838dc42729c14251c8c4e0fbc', 'a4610d10b39c47628517ebdddf3e7948'], p2=['fc26f3e163a440f4b841c9ea448755df']"
+  },
+  {
+    "name": "R5 操作日志页渲染出列表",
+    "status": "PASS",
+    "detail": "rows=15"
+  },
+  {
+    "name": "R5 /api/meta p50 < 200ms（UI 同时在线）",
+    "status": "PASS",
+    "detail": "p50=5.6ms"
+  },
+  {
+    "name": "R5 页面无未捕获前端异常",
+    "status": "PASS",
+    "detail": "[]"
+  }
+]

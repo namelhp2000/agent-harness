@@ -104,6 +104,8 @@ public sealed class DirectorySkillSource : ISkillSource
 
     public Task<IReadOnlyList<AgentSkill>> LoadAsync(SkillSourceContext context, CancellationToken cancellationToken = default)
     {
+        HarnessMetrics.Count("skills.scan");
+        using HarnessMetrics.Scope scanScope = HarnessMetrics.Measure("skills.scan.ms");
         var skills = new List<AgentSkill>();
         string root = context.Request.Root;
         if (string.IsNullOrWhiteSpace(root) || !Directory.Exists(root))
@@ -134,6 +136,16 @@ public sealed class DirectorySkillSource : ISkillSource
             ? origin.Trim()
             : "external";
 
+        // 同一目录在多个档案 / 多次配置保存中被反复扫描：签名（路径+修改时间+大小+目录 mtime）不变
+        // 就直接复用已解析技能，跳过读取全部 SKILL.md 正文与递归枚举资源/脚本文件。
+        string signature = SkillScanCache.ComputeSignature(root, files);
+        if (SkillScanCache.TryGet(root, configuredOrigin, signature, out IReadOnlyList<AgentSkill> cached))
+        {
+            HarnessMetrics.Count("skills.cache.hit");
+            return Task.FromResult(cached);
+        }
+
+        HarnessMetrics.Count("skills.load");
         foreach (string file in files)
         {
             cancellationToken.ThrowIfCancellationRequested();
@@ -154,6 +166,7 @@ public sealed class DirectorySkillSource : ISkillSource
             }
         }
 
+        SkillScanCache.Store(root, configuredOrigin, signature, skills);
         return Task.FromResult<IReadOnlyList<AgentSkill>>(skills);
     }
 }

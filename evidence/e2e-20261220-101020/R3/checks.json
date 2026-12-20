@@ -1,0 +1,77 @@
+[
+  {
+    "name": "R3 admin 登录",
+    "status": "PASS",
+    "detail": ""
+  },
+  {
+    "name": "R3 服务端拒绝：重复工具项",
+    "status": "PASS",
+    "detail": "HTTP 400 {'error': \"tools.include 存在重复项 'read_file'。\", 'fields': [\"tools.include 存在重复项 'read_file'。\"]}"
+  },
+  {
+    "name": "R3 服务端拒绝：none 与其它项混用",
+    "status": "PASS",
+    "detail": "HTTP 400 {'error': 'tools.include 中的 none 必须单独使用。', 'fields': ['tools.include 中的 none 必须单独使用。']}"
+  },
+  {
+    "name": "R3 服务端拒绝：selected 空清单",
+    "status": "PASS",
+    "detail": "HTTP 400 {'error': 'skills.mode=selected 时至少需要选择一个技能；如需关闭请使用 off。', 'fields': ['skills.mode=selected 时至少需要选择一个技能；如需关闭请使用 off。']}"
+  },
+  {
+    "name": "R3 服务端拒绝：引用不存在的 MCP",
+    "status": "PASS",
+    "detail": "HTTP 400 {'error': \"mcpServers 引用了不存在的服务器 'ghost'。\", 'fields': [\"mcpServers 引用了不存在的服务器 'ghost'。\"]}"
+  },
+  {
+    "name": "R3 服务端拒绝：非法技能模式",
+    "status": "PASS",
+    "detail": "HTTP 400 {'error': 'skills.mode 只能是 inherit / all / selected / off。', 'fields': ['skills.mode 只能是 inherit / all / selected / off。']}"
+  },
+  {
+    "name": "R3 服务端拒绝：超长名称",
+    "status": "PASS",
+    "detail": "HTTP 400 {'error': 'name 长度不能超过 128。', 'fields': ['name 长度不能超过 128。']}"
+  },
+  {
+    "name": "R3 服务端拒绝：超长工具名",
+    "status": "PASS",
+    "detail": "HTTP 400 {'error': 'tools.include 的条目过长（最多 128 字符）：tttttttttttttttttttttttttttttttt…', 'fields': ['tools.include 的条目过长（最多 128 字符）：tttttttttttttttttttttttttttttttt…']}"
+  },
+  {
+    "name": "R3 服务端拒绝：非法温度",
+    "status": "PASS",
+    "detail": "HTTP 400 {'error': 'temperature 必须在 0-2 之间。', 'fields': ['temperature 必须在 0-2 之间。']}"
+  },
+  {
+    "name": "R3 畸形 JSON 返回 400 而非 500",
+    "status": "PASS",
+    "detail": "HTTP 400 "
+  },
+  {
+    "name": "R3 路径穿越目录不泄露系统文件",
+    "status": "PASS",
+    "detail": "HTTP 400, skills=0, leaked=[]"
+  },
+  {
+    "name": "R3 未知工具类别进入诊断而非静默忽略",
+    "status": "PASS",
+    "detail": "HTTP 200, codes=['tools.category.unknown']"
+  },
+  {
+    "name": "R3 超长描述写入后运行时仍健康",
+    "status": "PASS",
+    "detail": "HTTP 200"
+  },
+  {
+    "name": "R3 前端拦截超长名称",
+    "status": "PASS",
+    "detail": "· 越高越发散；0 表示尽量确定。  06 模块开关  关闭后对应提供器不会向该档案注入内容。  对话能力 计划/执行模式 待办 技能 上下文管理 记忆 历史压缩 启用状态  禁用后该档案不会出现在选择器中。  07 高级选项  排除规则、额外目录与脚本开关；日常配置通常不需要改。  展开排除规则与额外来源 保存后写入数据库，并尝试热重载运行时。 取消 保存配置  name 长度不能超过 128。"
+  },
+  {
+    "name": "R3 超大工具输出（>1MB）",
+    "status": "SKIP",
+    "detail": "Mock 模型只触发 list_directory，缺少可注入的大输出工具调用路径；未验证"
+  }
+]

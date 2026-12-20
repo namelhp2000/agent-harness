@@ -1,0 +1,37 @@
+[
+  {
+    "round": "R1",
+    "pass": 23,
+    "fail": 0,
+    "skip": 1,
+    "total": 24
+  },
+  {
+    "round": "R2",
+    "pass": 14,
+    "fail": 0,
+    "skip": 0,
+    "total": 14
+  },
+  {
+    "round": "R3",
+    "pass": 14,
+    "fail": 0,
+    "skip": 1,
+    "total": 15
+  },
+  {
+    "round": "R4",
+    "pass": 13,
+    "fail": 0,
+    "skip": 1,
+    "total": 14
+  },
+  {
+    "round": "R5",
+    "pass": 18,
+    "fail": 0,
+    "skip": 0,
+    "total": 18
+  }
+]

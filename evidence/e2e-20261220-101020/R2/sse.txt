@@ -1,0 +1,18 @@
+event: run_start
+data: {"agentId":"07218621d1b3","sessionId":"4ea0606ad8e5","historyCount":0}
+event: system_prompt
+data: {"prefixHash":"6acfd5c780d9","prefixChanged":false,"stableChars":288,"dynamicChars":1540,"dynamicSections":["RepoMap","Todo","AgentMode","FileMemory","AgentSkills","BackgroundAgents"]}
+event: model_request
+data: {"iteration":1,"messageCount":1,"toolCount":37,"toolNames":["read_tool_result","list_directory","read_file","search_files","grep","write_file","edit_file","create_directory","delete_file","now","http_get","ask_user","demo__get_current_time","demo__word_count","demo__echo_text","demo__sum_numbers","demo__resource__harness-handbook","demo__resource__server-status","demo__prompt__code_review","todos_add","todos_complete","todos_remove","todos_get_remaining","get_agent_mode","set_agent_mode","memory_write","memory_read","memory_list","list_skills","load_skill","read_skill_resource","run_skill_script","background_spawn","background_status","background_result","background_cancel","background_list"],"estimatedTokens":3335,"contextBudget":48000,"messageTokens":8,"instructionsTokens":948,"toolTokens":2379,"attempt":1,"graceCall":false}
+event: tool_start
+data: {"callId":"call_bae4a82f","name":"list_directory","argumentsJson":"{\u0022path\u0022:\u0022.\u0022}","category":"file"}
+event: tool_end
+data: {"callId":"call_bae4a82f","name":"list_directory","category":"file","isError":false,"denied":false,"status":"Succeeded","errorCode":"OK","attempts":1,"truncated":false,"resultChars":35,"keptChars":35,"preview":"\u76EE\u5F55\uFF1A. [file] mock-demo.txt  (80 \u5B57\u8282) ","result":"\u76EE\u5F55\uFF1A.\n[file] mock-demo.txt  (80 \u5B57\u8282)\n","durationMs":1.2}
+event: model_request
+data: {"iteration":2,"messageCount":3,"toolCount":37,"toolNames":["read_tool_result","list_directory","read_file","search_files","grep","write_file","edit_file","create_directory","delete_file","now","http_get","ask_user","demo__get_current_time","demo__word_count","demo__echo_text","demo__sum_numbers","demo__resource__harness-handbook","demo__resource__server-status","demo__prompt__code_review","todos_add","todos_complete","todos_remove","todos_get_remaining","get_agent_mode","set_agent_mode","memory_write","memory_read","memory_list","list_skills","load_skill","read_skill_resource","run_skill_script","background_spawn","background_status","background_result","background_cancel","background_list"],"estimatedTokens":3369,"contextBudget":48000,"messageTokens":42,"instructionsTokens":948,"toolTokens":2379,"attempt":1,"graceCall":false}
+event: delta
+data: {"text":"\uFF08\u79BB\u7EBF Mock \u6A21\u578B\uFF09\u5DE5\u5177 \u0060list_directory\u0060 \u5DF2\u6267\u884C\u5B8C\u6BD5\uFF0C\u7ED3\u679C\u5982\u4E0B\uFF1A\n\n\u76EE\u5F55\uFF1A.\n[file] mock-demo.txt  (80 \u5B57\u8282)\n\n\n\u8FD9\u6761\u94FE\u8DEF\u6F14\u793A\u4E86\uFF1A\u6A21\u578B\u8BF7\u6C42\u5DE5\u5177 \u2192 harness \u5BA1\u6279/\u6267\u884C \u2192 \u7ED3\u679C\u56DE\u586B \u2192 \u6A21\u578B\u603B\u7ED3\u3002\u914D\u7F6E\u771F\u5B9E\u6A21\u578B\u540E\u5373\u53EF\u83B7\u5F97\u81EA\u7136\u8BED\u8A00\u63A8\u7406\u3002"}
+event: run_complete
+data: {"agentId":"07218621d1b3","sessionId":"4ea0606ad8e5","iterations":2,"toolCalls":1,"durationMs":90.8,"contextTokens":113,"contextBudget":48000,"timedOut":false,"toolStatusCounts":{"Succeeded":1},"overflowRecovered":false,"compactions":0,"terminationReason":"completed","succeeded":true,"usage":{"input":0,"output":0,"total":0}}
+event: done
+data: {"sessionId":"4ea0606ad8e5","agent":"default","ok":true,"terminationReason":"completed"}

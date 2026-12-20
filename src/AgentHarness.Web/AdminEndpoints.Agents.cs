@@ -1,5 +1,6 @@
 using System.Text.Json;
 using System.Text.RegularExpressions;
+using AgentHarness.Core.Diagnostics;
 using AgentHarness.Core.Mcp;
 using AgentHarness.Core.Skills;
 using AgentHarness.Data;
@@ -144,10 +145,15 @@ public static partial class AdminApi
 
             AgentConfigEntity snapshot = CloneEntity(existing);
             AgentConfigEntity entity = BuildAgentEntity(request, existing, id, makeDefault);
-            await repo.UpdateAsync(entity);
-            if (makeDefault)
+            using (HarnessMetrics.Measure("agent.put.dbwrite.ms"))
             {
-                await repo.SetDefaultAsync(id);
+                await repo.UpdateAsync(entity);
+                // 仅在“默认档案真的发生变化”时执行事务式双重写；对已是默认的档案重复保存
+                // 每次都跑 SetDefaultAsync 只会白白多一次事务与 fsync。
+                if (makeDefault && !existing.IsDefault)
+                {
+                    await repo.SetDefaultAsync(id);
+                }
             }
 
             IResult result = await ApplyWithRollbackAsync(

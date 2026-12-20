@@ -1,5 +1,6 @@
 using System.Text.Json;
 using System.Text.RegularExpressions;
+using AgentHarness.Core.Diagnostics;
 using AgentHarness.Core.Mcp;
 using AgentHarness.Data;
 using AgentHarness.Hosting;
@@ -193,6 +194,7 @@ public static partial class AdminApi
         string targetId,
         string? detail)
     {
+        using HarnessMetrics.Scope scope = HarnessMetrics.Measure("audit.config.ms");
         try
         {
             AuthPrincipal? principal = context.GetPrincipal();

@@ -472,6 +472,12 @@ public static class RbacMiddleware
             return Any("system.reload");
         }
 
+        if (value.StartsWith("/api/admin/metrics", StringComparison.OrdinalIgnoreCase))
+        {
+            // 性能快照只读，沿用系统维护的查看权限（与数据库诊断同源）。
+            return Any("system.database");
+        }
+
         if (value.StartsWith("/api/admin/plugins", StringComparison.OrdinalIgnoreCase))
         {
             return Any(ConfigViews);

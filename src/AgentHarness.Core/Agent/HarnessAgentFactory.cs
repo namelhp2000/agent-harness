@@ -354,6 +354,8 @@ public static class HarnessAgentFactory
         ArgumentNullException.ThrowIfNull(chatClient);
         ArgumentNullException.ThrowIfNull(options);
         logger ??= new ConsoleHarnessLogger();
+        HarnessMetrics.Count("factory.build");
+        using HarnessMetrics.Scope factoryScope = HarnessMetrics.Measure("factory.build.ms");
 
         // 1. 模型管道：重试 -> 日志 -> 遥测（由内向外包装）
         IChatClient pipeline = chatClient.AsBuilder()
@@ -441,48 +443,96 @@ public static class HarnessAgentFactory
 
         tools.AddRange(options.ExtraTools);
 
-        // 3. MCP：连接服务器并把远端工具适配为本地工具
+        // 3. MCP：并行连接服务器并发现工具（同一档案内多个服务器互不依赖，串行会叠加远程握手时延）
         var toolsets = new List<McpToolset>();
         var mcpClients = new McpClientProvider(options.McpClientFactory);
         var toolNames = new HashSet<string>(tools.Select(tool => tool.Name), StringComparer.OrdinalIgnoreCase);
-        foreach (McpServerConfig serverConfig in options.McpServers.Where(c => c.Enabled))
+        List<McpServerConfig> mcpServers = options.McpServers.Where(c => c.Enabled).ToList();
+        if (mcpServers.Count > 0)
         {
+            var results = new (McpServerConfig Config, McpToolset? Toolset, Exception? Error)[mcpServers.Count];
+            var loads = new Task[mcpServers.Count];
+            for (int index = 0; index < mcpServers.Count; index++)
+            {
+                int slot = index;
+                McpServerConfig serverConfig = mcpServers[index];
+                loads[index] = Task.Run(async () =>
+                {
+                    try
+                    {
+                        HarnessMetrics.Count("mcp.server.load");
+                        McpToolset toolset;
+                        using (HarnessMetrics.Measure("mcp.load.ms"))
+                        {
+                            toolset = await McpToolLoader
+                                .LoadAsync(serverConfig, logger, cancellationToken, options.McpClientFactory)
+                                .ConfigureAwait(false);
+                        }
+
+                        results[slot] = (serverConfig, toolset, null);
+                    }
+                    catch (Exception ex) when (ex is not OperationCanceledException)
+                    {
+                        results[slot] = (serverConfig, null, ex);
+                    }
+                }, CancellationToken.None);
+            }
+
+            await Task.WhenAll(loads).ConfigureAwait(false);
+
+            var loadedToolsets = new List<McpToolset>();
             try
             {
-                McpToolset toolset = await McpToolLoader
-                    .LoadAsync(serverConfig, logger, cancellationToken, options.McpClientFactory)
-                    .ConfigureAwait(false);
-                toolsets.Add(toolset);
-                foreach (AITool tool in toolset.Tools)
+                // 结果按配置顺序合并，保证工具表稳定、可复现。
+                foreach ((McpServerConfig serverConfig, McpToolset? toolset, Exception? error) in results)
                 {
-                    // 跨服务器命名空间冲突时只保留第一个，避免同名工具互相覆盖。
-                    if (toolNames.Add(tool.Name))
+                    if (error is not null)
                     {
-                        tools.Add(tool);
-                    }
-                    else
-                    {
-                        logger.Warn("mcp", $"MCP 工具名 '{tool.Name}' 与已有工具冲突，已跳过（服务器 '{serverConfig.Name}'）。");
-                    }
-                }
+                        if (serverConfig.Required)
+                        {
+                            throw error;
+                        }
 
-                mcpClients.Register(serverConfig.Name, toolset.Client);
+                        if (options.McpWarnings?.Add($"connect:{serverConfig.Name}") != false)
+                        {
+                            logger.Warn("mcp", $"MCP 服务器 '{serverConfig.Name}' 连接失败，已跳过：{error.Message}");
+                        }
+
+                        options.RuntimeIssues.Add(new RuntimeIssue(
+                            "mcp",
+                            $"MCP 服务器 '{serverConfig.Name}' 连接失败：{error.Message}",
+                            $"mcp-failure:{serverConfig.Name}"));
+                        continue;
+                    }
+
+                    McpToolset current = toolset!;
+                    loadedToolsets.Add(current);
+                    toolsets.Add(current);
+                    foreach (AITool tool in current.Tools)
+                    {
+                        // 跨服务器命名空间冲突时只保留第一个，避免同名工具互相覆盖。
+                        if (toolNames.Add(tool.Name))
+                        {
+                            tools.Add(tool);
+                        }
+                        else
+                        {
+                            logger.Warn("mcp", $"MCP 工具名 '{tool.Name}' 与已有工具冲突，已跳过（服务器 '{serverConfig.Name}'）。");
+                        }
+                    }
+
+                    mcpClients.Register(serverConfig.Name, current.Client);
+                }
             }
-            catch (Exception ex) when (ex is not OperationCanceledException)
+            catch
             {
-                if (serverConfig.Required)
+                // 必需服务器失败时，已加载的连接必须释放，否则会残留子进程与引用计数。
+                foreach (McpToolset loaded in loadedToolsets)
                 {
-                    throw;
+                    await loaded.DisposeAsync().ConfigureAwait(false);
                 }
 
-                if (options.McpWarnings?.Add($"connect:{serverConfig.Name}") != false)
-                {
-                    logger.Warn("mcp", $"MCP 服务器 '{serverConfig.Name}' 连接失败，已跳过：{ex.Message}");
-                }
-                options.RuntimeIssues.Add(new RuntimeIssue(
-                    "mcp",
-                    $"MCP 服务器 '{serverConfig.Name}' 连接失败：{ex.Message}",
-                    $"mcp-failure:{serverConfig.Name}"));
+                throw;
             }
         }
 
