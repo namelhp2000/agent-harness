@@ -266,6 +266,13 @@ public sealed class SessionManager : IAsyncDisposable
         foreach (SessionEntry entry in this._entries.Values)
         {
             AgentSession session = entry.Session;
+            // 团队子会话属于内部会话：保留在内存与数据库中（团队详情会跳转），但不进入普通列表。
+            if (!string.IsNullOrWhiteSpace(session.StateBag.GetValue<string>("team_run_id")) ||
+                session.StateBag.GetValue<bool>("web_internal"))
+            {
+                continue;
+            }
+
             if (session.ChatHistory.Count == 0 && !map.ContainsKey(session.SessionId))
             {
                 continue;
