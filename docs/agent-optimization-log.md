@@ -736,3 +736,139 @@ python3 scripts/e2e_full_chain.py --base http://localhost:5170
 - 后台重试是显式的新 Attempt，不自动重跑；进程被杀时 running 仍先标记 interrupted。
 - 保留清理默认保守（180 天事件、50 分支/会话、30 天检查点、7 天近期保护），需按业务调整。
 - 共享目录只验证同机可见；跨机 NFS/对象存储、PostgreSQL/MySQL、真实厂商模型仍为环境阻塞。
+
+---
+
+## 27. 多智能体核心模块：Team 编排、独立子运行与五轮验证（2026-12-20，起点 HEAD `6eaef74`，schema v25）
+
+### 27.1 目标
+
+在不复制 Agent 运行时的前提下，新增可用的多智能体闭环：团队定义、三种编排、运行树、独立子会话、
+预算/取消/暂停/恢复、租约恢复、RBAC/审计、API/SSE 与前端监控。
+
+### 27.2 实现
+
+| 层 | 内容 |
+| --- | --- |
+| Core | `TeamModels`、`TeamValidation`、`TeamBudget`/`TeamRunControl`、`TeamOrchestrator` + 三种策略 + 注册表 |
+| Data | 7 张表（teams/members/runs/agent_runs/handoffs/artifacts/events）；TeamRepository、TeamRunRepository；schema v25 |
+| Web | `TeamRuntimeFactory`（收窄运行时）、`TeamMemberAgentExecutor`（独立子会话）、`TeamRunManager`（租约/心跳/回收/暂停/取消）、`TeamApi`、`TeamRunHub` |
+| 前端 | `TeamCenter.vue`、`api.ts`、`types.ts`、`App.vue`；团队/运行双 Tab、监控抽屉、窄屏卡片、键盘可达 |
+| 安全/种子 | `teams.*` 权限与菜单、`demo-supervisor` 种子、审计 Kind=teams |
+
+### 27.3 验证
+
+- 构建 0 警告 0 错误；单测 133/133。
+- API/SSE 五轮 97/97（R1 32、R2 18、R3 18、R4 16、R5 13）。
+- 进程级 4/4：租约未过期重启 → interrupted；子运行同步 interrupted；queued 重新调度；租约冲突一致终态。
+- UI 7/7：1440/1024/390/320 无横向溢出，亮/暗，键盘 Enter 打开编辑，监控树/时间线/输出/预算。
+- 详见 [multi-agent-five-round-report.md](./multi-agent-five-round-report.md)。
+
+### 27.4 修复
+
+| 问题 | 修复 |
+| --- | --- |
+| 监督者可为唯一成员 | 校验增加“至少一个可交接的其他启用成员” |
+| weight=0 被静默归一 | 直接 400 |
+| 墙钟被判为 budget_exhausted | 墙钟优先 timedout |
+| 重启早于租约到期导致永久 running | 10s 周期回收器 |
+| 回收后子运行悬挂 | 同步 interrupted |
+| 无权限返回 500 | 显式 403 JSON |
+| 租约接管后终态事件冲突 | owner 写失败不广播，回收器补发 interrupted |
+| viewer 可读他人运行 | 需 `teams.run` + DataScope=all |
+| 事件 Seq 并发冲突 | 唯一冲突重试 + 每运行信号量 |
+
+### 27.5 未实现/边界
+
+群聊/辩论仅扩展点；嵌套团队工具未提供；跨实例逐 token delta 不广播；真实厂商模型、跨机共享库、
+小时级压力未验证。取舍与需用户决策项见设计文档第 12-13 节。
+
+### 27.6 种子与真实模型复验（2026-12-20）
+
+| 项 | 结果 |
+| --- | --- |
+| 内置团队种子 | 新增 3 套 / 9 成员；`[IgnoreUpdateSeed]`；全新库 3/9、旧库补 2/6、重复 inserted=0、用户改动保留 |
+| 种子单测 | `TeamSeedTests` 7 个；核心单测 142/142 |
+| 真实模型 | Ollama `qwen2.5:0.5b`；sequential 3 调用 / 20.6s / 3,361 tokens；parallel 2 调用 / 13.7s / 2,094 tokens；supervisor 5 调用 + 2 交接 / 20.4s / 5,055 tokens |
+| 无效 JSON | 桩返回非 JSON，落 `supervisor_decision_invalid` 事件并回退；不与真实模型成功数据合并 |
+| 重复交接 | 显式选择已用成员时回退到未使用成员，交接原因标注“编排器回退选择” |
+| 五轮 | 103/103；运行中 SIGKILL 后重启 `interrupted` + `run_complete` 落库 |
+| UI | 1440/1024/390/320、亮暗、键盘；无横向溢出、无控制台错误 |
+
+运行可见范围已确认（保持现状）：viewer 只能查看本人发起的团队运行。
+
+### 27.7 多智能体 v2：能力补齐与故障修复（2026-12-20）
+
+| 项 | 结果 |
+| --- | --- |
+| 群聊/辩论 | `MaxRounds` 1-20、按 SortOrder 轮转、辩论两方+评审、终止标记只看末行、连续无效发言 partial |
+| 嵌套团队 | 成员 `teamId`；定义期团队环/自引用/重复委派/超深；运行期 MaxDepth；子团队独立 TeamRun、父预算封顶、usage 回传 |
+| 检查点恢复 | `ah_team_run_checkpoints`；成员/轮次边界；租约过期有检查点自动续跑、无检查点 interrupted；`/recover`；已完成成员不重跑 |
+| handoff | Pending/Accepted/Completed/Rejected；结构化 payload；brief 8000 截断；payload 16000 拒绝；自交/监督者回流/重复目标/环拒绝 |
+| 种子 | 三套种子显式只读 `toolAllow`（5 个共有工具）；旧库仅补空值，不覆盖用户收窄 |
+| 事件 | 里程碑全部落 `ah_team_run_events`；SSE afterSeq 跨实例续传；delta 仍本实例 |
+| 五轮 | 82/82；UI 17/17；修复后连续两次全量通过 |
+| 构建/单测 | 0 警告 0 错误；148/148 |
+| 真实模型 | Ollama 环境阻塞，真实调用 0；Mock + 慢速桩单独统计 |
+
+故障与修复：
+
+| 问题 | 修复 |
+| --- | --- |
+| 种子只读工具含 default 未注册工具，监督者失败 | 收窄为 read_file/list_directory/search_files/grep/now |
+| Mock 回显简报 `[[FINAL]]` 导致辩论首轮终止 | 终止标记只匹配最后一行 |
+| 辩论评审无 `team_message` | 评审后补发事件 |
+| `[SugarTable]` 并入 XML 注释，事件落到 `TeamRunEventEntity` | 恢复注释换行，表名回到 `ah_team_run_events` |
+| `TeamRepository.UpdateAsync` 漏写 `MaxRounds` | 补齐更新列 |
+| 乐观锁测试用 `version-1` 在 Version=0 时无效 | 测试改用 `version+1`，服务端行为不变 |
+
+### 27.8 P0/P1 追溯复核（2026-12-20）
+
+新增 `docs/multi-agent-p0p1-traceability.md`，逐项复核缺口 ID、设计、数据模型、API、运行时、事件、UI、权限、种子与证据。
+
+| 项 | 结果 |
+| --- | --- |
+| P0/P1 落实 | 6/6（群聊/辩论、嵌套、检查点、handoff、跨实例里程碑、种子收窄） |
+| 部分（取舍） | 2（类型化状态、可观测性指标导出） |
+| P2 未实现 | 1（团队级 ACL） |
+| 主五轮 | 82/82 |
+| 追溯补充 | 40/40（迁移、种子、嵌套预算/取消、无检查点中断、handoff rejected、轮次边界） |
+| UI | 20/20（含从检查点恢复、交接状态可见） |
+| 单测/构建 | 150/150；0 警告 0 错误 |
+
+本轮映射缺口修复：
+
+| 问题 | 修复 |
+| --- | --- |
+| 群聊/辩论 `MaxRounds=0` 可保存 | 校验要求 1-20（`TeamValidation.cs`） |
+| cancel 竞态返回 409 而运行已取消 | 先条件 UPDATE 终态，再取消令牌（`TeamRunManager.CancelAsync`） |
+| 交接状态 UI 只有 from→to | 交接行增加状态标签与“含上下文包” |
+| 取消后日志误报 interrupted | 收尾失败先读终态，已 cancelled 记 info |
+
+真实模型：Ollama 仍不可用，真实调用 0；Mock + 慢速桩单独统计。
+
+### 27.9 P0 架构审计与加固（2026-12-20）
+
+新增 `docs/multi-agent-p0-architecture-audit.md`，只审 P0 三条链路，逐段写输入输出/状态迁移/失败分支/幂等/锁/可观测，并明确回答“P0 是否全部落实”：修复前部分落实，修复后全部落实（2 项保留限制）。
+
+| 架构问题 | 修复 |
+| --- | --- |
+| 群聊/辩论轮内崩溃重放整轮 | `TeamCheckpointState.RoundStep` + 每发言落检查点（`TeamModels.cs`、`TeamOrchestrator.cs`） |
+| 终止只靠末行标记 | 规范化文本 + 连续重复熔断 + `team_repeat_detected` |
+| 轮次预算滞后、截断仍报 completed | 轮次前 `CheckBudget` + `team_round_budget`；截断改报 `budget_exhausted` |
+| 固定发言顺序 | 按轮轮转（`(round + step) % count`） |
+| 检查点与事件两次写 | `AppendCheckpointAndEventAsync` 单事务 |
+| 检查点无上限 | 每运行保留 24 条 |
+| 辩论裁决可重放 | 裁决后 `RoundStep=1`，恢复跳过评审 |
+| 被引用团队可删除/停用 | 409 `team_referenced`；启用引用方存在时禁止停用 |
+| 改图不校验引用方 | `ValidateReferrersAsync` 对直接引用方重跑环/深度/重复委派 |
+| 并行嵌套预算超支 | `TryReserveTokens`/`ReleaseReservation`，子预算=预留额度 |
+| `MaxDepth` 可被绕过 | 深度上限沿链取小，运行期二次校验 |
+| 父恢复与旧子运行重复 | `InterruptDescendantsAsync` + `team_descendants_superseded` |
+| 恢复不校验配置 | `TeamFingerprint`，不一致 `failed` + `config_fingerprint_mismatch` |
+| recover 租约/拒绝不可观测 | `run_lease_active` + 三类 `team_run_recover_rejected` |
+| 无聚合指标 | `GET /api/team-runs/metrics` |
+| 子运行不可按父查 | `GET /api/team-runs?parentRunId=` |
+| UI 不展示新事件 | 时间线新增轮内步骤/重复/轮次预算/父恢复回收/恢复拒绝/重试 |
+
+数据：HTTP/SSE 84/84、Playwright 14/14、单测 159/159、构建 0/0。真实模型仍为 0（Ollama 不可用，未重复下载）。

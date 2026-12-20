@@ -14,6 +14,7 @@ using AgentHarness.Hosting;
 using AgentHarness.Hosting.Logging;
 using AgentHarness.Hosting.Notifications;
 using AgentHarness.Hosting.Seed;
+using AgentHarness.Hosting.Seed.Seeds;
 using AgentHarness.Hosting.Security;
 using AgentHarness.Web;
 using AgentHarness.Web.Logging;
@@ -42,6 +43,12 @@ try
         if (!seedReport.Executed)
         {
             logger.Info("seed", "启动种子已跳过：" + seedReport.SkippedReason);
+        }
+
+        int repaired = await DemoTeamSeedRepair.ApplyAsync(database);
+        if (repaired > 0)
+        {
+            logger.Info("seed", $"已为 {repaired} 个内置团队成员补齐只读 toolAllow。");
         }
 
         await DatabaseConfigStore.ApplyAsync(database, config, repoRoot);
@@ -212,6 +219,15 @@ app.UseHarnessConfigChangeTracking(state, database, logger);
 
 // 配置管理 API：智能体 / 工具 / MCP / 技能 CRUD + 数据库诊断。
 app.MapAdminApi(state);
+
+// 多智能体：团队 CRUD、运行调度、运行树与逐 Agent SSE。
+TeamRunManager? teamRuns = database is null ? null : new TeamRunManager(state, database, logger);
+if (teamRuns is not null)
+{
+    TeamApi.Map(app, state, teamRuns);
+    _ = teamRuns.StartAsync(app.Lifetime.ApplicationStopping);
+    app.Lifetime.ApplicationStopping.Register(() => _ = teamRuns.StopAsync());
+}
 LogEndpoints.Map(app, state, logCenter);
 AuthApi.Map(app, auth);
 
@@ -1142,6 +1158,13 @@ app.MapPost("/api/chat", async (HttpContext context, ChatRequest request, Cancel
                     {
                         await background
                             .CancelByParentAsync(entry.Session.SessionId, RunTerminationReasons.ParentCancel)
+                            .ConfigureAwait(false);
+                    }
+
+                    if (teamRuns is not null)
+                    {
+                        await teamRuns
+                            .CancelByParentAsync(entry.Session.SessionId, RunTerminationReasons.ParentCancel, CancellationToken.None)
                             .ConfigureAwait(false);
                     }
 

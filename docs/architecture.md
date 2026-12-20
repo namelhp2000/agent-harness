@@ -2268,3 +2268,143 @@ sequenceDiagram
 
 - SQLite 单写者、后台至多一次、多机共享存储、PostgreSQL/MySQL 未实测等限制不变；
   详见五轮报告第 7-8 节。
+
+---
+
+## 42. 多智能体团队：Team 定义、编排引擎与 TeamRun 运行宿主（2026-12-20，schema v25）
+
+> 分析：[multi-agent-analysis.md](./multi-agent-analysis.md)；设计：[multi-agent-design.md](./multi-agent-design.md)；
+> 五轮：[multi-agent-five-round-report.md](./multi-agent-five-round-report.md)（API/SSE 97/97，进程级 4/4，单测 133/133）。
+
+### 42.1 定位：复用现有 Agent 运行时，不做平行系统
+
+- 团队只保存“引用 + 角色 + 顺序/权重 + 预算 + 策略”，成员通过 `AgentId` 引用现有
+  `ah_agents` 档案；不复制指令、模型、工具配置。
+- 每个成员运行都由 `TeamRuntimeFactory` 基于现有 `HarnessRuntimeBuilder` 构建收窄运行时，
+  复用 `ChatClient`、工具、技能、MCP 连接、审批与 Session 事件；不注入 `BackgroundAgentHost`。
+- 每个成员使用独立 `AgentSession`，只接收 `TaskBrief`（目标、成员标识、显式输入、前序结果摘要），
+  父会话历史不回灌。
+
+### 42.2 数据模型（7 张新表）
+
+| 表 | 作用 | 关键列 |
+| --- | --- | --- |
+| `ah_agent_teams` | 团队定义 | Strategy、FailurePolicy、MaxMembers/Concurrency/Depth/Tokens/WallClock/Handoffs/Retries、SupervisorMemberId、Version |
+| `ah_agent_team_members` | 成员 | MemberId、AgentId、Role、SortOrder、Weight、Tool/Skill/McpAllowJson、Instructions |
+| `ah_team_runs` | 运行实例 | Status、TeamSnapshotJson、BudgetJson、UsageJson、ResultJson、LeaseOwner/LeaseUntil、OwnerSessionId、Attempt、Depth |
+| `ah_team_agent_runs` | 子运行 | AgentRunId、MemberId、Status、TaskBrief、OutputText、ChildSessionId、ParentAgentRunId、HandoffFromMemberId、Attempt、Token/Duration |
+| `ah_team_handoffs` | 交接 | From/To、Reason、Brief、Status、CreatedAt |
+| `ah_team_artifacts` | 产物 | AgentRunId、MemberId、Name、Kind、Content、Hash、SizeChars |
+| `ah_team_run_events` | 里程碑事件 | RunId+Seq 唯一、Type、PayloadJson、At |
+| `ah_team_run_checkpoints` | 运行检查点 | RunId+Seq 唯一、Strategy、PayloadJson、CreatedAt（v2） |
+
+迁移：`HarnessDatabase.SchemaVersion = 25`，`InitTables` 幂等注册新实体；旧库原地升级，不改旧表语义。
+
+### 42.3 编排与状态机
+
+- 策略：`SequentialTeamStrategy`（按 SortOrder，前序结果作摘要）、`ParallelTeamStrategy`
+  （SemaphoreSlim 限制 MaxConcurrency，fail_fast 取消同批）、`SupervisorTeamStrategy`
+  （每轮结构化 JSON delegate/finish，失败回退确定性选择）。
+- 策略注册表 `TeamStrategyRegistry` 可替换/扩展；群聊/辩论预留 `ITeamStrategy`。
+- TeamRun 状态：`queued → running → completed/partial/failed/cancelled/timedout/budget_exhausted/interrupted`，
+  中间可 `paused`。
+- 预算：成员数/并发/深度在启动前校验；token/墙钟/交接运行中单调记账；墙钟优先 `timedout`，
+  token/交接耗尽 `budget_exhausted`。
+- 环控制：禁止自我交接；连续同一 `from->to` 超过 3 次判环；`MaxHandoffs` 硬上限。
+
+### 42.4 运行宿主与租约
+
+- `TeamRunManager`：`StartRunAsync` 写 `queued` 并异步派发；`TryClaimAsync` 条件 UPDATE 认领，
+  多实例只有一个成功；心跳 5s 续 30s 租约。
+- 启动恢复：回收过期 running / 无租约 paused → `interrupted`，同步把 pending/running 子运行
+  标记 `interrupted`，并补发 `run_complete(interrupted)`。
+- 周期回收器（10s）：解决“重启发生在租约到期前”导致永久 running 的问题，同时重新调度 queued。
+- 取消：CTS 树向全部子运行传播；父会话取消通过 `CancelByParentAsync` 传播到该会话发起的运行。
+- 暂停只阻止启动新成员，不强制中断正在执行的成员；恢复继续调度。
+- 终态写入要求 `LeaseOwner` 与状态条件；写失败时不广播终态，避免 SSE 与数据库冲突。
+
+### 42.5 API 与 SSE
+
+- `/api/teams`：列表（分页/过滤）、详情、options、创建、更新（版本冲突 409）、删除（系统团队/运行中保护）。
+- `/api/team-runs`：启动、列表（分页/状态/团队过滤）、详情（运行树/交接/产物/预算/用量）、
+  cancel/pause/resume、artifact、events。
+- 事件命名空间：`team_run_*`、`team_agent_*`、`handoff`、`task_complete`、`tool_start/end`、
+  `approval_required/decided`、`team_budget_warning`、`run_complete`；v2 新增 `team_message`、
+  `team_message_invalid`、`team_checkpoint`、`team_run_recovered`、`team_nested_start/complete`；旧对话事件不变。
+- SSE：先按 `afterSeq` 回放持久化事件，再接实时 Hub；5s 心跳；终态退出；`id:` 为运行内 Seq。
+- 数据范围：拥有 `teams.run` 且 DataScope=all 可读全部运行；viewer 只读本人运行（已确认，保持现状）。
+
+### 42.6 权限、工具边界与审计
+
+- 权限码：`teams.view/create/edit/delete/run/cancel`；菜单 `multi-agent` / `multi-agent.teams`。
+- 成员声明的工具/技能/MCP 必须是该 Agent 有效能力的子集，保存与运行前两次校验；
+  执行期 `TeamToolBoundaryPolicy` 再次拒绝未声明工具；审批仍走 `ApprovalBroker`。
+- 审计写入 `ah_config_changes`（Kind=teams）：create/update/delete/run/cancel，含 actor、实例与摘要。
+- 内置团队种子（Seed order 45/46，`[IgnoreUpdateSeed]`）：
+  - `demo-supervisor`：lead(default) + researcher/coder，监督者+交接；
+  - `demo-sequential`：research(researcher) → writer(default) → reviewer(coder)；
+  - `demo-parallel`：三个 researcher worker 并行 fan-out/fan-in。
+  - 自然键为团队 `Id` 与 `TeamId|MemberId`；全新库插入 3/9，旧库只补缺失，重复执行 inserted=0，用户改动与 manual 同名团队不被覆盖；只定义不自动运行。详见 `docs/multi-agent-seeds.md`。
+  - v2 起种子成员显式 `toolAllow` 只读工具（read_file / list_directory / search_files / grep / now）；
+    旧库启动时仅对 ToolAllowJson 为空的内置成员补齐，不覆盖用户已配置的收窄。
+
+### 42.7 前端
+
+- `TeamCenter.vue`：团队/运行双 Tab；团队 CRUD、成员与能力收窄、预算与失败策略；
+  运行监控抽屉（运行树、时间线、逐 Agent 输出、预算条、暂停/恢复/取消/从检查点恢复、失败与预算提示）；
+  设计器支持群聊/辩论、最大轮次与嵌套团队选择；v2 事件进入时间线。
+- 沿用配置中心风格；亮/暗/跟随系统；1440/1024/390/320 无横向溢出；窄屏卡片 `tabindex=0`，
+  Enter 打开编辑或监控；SSE 使用 `afterSeq` 续传，终态停止。
+
+### 42.8 边界
+
+- 群聊/辩论已实现：轮次 1-20、按 SortOrder 轮转、终止标记、无效发言熔断、轮次检查点。
+- 嵌套团队已实现：成员 `teamId` 引用另一个团队，定义期检测环/重复/超深，运行期 `MaxDepth` 与父级取消/预算生效。
+- 检查点恢复：成员/轮次边界落 `ah_team_run_checkpoints`；有检查点自动续跑并跳过已完成成员，无检查点仍 `interrupted`。
+- 逐 token delta 只在 owner 实例广播；跨实例依赖里程碑事件回放。
+- 租约恢复对“成员内部副作用”仍是最多一次语义，不承诺幂等。
+- 真实厂商模型、跨机共享库、数据库替换未在本轮验证；详见五轮报告第 13 节。
+
+### 42.9 v3 追溯复核结论
+
+- 6 个 P0/P1 缺口全部有代码、API/SSE、UI 与运行证据；逐项表见 `docs/multi-agent-p0p1-traceability.md`。
+- schema v26 在 v24 旧库、全新库、重复启动三种场景均成功建表。
+- 群聊/辩论 `MaxRounds` 保存即校验 1-20；取消先写终态再取消令牌，避免“已取消但返回 409”。
+- 交接状态在监控 UI 可见；种子成员只读工具在旧库只补空值、不覆盖用户配置。
+- 部分项保持明确取舍：类型化消息总线、OpenTelemetry 指标、团队级 ACL 未实现，不计为通过。
+
+---
+
+## 43. 多智能体 P0 架构加固（2026-12-20）
+
+审计：`docs/multi-agent-p0-architecture-audit.md`。只加固 P0 三项，不改变既有策略语义与 RBAC 模型。
+
+### 43.1 不变式（新增/强化）
+
+| 不变式 | 实现 |
+| --- | --- |
+| 群聊/辩论上下文有界 | 转录 6000 字符、单条 1200 字符、轮次 1-20；`TeamLimits` + `AddTranscript`/`BuildChatBrief` |
+| 轮内恢复不重放 | `TeamCheckpointState.RoundStep`；每条发言后落检查点，恢复从下一步继续 |
+| 终止可解释 | 末行标记 + 连续无效发言 + 规范化重复发言熔断（`team_repeat_detected`） |
+| 预算前置 | 成员启动前 + 每轮开始前 `CheckBudget()`；轮次截断 → `budget_exhausted` |
+| 检查点与事件原子 | 单事务插入 checkpoint + `team_checkpoint`，事务内分配 Seq；每运行保留 24 条 |
+| 配置兼容 | `TeamFingerprint`（策略/预算/成员引用/白名单摘要）；不一致拒绝恢复并留事件 |
+| 恢复唯一性 | `interrupted → queued` 条件 UPDATE；租约有效 → 409 `run_lease_active` |
+| 嵌套引用完整 | 删除被引用团队 409；停用被启用的引用方阻止；改图后对引用方重跑图校验 |
+| 预算逐层汇总 | 嵌套子运行按“剩余/同批嵌套成员数”预留，子预算=预留额度，结算释放 |
+| 深度沿链生效 | `depthCeiling = min(父链, 当前 MaxDepth)`，运行期二次校验 |
+| 父恢复不重复子团队 | 恢复前把 `ParentRunId=父` 的 queued/running/paused 子运行标记 interrupted（`team_descendants_superseded`） |
+| 子运行可查 | `GET /api/team-runs?parentRunId=`；子运行继承 owner，跨用户 403 |
+| 可观测 | `GET /api/team-runs/metrics`：runs 状态、恢复成功/拒绝、检查点、预算告警/耗尽、交接 rejected/pending |
+
+### 43.2 事务与锁
+
+- 检查点写入：`TeamRunRepository.AppendCheckpointAndEventAsync` 单事务；`ITeamCheckpointSink` 只调用一次。
+- 租约：`TryClaim`/`RenewLease`/`Complete`/`Reclaim` 全部条件 UPDATE；心跳 5s、租约 30s、回收 10s。
+- 预算：`TeamBudgetTracker` 单锁；`TryReserveTokens`/`ReleaseReservation` 与 `AddUsage` 分离，避免并行嵌套超支。
+
+### 43.3 明确限制
+
+1. 子团队检查点不随父恢复续跑：父恢复终止旧子运行后重跑该嵌套成员。
+2. 跨实例逐 token delta 不广播；里程碑与 `afterSeq` 可续传。
+3. 真实模型（Ollama）未在本环境验证；编排证据来自离线 Mock。

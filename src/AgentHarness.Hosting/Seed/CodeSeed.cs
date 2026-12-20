@@ -171,7 +171,7 @@ public static class SeedClassCatalog
 
     private static readonly HashSet<string> Components = new(StringComparer.OrdinalIgnoreCase)
     {
-        "home", "chat", "config", "users", "menus", "roles", "maintenance", "logs", "notices", "profile",
+        "home", "chat", "config", "users", "menus", "roles", "maintenance", "logs", "notices", "profile", "teams",
     };
 
     private static readonly Dictionary<Type, (Func<object, string> Key, string Category)> Keys = new()
@@ -193,6 +193,8 @@ public static class SeedClassCatalog
         [typeof(SystemParameterEntity)] = (item => ((SystemParameterEntity)item).Key, "sysParams"),
         // 公告/告警用 DedupKey 作为稳定自然键；种子示例必须有值，运行时告警可空（不参与种子）。
         [typeof(NotificationEntity)] = (item => ((NotificationEntity)item).DedupKey ?? string.Empty, "notifications"),
+        [typeof(AgentTeamEntity)] = (item => ((AgentTeamEntity)item).Id, "teams"),
+        [typeof(AgentTeamMemberEntity)] = (item => TeamMemberSeedKey(item), "teamMembers"),
     };
 
     public static IReadOnlyList<CodeSeedDescriptor> Load(
@@ -412,6 +414,16 @@ public static class SeedClassCatalog
     /// <summary>审批规则自然键：tool|category（缺省用 *）。</summary>
     public static string ApprovalRuleKey(string? tool, string? category)
         => $"{Normalize(tool)}|{Normalize(category)}";
+
+    /// <summary>团队成员的自然键：团队 ID + 成员 ID。</summary>
+    public static string TeamMemberKey(string? teamId, string? memberId)
+        => $"{Normalize(teamId)}|{Normalize(memberId)}";
+
+    private static string TeamMemberSeedKey(object item)
+    {
+        var member = (AgentTeamMemberEntity)item;
+        return TeamMemberKey(member.TeamId, member.MemberId);
+    }
 
     private static string Normalize(string? value)
         => string.IsNullOrWhiteSpace(value) ? "*" : value.Trim();

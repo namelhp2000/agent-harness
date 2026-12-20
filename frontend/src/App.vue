@@ -21,6 +21,7 @@ import ToolTimeline from './components/ToolTimeline.vue'
 import VirtualTimeline from './components/VirtualTimeline.vue'
 import ChatRightPanel from './components/ChatRightPanel.vue'
 import ConfigCenter from './components/ConfigCenter.vue'
+import TeamCenter from './components/TeamCenter.vue'
 import DictAdmin from './components/DictAdmin.vue'
 import ParamAdmin from './components/ParamAdmin.vue'
 import UserAdmin from './components/UserAdmin.vue'
@@ -2614,6 +2615,7 @@ function fail(error: unknown) {
         />
         <DictAdmin v-if="currentPage?.code === 'config.dicts'" inline :model-value="true" />
         <ParamAdmin v-else-if="currentPage?.code === 'config.params'" inline :model-value="true" />
+        <TeamCenter v-else-if="currentPage?.component === 'teams'" inline />
         <ConfigCenter
           v-else-if="currentPage?.component === 'config'" inline :model-value="true" :tab="configTab"
           :models="models" @changed="handleConfigChanged"

@@ -20,6 +20,7 @@
   <ItemGroup>
     <ProjectReference Include="..\..\src\AgentHarness.Core\AgentHarness.Core.csproj" />
     <ProjectReference Include="..\..\src\AgentHarness.Data\AgentHarness.Data.csproj" />
+    <ProjectReference Include="..\..\src\AgentHarness.Hosting\AgentHarness.Hosting.csproj" />
   </ItemGroup>
 
 </Project>

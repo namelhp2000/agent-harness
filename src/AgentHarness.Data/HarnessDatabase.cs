@@ -24,7 +24,7 @@ public sealed record TransactionProbeResult(bool RolledBack, bool Committed, int
 /// </summary>
 public sealed class HarnessDatabase : IDisposable
 {
-    public const int SchemaVersion = 24;
+    public const int SchemaVersion = 26;
 
     private static readonly Regex PasswordPattern = new(
         @"(?i)\b(password|pwd)\s*=\s*[^;]*",
@@ -191,7 +191,15 @@ public sealed class HarnessDatabase : IDisposable
             typeof(InstanceEntity),
             typeof(IdempotencyKeyEntity),
             typeof(SessionLeaseEntity),
-            typeof(StartupLockEntity));
+            typeof(StartupLockEntity),
+            typeof(AgentTeamEntity),
+            typeof(AgentTeamMemberEntity),
+            typeof(TeamRunEntity),
+            typeof(TeamAgentRunEntity),
+            typeof(TeamHandoffEntity),
+            typeof(TeamArtifactEntity),
+            typeof(TeamRunEventEntity),
+            typeof(TeamCheckpointEntity));
 
         // SQL Server：TEXT 为旧类型且不支持中文/默认值/索引，启动时统一升级为 nvarchar(max)。
         this.ApplySqlServerTextCompatibility();
@@ -310,6 +318,18 @@ public sealed class HarnessDatabase : IDisposable
         if (previousVersion < 24)
         {
             this.Log?.Invoke("数据库已升级到 schema v24：跨实例启动租约锁表已就绪。");
+        }
+
+        // v25：多智能体团队/成员/运行/子运行/交接/产物/事件表上线；旧库仅新增表，不改旧表语义。
+        if (previousVersion < 25)
+        {
+            this.Log?.Invoke("数据库已升级到 schema v25：多智能体团队与运行表已就绪。");
+        }
+
+        // v26：群聊/辩论轮次、嵌套团队、检查点与运行恢复字段上线；旧行保持默认值。
+        if (previousVersion < 26)
+        {
+            this.Log?.Invoke("数据库已升级到 schema v26：多智能体支持群聊/辩论、嵌套团队与检查点恢复。");
         }
 
         this.SetMeta("schema.version", SchemaVersion.ToString());
