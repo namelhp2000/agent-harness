@@ -1,5 +1,6 @@
 using System.Text.Json;
 using System.Text.RegularExpressions;
+using AgentHarness.Core.Diagnostics;
 using AgentHarness.Core.Mcp;
 using AgentHarness.Core.Skills;
 using AgentHarness.Data;
@@ -150,8 +151,15 @@ public static partial class AdminApi
                 return Invalid(errors);
             }
 
+            int? expectedVersion = ExpectedVersion(context, request.Version);
             SkillConfigEntity entity = BuildSkillEntity(request, existing, name, kind);
-            await repo.UpdateAsync(entity);
+            if (!await repo.UpdateAsync(entity, expectedVersion).ConfigureAwait(false))
+            {
+                HarnessMetrics.Count("config.version.conflict");
+                return VersionConflict(context, existing.Version, $"技能配置 '{name}' ");
+            }
+
+            SetETag(context, entity.Version);
             IResult result = await ApplyAndRespondAsync(state, "技能配置已更新", ToDto(entity, state));
             await AuditConfigChangeAsync(auth, context, "skills", "skill.update", "skill", name, $"kind={kind}; enabled={entity.Enabled}");
             return result;
@@ -290,8 +298,14 @@ public static partial class AdminApi
             }
 
             existing.Enabled = request.Enabled ?? !existing.Enabled;
-            existing.UpdatedAt = DateTime.UtcNow;
-            await repo.UpdateAsync(existing);
+            int? expectedVersion = ExpectedVersion(context, null);
+            if (!await repo.UpdateAsync(existing, expectedVersion).ConfigureAwait(false))
+            {
+                HarnessMetrics.Count("config.version.conflict");
+                return VersionConflict(context, existing.Version, $"技能配置 '{name}' ");
+            }
+
+            SetETag(context, existing.Version);
             IResult result = await ApplyAndRespondAsync(state, existing.Enabled ? "技能已启用" : "技能已禁用", ToDto(existing, state));
             await AuditConfigChangeAsync(auth, context, "skills", "skill.toggle", "skill", name, $"enabled={existing.Enabled}");
             return result;
@@ -335,7 +349,14 @@ public static partial class AdminApi
             }
 
             existing.SkillsJson = JsonSerializer.Serialize(selection, JsonOptions);
-            await repo.UpdateAsync(existing);
+            int? expectedVersion = ExpectedVersion(context, null);
+            if (!await repo.UpdateAsync(existing, expectedVersion).ConfigureAwait(false))
+            {
+                HarnessMetrics.Count("config.version.conflict");
+                return VersionConflict(context, existing.Version, $"智能体 '{agentId}' 的技能绑定");
+            }
+
+            SetETag(context, existing.Version);
             IResult result = await ApplyAndRespondAsync(state, "技能绑定已更新", new
             {
                 agentId,
@@ -837,6 +858,7 @@ public static partial class AdminApi
         Description = request.Description ?? existing?.Description,
         Body = kind == "inline" ? (request.Body ?? existing?.Body) : null,
         Enabled = request.Enabled ?? existing?.Enabled ?? true,
+        Version = existing?.Version ?? 0,
         UpdatedAt = DateTime.UtcNow,
     };
 
@@ -859,7 +881,8 @@ public static partial class AdminApi
             entity.IsSystem,
             ResolvePathExists(state, entity),
             status,
-            issue);
+            issue,
+            entity.Version);
     }
 
     /// <summary>

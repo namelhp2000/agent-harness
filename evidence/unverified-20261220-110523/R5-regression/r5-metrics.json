@@ -1,0 +1,65 @@
+{
+  "counters": {
+    "config.apply": 2,
+    "http.request": 164,
+    "meta.request": 20,
+    "skills.scan": 10,
+    "sse.frame": 224,
+    "sse.flush": 246,
+    "skills.cache.hit": 9,
+    "mcp.server.load": 13,
+    "rules.refresh": 7,
+    "meta.build": 1,
+    "sse.batch": 218,
+    "runtime.tool.built": 155,
+    "config.load": 2,
+    "rules.cache.hit": 13,
+    "meta.cache.hit": 19,
+    "runtime.profile.reused": 3,
+    "skills.load": 1,
+    "factory.build": 9,
+    "runtime.profile.built": 9,
+    "sse.bytes": 317350
+  },
+  "timersMicros": {
+    "audit.config.ms": 10728,
+    "factory.build.ms": 473411,
+    "config.apply.ms": 242208,
+    "config.version.ms": 11734,
+    "mcp.load.ms": 374948,
+    "skills.scan.ms": 20028,
+    "http.ms": 32061086,
+    "agent.put.dbwrite.ms": 5275,
+    "meta.build.ms": 85329,
+    "config.load.ms": 24174
+  },
+  "process": {
+    "workingSetBytes": 252989440,
+    "privateMemoryBytes": 297775104,
+    "gcHeapBytes": 40189632,
+    "threadCount": 28,
+    "gen0": 32,
+    "gen1": 24,
+    "gen2": 22,
+    "uptimeSeconds": 83
+  },
+  "runtime": {
+    "configVersion": 2,
+    "lastApply": {
+      "applied": true,
+      "at": "2026-12-20T03:07:54.5116411+00:00",
+      "error": null,
+      "agentCount": 4,
+      "toolCount": 74
+    },
+    "agents": 4,
+    "defaultAgent": "default",
+    "tools": 16,
+    "fingerprints": {
+      "default": "38E489E2AA13",
+      "coder": "4C79AC759026",
+      "planner": "B7D8646E5A8E",
+      "researcher": "4CAF1FA92847"
+    }
+  }
+}

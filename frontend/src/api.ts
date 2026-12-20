@@ -3,7 +3,7 @@ import type {
   AdminUser, AgentProfile, AgentSkillBinding, AuthAuditEntry, AuthLoginSession, AuthMe, AuthSession, BackgroundTask,
   AdminSandbox,
   MenuCatalogResponse,
-  MenuNode, Meta, MutationResult, McpTestResult, McpImportPreview, ModelTestResult, NotificationItem, NotificationPage, AnnouncementInput, PermissionDef, RolePreview,
+  MenuNode, Meta, MutationResult, MyApprovalRule, McpTestResult, McpImportPreview, ModelTestResult, NotificationItem, NotificationPage, AnnouncementInput, PermissionDef, RolePreview,
   SessionDetail, SessionSummary, SessionBranch, SkillBindingMigration,
   SkillCatalogItem, SlashCommand,
   SkillConflict, SkillDetail, SkillFileContent, SkillIntegrationSource, SkillPreviewResult, SkillTreeNode,
@@ -178,6 +178,29 @@ async function requestBlob(path: string, allowRefresh = true): Promise<Blob> {
   return response.blob()
 }
 
+export interface MultiInstanceSnapshot {
+  enabled: boolean
+  provider?: string
+  sqlite?: boolean
+  instance?: { id: string; processId: number; startedAt?: string; configVersion: number }
+  instances?: Array<{
+    id: string
+    processId: number
+    machine?: string
+    status: string
+    lastSeenAt: string
+    alive: boolean
+  }>
+  backgroundTasks?: { byStatus: Record<string, number>; expiredLeases: number; attempts: number }
+  integrity?: {
+    duplicateSessionSeq: number
+    duplicateNotificationDedup: number
+    idempotencyKeys: number
+    configVersion: number
+  }
+  counters?: Record<string, number>
+}
+
 export interface ListQuery {
   page?: number
   pageSize?: number
@@ -346,6 +369,19 @@ export const api = {
   cancelBackgroundTask: (id: string) =>
     request<{ cancelled: boolean; task?: BackgroundTask | null }>(
       `/api/background-tasks/${encodeURIComponent(id)}/cancel`, { method: 'POST' }),
+  configPending: () =>
+    request<{
+      pending: boolean
+      reload?: { message: string; requestedAt: string; waitingRuns: number; configVersion: number } | null
+    }>('/api/admin/config/pending'),
+  myApprovalRules: () =>
+    request<{ rules: MyApprovalRule[]; count: number }>('/api/approval-rules/mine'),
+  revokeMyApprovalRule: (id: number) =>
+    request<{ removed: boolean; id: number }>(
+      `/api/approval-rules/mine/${id}`, { method: 'DELETE' }),
+  retryBackgroundTask: (id: string) =>
+    request<{ retried: boolean; task?: BackgroundTask | null; message?: string }>(
+      `/api/background-tasks/${encodeURIComponent(id)}/retry`, { method: 'POST' }),
 
   adminAgents: () => request<{
     enabled: boolean
@@ -357,6 +393,8 @@ export const api = {
   agentEffective: (id: string) => request<any>(`/api/admin/agents/${encodeURIComponent(id)}/effective`),
   createAgent: (body: unknown) => request<MutationResult>('/api/admin/agents', json(body)),
   updateAgent: (id: string, body: unknown) => request<MutationResult>(`/api/admin/agents/${encodeURIComponent(id)}`, put(body)),
+  duplicateAgent: (id: string, body: unknown) =>
+    request<MutationResult>(`/api/admin/agents/${encodeURIComponent(id)}/duplicate`, json(body)),
   deleteAgent: (id: string) => request<MutationResult>(`/api/admin/agents/${encodeURIComponent(id)}`, { method: 'DELETE' }),
   setDefaultAgent: (id: string) => request<MutationResult>(`/api/admin/agents/${encodeURIComponent(id)}/default`, { method: 'POST' }),
   toggleAgent: (id: string, enabled: boolean) =>
@@ -504,6 +542,7 @@ export const api = {
       `/api/admin/sys-params/${encodeURIComponent(key)}`, { method: 'DELETE' }),
 
   adminDatabase: () => request<AdminDatabase>('/api/admin/database'),
+  adminMultiInstance: () => request<MultiInstanceSnapshot>('/api/admin/multi-instance'),
   sandbox: () => request<AdminSandbox>('/api/admin/sandbox'),
   updateSandbox: (body: unknown) => request<any>('/api/admin/sandbox', put(body)),
   resetSandbox: () => request<any>('/api/admin/sandbox/reset', { method: 'POST' }),

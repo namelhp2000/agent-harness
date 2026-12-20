@@ -3,7 +3,7 @@ import { computed, onMounted, reactive, ref, watch } from 'vue'
 import { ElDialog, ElMessage, ElMessageBox } from 'element-plus'
 import { ApiError, api } from '../api'
 import { auth, changePassword, logoutAll } from '../auth'
-import type { AuthLoginSession } from '../types'
+import type { AuthLoginSession, MyApprovalRule } from '../types'
 
 const props = defineProps<{ modelValue: boolean; inline?: boolean }>()
 const emit = defineEmits<{ 'update:modelValue': [boolean] }>()
@@ -20,6 +20,8 @@ const form = reactive({ currentPassword: '', newPassword: '', confirmPassword: '
 const loading = ref(false)
 const sessions = ref<AuthLoginSession[]>([])
 const sessionsLoading = ref(false)
+const myRules = ref<MyApprovalRule[]>([])
+const myRulesLoading = ref(false)
 
 watch(() => props.modelValue, (visible) => { if (visible) void loadSessions() })
 onMounted(() => { if (props.inline) void loadSessions() })
@@ -59,6 +61,36 @@ async function loadSessions() {
     sessions.value = []
   } finally {
     sessionsLoading.value = false
+  }
+  await loadMyRules()
+}
+
+async function loadMyRules() {
+  if (!auth.token) return
+  myRulesLoading.value = true
+  try {
+    const result = await api.myApprovalRules()
+    myRules.value = result.rules
+  } catch {
+    myRules.value = []
+  } finally {
+    myRulesLoading.value = false
+  }
+}
+
+async function revokeMyRule(rule: MyApprovalRule) {
+  try {
+    await ElMessageBox.confirm(
+      '撤销后该规则立即失效，后续同类工具调用会重新弹出审批。',
+      '撤销我的审批规则',
+      { type: 'warning' })
+    await api.revokeMyApprovalRule(rule.id)
+    ElMessage.success('审批规则已撤销')
+    await loadMyRules()
+  } catch (error) {
+    if (error !== 'cancel') {
+      ElMessage.error(error instanceof ApiError || error instanceof Error ? error.message : String(error))
+    }
   }
 }
 
@@ -130,6 +162,35 @@ async function revokeAll() {
       <el-table-column label="操作" width="90" align="right">
         <template #default="{ row }">
           <el-button v-if="!row.current" text type="danger" size="small" @click="revoke(row)">撤销</el-button>
+        </template>
+      </el-table-column>
+    </el-table>
+
+    <el-divider content-position="left">我的审批规则</el-divider>
+    <div class="session-toolbar">
+      <span class="admin-sub">这里只显示你自己触发的会话/档案规则；全局规则需管理员在审批管理中撤销。</span>
+      <el-button size="small" :loading="myRulesLoading" @click="loadMyRules">刷新</el-button>
+    </div>
+    <el-table v-loading="myRulesLoading" :data="myRules" size="small" max-height="200" empty-text="暂无自助审批规则">
+      <el-table-column label="工具/分类" min-width="160">
+        <template #default="{ row }">{{ row.tool || row.category || '—' }}</template>
+      </el-table-column>
+      <el-table-column label="决定" width="80">
+        <template #default="{ row }">
+          <el-tag size="small" :type="row.decision === 'allow' ? 'success' : 'danger'">
+            {{ row.decision === 'allow' ? '允许' : '拒绝' }}
+          </el-tag>
+        </template>
+      </el-table-column>
+      <el-table-column label="作用域" width="150" show-overflow-tooltip>
+        <template #default="{ row }">{{ row.scope }}<span v-if="row.scopeId"> · {{ row.scopeId }}</span></template>
+      </el-table-column>
+      <el-table-column label="过期" width="170">
+        <template #default="{ row }">{{ row.expiresAt ? new Date(row.expiresAt).toLocaleString() : '永久' }}</template>
+      </el-table-column>
+      <el-table-column label="操作" width="80" align="right">
+        <template #default="{ row }">
+          <el-button v-if="row.scope !== 'global'" text type="danger" size="small" @click="revokeMyRule(row)">撤销</el-button>
         </template>
       </el-table-column>
     </el-table>

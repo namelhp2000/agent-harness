@@ -1,0 +1,481 @@
+{
+  "R1": {
+    "checks": [
+      {
+        "name": "health",
+        "pass": true,
+        "detail": "cg-a-20261220-134110"
+      },
+      {
+        "name": "schema v24",
+        "pass": true,
+        "detail": {
+          "schema": "24",
+          "tables": 35
+        }
+      },
+      {
+        "name": "seed report",
+        "pass": true,
+        "detail": "missing-only"
+      },
+      {
+        "name": "storage self-check",
+        "pass": true,
+        "detail": {
+          "ok": true,
+          "instance": "cg-a-20261220-134110",
+          "at": "2026-12-20T05:41:18.1242174+00:00",
+          "checks": [
+            {
+              "name": "checkpoints",
+              "path": "/workspace/agent-harness/.harness/checkpoints",
+              "exists": true,
+              "writable": true,
+              "crossInstanceVisible": true,
+              "warning": null
+            },
+            {
+              "name": "spill",
+              "path": "/workspace/agent-harness/workspace/.harness/tool-results",
+              "exists": true,
+              "writable": true,
+              "crossInstanceVisible": true,
+              "warning": null
+            },
+            {
+              "name": "instance-logs",
+              "path": "/workspace/agent-harness/.harness/logs/cg-a-20261220-134110",
+              "exists": true,
+              "writable": true,
+              "crossInstanceVisible": null,
+              "warning": null
+            }
+          ]
+        }
+      },
+      {
+        "name": "storage probes",
+        "pass": true,
+        "detail": [
+          "cg-a-20261220-130622.json",
+          "cg-a-20261220-130738.json",
+          "cg-a-20261220-130910.json",
+          "cg-a-20261220-131644.json",
+          "cg-a-20261220-131805.json",
+          "cg-a-20261220-132028.json",
+          "cg-a-20261220-132158.json",
+          "cg-a-20261220-132415.json",
+          "cg-a-20261220-132725.json",
+          "cg-a-20261220-133203.json",
+          "cg-a-20261220-133657.json",
+          "cg-a-20261220-133923.json",
+          "cg-a-20261220-134110.json",
+          "cg-b-20261220-130622.json",
+          "cg-b-20261220-130738.json",
+          "cg-b-20261220-130910.json",
+          "cg-b-20261220-131644.json",
+          "cg-b-20261220-131805.json",
+          "cg-b-20261220-132028.json",
+          "cg-b-20261220-132158.json",
+          "cg-b-20261220-132415.json",
+          "cg-b-20261220-132725.json",
+          "cg-b-20261220-133203.json",
+          "cg-b-20261220-133408.json",
+          "cg-b-20261220-133657.json",
+          "cg-b-20261220-133923.json",
+          "cg-b-20261220-134110.json",
+          "mi-a-manual.json",
+          "mi-a-manual2.json",
+          "mi-a-manual3.json",
+          "mi-a-manual4.json",
+          "mi-a-manual5.json",
+          "mi-a-manual6.json",
+          "mi-a-manual7.json"
+        ]
+      },
+      {
+        "name": "pending endpoint",
+        "pass": true,
+        "detail": {
+          "pending": false,
+          "reload": null,
+          "runningSessions": 0,
+          "backgroundRunning": false,
+          "applied": true
+        }
+      },
+      {
+        "name": "background retry",
+        "pass": true,
+        "detail": {
+          "first": 200,
+          "row": [
+            "completed",
+            2
+          ]
+        }
+      },
+      {
+        "name": "background retry idempotent",
+        "pass": true,
+        "detail": 409
+      },
+      {
+        "name": "approval self list",
+        "pass": true,
+        "detail": 1
+      },
+      {
+        "name": "approval self revoke",
+        "pass": true,
+        "detail": 200
+      },
+      {
+        "name": "sqlserver schema doc",
+        "pass": true,
+        "detail": 35
+      },
+      {
+        "name": "theme 3-state",
+        "pass": true,
+        "detail": null
+      }
+    ],
+    "passed": 12,
+    "total": 12
+  },
+  "R2": {
+    "checks": [
+      {
+        "name": "concurrent seed no duplicates",
+        "pass": true,
+        "detail": {
+          "admin": 1,
+          "menus": 91
+        }
+      },
+      {
+        "name": "seed lock released",
+        "pass": true,
+        "detail": [
+          [
+            "seed.startup",
+            1797745287917
+          ]
+        ]
+      },
+      {
+        "name": "seed lock contention waits",
+        "pass": true,
+        "detail": {
+          "wait": 1,
+          "counters": {
+            "seed.lock.acquired.afterWait": 1,
+            "seed.lock.wait": 1
+          }
+        }
+      },
+      {
+        "name": "seed lock contention no duplicates",
+        "pass": true,
+        "detail": 1
+      },
+      {
+        "name": "save while running queued",
+        "pass": true,
+        "detail": {
+          "status": 200,
+          "queued": true
+        }
+      },
+      {
+        "name": "pending visible",
+        "pass": true,
+        "detail": {
+          "pending": true,
+          "reload": {
+            "message": "存在运行中的会话或后台任务，配置已挂起，空闲后自动应用。",
+            "requestedAt": "2026-12-20T05:42:13.4326594+00:00",
+            "waitingRuns": 1,
+            "configVersion": 1
+          },
+          "runningSessions": 1,
+          "backgroundRunning": false,
+          "applied": false
+        }
+      },
+      {
+        "name": "pending auto applied",
+        "pass": true,
+        "detail": {
+          "applied": true,
+          "description": "R2 待应用-final"
+        }
+      },
+      {
+        "name": "cancel then auto apply",
+        "pass": true,
+        "detail": {
+          "queued": 200,
+          "description": "R2 取消后应用"
+        }
+      }
+    ],
+    "passed": 8,
+    "total": 8
+  },
+  "R3": {
+    "checks": [
+      {
+        "name": "cross-instance retry",
+        "pass": true,
+        "detail": [
+          "completed",
+          2,
+          "8533ed1dca5d",
+          "cg-b-20261220-134110"
+        ]
+      },
+      {
+        "name": "retry duplicate 409",
+        "pass": true,
+        "detail": 409
+      },
+      {
+        "name": "retry lease conflict",
+        "pass": true,
+        "detail": {
+          "conflict": 409,
+          "after": 200
+        }
+      },
+      {
+        "name": "checkpoint visible from B",
+        "pass": true,
+        "detail": {
+          "session": "8815cc0e7205",
+          "checkpoints": 1,
+          "dir": true
+        }
+      },
+      {
+        "name": "cross-instance storage visible",
+        "pass": true,
+        "detail": [
+          "cg-a-20261220-130622",
+          "cg-a-20261220-130738",
+          "cg-a-20261220-130910",
+          "cg-a-20261220-131644",
+          "cg-a-20261220-131805",
+          "cg-a-20261220-132028",
+          "cg-a-20261220-132158",
+          "cg-a-20261220-132415",
+          "cg-a-20261220-132725",
+          "cg-a-20261220-133203",
+          "cg-a-20261220-133657",
+          "cg-a-20261220-133923",
+          "cg-a-20261220-134110",
+          "cg-b-20261220-130622",
+          "cg-b-20261220-130738",
+          "cg-b-20261220-130910",
+          "cg-b-20261220-131644",
+          "cg-b-20261220-131805",
+          "cg-b-20261220-132028",
+          "cg-b-20261220-132158",
+          "cg-b-20261220-132415",
+          "cg-b-20261220-132725",
+          "cg-b-20261220-133203",
+          "cg-b-20261220-133408",
+          "cg-b-20261220-133657",
+          "cg-b-20261220-133923",
+          "cg-b-20261220-134110",
+          "mi-a-manual",
+          "mi-a-manual2",
+          "mi-a-manual3",
+          "mi-a-manual4",
+          "mi-a-manual5",
+          "mi-a-manual6",
+          "mi-a-manual7"
+        ]
+      },
+      {
+        "name": "retention events",
+        "pass": true,
+        "detail": {
+          "old": 0,
+          "recentBefore": 5,
+          "recentAfter": 5
+        }
+      },
+      {
+        "name": "retention keeps recent events",
+        "pass": true,
+        "detail": {
+          "before": 5,
+          "after": 5
+        }
+      },
+      {
+        "name": "retention branch cap",
+        "pass": true,
+        "detail": 50
+      },
+      {
+        "name": "recent session replay",
+        "pass": true,
+        "detail": 200
+      },
+      {
+        "name": "retention report",
+        "pass": true,
+        "detail": {
+          "at": "2026-12-20T05:42:24.487283+00:00",
+          "skipped": false,
+          "reason": null,
+          "sessionsTrimmed": 1,
+          "eventsDeleted": 5,
+          "snapshotsDeleted": 0,
+          "branchesDeleted": 5,
+          "checkpointDirectoriesDeleted": 1,
+          "durationMs": 21
+        }
+      }
+    ],
+    "passed": 10,
+    "total": 10
+  },
+  "R4": {
+    "checks": [
+      {
+        "name": "sqlite busy retry",
+        "pass": true,
+        "detail": [
+          200,
+          200,
+          200,
+          200,
+          200,
+          200
+        ]
+      },
+      {
+        "name": "kill and restart",
+        "pass": true,
+        "detail": {
+          "statuses": {
+            "-1": 16
+          }
+        }
+      },
+      {
+        "name": "lease reclaim",
+        "pass": true,
+        "detail": [
+          "interrupted",
+          1,
+          null
+        ]
+      },
+      {
+        "name": "pending survives restart",
+        "pass": true,
+        "detail": {
+          "queued": 200,
+          "applied": true
+        }
+      },
+      {
+        "name": "data integrity",
+        "pass": true,
+        "detail": {
+          "duplicateSessionSeq": 0,
+          "duplicateNotificationDedup": 0,
+          "duplicateBackgroundChild": 0,
+          "expiredBackgroundLeases": 0
+        }
+      }
+    ],
+    "integrity": {
+      "duplicateSessionSeq": 0,
+      "duplicateNotificationDedup": 0,
+      "duplicateBackgroundChild": 0,
+      "expiredBackgroundLeases": 0
+    },
+    "passed": 5,
+    "total": 5
+  },
+  "R5": {
+    "checks": [
+      {
+        "name": "playwright base",
+        "pass": true,
+        "detail": {
+          "login": "ok",
+          "chat": "ok",
+          "configPage": "ok",
+          "configConflictPrompt": "ok",
+          "notificationPage": "empty",
+          "multiInstanceCard": "ok",
+          "pagination": "ok",
+          "theme": "ok",
+          "instanceBSessions": "ok"
+        }
+      },
+      {
+        "name": "theme 3-state persisted",
+        "pass": true,
+        "detail": {
+          "options": [
+            "亮色",
+            "暗色",
+            "跟随系统"
+          ],
+          "persisted": "dark"
+        }
+      },
+      {
+        "name": "responsive no overflow",
+        "pass": true,
+        "detail": {
+          "320": true,
+          "390": true,
+          "1024": true,
+          "1440": true
+        }
+      }
+    ],
+    "base": {
+      "viewports": {
+        "320": "evidence/core-gap-five-rounds-20261220-134110/screenshots/r5-07-config-320.png",
+        "390": "evidence/core-gap-five-rounds-20261220-134110/screenshots/r5-07-config-390.png",
+        "1024": "evidence/core-gap-five-rounds-20261220-134110/screenshots/r5-07-config-1024.png",
+        "1440": "evidence/core-gap-five-rounds-20261220-134110/screenshots/r5-07-config-1440.png"
+      },
+      "checks": {
+        "login": "ok",
+        "chat": "ok",
+        "configPage": "ok",
+        "configConflictPrompt": "ok",
+        "notificationPage": "empty",
+        "multiInstanceCard": "ok",
+        "pagination": "ok",
+        "theme": "ok",
+        "instanceBSessions": "ok"
+      },
+      "reconciliation": {
+        "apiSessions": 11,
+        "dbSessions": 12,
+        "duplicateSeq": 0
+      }
+    },
+    "passed": 3,
+    "total": 3
+  },
+  "meta": {
+    "stamp": "20261220-134110",
+    "db": "/workspace/agent-harness/.harness/core-gap-rounds.db",
+    "evidence": "/workspace/agent-harness/evidence/core-gap-five-rounds-20261220-134110",
+    "finishedAt": "2026-12-20T05:43:30.450207+00:00"
+  }
+}

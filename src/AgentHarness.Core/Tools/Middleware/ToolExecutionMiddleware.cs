@@ -79,15 +79,21 @@ public sealed class ToolExecutionMiddleware : IToolMiddleware
             }
             catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
             {
-                if (attempt < maxAttempts)
+                // 区分“工具级超时”（本层 CTS 到期）与“下游取消”（MCP/HTTP/脚本自身超时）。
+                // 后者若仍按工具级超时文案回报，会把 5s 的远端超时误写成 120s，误导排查。
+                bool ownTimeout = timeoutCts.IsCancellationRequested;
+                if (ownTimeout && attempt < maxAttempts)
                 {
                     context.Logger.Warn("tool", $"工具 {tool.Name} 第 {attempt} 次执行超时，准备重试。");
                     await Task.Delay(TimeSpan.FromMilliseconds(100 * attempt), cancellationToken).ConfigureAwait(false);
                     continue;
                 }
 
-                string message = $"错误：工具 '{tool.Name}' 执行超时（{executionTimeout.TotalSeconds:0}s）。";
-                context.Activity?.SetTag("harness.tool.error", "timeout");
+                string message = ownTimeout
+                    ? $"错误：工具 '{tool.Name}' 执行超时（{executionTimeout.TotalSeconds:0}s）。"
+                    : $"错误：工具 '{tool.Name}' 调用被下游取消或超时（已用 {context.Elapsed.TotalSeconds:0.0}s，" +
+                      $"工具级超时 {executionTimeout.TotalSeconds:0}s 未到；通常是 MCP/HTTP/脚本自身超时或断流）。";
+                context.Activity?.SetTag("harness.tool.error", ownTimeout ? "timeout" : "downstream-cancelled");
                 context.Logger.Warn("tool", message);
                 return ToolCallEmitter.Complete(context, ToolCallStatus.TimedOut, message, attempt, truncated: false);
             }

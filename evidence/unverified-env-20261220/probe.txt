@@ -1,0 +1,20 @@
+=== runtimes ===
+docker: missing
+podman: missing
+bwrap: missing
+nsjail: missing
+firejail: missing
+unshare: /usr/bin/unshare
+=== db ===
+mysql: missing
+mariadb: missing
+psql: missing
+sqlite3: /usr/bin/sqlite3
+=== db servers (tcp) ===
+mysql-closed
+postgres-closed
+=== model keys (names only) ===
+=== network ===
+https://mcp.deepwiki.com/mcp -> 405
+https://knowledge-mcp.global.api.aws -> 302
+https://mcp.context7.com/mcp -> 405

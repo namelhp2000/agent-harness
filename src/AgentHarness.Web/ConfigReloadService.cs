@@ -47,21 +47,20 @@ public sealed class ConfigReloadService
         try
         {
             await this._state.ApplyConfigAndReloadAsync(config, force, cancellationToken).ConfigureAwait(false);
-            // 写操作成功后递增版本：其他实例的轮询据此发现变更并各自热重载。
-            try
-            {
-                using (HarnessMetrics.Measure("config.version.ms"))
-                {
-                    await this._state.BumpConfigVersionAsync(cancellationToken).ConfigureAwait(false);
-                }
-            }
-            catch (Exception ex) when (ex is not OperationCanceledException)
-            {
-                // 版本号写失败不影响本次应用结果，只影响其他实例的自动发现。
-                this._state.Logger.Warn("config", "配置版本号写入失败：" + ex.Message);
-            }
-
+            // 配置变更由 MultiInstanceMiddlewares 在响应成功后统一写入 ah_config_changes，
+            // 自增 Id 即全局版本号；这里不再做 ah_meta 读改写，避免少记版本。
             return new AdminMutationResult(true, true, true, message, entity ?? this.BuildRuntimeSummary());
+        }
+        catch (ConfigReloadPendingException ex)
+        {
+            // 已保存但挂起：不是失败，返回 200 + queued=true，前端显示“待应用”。
+            return new AdminMutationResult(
+                true,
+                true,
+                false,
+                message + "；" + ex.Message,
+                entity,
+                Queued: true);
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {

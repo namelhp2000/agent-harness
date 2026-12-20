@@ -1,5 +1,6 @@
 using System.Text.Json;
 using System.Text.RegularExpressions;
+using AgentHarness.Core.Diagnostics;
 using AgentHarness.Core.Mcp;
 using AgentHarness.Data;
 using AgentHarness.Hosting;
@@ -97,8 +98,15 @@ public static partial class AdminApi
                 return Invalid(errors);
             }
 
+            int? expectedVersion = ExpectedVersion(context, request.Version);
             ToolConfigEntity entity = BuildToolEntity(request, existing, name, existing.Kind);
-            await repo.UpdateAsync(entity);
+            if (!await repo.UpdateAsync(entity, expectedVersion).ConfigureAwait(false))
+            {
+                HarnessMetrics.Count("config.version.conflict");
+                return VersionConflict(context, existing.Version, $"工具配置 '{name}' ");
+            }
+
+            SetETag(context, entity.Version);
             IResult result = await ApplyAndRespondAsync(state, "工具配置已更新", ToDto(entity));
             await AuditConfigChangeAsync(auth, context, "tools", "tool.update", "tool", name, $"enabled={entity.Enabled}; category={entity.Category}");
             return result;
@@ -144,8 +152,14 @@ public static partial class AdminApi
             }
 
             existing.Enabled = request.Enabled ?? !existing.Enabled;
-            existing.UpdatedAt = DateTime.UtcNow;
-            await repo.UpdateAsync(existing);
+            int? expectedVersion = ExpectedVersion(context, null);
+            if (!await repo.UpdateAsync(existing, expectedVersion).ConfigureAwait(false))
+            {
+                HarnessMetrics.Count("config.version.conflict");
+                return VersionConflict(context, existing.Version, $"工具配置 '{name}' ");
+            }
+
+            SetETag(context, existing.Version);
             IResult result = await ApplyAndRespondAsync(state, existing.Enabled ? "工具已启用" : "工具已禁用", ToDto(existing));
             await AuditConfigChangeAsync(auth, context, "tools", "tool.toggle", "tool", name, $"enabled={existing.Enabled}");
             return result;
@@ -203,6 +217,7 @@ public static partial class AdminApi
         SettingsJson = request.Settings is { ValueKind: JsonValueKind.Object } settings
             ? settings.GetRawText()
             : existing?.SettingsJson ?? "{}",
+        Version = existing?.Version ?? 0,
         UpdatedAt = DateTime.UtcNow,
     };
 
@@ -215,6 +230,7 @@ public static partial class AdminApi
         ParseSettings(entity.SettingsJson),
         ModuleNames.Contains(entity.Name),
         entity.UpdatedAt,
-        entity.IsSystem);
+        entity.IsSystem,
+        entity.Version);
 
 }

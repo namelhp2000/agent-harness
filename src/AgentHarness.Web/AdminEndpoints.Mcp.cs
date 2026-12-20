@@ -1,5 +1,6 @@
 using System.Text.Json;
 using AgentHarness.Core.Agent;
+using AgentHarness.Core.Diagnostics;
 using AgentHarness.Core.Mcp;
 using AgentHarness.Data;
 using AgentHarness.Hosting;
@@ -108,9 +109,16 @@ public static partial class AdminApi
                 return Invalid(errors);
             }
 
+            int? expectedVersion = ExpectedVersion(context, request.Version);
             McpServerConfigEntity snapshot = CloneEntity(existing);
             McpServerConfigEntity entity = BuildMcpEntity(request, existing, name, state.RepoRoot, existing.Source);
-            await repo.UpdateAsync(entity);
+            if (!await repo.UpdateAsync(entity, expectedVersion).ConfigureAwait(false))
+            {
+                HarnessMetrics.Count("config.version.conflict");
+                return VersionConflict(context, existing.Version, $"MCP 服务器 '{name}' ");
+            }
+
+            SetETag(context, entity.Version);
             state.McpHost.ClearFailures(name);
             state.McpTools.Remove(name);
             IResult result = await ApplyWithRollbackAsync(
@@ -119,7 +127,8 @@ public static partial class AdminApi
                 ToDto(entity, state),
                 async () =>
                 {
-                    await repo.UpdateAsync(snapshot);
+                    // 回滚同样带版本条件：若其他实例已写入更高版本，不覆盖新值。
+                    await repo.UpdateAsync(snapshot, entity.Version);
                     state.McpHost.ClearFailures(name);
                     state.McpTools.Remove(name);
                 });
@@ -236,8 +245,14 @@ public static partial class AdminApi
 
             bool previousEnabled = existing.Enabled;
             existing.Enabled = target;
-            existing.UpdatedAt = DateTime.UtcNow;
-            await repo.UpdateAsync(existing);
+            int? expectedVersion = ExpectedVersion(context, null);
+            if (!await repo.UpdateAsync(existing, expectedVersion).ConfigureAwait(false))
+            {
+                HarnessMetrics.Count("config.version.conflict");
+                return VersionConflict(context, existing.Version, $"MCP 服务器 '{name}' ");
+            }
+
+            SetETag(context, existing.Version);
             if (existing.Enabled)
             {
                 state.McpHost.ClearFailures(name);
@@ -255,7 +270,7 @@ public static partial class AdminApi
                 {
                     existing.Enabled = previousEnabled;
                     existing.UpdatedAt = DateTime.UtcNow;
-                    await repo.UpdateAsync(existing);
+                    await repo.UpdateAsync(existing, existing.Version);
                     state.McpHost.ClearFailures(name);
                     state.McpTools.Remove(name);
                 });
@@ -804,6 +819,7 @@ public static partial class AdminApi
             ExposePromptsAsTools = request.ExposePromptsAsTools ?? existing?.ExposePromptsAsTools ?? false,
             IsSystem = existing?.IsSystem ?? false,
             SeedSource = existing?.SeedSource,
+            Version = existing?.Version ?? 0,
             UpdatedAt = DateTime.UtcNow,
         };
     }
@@ -879,7 +895,8 @@ public static partial class AdminApi
             entity.Description,
             missingKeys,
             tools,
-            state.McpTools.GetUpdatedAt(entity.Name));
+            state.McpTools.GetUpdatedAt(entity.Name),
+            entity.Version);
     }
 
     private static async Task<McpImportPreview> PreviewMcpImportAsync(WebHostState state, McpImportRequest request)

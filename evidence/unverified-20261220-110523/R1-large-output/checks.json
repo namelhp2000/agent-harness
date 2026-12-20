@@ -1,0 +1,157 @@
+[
+  {
+    "name": "R1 前置：文件读取上限调至 32MB",
+    "status": "PASS",
+    "detail": "HTTP 200 {\"ok\": true, \"saved\": true, \"applied\": true, \"message\": \"工具配置已更新\", \"entity\": {\"name\": \"file\", \"kind\": \"module\", \"category\": \"file\", \"enabled\": true, \"description\": \"文件工具：读/写/删除/搜索\", \"settings\": {\"enab"
+  },
+  {
+    "name": "1m: 对话完成且工具成功",
+    "status": "PASS",
+    "detail": "done=True error= seconds=0.33"
+  },
+  {
+    "name": "1m: 落盘并返回 spillId",
+    "status": "PASS",
+    "detail": "spillId=spill-47d018f79f73 resultChars=1052100 kept=2000"
+  },
+  {
+    "name": "1m: 预览严格有界",
+    "status": "PASS",
+    "detail": "preview=2101 字符"
+  },
+  {
+    "name": "1m: resultChars 与工具输出一致",
+    "status": "PASS",
+    "detail": "resultChars=1052100 expected=1052100"
+  },
+  {
+    "name": "1m: spill 文件落盘且字节完整",
+    "status": "PASS",
+    "detail": "file=1052100B expected=1052100B"
+  },
+  {
+    "name": "1m: 内存增量可控",
+    "status": "PASS",
+    "detail": "ΔRSS=11.2MB"
+  },
+  {
+    "name": "1m: 页面可见落盘提示",
+    "status": "PASS",
+    "detail": "yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy…   这条链路演示了：模型请求工具 → harness 审批/执行 → 结果回填 → 模型总结。配置真实模型后即可获得自然语言推理。  复制 本轮运行 迭代 2 · 工具 1 · 156 ms 已完成 详情 发送 Enter 发送 · Shift+Enter 换行 输入 / 触发命令"
+  },
+  {
+    "name": "1m: 分段回读内容精确",
+    "status": "PASS",
+    "detail": "resultChars=8000"
+  },
+  {
+    "name": "1m: 回读不再二次落盘",
+    "status": "PASS",
+    "detail": "spillId=None"
+  },
+  {
+    "name": "5m: 对话完成且工具成功",
+    "status": "PASS",
+    "detail": "done=True error= seconds=0.13"
+  },
+  {
+    "name": "5m: 落盘并返回 spillId",
+    "status": "PASS",
+    "detail": "spillId=spill-5a3cb73a8a5a resultChars=5250245 kept=2000"
+  },
+  {
+    "name": "5m: 预览严格有界",
+    "status": "PASS",
+    "detail": "preview=2101 字符"
+  },
+  {
+    "name": "5m: resultChars 与工具输出一致",
+    "status": "PASS",
+    "detail": "resultChars=5250245 expected=5250245"
+  },
+  {
+    "name": "5m: spill 文件落盘且字节完整",
+    "status": "PASS",
+    "detail": "file=5250245B expected=5250245B"
+  },
+  {
+    "name": "5m: 内存增量可控",
+    "status": "PASS",
+    "detail": "ΔRSS=28.2MB"
+  },
+  {
+    "name": "5m: 分段回读内容精确",
+    "status": "PASS",
+    "detail": "resultChars=8000"
+  },
+  {
+    "name": "5m: 回读不再二次落盘",
+    "status": "PASS",
+    "detail": "spillId=None"
+  },
+  {
+    "name": "20m: 对话完成且工具成功",
+    "status": "PASS",
+    "detail": "done=True error= seconds=0.25"
+  },
+  {
+    "name": "20m: 落盘并返回 spillId",
+    "status": "PASS",
+    "detail": "spillId=spill-bcf9d7c70aa2 resultChars=20976032 kept=2000"
+  },
+  {
+    "name": "20m: 预览严格有界",
+    "status": "PASS",
+    "detail": "preview=2102 字符"
+  },
+  {
+    "name": "20m: resultChars 与工具输出一致",
+    "status": "PASS",
+    "detail": "resultChars=20976032 expected=20976032"
+  },
+  {
+    "name": "20m: spill 文件落盘且字节完整",
+    "status": "PASS",
+    "detail": "file=20976052B expected=20976052B"
+  },
+  {
+    "name": "20m: 内存增量可控",
+    "status": "PASS",
+    "detail": "ΔRSS=162.1MB"
+  },
+  {
+    "name": "20m: 分段回读内容精确",
+    "status": "PASS",
+    "detail": "resultChars=8000"
+  },
+  {
+    "name": "20m: 回读不再二次落盘",
+    "status": "PASS",
+    "detail": "spillId=None"
+  },
+  {
+    "name": "不存在的 spillId 不会误命中文件",
+    "status": "PASS",
+    "detail": ""
+  },
+  {
+    "name": "26m: 仍落盘并标注单条上限",
+    "status": "PASS",
+    "detail": "spillId=spill-5d6e98fc4b10 size=24000060"
+  },
+  {
+    "name": "spill 计数器可观测",
+    "status": "PASS",
+    "detail": "save=5 read=3 filecap=1"
+  },
+  {
+    "name": "大输出后进程仍健康",
+    "status": "PASS",
+    "detail": "peakRSS=402.8MB"
+  },
+  {
+    "name": "spillId 路径穿越被拒绝",
+    "status": "PASS",
+    "detail": "错误：未找到工具结果 '../../etc/passwd'（可能已过期清理或标识非法）。"
+  }
+]

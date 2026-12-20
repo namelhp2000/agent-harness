@@ -209,13 +209,15 @@ public sealed class OptimizationRegressionTests
         Assert.Equal("已完成结果", completed.Result);
         Assert.Equal(2, manager.List("s-owner").Count);
 
-        // 计数器从持久化 ID 继续，避免重启后主键冲突。
+        // 新 ID 使用时间戳+随机后缀，避免多实例同时派生时主键冲突。
         BackgroundTaskInfo spawned = await manager.SpawnAsync(new BackgroundTaskRequest
         {
             Prompt = "重启后再派生",
             OwnerSessionId = "s-owner",
         });
-        Assert.Equal("bg-0003", spawned.Id);
+        Assert.StartsWith("bg-", spawned.Id, StringComparison.Ordinal);
+        Assert.NotEqual("bg-0001", spawned.Id);
+        Assert.NotEqual("bg-0002", spawned.Id);
         await manager.WaitAsync(spawned.Id, TimeSpan.FromSeconds(10));
     }
 
@@ -315,8 +317,122 @@ public sealed class OptimizationRegressionTests
 
         public Task DeleteAsync(string id, CancellationToken cancellationToken = default)
         {
-            this.Rows.Remove(id);
+            lock (this.Rows)
+            {
+                this.Rows.Remove(id);
+            }
+
             return Task.CompletedTask;
+        }
+
+        public Task<bool> TryClaimAsync(
+            string id,
+            string owner,
+            DateTimeOffset now,
+            TimeSpan leaseDuration,
+            CancellationToken cancellationToken = default)
+        {
+            lock (this.Rows)
+            {
+                if (!this.Rows.TryGetValue(id, out BackgroundTaskInfo? row) ||
+                    row.Status != BackgroundTaskStatus.Queued)
+                {
+                    return Task.FromResult(false);
+                }
+
+                row.Status = BackgroundTaskStatus.Running;
+                row.StartedAt = now;
+                row.LeaseOwner = owner;
+                row.LeaseUntil = now + leaseDuration;
+                row.HeartbeatAt = now;
+                row.Attempt += 1;
+                return Task.FromResult(true);
+            }
+        }
+
+        public Task<bool> RenewLeaseAsync(
+            string id,
+            string owner,
+            DateTimeOffset leaseUntil,
+            CancellationToken cancellationToken = default)
+        {
+            lock (this.Rows)
+            {
+                if (!this.Rows.TryGetValue(id, out BackgroundTaskInfo? row) ||
+                    row.Status != BackgroundTaskStatus.Running ||
+                    !string.Equals(row.LeaseOwner, owner, StringComparison.Ordinal))
+                {
+                    return Task.FromResult(false);
+                }
+
+                row.LeaseUntil = leaseUntil;
+                row.HeartbeatAt = DateTimeOffset.UtcNow;
+                return Task.FromResult(true);
+            }
+        }
+
+        public Task<IReadOnlyList<BackgroundTaskInfo>> ListClaimableAsync(
+            DateTimeOffset now,
+            int limit,
+            CancellationToken cancellationToken = default)
+        {
+            lock (this.Rows)
+            {
+                return Task.FromResult<IReadOnlyList<BackgroundTaskInfo>>(
+                    this.Rows.Values
+                        .Where(row => row.Status == BackgroundTaskStatus.Queued)
+                        .OrderBy(row => row.CreatedAt)
+                        .Take(limit)
+                        .Select(row => row.Snapshot())
+                        .ToList());
+            }
+        }
+
+        public Task<int> ReclaimExpiredAsync(
+            DateTimeOffset now,
+            string reason,
+            CancellationToken cancellationToken = default)
+        {
+            lock (this.Rows)
+            {
+                List<BackgroundTaskInfo> expired = this.Rows.Values
+                    .Where(row => row.Status == BackgroundTaskStatus.Running &&
+                                  (row.LeaseUntil is null || row.LeaseUntil < now))
+                    .ToList();
+                foreach (BackgroundTaskInfo row in expired)
+                {
+                    row.Status = BackgroundTaskStatus.Interrupted;
+                    row.Error = reason;
+                    row.CompletedAt = now;
+                    row.LeaseOwner = null;
+                    row.LeaseUntil = null;
+                }
+
+                return Task.FromResult(expired.Count);
+            }
+        }
+
+        public Task<bool> UpdateLeasedAsync(
+            BackgroundTaskInfo info,
+            string owner,
+            CancellationToken cancellationToken = default)
+        {
+            lock (this.Rows)
+            {
+                if (!this.Rows.TryGetValue(info.Id, out BackgroundTaskInfo? row))
+                {
+                    return Task.FromResult(false);
+                }
+
+                if (row.Status != BackgroundTaskStatus.Queued &&
+                    !string.Equals(row.LeaseOwner, owner, StringComparison.Ordinal))
+                {
+                    return Task.FromResult(false);
+                }
+
+                this.Rows[info.Id] = info.Snapshot();
+                return Task.FromResult(true);
+            }
         }
     }
 }

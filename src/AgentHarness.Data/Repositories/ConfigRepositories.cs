@@ -31,10 +31,30 @@ public sealed class AgentConfigRepository
         await this.Db.Insertable(entity).ExecuteCommandAsync().ConfigureAwait(false);
     }
 
-    public async Task UpdateAsync(AgentConfigEntity entity)
+    /// <summary>
+    /// 更新智能体：<paramref name="expectedVersion"/> 非空时做条件更新，返回 false 表示版本冲突。
+    /// 未传版本时保持旧调用方语义（最后写入者生效），但版本号仍单调递增。
+    /// </summary>
+    public async Task<bool> UpdateAsync(AgentConfigEntity entity, int? expectedVersion = null)
     {
+        int baseVersion = expectedVersion ?? entity.Version;
+        entity.Version = baseVersion + 1;
         entity.UpdatedAt = DateTime.UtcNow;
-        await this.Db.Updateable(entity).ExecuteCommandAsync().ConfigureAwait(false);
+        if (expectedVersion is null)
+        {
+            await DbRetry.ExecuteAsync(() => this.Db.Updateable(entity).ExecuteCommandAsync(), "agent.update")
+                .ConfigureAwait(false);
+            return true;
+        }
+
+        int rows = await DbRetry.ExecuteAsync(
+                () => this.Db.Updateable(entity)
+                    .WhereColumns(x => x.Id)
+                    .Where(x => x.Version == expectedVersion.Value)
+                    .ExecuteCommandAsync(),
+                "agent.update.versioned")
+            .ConfigureAwait(false);
+        return rows > 0;
     }
 
     public Task<int> DeleteAsync(string id)
@@ -53,17 +73,43 @@ public sealed class AgentConfigRepository
             return entities.Count;
         });
 
-    public async Task SetDefaultAsync(string id)
+    /// <summary>切换默认档案；传 expectedVersion 时对目标档案做乐观并发校验。</summary>
+    public async Task<bool> SetDefaultAsync(string id, int? expectedVersion = null)
     {
-        await this._database.InTransactionAsync(async () =>
+        return await this._database.InTransactionAsync(async () =>
         {
+            AgentConfigEntity? target = await this.Db.Queryable<AgentConfigEntity>()
+                .Where(x => x.Id == id)
+                .FirstAsync()
+                .ConfigureAwait(false);
+            if (target is null)
+            {
+                return false;
+            }
+
+            if (expectedVersion is not null && target.Version != expectedVersion.Value)
+            {
+                return false;
+            }
+
+            target.IsDefault = true;
+            target.Version += 1;
+            target.UpdatedAt = DateTime.UtcNow;
+            int updated = await DbRetry.ExecuteAsync(
+                    () => this.Db.Updateable(target)
+                        .WhereColumns(x => x.Id)
+                        .Where(x => x.Version == target.Version - 1)
+                        .ExecuteCommandAsync(),
+                    "agent.default")
+                .ConfigureAwait(false);
+            if (updated == 0)
+            {
+                throw new InvalidOperationException("默认智能体切换发生并发冲突，请刷新后重试。");
+            }
+
             await this.Db.Updateable<AgentConfigEntity>()
                 .SetColumns(x => x.IsDefault == false)
-                .Where(x => x.IsDefault)
-                .ExecuteCommandAsync().ConfigureAwait(false);
-            await this.Db.Updateable<AgentConfigEntity>()
-                .SetColumns(x => x.IsDefault == true)
-                .Where(x => x.Id == id)
+                .Where(x => x.IsDefault && x.Id != id)
                 .ExecuteCommandAsync().ConfigureAwait(false);
             return true;
         }).ConfigureAwait(false);
@@ -96,10 +142,26 @@ public sealed class ToolConfigRepository
         await this.Db.Insertable(entity).ExecuteCommandAsync().ConfigureAwait(false);
     }
 
-    public async Task UpdateAsync(ToolConfigEntity entity)
+    public async Task<bool> UpdateAsync(ToolConfigEntity entity, int? expectedVersion = null)
     {
+        int baseVersion = expectedVersion ?? entity.Version;
+        entity.Version = baseVersion + 1;
         entity.UpdatedAt = DateTime.UtcNow;
-        await this.Db.Updateable(entity).ExecuteCommandAsync().ConfigureAwait(false);
+        if (expectedVersion is null)
+        {
+            await DbRetry.ExecuteAsync(() => this.Db.Updateable(entity).ExecuteCommandAsync(), "tool.update")
+                .ConfigureAwait(false);
+            return true;
+        }
+
+        int rows = await DbRetry.ExecuteAsync(
+                () => this.Db.Updateable(entity)
+                    .WhereColumns(x => x.Name)
+                    .Where(x => x.Version == expectedVersion.Value)
+                    .ExecuteCommandAsync(),
+                "tool.update.versioned")
+            .ConfigureAwait(false);
+        return rows > 0;
     }
 
     public Task<int> DeleteAsync(string name)
@@ -144,10 +206,26 @@ public sealed class McpServerConfigRepository
         await this.Db.Insertable(entity).ExecuteCommandAsync().ConfigureAwait(false);
     }
 
-    public async Task UpdateAsync(McpServerConfigEntity entity)
+    public async Task<bool> UpdateAsync(McpServerConfigEntity entity, int? expectedVersion = null)
     {
+        int baseVersion = expectedVersion ?? entity.Version;
+        entity.Version = baseVersion + 1;
         entity.UpdatedAt = DateTime.UtcNow;
-        await this.Db.Updateable(entity).ExecuteCommandAsync().ConfigureAwait(false);
+        if (expectedVersion is null)
+        {
+            await DbRetry.ExecuteAsync(() => this.Db.Updateable(entity).ExecuteCommandAsync(), "mcp.update")
+                .ConfigureAwait(false);
+            return true;
+        }
+
+        int rows = await DbRetry.ExecuteAsync(
+                () => this.Db.Updateable(entity)
+                    .WhereColumns(x => x.Name)
+                    .Where(x => x.Version == expectedVersion.Value)
+                    .ExecuteCommandAsync(),
+                "mcp.update.versioned")
+            .ConfigureAwait(false);
+        return rows > 0;
     }
 
     public Task<int> DeleteAsync(string name)
@@ -195,10 +273,26 @@ public sealed class ModelConfigRepository
         await this.Db.Insertable(entity).ExecuteCommandAsync().ConfigureAwait(false);
     }
 
-    public async Task UpdateAsync(ModelConfigEntity entity)
+    public async Task<bool> UpdateAsync(ModelConfigEntity entity, int? expectedVersion = null)
     {
+        int baseVersion = expectedVersion ?? entity.Version;
+        entity.Version = baseVersion + 1;
         entity.UpdatedAt = DateTime.UtcNow;
-        await this.Db.Updateable(entity).ExecuteCommandAsync().ConfigureAwait(false);
+        if (expectedVersion is null)
+        {
+            await DbRetry.ExecuteAsync(() => this.Db.Updateable(entity).ExecuteCommandAsync(), "model.update")
+                .ConfigureAwait(false);
+            return true;
+        }
+
+        int rows = await DbRetry.ExecuteAsync(
+                () => this.Db.Updateable(entity)
+                    .WhereColumns(x => x.Name)
+                    .Where(x => x.Version == expectedVersion.Value)
+                    .ExecuteCommandAsync(),
+                "model.update.versioned")
+            .ConfigureAwait(false);
+        return rows > 0;
     }
 
     public Task<int> DeleteAsync(string name)
@@ -216,17 +310,42 @@ public sealed class ModelConfigRepository
             return entities.Count;
         });
 
-    public async Task SetDefaultAsync(string name)
+    public async Task<bool> SetDefaultAsync(string name, int? expectedVersion = null)
     {
-        await this._database.InTransactionAsync(async () =>
+        return await this._database.InTransactionAsync(async () =>
         {
+            ModelConfigEntity? target = await this.Db.Queryable<ModelConfigEntity>()
+                .Where(x => x.Name == name)
+                .FirstAsync()
+                .ConfigureAwait(false);
+            if (target is null)
+            {
+                return false;
+            }
+
+            if (expectedVersion is not null && target.Version != expectedVersion.Value)
+            {
+                return false;
+            }
+
+            target.IsDefault = true;
+            target.Version += 1;
+            target.UpdatedAt = DateTime.UtcNow;
+            int updated = await DbRetry.ExecuteAsync(
+                    () => this.Db.Updateable(target)
+                        .WhereColumns(x => x.Name)
+                        .Where(x => x.Version == target.Version - 1)
+                        .ExecuteCommandAsync(),
+                    "model.default")
+                .ConfigureAwait(false);
+            if (updated == 0)
+            {
+                throw new InvalidOperationException("默认模型切换发生并发冲突，请刷新后重试。");
+            }
+
             await this.Db.Updateable<ModelConfigEntity>()
                 .SetColumns(x => x.IsDefault == false)
-                .Where(x => x.IsDefault)
-                .ExecuteCommandAsync().ConfigureAwait(false);
-            await this.Db.Updateable<ModelConfigEntity>()
-                .SetColumns(x => x.IsDefault == true)
-                .Where(x => x.Name == name)
+                .Where(x => x.IsDefault && x.Name != name)
                 .ExecuteCommandAsync().ConfigureAwait(false);
             return true;
         }).ConfigureAwait(false);
@@ -259,10 +378,26 @@ public sealed class SkillConfigRepository
         await this.Db.Insertable(entity).ExecuteCommandAsync().ConfigureAwait(false);
     }
 
-    public async Task UpdateAsync(SkillConfigEntity entity)
+    public async Task<bool> UpdateAsync(SkillConfigEntity entity, int? expectedVersion = null)
     {
+        int baseVersion = expectedVersion ?? entity.Version;
+        entity.Version = baseVersion + 1;
         entity.UpdatedAt = DateTime.UtcNow;
-        await this.Db.Updateable(entity).ExecuteCommandAsync().ConfigureAwait(false);
+        if (expectedVersion is null)
+        {
+            await DbRetry.ExecuteAsync(() => this.Db.Updateable(entity).ExecuteCommandAsync(), "skill.update")
+                .ConfigureAwait(false);
+            return true;
+        }
+
+        int rows = await DbRetry.ExecuteAsync(
+                () => this.Db.Updateable(entity)
+                    .WhereColumns(x => x.Name)
+                    .Where(x => x.Version == expectedVersion.Value)
+                    .ExecuteCommandAsync(),
+                "skill.update.versioned")
+            .ConfigureAwait(false);
+        return rows > 0;
     }
 
     public Task<int> DeleteAsync(string name)

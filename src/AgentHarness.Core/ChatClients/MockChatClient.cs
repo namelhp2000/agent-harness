@@ -128,6 +128,14 @@ public sealed class MockChatClient : IChatClient
         // 根据用户意图选择工具。
         string text = lastUserText;
 
+        // 通用工具调用演示：`调用工具 <名称> [JSON 参数]`。
+        // 用于离线确定性验证任意工具（MCP 远端工具、大输出落盘、read_tool_result 回读等），
+        // 不依赖真实模型的函数调用能力；未匹配到工具时继续走下面的关键词规则。
+        if (TryParseExplicitToolCall(text, options, out AITool? explicitTool, out string explicitArgs))
+        {
+            return Task.FromResult(ToolCall(explicitTool.Name, explicitArgs));
+        }
+
         // 消息里带 URL 时走 HTTP 抓取，便于离线验证网络工具链路（真实主机由配置白名单约束）。
         string? url = text
             .Split([' ', '\n', '\r', '\t', '"', '，', '。'], StringSplitOptions.RemoveEmptyEntries)
@@ -434,6 +442,48 @@ public sealed class MockChatClient : IChatClient
 
     private static bool Contains(string text, params string[] keywords)
         => keywords.Any(k => text.Contains(k, StringComparison.OrdinalIgnoreCase));
+
+    /// <summary>解析 `调用工具 名称 {json}`；名称必须精确匹配当前可用工具。</summary>
+    private static bool TryParseExplicitToolCall(
+        string text,
+        ChatOptions? options,
+        out AITool tool,
+        out string argumentsJson)
+    {
+        tool = null!;
+        argumentsJson = "{}";
+        const string marker = "调用工具";
+        int index = text.IndexOf(marker, StringComparison.Ordinal);
+        if (index < 0)
+        {
+            return false;
+        }
+
+        string rest = text[(index + marker.Length)..].Trim();
+        if (rest.Length == 0)
+        {
+            return false;
+        }
+
+        int split = rest.IndexOfAny([' ', '\n', '\r', '\t']);
+        string name = split < 0 ? rest : rest[..split];
+        string arguments = split < 0 ? "{}" : rest[split..].Trim();
+        if (arguments.Length == 0)
+        {
+            arguments = "{}";
+        }
+
+        AITool? matched = (options?.Tools ?? new List<AITool>())
+            .FirstOrDefault(item => string.Equals(item.Name, name, StringComparison.OrdinalIgnoreCase));
+        if (matched is null)
+        {
+            return false;
+        }
+
+        tool = matched;
+        argumentsJson = arguments.StartsWith('{') ? arguments : "{}";
+        return true;
+    }
 
     private static AITool? FindTool(ChatOptions? options, string nameFragment)
         => (options?.Tools ?? new List<AITool>())

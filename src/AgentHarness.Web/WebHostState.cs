@@ -46,6 +46,12 @@ public sealed class AgentRuntimeEntry
     public string Fingerprint { get; init; } = string.Empty;
 
     /// <summary>
+    /// 创建该运行时使用的后台智能体宿主。宿主每次热重载都会新建并在切换后释放旧实例，
+    /// 指纹相同也不能复用旧运行时，否则旧 Provider 会持有已释放的 Manager。
+    /// </summary>
+    public object? BackgroundAgentHost { get; init; }
+
+    /// <summary>
     /// 是否接受图片输入：配置声明了视觉能力，或实际客户端是离线 Mock
     /// （缺少密钥时会回退 Mock，此时仍允许演示多模态链路）。
     /// </summary>
@@ -80,12 +86,31 @@ public sealed class WebHostState : IAsyncDisposable
     private BackgroundAgentManager? _backgroundAgents;
     private RuntimeApplyStatus? _lastApply;
     private long _configVersion;
+    private HarnessConfig? _pendingConfig;
+    private PendingReloadInfo? _pendingReload;
 
     /// <summary>最近一次配置应用到运行时的结果；从未应用时为 null（启动加载不算一次显式应用）。</summary>
     public RuntimeApplyStatus? LastApply => Volatile.Read(ref this._lastApply);
 
     /// <summary>本实例已知的配置版本号；多实例轮询用它与数据库比较。</summary>
     public long ConfigVersion => Interlocked.Read(ref this._configVersion);
+
+    /// <summary>有运行中会话/后台任务而尚未应用的配置；为空表示没有待应用项。</summary>
+    public PendingReloadInfo? PendingReload => Volatile.Read(ref this._pendingReload);
+
+    /// <summary>最近一次启动共享存储自检结果（管理端展示目录可写/跨实例可见性）。</summary>
+    public SharedStorageReport? StorageReport { get; private set; }
+
+    /// <summary>会话事件/分支/检查点保留清理（跨实例租约串行）。</summary>
+    public RetentionService Retention { get; }
+
+    /// <summary>启动时执行共享目录自检，并把结果暴露给 /api/admin/multi-instance。</summary>
+    public async Task RunStorageSelfCheckAsync(string repoRoot, CancellationToken cancellationToken = default)
+    {
+        this.StorageReport = await SharedStorageSelfCheck
+            .RunAsync(this._config, repoRoot, this.Logger, cancellationToken)
+            .ConfigureAwait(false);
+    }
 
     /// <summary>启动时读取数据库中的配置版本（无数据库时为 0）。</summary>
     public async Task InitializeConfigVersionAsync(CancellationToken cancellationToken = default)
@@ -149,6 +174,12 @@ public sealed class WebHostState : IAsyncDisposable
         this.Elicitations = elicitations;
         this.Sessions = new SessionManager(store, config, repoRoot, events);
         this.ConfigReload = new ConfigReloadService(this);
+        this.Retention = new RetentionService(
+            database,
+            config,
+            repoRoot,
+            logger,
+            () => this.Sessions.AnyRunning || this.BackgroundAgents?.AnyRunning == true);
         this.Dicts = new DictionaryService(database, logger);
         this.Params = new SystemParameterService(database, SecretProtector.Create(repoRoot), logger);
         this.Params.Changed += key =>
@@ -514,6 +545,7 @@ public sealed class WebHostState : IAsyncDisposable
         {
             HarnessMetrics.Count("config.apply");
             using HarnessMetrics.Scope applyScope = HarnessMetrics.Measure("config.apply.ms");
+            bool backgroundBusy = this.BackgroundAgents?.AnyRunning == true;
             if (force && this.Sessions.AnyRunning)
             {
                 this.Sessions.CancelAllRuns(RunTerminationReasons.UserCancel);
@@ -523,9 +555,18 @@ public sealed class WebHostState : IAsyncDisposable
                 }
             }
 
-            if (this.Sessions.AnyRunning)
+            if (this.Sessions.AnyRunning || backgroundBusy)
             {
-                throw new InvalidOperationException("存在运行中的会话，请停止后再应用配置。");
+                if (force)
+                {
+                    throw new InvalidOperationException("存在运行中的会话或后台任务，请停止后再应用配置。");
+                }
+
+                // 不直接拒绝：挂起为待应用配置，运行结束后由后台轮询自动应用。
+                this.QueuePendingReload(config, "存在运行中的会话或后台任务，配置已挂起，空闲后自动应用。");
+                throw new ConfigReloadPendingException(
+                    "存在运行中的会话或后台任务，配置已保存并挂起，空闲后自动应用。",
+                    this.Sessions.RunningCount);
             }
 
             var newEntries = new Dictionary<string, AgentRuntimeEntry>(StringComparer.OrdinalIgnoreCase);
@@ -563,7 +604,7 @@ public sealed class WebHostState : IAsyncDisposable
             }
 
             // 构建期间可能启动了新会话；重新检查，避免销毁正在使用的运行时。
-            if (this.Sessions.AnyRunning)
+            if (this.Sessions.AnyRunning || this.BackgroundAgents?.AnyRunning == true)
             {
                 await WebRuntimeComposer.DisposeEntriesAsync(entries.Values).ConfigureAwait(false);
                 if (newBackground is not null)
@@ -571,7 +612,15 @@ public sealed class WebHostState : IAsyncDisposable
                     await newBackground.DisposeAsync().ConfigureAwait(false);
                 }
 
-                throw new InvalidOperationException("存在运行中的会话，请停止后再应用配置。");
+                if (force)
+                {
+                    throw new InvalidOperationException("存在运行中的会话，请停止后再应用配置。");
+                }
+
+                this.QueuePendingReload(config, "配置构建期间出现新的运行中会话，已挂起，空闲后自动应用。");
+                throw new ConfigReloadPendingException(
+                    "配置构建期间出现新的运行中会话，已保存并挂起，空闲后自动应用。",
+                    this.Sessions.RunningCount);
             }
 
             Dictionary<string, AgentRuntimeEntry> previous = this._entries;
@@ -585,6 +634,7 @@ public sealed class WebHostState : IAsyncDisposable
             this._projectRuleCache.Clear();
             this._toolCategories.Clear();
             this.Sessions.UpdateConfig(config);
+            this.Retention.UpdateConfig(config);
             this.Approvals.UpdateTimeout(config.Web.ApprovalTimeoutSeconds);
             this.Elicitations.UpdateConfig(config);
             foreach (AgentRuntimeEntry entry in entries.Values)
@@ -643,6 +693,51 @@ public sealed class WebHostState : IAsyncDisposable
         finally
         {
             this._reloadGate.Release();
+        }
+    }
+
+    /// <summary>记录待应用配置（后写覆盖先写，只应用最后一次）。</summary>
+    private void QueuePendingReload(HarnessConfig config, string message)
+    {
+        Volatile.Write(ref this._pendingConfig, config);
+        Volatile.Write(ref this._pendingReload, new PendingReloadInfo(
+            Message: message,
+            RequestedAt: DateTimeOffset.UtcNow,
+            WaitingRuns: this.Sessions.RunningCount,
+            ConfigVersion: this.ConfigVersion));
+        HarnessMetrics.Count("config.reload.queued");
+        this.Logger.Info("config", "配置已挂起：" + message);
+    }
+
+    /// <summary>
+    /// 空闲时应用挂起的配置：由后台轮询器周期调用。返回 true 表示本次真正应用成功。
+    /// 应用失败时保留挂起状态与旧运行时，等下一轮重试。
+    /// </summary>
+    public async Task<bool> TryApplyPendingReloadAsync(CancellationToken cancellationToken = default)
+    {
+        HarnessConfig? pending = Volatile.Read(ref this._pendingConfig);
+        if (pending is null || this.Sessions.AnyRunning || this.BackgroundAgents?.AnyRunning == true)
+        {
+            return false;
+        }
+
+        try
+        {
+            await this.ApplyConfigAndReloadAsync(pending, force: false, cancellationToken).ConfigureAwait(false);
+            Volatile.Write(ref this._pendingConfig, null);
+            Volatile.Write(ref this._pendingReload, null);
+            HarnessMetrics.Count("config.reload.pending.applied");
+            this.Logger.Info("config", "运行中会话已结束，挂起的配置已自动应用。");
+            return true;
+        }
+        catch (ConfigReloadPendingException)
+        {
+            return false;
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            this.Logger.Warn("config", "挂起配置自动应用失败，保留旧运行时并继续重试：" + ex.Message);
+            return false;
         }
     }
 
@@ -1396,4 +1491,21 @@ public sealed class WebHostState : IAsyncDisposable
         this._reloadGate.Dispose();
         this._database?.Dispose();
     }
+}
+
+/// <summary>待应用的配置：因存在运行中会话/后台任务而挂起，空闲后由轮询器自动应用。</summary>
+public sealed record PendingReloadInfo(
+    string Message,
+    DateTimeOffset RequestedAt,
+    int WaitingRuns,
+    long ConfigVersion);
+
+/// <summary>配置已保存但因运行中会话/后台任务被挂起；调用方应返回“排队中”而不是 400。</summary>
+public sealed class ConfigReloadPendingException : Exception
+{
+    public ConfigReloadPendingException(string message, int waitingRuns)
+        : base(message)
+        => this.WaitingRuns = waitingRuns;
+
+    public int WaitingRuns { get; }
 }

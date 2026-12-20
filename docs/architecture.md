@@ -2100,3 +2100,171 @@ IntersectionObserver（200px 预取）在进入视口时调用 `highlightCodeEle
 - `runtime`：配置版本、最近一次应用结果、档案数、默认档案、工具数、每档案指纹前缀。
 
 该接口只读、不含配置正文与密钥，用于基线与优化后对比以及线上定位“慢在装配还是慢在存储”。
+
+### 39. 未验证项闭环后的边界（2026-12-20）
+
+- **大输出**：工具输出先受 `HardCaptureChars`（24M 字符）约束，再由投影层按阈值落盘；
+  spill 写盘为 64KB 分块，读取为 `FileStream + StreamReader` 的 offset/limit 分块（单次 ≤32k），
+  模型只会看到有界预览 + `spillId`。`read_tool_result` 自身结果不落盘，避免递归。
+  单条超 `MaxPerFileChars` 会截断并写标记，单条超 `MaxTotalBytes` 拒绝落盘。
+- **超时语义**：`ToolExecutionMiddleware` 以 `ownTimeout` 区分本层超时与下游取消，
+  下游取消不重试并按实际耗时回报，避免把 MCP/HTTP 的 5s 超时写成工具级 120s。
+- **复制智能体**：`POST /api/admin/agents/{sourceId}/duplicate` 复制模型引用、运行参数与
+  工具/技能/MCP 绑定，不复制密钥与默认标记；RBAC 要求 `agents.create`，写 `agent.duplicate` 审计。
+- **配置优先级**：数据库工具模块（`ah_tools.settingsJson`）优先于 `appsettings`/`HARNESS_CFG__*`，
+  调整 `file.maxReadBytes`、`shell.enabled` 等必须走管理 API/配置页，改环境变量不会生效。
+- **多实例**：配置版本号存库，实例按 `web.configWatchSeconds` 轮询；保存失败会回滚数据库并重建运行时。
+- **MCP**：HTTP/SSE 传输支持自定义 headers、`${VAR}` 展开（缺失时点名变量）、超时与自动重连；
+  真实第三方端点（DeepWiki）与本地独立进程均已验证，但 OS 级隔离仍不可用。
+
+## 40. 高并发多实例写入（2026-12-20，schema v23）
+
+目标：让多个 Web 实例共享同一数据库时，配置、会话事件、后台任务、通知与缓存具备
+“不丢更新、不重复、可重试、可解释”的写入语义；SQLite 只承诺正确性，PostgreSQL 才承诺并发吞吐。
+
+### 40.1 数据模型
+
+| 表/列 | 作用 |
+| --- | --- |
+| `ah_agents/models/tools/mcp_servers/skills.Version` | 乐观并发版本；`UPDATE ... WHERE Version=@expected` |
+| `ah_config_changes` | 配置变更表，自增 `Id` 即全局版本号（原子分配） |
+| `ah_instances` | 实例注册与 5s 心跳，60s 未活跃视为离线 |
+| `ah_idempotency_keys` | 写请求幂等键（用户+方法+路径+Key），完成后 24h 可重放 |
+| `ah_background_tasks.LeaseOwner/LeaseUntil/HeartbeatAt/Attempt` | 后台任务租约与认领次数 |
+| `ah_session_leases` | 会话执行租约（跨实例互斥） |
+| `ah_session_events(SessionId,Seq)` | 唯一索引，作为事件序号最后防线 |
+
+### 40.2 写入链路
+
+```mermaid
+sequenceDiagram
+  participant C as 客户端
+  participant W as Web 实例
+  participant M as 中间件
+  participant D as 数据库
+  C->>W: PUT /api/admin/agents/coder (If-Match/version=v)
+  W->>M: 认证
+  M->>D: Idempotency-Key? 查/占位
+  W->>D: UPDATE ... WHERE Id=? AND Version=v
+  alt 0 行
+    W-->>C: 409 config_version_conflict + ETag
+  else 1 行
+    W->>W: 应用运行时（失败则带版本条件回滚）
+    M->>D: INSERT ah_config_changes（自增版本）
+    M->>W: MarkConfigVersion（本实例不重复重载）
+    W-->>C: 200 + ETag/version
+  end
+```
+
+其他实例每 5s（带 0-1s 抖动）读取 `MAX(Id)`；发现新版本后按 `Kind` 分类：
+`dict/param` 立即失效本地缓存；`agent/model/tool/mcp/skill/approval/runtime/seed` 在无运行会话/
+后台任务时去抖 800ms 后重载一次，避免多实例重载风暴。
+
+### 40.3 后台任务
+
+- 派生时生成全局唯一 ID（时间戳+随机后缀），先落 `queued`。
+- 任意实例的调度循环每 2s 回收过期租约（标记 `interrupted`，**不重复执行**）并列出 `queued`。
+- 认领是单条条件 UPDATE：`Status='queued'` → `running`，同时写 `LeaseOwner/LeaseUntil/Attempt+1`；
+  只有一个实例能成功。
+- 执行期间每 10s 心跳续租；续租失败立即取消本地执行，避免双写。
+- 调度器按本实例空闲并发槽认领，避免一次认领过多导致本地排队超过租约。
+- 状态回写带 `LeaseOwner` 条件，非持有者不能覆盖。
+- 配置热重载前检查 `BackgroundAgents.AnyRunning`，避免释放仍被任务使用的运行时。
+
+### 40.4 会话事件与会话执行
+
+- `AppendAsync`：进程内 `SemaphoreSlim` → 数据库事务内读取 last seq → 幂等键去重 → 连续分配 →
+  插入 → 提交；唯一冲突/锁忙按指数退避+抖动重试 6 次，仍失败返回 conflict。
+- 会话执行：`SessionExecution` 在读取会话**之前**获取（进程内按会话 `SemaphoreSlim` + 跨实例
+  `ah_session_leases`），抢不到返回 409 `session_busy`。这保证两个实例不会各自持旧快照后写覆盖，
+  也不再出现同一进程内并发修改非并发集合的异常。
+
+### 40.5 瞬时错误与 SQLite
+
+- `DbRetry`：识别 `database is locked / busy / deadlock / serialization / timeout` 等，
+  50ms 起指数退避并叠加全抖动，最多 5-6 次。
+- SQLite 启动设置 `journal_mode=WAL`、`synchronous=NORMAL`、`busy_timeout=30000`；
+  连接串追加 `Default Timeout=30`，让每个连接都等待写锁而不是立即失败。
+- 后台任务/心跳/会话租约使用 `SqlSugarScope.CopyNew()` 的独立客户端，避免长生命周期
+  `Task.Run` 共享 AsyncLocal 上下文导致 `sqlite3_stmt` 已释放。
+
+### 40.6 可观测性
+
+`GET /api/admin/multi-instance`（RBAC `system.database`）返回：
+实例存活列表、后台任务状态/过期租约、重复事件序号、重复告警键、幂等键数量、配置版本、
+以及 `HarnessMetrics` 计数器（配置冲突、事件序号冲突、DB 重试/锁等待、租约回收、幂等重放）。
+前端「系统维护」页新增“多实例写入”卡片。
+
+### 40.7 边界与回滚
+
+- SQLite 共享文件仍是单写者；本改造保证正确性，不宣称写吞吐线性扩展。
+- 后台任务是至多一次：进程被 kill 时 running 任务标记 interrupt，不自动重跑。
+- 多实例同时首次种子仍建议单实例执行。
+- 文件快照/检查点/日志目录默认同机共享，多机部署需独立目录或对象存储。
+- 所有新增列/表可保留，回退对应中间件或条件更新即可恢复旧行为；详见
+  [multi-instance-write-analysis.md](./multi-instance-write-analysis.md) 第 10.4 节。
+
+## 41. 核心缺口收口：启动租约、热重载排队、后台重试与保留清理（2026-12-20，schema v24）
+
+> 台账 [core-gap-register-v2.md](./core-gap-register-v2.md)；
+> 五轮 [core-gap-five-round-report.md](./core-gap-five-round-report.md)（38/38）。
+
+### 41.1 启动种子租约（`ah_startup_locks`）
+
+多实例冷启动时，种子与 schema 迁移不再并发执行：
+
+1. 表结构：`Key` 主键、`Owner`、`ExpiresAt`/`UpdatedAt`（Unix 毫秒，避免 SQLite 时区解释差异）。
+2. 获取：先条件 `UPDATE ... WHERE Key=? AND ExpiresAt < now` 抢占过期锁；失败则 `INSERT`；
+   主键冲突说明其他实例持有，返回等待。
+3. `SeedService` 等待 `seed.lockWaitSeconds`（默认 60s），超时跳过并记录
+   `seed.lock.timeout`；租约 10 分钟，进程崩溃后可被下一实例抢占。
+4. 附带修复：`HarnessDatabase.SetMeta` 改为 UPDATE→INSERT→冲突再 UPDATE，消除并发
+   初始化时 `ah_meta.Key` 唯一约束导致的启动失败。
+
+### 41.2 配置热重载挂起队列
+
+- `WebHostState.ApplyConfigAndReloadAsync` 在存在运行中会话/后台任务时不再抛业务失败，
+  而是保存最新配置到 `_pendingConfig` 并记录 `PendingReloadInfo`，抛
+  `ConfigReloadPendingException`。
+- `ConfigReloadService` 捕获该异常返回 `queued=true`；管理端统一返回 200，前端显示
+  “配置已保存，等待应用”，不再把可解释的排队当成 400 失败。
+- 跨实例配置轮询循环每轮先调用 `TryApplyPendingReloadAsync`：空闲时应用，成功后清理挂起；
+  失败保留旧运行时并下一轮重试。
+- 新增 `GET /api/admin/config/pending` 与 `pendingReload` 指标。
+
+### 41.3 后台任务显式重试
+
+- `IBackgroundTaskStore.TryRequeueAsync`：读取状态，仅 `interrupted/failed/timedout/cancelled`
+  且无有效租约时执行条件 `UPDATE ... SET status='queued' WHERE Id=? AND Status=?`；
+  并发/重复点击只有一次成功。
+- 不修改 `Attempt`，由 `TryClaimAsync` 在认领时 +1，保持“每次 Attempt 至多执行一次”。
+- `POST /api/background-tasks/{id}/retry` 返回 200/404/409；前端任务详情新增“重试任务”。
+
+### 41.4 共享目录自检与实例日志隔离
+
+- 启动写 `.harness/storage-probe/<instanceId>.json`，并对检查点、spill、实例日志目录做
+  “建目录 → 写探针 → 删除”自检；读取其他实例探针判断跨实例可见性。
+- 任一目录不可写或不可见：WARN，并在 `/api/admin/multi-instance` 的 `storage` 暴露
+  `ok/checks`，避免静默失败。
+- 实例日志目录为 `.harness/logs/<instanceId>/`；数据库日志中心仍为共享（按实例字段区分）。
+
+### 41.5 保留清理（`retention`）
+
+- 配置：`sessionEventDays=180`、`maxSessionEvents=500000`、`branchPerSession=50`、
+  `checkpointDays=30`、`intervalHours=6`、`minActiveDays=7`。
+- 事件/快照按会话整段删除，保证单会话 Seq 连续；总量超限时按最旧会话整段删除；
+  分支每会话保留最近 N 个；检查点只清理已删除/长期不活跃会话目录。
+- 有运行中会话时跳过；跨实例用 `retention` 启动租约串行；`GET/POST /api/admin/retention[/run]`。
+
+### 41.6 管理端与可观测性
+
+- `/api/admin/multi-instance` 新增 `pendingReload` 与 `storage`。
+- 计数器：`seed.lock.wait/acquired.afterWait/timeout`、`config.reload.queued/pending.applied`、
+  `background.retry`、`retention.*`。
+- 个人中心新增“我的审批规则”，普通用户可撤销自己创建的 session/agent 规则；global 仍需
+  `approval.rules`。
+
+### 41.7 边界
+
+- SQLite 单写者、后台至多一次、多机共享存储、PostgreSQL/MySQL 未实测等限制不变；
+  详见五轮报告第 7-8 节。

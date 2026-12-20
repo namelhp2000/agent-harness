@@ -14,6 +14,14 @@ public sealed class ApprovalRuleRepository
 
     public Task<int> CountAsync() => this._database.Db.Queryable<ApprovalRuleEntity>().CountAsync();
 
+    public async Task<ApprovalRuleEntity?> GetByIdAsync(long id)
+        => id <= 0
+            ? null
+            : await this._database.Db.Queryable<ApprovalRuleEntity>()
+                .Where(row => row.Id == id)
+                .FirstAsync()
+                .ConfigureAwait(false);
+
     public async Task<long> AddAsync(
         string? tool,
         string? category,

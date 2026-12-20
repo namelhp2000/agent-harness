@@ -582,3 +582,157 @@ python3 scripts/e2e_full_chain.py --base http://localhost:5170
 
 - 单测 110/110（新增 `SkillScanCacheTests` 6 项：签名稳定性、内容/脚本变化失效、缓存复用、缺失目录、计数器）。
 - 五轮 82/85（0 失败、3 项未验证），见 `docs/agent-e2e-five-round-report.md`。
+
+## 12. 未验证项闭环（2026-12-20）
+
+目标：把上一轮 8 个未验证项逐项闭环，先可行性判定再实现/验证，禁止把本地桩写成真实厂商。
+详细台账：[agent-unverified-closure.md](agent-unverified-closure.md)；五轮：[agent-unverified-five-round-report.md](agent-unverified-five-round-report.md)。
+
+### 12.1 代码改动
+
+| 项 | 改动 | 风险 |
+| --- | --- | --- |
+| 大输出 | `ToolOutputBudget.HardCaptureChars` 2M→24M；spill 单文件 1M→24M；`Save` 64KB 流式写盘；`Read` 按 offset 分块（单次 ≤32k）；`read_tool_result` 不二次落盘；新增 spill 计数器 | 峰值内存随捕获上限增长，已用 20MB/26MB 压测（峰值 RSS 402.8MB） |
+| 超时语义 | `ToolExecutionMiddleware` 区分“本层 CTS 到期”与“下游取消”：下游超时不再误报 120s，也不再无意义重试 | 仅错误文案与重试分支，状态仍为 TimedOut |
+| 复制智能体 | 新增 `POST /api/admin/agents/{id}/duplicate`、RBAC `agents.create`、`agent.duplicate` 审计、配置页按钮/对话框 | 新端点，删除即回滚；不复制密钥与默认标记 |
+| 测试支撑 | Mock 增加“调用工具 <名称> <JSON>”钩子 | 仅离线 Mock；真实模型路径不受影响 |
+
+### 12.2 数据
+
+| 指标 | 结果 |
+| --- | --- |
+| 1MB / 5MB / 20MB spill 文件字节 | 1,052,100 / 5,250,245 / 20,976,052（与工具输出完全一致） |
+| 模型可见预览 | ≤2,102 字符（严格有界） |
+| 分块回读 | offset=700,000、8000 字符逐字符一致；单次上限 32k |
+| 26MB 输入 | 落盘 24,000,060 字节 + “单条上限”标记 |
+| ΔRSS（1/5/20MB） | 11.2 / 28.2 / 162.1 MB |
+| 双实例热重载 | ≤15s；并发保存 [200,200]；configVersion=11 |
+| `/api/meta` p50 / 首 token | 4.5ms / 0.007s（Mock） |
+
+### 12.3 测试与结论
+
+- 单测 117/117；五轮 129/129（0 失败、0 未验证）。
+- 旧库迁移 72/72（v14/v16/v19/v20 → v22）。
+- 真实第三方远程 MCP（DeepWiki）已验证；本地独立进程覆盖鉴权/`${VAR}`/超时/重连/1MB。
+- 真实厂商模型（无密钥）、MySQL/PostgreSQL、容器隔离、真机：环境阻塞，未计入通过。
+
+## 13. 高并发多实例写入治理（2026-12-20，schema v23）
+
+### 13.1 审计发现（先不改代码）
+
+全链路审计记录在 [multi-instance-write-analysis.md](./multi-instance-write-analysis.md)。核心 P0：
+
+1. **配置丢失更新**：5 张配置表无版本列，两个实例并发保存后写覆盖先写，且回滚是无条件回写。
+2. **事件 `MAX+1` 竞态**：唯一索引只保证“不重复”，冲突后仅重试一次，压力下事件失败/丢失。
+3. **后台任务跨实例重复**：任务 ID 进程内自增会撞主键；实例启动把其他实例 running 任务全部标 interrupted；
+   无租约/心跳，无法区分“孤儿”和“别人正在执行”。
+4. **配置版本读改写**：`ah_meta.config.version` 的 `SELECT+UPDATE` 会少记版本，其他实例漏掉热重载。
+5. **告警 check-then-insert**：`DedupKey` 无唯一约束/无锁，并发产生重复通知。
+6. **SQLite 未开 WAL**：写冲突直接 `database is locked`；进程内 `SemaphoreSlim` 不能跨进程。
+7. **同会话并发**：两个实例/两个请求各自持旧 payload 快照，后写覆盖，消息丢失；同进程并发还会
+   触发 `Collection was modified`。
+
+### 13.2 改动清单
+
+| 层 | 文件 | 改动 |
+| --- | --- | --- |
+| 数据模型 | `Entities.cs` | 5 表 `Version`；后台任务 `LeaseOwner/LeaseUntil/HeartbeatAt/Attempt`；新增 `ah_config_changes`/`ah_instances`/`ah_idempotency_keys`/`ah_session_leases` |
+| 数据库初始化 | `HarnessDatabase.cs` | schema v23；SQLite WAL/synchronous/busy_timeout；`Default Timeout=30`；命名锁事务；配置变更记录/查询；`CreateIsolatedClient()` |
+| 重试 | `DbRetry.cs` | 指数退避 50ms 起 + 全抖动；识别 SQLite busy/locked、PG 40001/40P01、SQL Server 1205、超时/连接抖动 |
+| 配置仓储 | `ConfigRepositories.cs` | 5 类 `UpdateAsync(entity, expectedVersion)` 条件更新；默认档案切换事务内版本校验 |
+| 事件 | `SqlSugarSessionEventStore.cs` | 事务内 Seq 分配 + 幂等去重 + 唯一索引 + 6 次退避重试；`AppendOnceAsync` 短事务 |
+| 后台任务 | `BackgroundAgents.cs` | 全局唯一 ID；数据库租约认领/心跳/过期回收；调度器按空闲槽认领；`AnyRunning` 阻止热重载释放运行时 |
+| 后台仓储 | `BackgroundTaskRepository.cs` | 条件 UPDATE 认领/续租/回收/带租约回写；每次操作用 `CopyNew()` 独立客户端 |
+| Web 中间件 | `MultiInstance.cs` | 幂等键中间件；配置变更记录中间件；实例心跳；会话执行闸门；多实例诊断端点 |
+| Web 宿主 | `Program.cs` | 注册中间件/实例心跳；新轮询器（变更表 + 分类失效 + 去抖 + 抖动）；会话执行闸门前置 |
+| 配置 API | `AdminEndpoints.*`/`ModelAdminApi.cs` | DTO 返回 `version`；PUT 读取 body `version`/`If-Match`；冲突 409+ETag；成功 ETag；回滚带版本条件 |
+| 前端 | `ConfigCenter.vue`/`types.ts`/`Api` | 保存回传 `version`；409 提示“已被其他实例修改，已刷新”并刷新列表 |
+| 前端 | `SystemView.vue`/`api.ts` | “多实例写入”卡片：实例数、重复 Seq、冲突、重试、锁等待、租约回收 |
+| 测试 | `OptimizationRegressionTests.cs` | 内存 Store 支持租约语义；断言改为“过期才回收”和“全局唯一 ID” |
+| 验证 | `scripts/multi_instance_rounds.py` | 真实双进程 + 真实 HTTP + Playwright 五轮；R1-R5 与 10 分钟长稳 |
+
+### 13.3 设计取舍
+
+- **配置版本**：用整型 `Version` 条件更新，而不是数据库行版本（rowversion），保证 SQLite/PG/MySQL 语义一致。
+- **配置版本号**：从 `ah_meta` 读改写改为 `ah_config_changes` 自增 Id，天然单调；`ah_meta.config.version`
+  继续同步，兼容旧脚本/诊断。
+- **后台任务语义**：选择“至多一次”——过期 running 标记 interrupted，不自动重跑，避免重复副作用；
+  queued 任务可被任意实例认领，保证重启恢复。
+- **会话执行**：选择“读取前加锁 + 冲突 409”，而不是事后合并 payload；合并难以处理分支/工具结果更新，
+  且会让删除/回滚语义模糊。
+- **SQLite**：WAL + busy_timeout + 短事务 + 退避重试，保证正确性；不承诺写吞吐。
+- **独立客户端**：后台任务/心跳等长生命周期 `Task.Run` 使用 `CopyNew()`，避免 SqlSugarScope 的
+  AsyncLocal 上下文共享导致 `sqlite3_stmt` 已释放。
+
+### 13.4 数据
+
+| 指标 | 结果 |
+| --- | --- |
+| 构建 | 0 警告 0 错误（`-warnaserror`） |
+| 单测 | 117/117 |
+| 五轮请求 | R1 80 + R2 若干 + R3 若干 + R4 980；R4 全部 200 |
+| R4 p50/p95/p99 | 61.78 / 2914.85 / 4828.13 ms |
+| R4 错误率 | 0.00% |
+| R2 配置冲突 | [200, 409]，落库值=200 写入 |
+| R2 事件 | 55 事件 / 55 唯一 Seq，history=22（11 成功×2） |
+| R2 后台任务 | 20 个，A/B 各 10，`Attempt=1`，全部 completed |
+| R3 外部锁 3s | 6/6 成功，max 4211.26ms |
+| R3 租约过期 | interrupted，Attempt=1，不重复执行 |
+| R4 长稳 | 600s，720/720 成功，p99 755.38ms |
+| 完整性 | 重复 Seq=0、重复通知键=0、后台重复 child=0、过期租约=0 |
+
+### 13.5 结论与限制
+
+- 原审计中的 P0 全部关闭：配置丢失更新、事件序号竞态、后台重复执行、任务 ID 冲突、启动误标中断。
+- 新增的 409 语义（配置版本、会话忙、幂等在途）均在前端/客户端可解释、可重试。
+- SQLite 仍是单写者；本次证明正确性/恢复性，不证明吞吐线性扩展。
+- PostgreSQL 环境无法安装（apt 镜像网络不可达），代码保持数据库无关但未做真实服务端验证。
+- 后台任务至多一次、多实例首次种子、文件快照目录仍是已知限制，详见五轮报告第 9 节。
+
+## 26. 核心缺口合并与修复（2026-12-20，schema v24）
+
+> 起点 `main@cf2768a`；台账 [core-gap-register-v2.md](core-gap-register-v2.md)；
+> 五轮 [core-gap-five-round-report.md](core-gap-five-round-report.md)（38/38）。
+
+### 26.1 台账复核结论
+
+合并 8 份文档后共 33 项：本轮开始时未修复 5 项、部分修复 2 项、已修复待抽查 15 项、
+设计取舍 5 项、环境阻塞 6 项。逐项对照当前代码与运行态，未发现“文档已修但代码缺失”的虚报；
+相反发现两处文档未记录的新问题：
+
+1. 并发启动时 `HarnessDatabase.SetMeta` 的 check-then-insert 会触发 `ah_meta.Key` 唯一约束，
+   导致其中一个实例启动失败；
+2. 启动锁若用 `DateTime` 存 SQLite，跨时区读回可能被解释为本地时间，导致锁“立即过期”。
+
+两处均已修复：`SetMeta` 改为 UPDATE→INSERT→冲突再 UPDATE；启动锁改用 Unix 毫秒 `long`。
+
+### 26.2 修复项
+
+| 编号 | 改动 | 关键点 |
+| --- | --- | --- |
+| S01 | 启动种子数据库租约 | `ah_startup_locks`；条件 UPDATE 抢占过期锁 + INSERT 竞争；等待 `seed.lockWaitSeconds` 后跳过；租约 10 分钟 |
+| S02 | 配置热重载挂起队列 | 运行中保存返回 200 `queued=true`；后台 5s 轮询空闲自动应用；`/api/admin/config/pending`；前端待应用横幅 |
+| S03 | 后台任务显式重试 | `POST /api/background-tasks/{id}/retry`；终态条件回队、Attempt+1；重复/租约冲突 409；前端“重试任务” |
+| S04 | 共享目录启动自检 | checkpoints/spill/实例日志探针；跨实例可见性；WARN + `storage` 指标；实例日志目录隔离 |
+| S05 | 保留/配额清理 | 事件按天整段、总量按最旧会话、分支每会话上限、检查点按天；`retention` 租约；手动/定时入口 |
+| S06 | SQL Server DDL 重新生成 | CLI `--emit-sqlserver-schema`，35 表/35 主键/128 默认值/66 索引/404 描述 |
+| S07 | 审批规则自助撤销 | `/api/approval-rules/mine` 列表/删除；仅本人 session/agent 规则，global 仍需 `approval.rules`；个人中心 UI |
+
+### 26.3 五轮数据
+
+| 轮次 | 结果 | 关键证据 |
+| --- | --- | --- |
+| R1 | 12/12 | schema v24、35 表、存储自检、重试 200/409、审批撤销、DDL 35 表 |
+| R2 | 8/8 | 并发冷启动无重复；持锁 40s 时 wait=1；运行中保存 `queued=true`，结束后/取消后自动应用 |
+| R3 | 10/10 | 跨实例重试 Attempt=2；租约 409/回收后 200；A 检查点 B 可读；分支 55→50，旧事件清零，近期保留 |
+| R4 | 5/5 | 外部锁 3s 6/6；kill B 重启；租约回收；挂起配置跨重启应用；integrity 全 0 |
+| R5 | 3/3 | 登录/对话/配置/通知/日志；主题三态持久化；320/390/1024/1440 无溢出 |
+
+构建 0 警告 0 错误；单测 117/117；前端构建通过。
+
+### 26.4 仍存限制
+
+- SQLite 单写者不变；本轮证明正确性与可恢复性，不证明写吞吐扩展。
+- 后台重试是显式的新 Attempt，不自动重跑；进程被杀时 running 仍先标记 interrupted。
+- 保留清理默认保守（180 天事件、50 分支/会话、30 天检查点、7 天近期保护），需按业务调整。
+- 共享目录只验证同机可见；跨机 NFS/对象存储、PostgreSQL/MySQL、真实厂商模型仍为环境阻塞。

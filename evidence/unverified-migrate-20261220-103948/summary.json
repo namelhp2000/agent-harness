@@ -1,0 +1,27 @@
+{
+  "stamp": "20261220-103948",
+  "versions": {
+    "v14": {
+      "passed": 18,
+      "failed": 0,
+      "total": 18
+    },
+    "v16": {
+      "passed": 18,
+      "failed": 0,
+      "total": 18
+    },
+    "v19": {
+      "passed": 18,
+      "failed": 0,
+      "total": 18
+    },
+    "v20": {
+      "passed": 18,
+      "failed": 0,
+      "total": 18
+    }
+  },
+  "passed": 72,
+  "failed": 0
+}

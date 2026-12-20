@@ -143,26 +143,38 @@ public static partial class AdminApi
                 return Invalid("默认智能体不能被禁用或取消默认；请先把其他档案设为默认。");
             }
 
+            int? expectedVersion = ExpectedVersion(context, request.Version);
             AgentConfigEntity snapshot = CloneEntity(existing);
             AgentConfigEntity entity = BuildAgentEntity(request, existing, id, makeDefault);
             using (HarnessMetrics.Measure("agent.put.dbwrite.ms"))
             {
-                await repo.UpdateAsync(entity);
+                bool updated = await repo.UpdateAsync(entity, expectedVersion);
+                if (!updated)
+                {
+                    HarnessMetrics.Count("config.version.conflict");
+                    AgentConfigEntity? latest = await repo.FindAsync(id);
+                    return VersionConflict(context, latest?.Version ?? existing.Version, $"智能体 '{id}' ");
+                }
+
                 // 仅在“默认档案真的发生变化”时执行事务式双重写；对已是默认的档案重复保存
                 // 每次都跑 SetDefaultAsync 只会白白多一次事务与 fsync。
-                if (makeDefault && !existing.IsDefault)
+                if (makeDefault && !existing.IsDefault &&
+                    !await repo.SetDefaultAsync(id, entity.Version).ConfigureAwait(false))
                 {
-                    await repo.SetDefaultAsync(id);
+                    HarnessMetrics.Count("config.version.conflict");
+                    return VersionConflict(context, entity.Version, $"智能体 '{id}' 的默认状态");
                 }
             }
 
+            SetETag(context, entity.Version);
             IResult result = await ApplyWithRollbackAsync(
                 state,
                 "智能体已更新",
                 ToDto(entity),
                 async () =>
                 {
-                    await repo.UpdateAsync(snapshot);
+                    // 回滚也走版本条件：若其他实例已写入更高版本，不覆盖新值。
+                    await repo.UpdateAsync(snapshot, entity.Version);
                     if (snapshot.IsDefault)
                     {
                         await repo.SetDefaultAsync(snapshot.Id);
@@ -177,6 +189,60 @@ public static partial class AdminApi
                 id,
                 $"name={entity.Name}; model={entity.Model}; enabled={entity.Enabled}; default={makeDefault}; " +
                 $"tools={entity.ToolsJson}; skills={entity.SkillsJson}; mcp={entity.McpServersJson}");
+            return result;
+        });
+
+        app.MapPost("/api/admin/agents/{sourceId}/duplicate", async (string sourceId, AgentDuplicateRequest request, AuthService auth, HttpContext context) =>
+        {
+            if (state.Database is null)
+            {
+                return Results.BadRequest(new { error = "数据库未启用，无法管理配置。" });
+            }
+
+            var repo = new AgentConfigRepository(state.Database);
+            AgentConfigEntity? source = await repo.FindAsync(sourceId);
+            if (source is null)
+            {
+                return Results.NotFound(new { error = $"智能体 '{sourceId}' 不存在。" });
+            }
+
+            string id = (request.Id ?? string.Empty).Trim();
+            if (!IdPattern.IsMatch(id))
+            {
+                return Invalid("id 只能包含字母、数字、下划线和短横线（1-64）。");
+            }
+
+            if (await repo.ExistsAsync(id))
+            {
+                return Results.Conflict(new { error = $"智能体 '{id}' 已存在。" });
+            }
+
+            string sourceName = string.IsNullOrWhiteSpace(source.Name) ? source.Id : source.Name.Trim();
+            string name = string.IsNullOrWhiteSpace(request.Name) ? $"{sourceName} 副本" : request.Name.Trim();
+            AgentUpsertRequest upsert = ToDuplicateRequest(source, id, name);
+            List<string> errors = ValidateAgent(upsert, existing: null, id, state.Config);
+            if (errors.Count > 0)
+            {
+                return Invalid(errors);
+            }
+
+            // 复制品一律不是默认档案：避免把“默认”语义隐式带到新档案上。
+            AgentConfigEntity entity = BuildAgentEntity(upsert, existing: null, id, isDefault: false);
+            await repo.InsertAsync(entity);
+            IResult result = await ApplyWithRollbackAsync(
+                state,
+                "智能体已复制",
+                ToDto(entity),
+                async () => await repo.DeleteAsync(id));
+            await AuditConfigChangeAsync(
+                auth,
+                context,
+                "agents",
+                "agent.duplicate",
+                "agent",
+                id,
+                $"source={sourceId}; name={entity.Name}; model={entity.Model}; enabled={entity.Enabled}; " +
+                $"tools={entity.ToolsJson}; skills={entity.SkillsJson}; mcp={entity.McpServersJson}; secrets=not-copied");
             return result;
         });
 
@@ -230,8 +296,15 @@ public static partial class AdminApi
                 return Invalid("不能把已禁用或未启用的智能体设为默认。");
             }
 
-            await repo.SetDefaultAsync(id);
+            int? expectedVersion = ExpectedVersion(context, null);
+            if (!await repo.SetDefaultAsync(id, expectedVersion).ConfigureAwait(false))
+            {
+                HarnessMetrics.Count("config.version.conflict");
+                return VersionConflict(context, existing.Version, $"智能体 '{id}' ");
+            }
+
             AgentConfigEntity updated = await repo.FindAsync(id) ?? existing;
+            SetETag(context, updated.Version);
             IResult result = await ApplyAndRespondAsync(state, "默认智能体已切换", ToDto(updated));
             await AuditConfigChangeAsync(auth, context, "agents", "agent.default", "agent", id, $"previous=default");
             return result;
@@ -259,9 +332,15 @@ public static partial class AdminApi
             }
 
             bool previousEnabled = existing.Enabled;
+            int? expectedVersion = ExpectedVersion(context, null);
             existing.Enabled = enabled;
-            existing.UpdatedAt = DateTime.UtcNow;
-            await repo.UpdateAsync(existing);
+            if (!await repo.UpdateAsync(existing, expectedVersion).ConfigureAwait(false))
+            {
+                HarnessMetrics.Count("config.version.conflict");
+                return VersionConflict(context, existing.Version, $"智能体 '{id}' ");
+            }
+
+            SetETag(context, existing.Version);
             IResult result = await ApplyWithRollbackAsync(
                 state,
                 enabled ? "智能体已启用" : "智能体已禁用",
@@ -269,8 +348,7 @@ public static partial class AdminApi
                 async () =>
                 {
                     existing.Enabled = previousEnabled;
-                    existing.UpdatedAt = DateTime.UtcNow;
-                    await repo.UpdateAsync(existing);
+                    await repo.UpdateAsync(existing, existing.Version);
                 });
             await AuditConfigChangeAsync(auth, context, "agents", "agent.toggle", "agent", id, $"enabled={enabled}");
             return result;
@@ -394,6 +472,32 @@ public static partial class AdminApi
         return errors;
     }
 
+    /// <summary>把已有档案转换成“新增请求”，用于复制：绑定与运行参数原样带过去，默认标记不带。</summary>
+    private static AgentUpsertRequest ToDuplicateRequest(AgentConfigEntity source, string id, string name) => new(
+        id,
+        name,
+        source.Description,
+        source.Model,
+        source.Instructions,
+        source.Mode,
+        source.MaxIterations,
+        source.MaxToolCalls,
+        source.MaxToolResultChars,
+        source.ToolTimeoutSeconds,
+        source.Temperature,
+        source.MaxOutputTokens,
+        source.CompactionTokenBudget,
+        source.EnableAgentMode,
+        source.EnableTodo,
+        source.EnableMemory,
+        source.EnableSkills,
+        source.EnableCompaction,
+        Deserialize(source.ToolsJson, new AdminToolSelectionDto([], [], [])),
+        Deserialize(source.SkillsJson, new AdminSkillSelectionDto([], [], [], null, [], null, [])),
+        Deserialize(source.McpServersJson, new List<string>()),
+        source.Enabled,
+        IsDefault: false);
+
     private static List<string>? ParseMcpServers(string? json)
     {
         if (string.IsNullOrWhiteSpace(json))
@@ -442,6 +546,7 @@ public static partial class AdminApi
             : JsonSerializer.Serialize(request.McpServers, JsonOptions),
         Enabled = request.Enabled ?? existing?.Enabled ?? true,
         IsDefault = isDefault,
+        Version = existing?.Version ?? 0,
         UpdatedAt = DateTime.UtcNow,
     };
 
@@ -497,7 +602,8 @@ public static partial class AdminApi
             entity.Enabled,
             entity.IsDefault,
             entity.UpdatedAt,
-            entity.IsSystem);
+            entity.IsSystem,
+            entity.Version);
     }
 
 }

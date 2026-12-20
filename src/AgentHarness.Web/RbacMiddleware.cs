@@ -237,6 +237,12 @@ public static class RbacMiddleware
                 return Any("agents.toggle");
             }
 
+            // 复制会新建一条档案，语义上属于创建：只授予 agents.edit 不能绕过创建权限。
+            if (post && value.EndsWith("/duplicate", StringComparison.OrdinalIgnoreCase))
+            {
+                return Any("agents.create");
+            }
+
             if (HttpMethods.IsDelete(method))
             {
                 return Any("agents.delete");
@@ -472,9 +478,21 @@ public static class RbacMiddleware
             return Any("system.reload");
         }
 
-        if (value.StartsWith("/api/admin/metrics", StringComparison.OrdinalIgnoreCase))
+        // 待应用配置提示：配置页可见即可查看；清理入口沿用系统维护权限。
+        if (value.Equals("/api/admin/config/pending", StringComparison.OrdinalIgnoreCase))
         {
-            // 性能快照只读，沿用系统维护的查看权限（与数据库诊断同源）。
+            return Any(ConfigViews);
+        }
+
+        if (value.StartsWith("/api/admin/retention", StringComparison.OrdinalIgnoreCase))
+        {
+            return Any("system.maintenance");
+        }
+
+        if (value.StartsWith("/api/admin/metrics", StringComparison.OrdinalIgnoreCase) ||
+            value.StartsWith("/api/admin/multi-instance", StringComparison.OrdinalIgnoreCase))
+        {
+            // 性能快照/多实例诊断只读，沿用系统维护的查看权限（与数据库诊断同源）。
             return Any("system.database");
         }
 
@@ -527,6 +545,12 @@ public static class RbacMiddleware
         if (value.StartsWith("/api/approval-mode", StringComparison.OrdinalIgnoreCase))
         {
             return Any("approval.mode");
+        }
+
+        // 自己的审批规则：登录且可对话即可查看/撤销（global 在接口内仍要求 approval.rules）。
+        if (value.StartsWith("/api/approval-rules/mine", StringComparison.OrdinalIgnoreCase))
+        {
+            return Any("chat.use");
         }
 
         if (value.StartsWith("/api/approval-rules", StringComparison.OrdinalIgnoreCase))

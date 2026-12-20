@@ -130,6 +130,19 @@ public static partial class AdminApi
                 });
             }
 
+            if (result.Queued)
+            {
+                return Results.Ok(new
+                {
+                    updated = true,
+                    dangerous,
+                    queued = true,
+                    applied = false,
+                    config = SandboxConfigStore.ToView(state.Config.Tools.Sandbox, state.RepoRoot),
+                    message = result.Message,
+                });
+            }
+
             if (!result.Applied)
             {
                 bool rolledBack = await RollbackSandboxAsync(state, previous, cancellationToken).ConfigureAwait(false);
@@ -172,6 +185,7 @@ public static partial class AdminApi
                 {
                     reset = true,
                     applied = result.Applied,
+                    queued = result.Queued,
                     config = SandboxConfigStore.ToView(state.Config.Tools.Sandbox, state.RepoRoot),
                 });
             }

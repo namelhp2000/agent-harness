@@ -1,0 +1,8 @@
+{
+  "docker": null,
+  "podman": null,
+  "bwrap": null,
+  "nsjail": null,
+  "firejail": null,
+  "unshare": "/usr/bin/unshare"
+}

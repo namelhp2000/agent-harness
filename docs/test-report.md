@@ -5572,3 +5572,77 @@ python3 scripts/e2e_harness_v3.py --round 1|2|3
   - 证据：`evidence/e2e-20261220-101020/`（每轮 `checks.json`、`steps.log`、截图、SSE 原文）。
 - 未验证：真实模型密钥、第三方远程 MCP、OS 级隔离、>1MB 工具输出、旧库迁移、界面“复制智能体”。
 - 详见 `docs/agent-e2e-harness-analysis.md`、`docs/agent-e2e-five-round-report.md`。
+
+## 9. 未验证项闭环五轮（2026-12-20）
+
+- 构建：`dotnet build AgentHarness.sln -warnaserror` 0 警告 0 错误；`npm run build` 通过。
+- 单测：117/117（新增 `LargeOutputSpillTests` 6 项：1MB/5MB/20MB 完整性、分块回读、单条上限、总量拒绝）。
+- 五轮：**129 通过 / 0 失败 / 0 未验证**（R1 31、R2 23、R3 16、R4 19、R5 40）。
+- 补充：旧库迁移 72/72（v14/v16/v19/v20）；本地模型桩 11/11（非真实厂商）；
+  容器探测 + 进程级沙箱 11/11（OS 隔离环境阻塞）。
+- 关键数字：1/5/20MB spill 文件字节 1,052,100 / 5,250,245 / 20,976,052；预览 ≤2,102 字符；
+  ΔRSS 11.2/28.2/162.1MB；`/api/meta` p50 4.5ms；首 token 0.007s（Mock）；
+  双实例热重载 ≤15s，并发保存 [200,200]。
+- 本轮修复：下游超时误报为工具级 120s（含无意义重试）；新增复制智能体 API/UI/RBAC/审计；
+  spill 上限、流式写盘与分块读取。
+- 证据：`evidence/unverified-20261220-110523/`、`evidence/unverified-migrate-20261220-103948/`、
+  `evidence/unverified-model-20261220-110350/`、`evidence/unverified-sandbox-20261220-110505/`。
+- 未验证：真实厂商模型、MySQL/PostgreSQL、容器/OS 隔离、真实手机与蜂窝网络、高并发多写实例。
+- 详见 `docs/agent-unverified-closure.md`、`docs/agent-unverified-five-round-report.md`。
+
+## 10. 高并发多实例写入五轮（2026-12-20，schema v23）
+
+- 构建：`dotnet build AgentHarness.sln -warnaserror` → **0 警告 0 错误**；`npm run build` 通过。
+- 单测：**117/117**（更新 `OptimizationRegressionTests` 以匹配租约语义和全局唯一任务 ID）。
+- 五轮：真实双进程 5170/5171 + 真实 HTTP + Playwright；R1/R2/R3/R4/R5 全部通过，`failures=[]`。
+- R4：980 请求全部 200，p50/p95/p99 = 61.78 / 2914.85 / 4828.13ms，错误率 0.00%；
+  10 分钟长稳 720/720，p99 755.38ms。
+- 完整性：`duplicateSessionSeq=0`、`duplicateNotificationDedup=0`、后台重复 child=0、
+  过期租约=0；配置版本 v492；SQLite `journal_mode=wal`。
+- R2：配置并发 [200,409]；缓存跨实例 24.52ms；同会话 12 请求 = 11 成功 + 1×409，
+  55 事件/55 唯一 Seq、history=22；20 个后台任务 A/B 各 10、Attempt=1、全部 completed。
+- R3：外部写锁 3s 下 6/6 成功（max 4211ms）；kill B 后重启恢复；租约过期标记 interrupted；
+  6 个排队任务重启后 Attempt=1 完成；事件/通知/后台/租约完整性均为 0 异常。
+- R5：登录、对话、配置页、409 冲突提示、通知、日志分页、主题、320/390/1024/1440、
+  实例 B 同会话访问全部 ok；API 138 会话 = DB 138。
+- 证据：`evidence/multi-instance-five-rounds/`（rounds.json、instance-a/b.log、12 张截图）。
+- 未验证：PostgreSQL/MySQL 真实服务端（apt 镜像网络不可达）、真实厂商模型、多机文件共享。
+- 详见 `docs/multi-instance-write-analysis.md`、`docs/multi-instance-five-round-report.md`。
+
+## 11. 核心缺口修复五轮（2026-12-20，schema v24）
+
+起点 `main@cf2768a`。台账 `docs/core-gap-register-v2.md`；五轮 `docs/core-gap-five-round-report.md`。
+
+### 11.1 构建与单测
+
+| 项 | 结果 |
+| --- | --- |
+| `dotnet build AgentHarness.sln -warnaserror` | 0 警告 0 错误 |
+| `dotnet test tests/AgentHarness.Core.Tests` | 117/117 |
+| `npm run build`（frontend） | 通过 |
+| `dotnet run --project src/AgentHarness.Cli -- --emit-sqlserver-schema` | 35 表 / 35 主键 / 128 默认值 / 66 索引 / 404 描述 |
+
+### 11.2 五轮（真实双实例 5170/5171 + HTTP + Playwright）
+
+| 轮次 | 结果 | 关键断言 |
+| --- | --- | --- |
+| R1 | 12/12 | schema v24、35 表；存储自检 ok；后台重试 200 后 completed/Attempt=2，重复 409；审批自助列出/撤销；DDL 35 表 |
+| R2 | 8/8 | 并发冷启动 admin=1/菜单=91；人为持锁 40s 时 `seed.lock.wait=1`；运行中保存 200 `queued=true`，结束/取消后自动应用 |
+| R3 | 10/10 | 跨实例重试 Attempt=2；租约冲突 409、回收后 200；A 检查点 B 可读；旧事件清零、近期 5 条保留、分支 55→50；回放 200 |
+| R4 | 5/5 | 外部写锁 3s 下 6/6 成功；kill B 重启；租约回收 Attempt=1；挂起配置跨重启应用；integrity 全 0 |
+| R5 | 3/3 | 登录/对话/配置/409 提示/通知/日志/多实例卡片；主题三态持久化；320/390/1024/1440 无横向溢出 |
+
+证据：`evidence/core-gap-five-rounds-20261220-134110/`（`rounds.json`、`logs/instance-*.log`、17 张截图）。
+
+### 11.3 本轮发现并修复的回归
+
+| 问题 | 表现 | 修复 |
+| --- | --- | --- |
+| 并发初始化 meta 竞争 | 双实例冷启动其中一个报 `UNIQUE constraint failed: ah_meta.Key` | `SetMeta` UPDATE→INSERT→冲突再 UPDATE |
+| 启动锁时间类型 | SQLite 读回 DateTime 受时区影响，锁被误判过期 | `ExpiresAt/UpdatedAt` 改为 Unix 毫秒 `long` |
+| 保留清理类型转换 | `Select((DateTimeOffset?)UpdatedAt)` 抛 Invalid cast | 改为实体物化后读属性 |
+
+### 11.4 未验证/环境阻塞
+
+真实厂商模型、PostgreSQL/MySQL、容器/OS 隔离、真实手机、第三方远程 MCP 企业凭据、
+多机共享存储仍未具备，未计为通过。

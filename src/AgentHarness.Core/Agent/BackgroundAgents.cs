@@ -113,6 +113,18 @@ public sealed class BackgroundTaskInfo
 
     public int Depth { get; init; }
 
+    /// <summary>认领/执行次数；租约过期回收时递增，用于审计“是否重复执行”。</summary>
+    public int Attempt { get; set; }
+
+    /// <summary>当前租约持有者实例 ID。</summary>
+    public string? LeaseOwner { get; set; }
+
+    /// <summary>租约到期时间（UTC）。</summary>
+    public DateTimeOffset? LeaseUntil { get; set; }
+
+    /// <summary>最近一次心跳时间（UTC）。</summary>
+    public DateTimeOffset? HeartbeatAt { get; set; }
+
     /// <summary>
     /// 取消原因（见 <see cref="RunTerminationReasons"/>）：user_cancel / parent_cancel /
     /// server_shutdown / timeout；未取消为 null。旧消费者可继续只看 Status。
@@ -147,6 +159,11 @@ public interface IBackgroundAgentHost
 }
 
 /// <summary>
+/// 后台任务重试结果：Found=false 表示任务不存在；Requeued=false 且 Found=true 表示当前状态不可重试。
+/// </summary>
+public sealed record BackgroundRequeueOutcome(bool Requeued, bool Found, string? Status);
+
+/// <summary>
 /// 后台任务持久化：落库任务状态（排队/运行/完成/失败/中断），
 /// 进程重启后仍可查询；运行中的任务在启动时标记为 Interrupted。
 /// </summary>
@@ -154,9 +171,67 @@ public interface IBackgroundTaskStore
 {
     Task<IReadOnlyList<BackgroundTaskInfo>> LoadAsync(CancellationToken cancellationToken = default);
 
+    /// <summary>按 ID 读取持久化任务（其他实例刚插入、本进程缓存尚未加载时使用）。</summary>
+    Task<BackgroundTaskInfo?> GetAsync(string id, CancellationToken cancellationToken = default)
+        => Task.FromResult<BackgroundTaskInfo?>(null);
+
     Task SaveAsync(BackgroundTaskInfo info, CancellationToken cancellationToken = default);
 
     Task DeleteAsync(string id, CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// 原子认领：仅当任务仍为 queued 时把状态改为 running 并写入租约，返回 true 表示本实例获得执行权。
+    /// 默认实现返回 false（内存存储不支持跨实例租约）。
+    /// </summary>
+    Task<bool> TryClaimAsync(
+        string id,
+        string owner,
+        DateTimeOffset now,
+        TimeSpan leaseDuration,
+        CancellationToken cancellationToken = default)
+        => Task.FromResult(false);
+
+    /// <summary>续租：仅租约持有者且任务仍 running 时成功。</summary>
+    Task<bool> RenewLeaseAsync(
+        string id,
+        string owner,
+        DateTimeOffset leaseUntil,
+        CancellationToken cancellationToken = default)
+        => Task.FromResult(false);
+
+    /// <summary>列出可认领的排队任务（不含租约未过期的 running）。</summary>
+    Task<IReadOnlyList<BackgroundTaskInfo>> ListClaimableAsync(
+        DateTimeOffset now,
+        int limit,
+        CancellationToken cancellationToken = default)
+        => Task.FromResult<IReadOnlyList<BackgroundTaskInfo>>([]);
+
+    /// <summary>租约过期回收：把 running 且租约过期的任务标记为 interrupted，绝不重复执行。</summary>
+    Task<int> ReclaimExpiredAsync(
+        DateTimeOffset now,
+        string reason,
+        CancellationToken cancellationToken = default)
+        => Task.FromResult(0);
+
+    /// <summary>
+    /// 显式重试：仅允许把终态（interrupted/failed/timedout/cancelled）任务原子地改回 queued，
+    /// 由调度器重新认领；同一任务重复点击只有第一次成功（条件 UPDATE）。
+    /// </summary>
+    Task<BackgroundRequeueOutcome> TryRequeueAsync(
+        string id,
+        DateTimeOffset now,
+        CancellationToken cancellationToken = default)
+        => Task.FromResult(new BackgroundRequeueOutcome(false, false, null));
+
+    /// <summary>带租约条件的状态回写：非持有者写入返回 false，避免覆盖其他实例的任务。</summary>
+    async Task<bool> UpdateLeasedAsync(
+        BackgroundTaskInfo info,
+        string owner,
+        CancellationToken cancellationToken = default)
+    {
+        await this.SaveAsync(info, cancellationToken).ConfigureAwait(false);
+        return true;
+    }
 }
 
 /// <summary>
@@ -177,7 +252,9 @@ public sealed class BackgroundAgentManager : IBackgroundAgentHost, IAsyncDisposa
     private readonly ConcurrentDictionary<string, BackgroundTaskInfo> _persisted = new(StringComparer.OrdinalIgnoreCase);
     private readonly SemaphoreSlim _gate;
     private readonly CancellationTokenSource _disposeCts = new();
-    private int _counter;
+    private readonly string _instanceId;
+    private readonly TimeSpan _leaseDuration = TimeSpan.FromSeconds(30);
+    private Task? _dispatcher;
     private bool _disposed;
 
     public BackgroundAgentManager(
@@ -193,11 +270,21 @@ public sealed class BackgroundAgentManager : IBackgroundAgentHost, IAsyncDisposa
         this._approvalProvider = approvalProvider;
         this._store = store;
         this._gate = new SemaphoreSlim(Math.Max(1, this._options.MaxConcurrent), Math.Max(1, this._options.MaxConcurrent));
+        this._instanceId = Environment.GetEnvironmentVariable("HARNESS_INSTANCE_ID") is { Length: > 0 } configured
+            ? configured
+            : $"{Environment.MachineName}-{Environment.ProcessId}";
+        if (store is not null)
+        {
+            this._dispatcher = Task.Run(this.DispatchLoopAsync);
+        }
     }
 
     public BackgroundAgentOptions Options => this._options;
 
-    /// <summary>启动时加载持久化任务；仍处于排队/运行的任务标记为中断，并保留结果/错误供查询。</summary>
+    /// <summary>
+    /// 启动时加载持久化任务：不再把其他实例的 running 任务一律标记中断，
+    /// 只回收“租约已过期”的孤儿任务；queued 任务由调度循环原子认领。
+    /// </summary>
     public async Task LoadPersistedAsync(CancellationToken cancellationToken = default)
     {
         if (this._store is null)
@@ -205,31 +292,13 @@ public sealed class BackgroundAgentManager : IBackgroundAgentHost, IAsyncDisposa
             return;
         }
 
+        await this._store.ReclaimExpiredAsync(DateTimeOffset.UtcNow, "租约过期，任务已回收（未重复执行）。", cancellationToken)
+            .ConfigureAwait(false);
+
         IReadOnlyList<BackgroundTaskInfo> rows = await this._store.LoadAsync(cancellationToken).ConfigureAwait(false);
-        int maxId = 0;
         foreach (BackgroundTaskInfo row in rows)
         {
-            if (row.Status is BackgroundTaskStatus.Queued or BackgroundTaskStatus.Running)
-            {
-                row.Status = BackgroundTaskStatus.Interrupted;
-                row.CompletedAt = DateTimeOffset.UtcNow;
-                row.Error = string.IsNullOrWhiteSpace(row.Error)
-                    ? "服务重启，任务已中断；可查看已有输出或重新派生。"
-                    : row.Error;
-                await this._store.SaveAsync(row, cancellationToken).ConfigureAwait(false);
-            }
-
             this._persisted[row.Id] = row;
-            string numeric = row.Id.StartsWith("bg-", StringComparison.OrdinalIgnoreCase) ? row.Id[3..] : string.Empty;
-            if (int.TryParse(numeric, out int value))
-            {
-                maxId = Math.Max(maxId, value);
-            }
-        }
-
-        if (maxId > 0)
-        {
-            this._counter = Math.Max(this._counter, maxId);
         }
     }
 
@@ -242,7 +311,7 @@ public sealed class BackgroundAgentManager : IBackgroundAgentHost, IAsyncDisposa
 
         try
         {
-            await this._store.SaveAsync(info.Snapshot(), cancellationToken).ConfigureAwait(false);
+            await this._store.UpdateLeasedAsync(info.Snapshot(), this._instanceId, cancellationToken).ConfigureAwait(false);
             this._persisted[info.Id] = info.Snapshot();
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
@@ -304,7 +373,8 @@ public sealed class BackgroundAgentManager : IBackgroundAgentHost, IAsyncDisposa
                 $"当前会话的后台任务已达上限（{this._options.MaxTasksPerSession} 个），请等待完成或取消后再派生。");
         }
 
-        string id = "bg-" + Interlocked.Increment(ref this._counter).ToString("D4");
+        // 全局唯一 ID：时间戳 + 随机后缀，避免两个实例同时生成 bg-0001 撞主键。
+        string id = "bg-" + DateTime.UtcNow.ToString("yyyyMMddHHmmssfff") + "-" + Guid.NewGuid().ToString("N")[..6];
         var info = new BackgroundTaskInfo
         {
             Id = id,
@@ -317,21 +387,135 @@ public sealed class BackgroundAgentManager : IBackgroundAgentHost, IAsyncDisposa
             Depth = childDepth,
         };
 
+        // 先落“排队”状态；任何实例都可以认领，进程在启动前退出也不会丢任务。
+        if (this._store is not null)
+        {
+            await this._store.SaveAsync(info.Snapshot(), cancellationToken).ConfigureAwait(false);
+            this._persisted[id] = info.Snapshot();
+        }
+
         var cts = CancellationTokenSource.CreateLinkedTokenSource(this._disposeCts.Token);
         if (this._options.TimeoutSeconds > 0)
         {
             cts.CancelAfter(TimeSpan.FromSeconds(this._options.TimeoutSeconds));
         }
 
-        var state = new BackgroundTaskState(info, cts, this.ResolveApprovalPolicy());
-        this._tasks[id] = state;
-        // 先落“排队”状态，保证进程在任务启动前退出也能在重启后看到并标记中断。
-        await this.PersistAsync(info, cancellationToken).ConfigureAwait(false);
-        state.RunTask = Task.Run(() => this.RunAsync(state), CancellationToken.None);
-        this._logger.Info("background", $"已派生后台任务 {id}（深度 {childDepth}）：{info.Title}");
+        if (await this.TryClaimAsync(info, cts, cancellationToken).ConfigureAwait(false))
+        {
+            this._logger.Info("background", $"已派生并认领后台任务 {id}（深度 {childDepth}）：{info.Title}");
+        }
+        else
+        {
+            cts.Dispose();
+            this._logger.Info("background", $"后台任务 {id} 已入队，等待任意实例认领：{info.Title}");
+        }
 
         return info.Snapshot();
     }
+
+    /// <summary>原子认领并启动任务；返回 false 表示其他实例已先认领。</summary>
+    private async Task<bool> TryClaimAsync(
+        BackgroundTaskInfo info,
+        CancellationTokenSource cts,
+        CancellationToken cancellationToken)
+    {
+        if (this._store is not null)
+        {
+            DateTimeOffset now = DateTimeOffset.UtcNow;
+            bool claimed = await this._store
+                .TryClaimAsync(info.Id, this._instanceId, now, this._leaseDuration, cancellationToken)
+                .ConfigureAwait(false);
+            if (!claimed)
+            {
+                return false;
+            }
+
+            info.Status = BackgroundTaskStatus.Running;
+            info.StartedAt = now;
+            info.LeaseOwner = this._instanceId;
+            info.LeaseUntil = now + this._leaseDuration;
+            info.HeartbeatAt = now;
+            info.Attempt += 1;
+        }
+        else
+        {
+            info.Status = BackgroundTaskStatus.Running;
+            info.StartedAt = DateTimeOffset.UtcNow;
+        }
+
+        var state = new BackgroundTaskState(info, cts, this.ResolveApprovalPolicy());
+        this._tasks[info.Id] = state;
+        this._persisted[info.Id] = info.Snapshot();
+        state.RunTask = Task.Run(() => this.RunAsync(state), CancellationToken.None);
+        return true;
+    }
+
+    /// <summary>后台调度：周期性回收过期租约、认领排队任务。多实例各自运行，认领由条件 UPDATE 保证唯一。</summary>
+    private async Task DispatchLoopAsync()
+    {
+        while (!this._disposed && !this._disposeCts.IsCancellationRequested)
+        {
+            try
+            {
+                await Task.Delay(TimeSpan.FromSeconds(2), this._disposeCts.Token).ConfigureAwait(false);
+                if (this._store is null)
+                {
+                    continue;
+                }
+
+                DateTimeOffset now = DateTimeOffset.UtcNow;
+                int reclaimed = await this._store
+                    .ReclaimExpiredAsync(now, "租约过期，任务已回收（未重复执行）。", this._disposeCts.Token)
+                    .ConfigureAwait(false);
+                if (reclaimed > 0)
+                {
+                    AgentHarness.Core.Diagnostics.HarnessMetrics.Count("background.lease.reclaim", reclaimed);
+                    this._logger.Warn("background", $"回收 {reclaimed} 个租约过期的后台任务（标记 interrupted，不重复执行）。");
+                }
+
+                int active = this._tasks.Values.Count(task =>
+                    task.Info.Status is BackgroundTaskStatus.Queued or BackgroundTaskStatus.Running);
+                int capacity = Math.Max(0, this._options.MaxConcurrent - active);
+                IReadOnlyList<BackgroundTaskInfo> rows = await this._store
+                    .ListClaimableAsync(now, Math.Max(1, capacity), this._disposeCts.Token)
+                    .ConfigureAwait(false);
+                foreach (BackgroundTaskInfo row in rows.Take(capacity))
+                {
+                    if (this._tasks.ContainsKey(row.Id))
+                    {
+                        continue;
+                    }
+
+                    var cts = CancellationTokenSource.CreateLinkedTokenSource(this._disposeCts.Token);
+                    if (this._options.TimeoutSeconds > 0)
+                    {
+                        cts.CancelAfter(TimeSpan.FromSeconds(this._options.TimeoutSeconds));
+                    }
+
+                    if (await this.TryClaimAsync(row, cts, this._disposeCts.Token).ConfigureAwait(false))
+                    {
+                        this._logger.Info("background", $"调度器认领后台任务 {row.Id}：{row.Title}");
+                    }
+                    else
+                    {
+                        cts.Dispose();
+                    }
+                }
+            }
+            catch (OperationCanceledException)
+            {
+                return;
+            }
+            catch (Exception ex)
+            {
+                this._logger.Warn("background", $"后台任务调度循环异常：{ex.Message}");
+            }
+        }
+    }
+
+    /// <summary>是否有排队/运行中的后台任务（配置热重载前检查，避免释放仍被任务使用的运行时）。</summary>
+    public bool AnyRunning => this._tasks.Values.Any(task =>
+        task.Info.Status is BackgroundTaskStatus.Queued or BackgroundTaskStatus.Running);
 
     public IReadOnlyList<BackgroundTaskInfo> List(string? ownerSessionId = null)
     {
@@ -381,6 +565,72 @@ public sealed class BackgroundAgentManager : IBackgroundAgentHost, IAsyncDisposa
         }
 
         return Task.FromResult<BackgroundTaskInfo?>(state.Snapshot());
+    }
+
+    /// <summary>
+    /// 读取任务详情：优先本进程缓存，未命中时回源数据库（其他实例创建的任务）。
+    /// </summary>
+    public async Task<BackgroundTaskInfo?> GetAsync(string id, CancellationToken cancellationToken = default)
+    {
+        BackgroundTaskInfo? local = this.Get(id);
+        if (local is not null || this._store is null || string.IsNullOrWhiteSpace(id))
+        {
+            return local;
+        }
+
+        BackgroundTaskInfo? persisted = await this._store.GetAsync(id, cancellationToken).ConfigureAwait(false);
+        if (persisted is not null)
+        {
+            this._persisted[id] = persisted;
+        }
+
+        return persisted;
+    }
+
+    /// <summary>
+    /// 显式重试终态任务：原子改回 queued，由任意实例的调度器重新认领。
+    /// 重复点击、运行中/排队中的任务都返回不可重试，保证同一 Attempt 至多执行一次。
+    /// </summary>
+    public async Task<BackgroundRequeueOutcome> RetryAsync(string id, CancellationToken cancellationToken = default)
+    {
+        string key = id ?? string.Empty;
+        if (this._tasks.TryGetValue(key, out BackgroundTaskState? state) &&
+            state.Info.Status is BackgroundTaskStatus.Queued or BackgroundTaskStatus.Running)
+        {
+            return new BackgroundRequeueOutcome(false, true, state.Info.Status.ToString().ToLowerInvariant());
+        }
+
+        if (this._store is null)
+        {
+            return new BackgroundRequeueOutcome(
+                false,
+                this._persisted.ContainsKey(key),
+                "store_disabled");
+        }
+
+        BackgroundRequeueOutcome outcome = await this._store
+            .TryRequeueAsync(key, DateTimeOffset.UtcNow, cancellationToken)
+            .ConfigureAwait(false);
+        if (!outcome.Requeued)
+        {
+            return outcome;
+        }
+
+        if (this._persisted.TryGetValue(key, out BackgroundTaskInfo? persisted))
+        {
+            persisted.Status = BackgroundTaskStatus.Queued;
+            persisted.Error = null;
+            persisted.Result = null;
+            persisted.ChildSessionId = null;
+            persisted.CompletedAt = null;
+            persisted.LeaseOwner = null;
+            persisted.LeaseUntil = null;
+            persisted.HeartbeatAt = null;
+        }
+
+        HarnessMetrics.Count("background.retry");
+        this._logger.Info("background", $"后台任务 {key} 已重试入队（Attempt 将在认领时 +1）。");
+        return new BackgroundRequeueOutcome(true, true, "queued");
     }
 
     /// <summary>
@@ -443,12 +693,31 @@ public sealed class BackgroundAgentManager : IBackgroundAgentHost, IAsyncDisposa
     private async Task RunAsync(BackgroundTaskState state)
     {
         BackgroundTaskInfo info = state.Info;
+        // 心跳必须在等待本地并发槽之前启动：否则高并发认领后排队超过租约时长，
+        // 会被其他实例误判为孤儿任务回收。
+        using var heartbeatCts = CancellationTokenSource.CreateLinkedTokenSource(state.Cts.Token, this._disposeCts.Token);
+        Task? heartbeat = this._store is null
+            ? null
+            : Task.Run(() => this.HeartbeatAsync(state, heartbeatCts.Token), CancellationToken.None);
         try
         {
             await this._gate.WaitAsync(state.Cts.Token).ConfigureAwait(false);
         }
         catch (OperationCanceledException)
         {
+            heartbeatCts.Cancel();
+            if (heartbeat is not null)
+            {
+                try
+                {
+                    await heartbeat.ConfigureAwait(false);
+                }
+                catch (OperationCanceledException)
+                {
+                    // 正常停止心跳。
+                }
+            }
+
             await this.GateWaitCancelledAsync(state).ConfigureAwait(false);
             return;
         }
@@ -456,7 +725,7 @@ public sealed class BackgroundAgentManager : IBackgroundAgentHost, IAsyncDisposa
         try
         {
             info.Status = BackgroundTaskStatus.Running;
-            info.StartedAt = DateTimeOffset.UtcNow;
+            info.StartedAt ??= DateTimeOffset.UtcNow;
             await this.PersistAsync(info, state.Cts.Token).ConfigureAwait(false);
 
             AIAgent agent = await this._agentResolver(info.AgentId, state.Cts.Token).ConfigureAwait(false);
@@ -516,8 +785,63 @@ public sealed class BackgroundAgentManager : IBackgroundAgentHost, IAsyncDisposa
         }
         finally
         {
+            heartbeatCts.Cancel();
+            if (heartbeat is not null)
+            {
+                try
+                {
+                    await heartbeat.ConfigureAwait(false);
+                }
+                catch (OperationCanceledException)
+                {
+                    // 正常停止心跳。
+                }
+            }
+
             this._gate.Release();
             this.Trim();
+        }
+    }
+
+    /// <summary>租约心跳：续租失败说明其他实例已回收，本实例立即取消执行，避免双写。</summary>
+    private async Task HeartbeatAsync(BackgroundTaskState state, CancellationToken cancellationToken)
+    {
+        if (this._store is null)
+        {
+            return;
+        }
+
+        TimeSpan interval = TimeSpan.FromSeconds(Math.Max(2, this._leaseDuration.TotalSeconds / 3));
+        while (!cancellationToken.IsCancellationRequested)
+        {
+            try
+            {
+                await Task.Delay(interval, cancellationToken).ConfigureAwait(false);
+                DateTimeOffset now = DateTimeOffset.UtcNow;
+                bool renewed = await this._store
+                    .RenewLeaseAsync(state.Info.Id, this._instanceId, now + this._leaseDuration, cancellationToken)
+                    .ConfigureAwait(false);
+                if (!renewed)
+                {
+                    AgentHarness.Core.Diagnostics.HarnessMetrics.Count("background.lease.lost");
+                    this._logger.Warn("background", $"后台任务 {state.Info.Id} 租约已失效，停止本地执行。");
+                    state.CancelReason ??= RunTerminationReasons.ParentCancel;
+                    state.Cts.Cancel();
+                    return;
+                }
+
+                state.Info.HeartbeatAt = now;
+                state.Info.LeaseUntil = now + this._leaseDuration;
+                state.Info.LeaseOwner = this._instanceId;
+            }
+            catch (OperationCanceledException)
+            {
+                return;
+            }
+            catch (Exception ex)
+            {
+                this._logger.Warn("background", $"后台任务 {state.Info.Id} 心跳失败：{ex.Message}");
+            }
         }
     }
 
@@ -655,6 +979,18 @@ public sealed class BackgroundAgentManager : IBackgroundAgentHost, IAsyncDisposa
         }
 
         this._disposeCts.Cancel();
+
+        if (this._dispatcher is not null)
+        {
+            try
+            {
+                await this._dispatcher.WaitAsync(TimeSpan.FromSeconds(3)).ConfigureAwait(false);
+            }
+            catch (Exception ex) when (ex is TimeoutException or OperationCanceledException)
+            {
+                // 调度循环未及时退出：进程退出即可。
+            }
+        }
 
         try
         {

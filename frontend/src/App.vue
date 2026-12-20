@@ -1319,6 +1319,20 @@ async function cancelBackgroundTask(task: BackgroundTask) {
   }
 }
 
+async function retryBackgroundTask(task: BackgroundTask) {
+  try {
+    await api.retryBackgroundTask(task.id)
+    ElMessage.success('任务已重新入队')
+    await refreshBackgroundTasks()
+  } catch (error) {
+    fail(error)
+  }
+}
+
+function canRetryBackgroundTask(task: BackgroundTask) {
+  return ['interrupted', 'failed', 'timedOut', 'timedout', 'cancelled'].includes(task.status)
+}
+
 function handleEvent(event: string, data: Record<string, any>) {
   lastStreamEventAt = Date.now()
   switch (event) {
@@ -2699,6 +2713,10 @@ function fail(error: unknown) {
           v-if="backgroundTaskDetail && (backgroundTaskDetail.status === 'queued' || backgroundTaskDetail.status === 'running')"
           type="danger" plain @click="cancelBackgroundTask(backgroundTaskDetail)"
         >取消任务</el-button>
+        <el-button
+          v-if="backgroundTaskDetail && canRetryBackgroundTask(backgroundTaskDetail)"
+          type="warning" plain @click="retryBackgroundTask(backgroundTaskDetail)"
+        >重试任务</el-button>
         <el-button type="primary" @click="backgroundTaskDetail = null">关闭</el-button>
       </template>
     </el-dialog>
