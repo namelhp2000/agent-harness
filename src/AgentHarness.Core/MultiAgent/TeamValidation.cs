@@ -54,7 +54,7 @@ public static partial class TeamValidation
 
         if (!Enum.IsDefined(team.Strategy))
         {
-            errors.Add("Strategy 必须是 sequential/parallel/supervisor。");
+            errors.Add("Strategy 必须是 sequential/parallel/supervisor/groupchat/debate。");
         }
 
         if (!Enum.IsDefined(team.FailurePolicy))
@@ -92,6 +92,11 @@ public static partial class TeamValidation
             errors.Add("MaxHandoffs 不能为负数（0 表示不限）。");
         }
 
+        if (team.MaxRounds is < 0 or > TeamLimits.MaxRoundsUpperBound)
+        {
+            errors.Add($"MaxRounds 需在 0-{TeamLimits.MaxRoundsUpperBound} 之间。");
+        }
+
         if (team.MaxRetries is < 0 or > MaxRetriesUpperBound)
         {
             errors.Add($"MaxRetries 需在 0-{MaxRetriesUpperBound} 之间。");
@@ -120,9 +125,26 @@ public static partial class TeamValidation
                 errors.Add($"成员 ID '{member.MemberId}' 重复。");
             }
 
-            if (string.IsNullOrWhiteSpace(member.AgentId))
+            if (string.IsNullOrWhiteSpace(member.AgentId) && string.IsNullOrWhiteSpace(member.TeamId))
             {
-                errors.Add($"成员 '{member.MemberId}' 缺少 AgentId。");
+                errors.Add($"成员 '{member.MemberId}' 必须引用 Agent 或嵌套团队之一。");
+            }
+            else if (!string.IsNullOrWhiteSpace(member.AgentId) && !string.IsNullOrWhiteSpace(member.TeamId))
+            {
+                errors.Add($"成员 '{member.MemberId}' 不能同时引用 Agent 与嵌套团队。");
+            }
+
+            if (!string.IsNullOrWhiteSpace(member.TeamId))
+            {
+                if (!IdPattern().IsMatch(member.TeamId) || member.TeamId.Length > MemberIdMaxLength)
+                {
+                    errors.Add($"成员 '{member.MemberId}' 的嵌套团队 ID '{member.TeamId}' 非法。");
+                }
+
+                if (string.Equals(member.TeamId, team.Id, StringComparison.OrdinalIgnoreCase))
+                {
+                    errors.Add($"成员 '{member.MemberId}' 不能引用团队自身（{team.Id}）。");
+                }
             }
 
             if (string.IsNullOrWhiteSpace(member.Name) || member.Name.Length > 128)
@@ -178,7 +200,78 @@ public static partial class TeamValidation
             errors.Add("顺序编排至少需要一个启用的非监督者成员。");
         }
 
+        if (team.Strategy is TeamStrategy.GroupChat or TeamStrategy.Debate)
+        {
+            int executable = members.Count(member => member.Enabled && member.Role != TeamMemberRole.Supervisor);
+            if (executable < 2)
+            {
+                errors.Add($"{team.Strategy} 策略至少需要两个可执行成员。");
+            }
+
+            if (team.MaxRounds < 1)
+            {
+                errors.Add($"{team.Strategy} 策略的 MaxRounds 至少为 1。");
+            }
+        }
+
+        if (members.Any(member => !string.IsNullOrWhiteSpace(member.TeamId)) && team.MaxDepth < 1)
+        {
+            errors.Add("存在嵌套团队成员时 MaxDepth 至少为 1。");
+        }
+
         return new TeamValidationResult(errors);
+    }
+
+    /// <summary>
+    /// 团队引用图校验：环、缺失团队、重复委派同一团队、超出 MaxDepth。
+    /// <paramref name="graph"/> 由宿主一次性加载（保存/启动前调用）。
+    /// </summary>
+    public static TeamValidationResult ValidateNestedGraph(
+        TeamDefinition root,
+        IReadOnlyDictionary<string, TeamDefinition> graph)
+    {
+        var errors = new List<string>();
+        var path = new List<string> { root.Id };
+        Visit(root, 0, path);
+        return new TeamValidationResult(errors);
+
+        void Visit(TeamDefinition current, int depth, List<string> currentPath)
+        {
+            var referenced = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (TeamMemberDefinition member in current.Members)
+            {
+                if (string.IsNullOrWhiteSpace(member.TeamId))
+                {
+                    continue;
+                }
+
+                string childId = member.TeamId;
+                if (!referenced.Add(childId))
+                {
+                    errors.Add($"团队 '{current.Id}' 重复委派同一个嵌套团队 '{childId}'。");
+                }
+
+                if (currentPath.Contains(childId, StringComparer.OrdinalIgnoreCase))
+                {
+                    errors.Add($"团队引用环：{string.Join(" -> ", currentPath)} -> {childId}。");
+                    continue;
+                }
+
+                if (depth + 1 > current.MaxDepth)
+                {
+                    errors.Add($"团队 '{current.Id}' 的嵌套深度 {depth + 1} 超过 MaxDepth={current.MaxDepth}。");
+                    continue;
+                }
+
+                if (!graph.TryGetValue(childId, out TeamDefinition? child))
+                {
+                    errors.Add($"成员 '{member.MemberId}' 引用的团队 '{childId}' 不存在。");
+                    continue;
+                }
+
+                Visit(child, depth + 1, [.. currentPath, childId]);
+            }
+        }
     }
 
     /// <summary>用运行时能力目录校验成员声明的工具/技能/MCP 是否越权。</summary>
@@ -187,6 +280,12 @@ public static partial class TeamValidation
         var errors = new List<string>();
         foreach (TeamMemberDefinition member in team.Members)
         {
+            if (!string.IsNullOrWhiteSpace(member.TeamId))
+            {
+                // 嵌套团队成员的能力由子团队运行时再收窄，这里不按 Agent 档案校验。
+                continue;
+            }
+
             TeamAgentCapabilities? capabilities = catalog.Resolve(member.AgentId);
             if (capabilities is null)
             {

@@ -37,11 +37,100 @@ public sealed class TeamMemberAgentExecutor : ITeamAgentExecutor
         this._parentAgentId = parentAgentId;
     }
 
+    /// <summary>嵌套团队成员：同步执行子团队，用量与结果回传给父成员。</summary>
+    private async Task<TeamAgentResult> ExecuteNestedAsync(
+        TeamAgentExecutionContext context,
+        TeamAgentResult result,
+        CancellationToken cancellationToken)
+    {
+        int childDepth = context.Depth + 1;
+        if (childDepth > context.Team.MaxDepth)
+        {
+            result.Status = TeamAgentStatus.Failed;
+            result.Error = $"嵌套深度 {childDepth} 超过团队 MaxDepth={context.Team.MaxDepth}。";
+            return result;
+        }
+
+        await this._manager.PersistEventAsync(
+            this._runId,
+            "team_nested_start",
+            new
+            {
+                runId = this._runId,
+                agentRunId = context.AgentRunId,
+                memberId = context.Member.MemberId,
+                childTeamId = context.Member.TeamId,
+                depth = childDepth,
+            },
+            cancellationToken).ConfigureAwait(false);
+
+        TeamRunResult child = await this._manager.RunNestedAsync(
+            context.Member.TeamId!,
+            context.Brief,
+            null,
+            this._runId,
+            string.IsNullOrWhiteSpace(context.Member.AgentId) ? null : context.Member.AgentId,
+            childDepth,
+            this._ownerUserId,
+            context.Budget.RemainingTokens,
+            cancellationToken).ConfigureAwait(false);
+
+        result.ChildTeamRunId = string.IsNullOrWhiteSpace(child.RunId) ? null : child.RunId;
+        result.InputTokens = child.Usage.InputTokens;
+        result.OutputTokens = child.Usage.OutputTokens;
+        result.Status = child.Status switch
+        {
+            TeamRunStatus.Completed => TeamAgentStatus.Completed,
+            TeamRunStatus.Partial => TeamAgentStatus.Completed,
+            TeamRunStatus.Cancelled => TeamAgentStatus.Cancelled,
+            TeamRunStatus.TimedOut => TeamAgentStatus.TimedOut,
+            TeamRunStatus.BudgetExhausted => TeamAgentStatus.BudgetExhausted,
+            TeamRunStatus.Interrupted => TeamAgentStatus.Interrupted,
+            _ => TeamAgentStatus.Failed,
+        };
+        result.Text = string.IsNullOrWhiteSpace(child.Summary)
+            ? string.Join("\n", child.Outputs
+                .Where(item => !string.IsNullOrWhiteSpace(item.Text))
+                .Select(item => $"【{item.MemberId}】{item.Text}"))
+            : child.Summary;
+        if (child.Status == TeamRunStatus.Partial)
+        {
+            result.Error = child.Error ?? "子团队部分成功。";
+        }
+        else if (result.Status == TeamAgentStatus.Failed)
+        {
+            result.Error = child.Error ?? "嵌套团队运行失败。";
+        }
+
+        await this._manager.PersistEventAsync(
+            this._runId,
+            "team_nested_complete",
+            new
+            {
+                runId = this._runId,
+                agentRunId = context.AgentRunId,
+                memberId = context.Member.MemberId,
+                childTeamId = context.Member.TeamId,
+                childRunId = result.ChildTeamRunId,
+                status = child.Status.ToString().ToLowerInvariant(),
+                inputTokens = child.Usage.InputTokens,
+                outputTokens = child.Usage.OutputTokens,
+            },
+            cancellationToken).ConfigureAwait(false);
+
+        return result;
+    }
+
     public async Task<TeamAgentResult> ExecuteAsync(
         TeamAgentExecutionContext context,
         CancellationToken cancellationToken = default)
     {
         TeamAgentResult result = TeamAgentResult.Create(context);
+        if (!string.IsNullOrWhiteSpace(context.Member.TeamId))
+        {
+            return await this.ExecuteNestedAsync(context, result, cancellationToken).ConfigureAwait(false);
+        }
+
         if (!this._state.HasEntry(context.Member.AgentId))
         {
             result.Status = TeamAgentStatus.Failed;

@@ -14,7 +14,7 @@
 | 默认状态 | `Enabled=true`，只定义不自动运行 |
 | 覆盖策略 | 两个种子类均标注 `[IgnoreUpdateSeed]`，missing-only 与 force 都只补缺失，不更新已存在行 |
 
-成员只引用现有内置 agent profile（`default` / `researcher` / `coder`），不复制模型、密钥、工具或 MCP 配置。成员的 `ToolAllow/SkillAllow/McpAllow` 均为 NULL，表示继承 agent 自身能力；保存与运行期仍会做子集校验与执行期边界检查。
+成员只引用现有内置 agent profile（`default` / `researcher` / `coder`），不复制模型、密钥、工具或 MCP 配置。v2 起种子成员显式设置只读 `ToolAllow`（`read_file` / `list_directory` / `search_files` / `grep` / `now`），`SkillAllow/McpAllow` 仍为 NULL 表示继承；保存与运行期仍会做子集校验与执行期边界检查。旧库启动时仅对 `ToolAllowJson` 为空的内置成员补齐，不覆盖用户已配置的收窄。
 
 ## 2. 三套种子
 
@@ -85,6 +85,6 @@
 
 ## 7. 已知边界
 
-- 种子成员继承 agent 全部工具；若真实小模型误调用写工具会进入审批等待，测试时应按任务收窄成员 `toolAllow` 或使用只读 agent。
+- 种子成员默认只读工具；若要演示写工具，请单独复制团队并显式放开，避免小模型进入审批等待。
 - 种子只定义团队，不预创建运行；首次运行仍受预算、审批、租约与权限约束。
 - force 模式对 `[IgnoreUpdateSeed]` 种子只补缺失，不修复被用户修改的种子内容；如需重置应删除该团队后重新种子。

@@ -9,6 +9,8 @@ public enum TeamStrategy
     Sequential,
     Parallel,
     Supervisor,
+    GroupChat,
+    Debate,
 }
 
 /// <summary>失败策略：快速失败会取消其余成员；继续则允许部分成功。</summary>
@@ -74,7 +76,11 @@ public sealed class TeamMemberDefinition
 {
     public required string MemberId { get; init; }
 
-    public required string AgentId { get; init; }
+    /// <summary>引用的 Agent 档案；与 <see cref="TeamId"/> 二选一。</summary>
+    public string AgentId { get; init; } = string.Empty;
+
+    /// <summary>嵌套团队引用；非空时该成员实际执行另一个团队（受 MaxDepth 约束）。</summary>
+    public string? TeamId { get; init; }
 
     public required string Name { get; init; }
 
@@ -123,6 +129,9 @@ public sealed class TeamDefinition
 
     public int MaxHandoffs { get; init; } = 12;
 
+    /// <summary>群聊/辩论的最大轮次（有界，避免无界循环）。</summary>
+    public int MaxRounds { get; init; } = 3;
+
     public int MaxRetries { get; init; }
 
     public string? SupervisorMemberId { get; init; }
@@ -158,7 +167,8 @@ public sealed record TeamBudgetSnapshot(
     int MaxTokens,
     int MaxWallClockSeconds,
     int MaxHandoffs,
-    int MaxRetries)
+    int MaxRetries,
+    int MaxRounds = 0)
 {
     public static TeamBudgetSnapshot From(TeamDefinition team) => new(
         team.MaxMembers,
@@ -167,7 +177,8 @@ public sealed record TeamBudgetSnapshot(
         team.MaxTokens,
         team.MaxWallClockSeconds,
         team.MaxHandoffs,
-        team.MaxRetries);
+        team.MaxRetries,
+        team.MaxRounds);
 }
 
 /// <summary>一次成员执行的上下文（Core 不依赖 Web/DB）。</summary>
@@ -212,6 +223,9 @@ public sealed class TeamAgentResult
     public string? Error { get; set; }
 
     public string? ChildSessionId { get; set; }
+
+    /// <summary>嵌套团队成员的子 TeamRun ID。</summary>
+    public string? ChildTeamRunId { get; set; }
 
     public string? ParentAgentRunId { get; init; }
 
@@ -265,7 +279,8 @@ public sealed record TeamHandoff(
     string Brief,
     TeamHandoffStatus Status,
     DateTimeOffset CreatedAt,
-    DateTimeOffset? CompletedAt = null);
+    DateTimeOffset? CompletedAt = null,
+    string? PayloadJson = null);
 
 /// <summary>用量汇总。</summary>
 public sealed class TeamUsage
@@ -308,7 +323,13 @@ public sealed class TeamRunResult
 }
 
 /// <summary>监督者决策：delegate 或 finish。解析失败时由编排器回退到确定性选择。</summary>
-public sealed record SupervisorDecision(string Action, string? MemberId, string? Reason, string? Brief, string? Summary)
+public sealed record SupervisorDecision(
+    string Action,
+    string? MemberId,
+    string? Reason,
+    string? Brief,
+    string? Summary,
+    string? ContextJson = null)
 {
     public bool IsFinish => string.Equals(this.Action, "finish", StringComparison.OrdinalIgnoreCase);
 }
@@ -352,4 +373,88 @@ public sealed class NullTeamRunObserver : ITeamRunObserver
 
     public Task OnEventAsync(string type, object payload, CancellationToken cancellationToken = default)
         => Task.CompletedTask;
+}
+
+/// <summary>多智能体的硬边界：上下文包、简报与群聊转录都不得无界增长。</summary>
+public static class TeamLimits
+{
+    /// <summary>单次交接简报最大字符数，超出截断并记录事件。</summary>
+    public const int MaxHandoffBriefChars = 8_000;
+
+    /// <summary>结构化上下文包（JSON）最大字符数，超出拒绝交接。</summary>
+    public const int MaxHandoffPayloadChars = 16_000;
+
+    /// <summary>群聊/辩论共享转录的最大字符数，保留最近内容。</summary>
+    public const int MaxTranscriptChars = 6_000;
+
+    /// <summary>群聊/辩论轮次上限。</summary>
+    public const int MaxRoundsUpperBound = 20;
+
+    /// <summary>终止标记：任一发言包含即结束群聊/辩论。</summary>
+    public static readonly string[] TerminationMarkers = ["[[FINAL]]", "FINAL:", "已达成共识", "结论已明确"];
+}
+
+/// <summary>检查点中的成员结果：恢复时用于跳过已完成成员、重建前序上下文。</summary>
+public sealed class TeamCheckpointMember
+{
+    public string MemberId { get; set; } = string.Empty;
+
+    public string AgentRunId { get; set; } = string.Empty;
+
+    public string AgentId { get; set; } = string.Empty;
+
+    public string Status { get; set; } = "completed";
+
+    public string? Text { get; set; }
+
+    public string? Error { get; set; }
+
+    public string? ChildTeamRunId { get; set; }
+
+    public int SortOrder { get; set; }
+
+    public long InputTokens { get; set; }
+
+    public long OutputTokens { get; set; }
+}
+
+/// <summary>群聊/辩论的一条发言。</summary>
+public sealed class TeamCheckpointMessage
+{
+    public string MemberId { get; set; } = string.Empty;
+
+    public string Text { get; set; } = string.Empty;
+}
+
+/// <summary>
+/// 策略检查点：在成员边界持久化，重启后从最近检查点继续。
+/// 已完成成员不会重跑；失败成员允许重试。
+/// </summary>
+public sealed class TeamCheckpointState
+{
+    public string Strategy { get; set; } = "sequential";
+
+    public int Round { get; set; }
+
+    public DateTimeOffset StartedAt { get; set; } = DateTimeOffset.UtcNow;
+
+    public int AgentRuns { get; set; }
+
+    public int Handoffs { get; set; }
+
+    public long InputTokens { get; set; }
+
+    public long OutputTokens { get; set; }
+
+    public List<TeamCheckpointMember> Members { get; set; } = [];
+
+    public List<TeamCheckpointMessage> Transcript { get; set; } = [];
+
+    public List<string> UsedMembers { get; set; } = [];
+}
+
+/// <summary>检查点写入端：Web 层落库，Core 不依赖数据库。</summary>
+public interface ITeamCheckpointSink
+{
+    Task SaveAsync(TeamCheckpointState state, CancellationToken cancellationToken = default);
 }

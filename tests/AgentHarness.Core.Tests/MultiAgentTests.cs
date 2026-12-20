@@ -572,11 +572,10 @@ public sealed class MultiAgentTests
         {
             TeamMemberDefinition from = context.Team.Members[0];
             TeamMemberDefinition to = context.Team.Members[1];
-            Assert.True(await context.RegisterHandoffAsync(from, to, "1", "brief"));
-            Assert.True(await context.RegisterHandoffAsync(from, to, "2", "brief"));
-            Assert.True(await context.RegisterHandoffAsync(from, to, "3", "brief"));
-            Assert.False(await context.RegisterHandoffAsync(from, to, "4", "brief"));
-            Assert.False(await context.RegisterHandoffAsync(to, to, "self", "brief"));
+            Assert.NotNull(await context.RegisterHandoffAsync(from, to, "1", "brief"));
+            // 同一目标重复委派会被拒绝（重复目标优先于交接环判定）。
+            Assert.Null(await context.RegisterHandoffAsync(from, to, "2", "brief"));
+            Assert.Null(await context.RegisterHandoffAsync(to, to, "self", "brief"));
         }
         finally
         {
@@ -617,6 +616,256 @@ public sealed class MultiAgentTests
         Assert.Equal(TeamRunStatus.Completed, result.Status);
         Assert.Equal(3, attempts);
     }
+
+    [Fact]
+    public async Task GroupChat_TerminatesOnMarkerWithinBoundedRounds()
+    {
+        var executor = new FakeExecutor((context, _) => Task.FromResult(
+            Completed(context, context.Member.MemberId == "a" ? "结论已明确：采用方案 A" : "补充观点")));
+        TeamDefinition team = new()
+        {
+            Id = "team-chat",
+            Name = "群聊",
+            Strategy = TeamStrategy.GroupChat,
+            FailurePolicy = TeamFailurePolicy.Continue,
+            MaxMembers = 4,
+            MaxConcurrency = 1,
+            MaxDepth = 1,
+            MaxTokens = 10_000,
+            MaxWallClockSeconds = 30,
+            MaxHandoffs = 0,
+            MaxRounds = 5,
+            Enabled = true,
+            Members = [Member("a", sort: 0), Member("b", sort: 10)],
+        };
+
+        using var control = new TeamRunControl();
+        TeamRunResult result = await new TeamOrchestrator().RunAsync(
+            team, "tr-chat", "讨论方案", null, executor, NullTeamRunObserver.Instance, control);
+
+        Assert.Equal(TeamRunStatus.Completed, result.Status);
+        Assert.Single(executor.Started);
+        Assert.Contains("方案 A", result.Summary, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task GroupChat_StopsAfterTwoInvalidSpeeches()
+    {
+        var executor = new FakeExecutor((context, _) => Task.FromResult(Completed(context, "   ")));
+        TeamDefinition team = new()
+        {
+            Id = "team-chat",
+            Name = "群聊",
+            Strategy = TeamStrategy.GroupChat,
+            FailurePolicy = TeamFailurePolicy.Continue,
+            MaxMembers = 4,
+            MaxConcurrency = 1,
+            MaxDepth = 1,
+            MaxTokens = 10_000,
+            MaxWallClockSeconds = 30,
+            MaxHandoffs = 0,
+            MaxRounds = 4,
+            MaxRetries = 0,
+            Enabled = true,
+            Members = [Member("a", sort: 0), Member("b", sort: 10)],
+        };
+
+        using var control = new TeamRunControl();
+        TeamRunResult result = await new TeamOrchestrator().RunAsync(
+            team, "tr-chat", "讨论方案", null, executor, NullTeamRunObserver.Instance, control);
+
+        Assert.Equal(TeamRunStatus.Partial, result.Status);
+        Assert.Contains("无效发言", result.Error, StringComparison.Ordinal);
+        Assert.Equal(2, executor.Started.Count);
+    }
+
+    [Fact]
+    public async Task Debate_AlternatesSidesThenJudgeSummarizes()
+    {
+        var executor = new FakeExecutor((context, _) => Task.FromResult(
+            context.Member.Role == TeamMemberRole.Reviewer
+                ? Completed(context, "最终裁决 [[FINAL]]")
+                : Completed(context, "发言-" + context.Member.MemberId)));
+        TeamDefinition team = new()
+        {
+            Id = "team-debate",
+            Name = "辩论",
+            Strategy = TeamStrategy.Debate,
+            FailurePolicy = TeamFailurePolicy.Continue,
+            MaxMembers = 4,
+            MaxConcurrency = 1,
+            MaxDepth = 1,
+            MaxTokens = 10_000,
+            MaxWallClockSeconds = 30,
+            MaxHandoffs = 0,
+            MaxRounds = 2,
+            Enabled = true,
+            Members = [Member("a", sort: 0), Member("b", sort: 10), Member("judge", "reviewer", sort: 20)],
+        };
+
+        using var control = new TeamRunControl();
+        TeamRunResult result = await new TeamOrchestrator().RunAsync(
+            team, "tr-debate", "辩论方案", null, executor, NullTeamRunObserver.Instance, control);
+
+        Assert.Equal(TeamRunStatus.Completed, result.Status);
+        Assert.Equal(new[] { "a", "b", "judge" }, executor.Started);
+        Assert.Contains("最终裁决", result.Summary, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task Resume_SkipsCompletedMembersAndRestoresPriorResults()
+    {
+        TeamDefinition team = Team(
+            TeamStrategy.Sequential,
+            Member("a", sort: 0),
+            Member("b", sort: 10),
+            Member("c", sort: 20));
+        var restored = new TeamCheckpointState
+        {
+            Strategy = "sequential",
+            StartedAt = DateTimeOffset.UtcNow,
+            AgentRuns = 1,
+            InputTokens = 10,
+            OutputTokens = 10,
+            Members =
+            [
+                new TeamCheckpointMember
+                {
+                    MemberId = "a",
+                    AgentRunId = "ar-resume-01",
+                    AgentId = "agent-a",
+                    Status = "completed",
+                    Text = "done-a",
+                    SortOrder = 0,
+                },
+            ],
+        };
+        var executor = new FakeExecutor((context, _) => Task.FromResult(Completed(context, "done-" + context.Member.MemberId)));
+        using var control = new TeamRunControl();
+
+        TeamRunResult result = await new TeamOrchestrator().RunAsync(
+            team,
+            "tr-resume",
+            "恢复",
+            null,
+            executor,
+            NullTeamRunObserver.Instance,
+            control,
+            CancellationToken.None,
+            restored,
+            checkpointSink: null,
+            depth: 0);
+
+        Assert.Equal(TeamRunStatus.Completed, result.Status);
+        Assert.Equal(new[] { "b", "c" }, executor.Started);
+        Assert.Equal(3, result.Outputs.Count);
+        Assert.Contains(result.Outputs, item => item.MemberId == "a" && item.Text == "done-a");
+    }
+
+    [Fact]
+    public async Task Handoff_RejectsSelfAndOversizedPayloadThenTruncatesBrief()
+    {
+        TeamDefinition team = Team(
+            TeamStrategy.Supervisor,
+            Member("lead", "supervisor", sort: 0),
+            Member("worker", sort: 10));
+        var context = new TeamExecutionContext(
+            team,
+            "tr-handoff",
+            "handoff",
+            null,
+            new FakeExecutor((ctx, _) => Task.FromResult(Completed(ctx, "ok"))),
+            NullTeamRunObserver.Instance,
+            new TeamRunControl());
+        try
+        {
+            TeamMemberDefinition lead = team.Members[0];
+            TeamMemberDefinition worker = team.Members[1];
+            Assert.Null(await context.RegisterHandoffAsync(lead, lead, "self", "brief"));
+            Assert.Null(await context.RegisterHandoffAsync(
+                lead,
+                worker,
+                "too-large",
+                new string('x', 9_000),
+                new string('y', TeamLimits.MaxHandoffPayloadChars + 1)));
+            TeamHandoff? handoff = await context.RegisterHandoffAsync(lead, worker, "long", new string('x', 9_000));
+            Assert.NotNull(handoff);
+            Assert.Equal(TeamHandoffStatus.Pending, handoff!.Status);
+            Assert.True(handoff.Brief.Length <= TeamLimits.MaxHandoffBriefChars + 1);
+        }
+        finally
+        {
+            context.Control.Dispose();
+        }
+    }
+
+    [Fact]
+    public void NestedGraph_DetectsCycleDuplicateAndDepth()
+    {
+        TeamDefinition cycleA = new()
+        {
+            Id = "team-a",
+            Name = "A",
+            MaxDepth = 2,
+            Members = [NestedMember("nested-b", "team-b")],
+        };
+        TeamDefinition cycleB = new()
+        {
+            Id = "team-b",
+            Name = "B",
+            MaxDepth = 2,
+            Members = [NestedMember("nested-a", "team-a")],
+        };
+        var graph = new Dictionary<string, TeamDefinition>(StringComparer.OrdinalIgnoreCase)
+        {
+            ["team-a"] = cycleA,
+            ["team-b"] = cycleB,
+        };
+
+        TeamValidationResult cycle = TeamValidation.ValidateNestedGraph(cycleA, graph);
+        Assert.Contains(cycle.Errors, error => error.Contains("引用环", StringComparison.Ordinal));
+
+        TeamDefinition duplicate = new()
+        {
+            Id = "team-dup",
+            Name = "Dup",
+            MaxDepth = 2,
+            Members = [NestedMember("n1", "team-b"), NestedMember("n2", "team-b")],
+        };
+        var duplicateGraph = new Dictionary<string, TeamDefinition>(StringComparer.OrdinalIgnoreCase)
+        {
+            ["team-dup"] = duplicate,
+            ["team-b"] = cycleB,
+        };
+        Assert.Contains(
+            TeamValidation.ValidateNestedGraph(duplicate, duplicateGraph).Errors,
+            error => error.Contains("重复委派", StringComparison.Ordinal));
+
+        TeamDefinition shallow = new()
+        {
+            Id = "team-shallow",
+            Name = "Shallow",
+            MaxDepth = 0,
+            Members = [NestedMember("n1", "team-b")],
+        };
+        Assert.Contains(TeamValidation.Validate(shallow).Errors, error => error.Contains("MaxDepth", StringComparison.Ordinal));
+        Assert.Contains(
+            TeamValidation.ValidateNestedGraph(shallow, new Dictionary<string, TeamDefinition>(StringComparer.OrdinalIgnoreCase)
+            {
+                ["team-shallow"] = shallow,
+                ["team-b"] = cycleB,
+            }).Errors,
+            error => error.Contains("嵌套深度", StringComparison.Ordinal));
+    }
+
+    private static TeamMemberDefinition NestedMember(string memberId, string teamId) => new()
+    {
+        MemberId = memberId,
+        TeamId = teamId,
+        Name = memberId,
+        Role = TeamMemberRole.Worker,
+        SortOrder = 0,
+    };
 
     private static TeamAgentResult Completed(TeamAgentExecutionContext context, string text, int tokens = 5)
     {

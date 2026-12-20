@@ -1120,6 +1120,7 @@ export interface AdminParameterPage {
 export interface TeamMemberDto {
   memberId: string
   agentId: string
+  teamId?: string | null
   name: string
   role: 'lead' | 'worker' | 'supervisor' | 'reviewer'
   sortOrder: number
@@ -1143,6 +1144,9 @@ export interface TeamRunSummary {
   summary?: string | null
   ownerUserId?: string | null
   createdBy?: string | null
+  parentRunId?: string | null
+  depth?: number
+  resumeFromCheckpoint?: boolean
   agentCount: number
   completedCount: number
   failedCount: number
@@ -1167,6 +1171,7 @@ export interface TeamDto {
   maxTokens: number
   maxWallClockSeconds: number
   maxHandoffs: number
+  maxRounds: number
   maxRetries: number
   supervisorMemberId?: string | null
   enabled: boolean
@@ -1208,6 +1213,7 @@ export interface TeamHandoffDto {
   toMemberId: string
   reason?: string | null
   brief?: string | null
+  payloadJson?: string | null
   status: string
   createdAt: string
 }
@@ -1225,10 +1231,11 @@ export interface TeamArtifactDto {
 
 export interface TeamRunDetail {
   run: TeamRunSummary
-  budget?: { maxMembers: number; maxConcurrency: number; maxDepth: number; maxTokens: number; maxWallClockSeconds: number; maxHandoffs: number; maxRetries: number } | null
+  budget?: { maxMembers: number; maxConcurrency: number; maxDepth: number; maxTokens: number; maxWallClockSeconds: number; maxHandoffs: number; maxRounds?: number; maxRetries: number } | null
   usage: { agentRuns: number; handoffs: number; inputTokens: number; outputTokens: number; wallClockMs: number; totalTokens: number }
   agents: TeamAgentRunDto[]
   handoffs: TeamHandoffDto[]
   artifacts: TeamArtifactDto[]
   result?: any
+  hasCheckpoint?: boolean
 }

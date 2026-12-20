@@ -21,6 +21,7 @@ public static class TeamContracts
         {
             MemberId = entity.MemberId,
             AgentId = entity.AgentId,
+            TeamId = entity.NestedTeamId,
             Name = entity.Name,
             Role = entity.Role,
             SortOrder = entity.SortOrder,
@@ -49,6 +50,7 @@ public static class TeamContracts
             MaxTokens = entity.MaxTokens,
             MaxWallClockSeconds = entity.MaxWallClockSeconds,
             MaxHandoffs = entity.MaxHandoffs,
+            MaxRounds = entity.MaxRounds,
             MaxRetries = entity.MaxRetries,
             SupervisorMemberId = entity.SupervisorMemberId,
             Enabled = entity.Enabled,
@@ -62,6 +64,7 @@ public static class TeamContracts
         {
             MemberId = entity.MemberId,
             AgentId = entity.AgentId,
+            TeamId = entity.NestedTeamId,
             Name = entity.Name,
             Role = ParseRole(entity.Role),
             SortOrder = entity.SortOrder,
@@ -90,6 +93,7 @@ public static class TeamContracts
             MaxTokens = team.MaxTokens,
             MaxWallClockSeconds = team.MaxWallClockSeconds,
             MaxHandoffs = team.MaxHandoffs,
+            MaxRounds = team.MaxRounds,
             MaxRetries = team.MaxRetries,
             SupervisorMemberId = string.IsNullOrWhiteSpace(team.SupervisorMemberId) ? null : team.SupervisorMemberId,
             Enabled = team.Enabled,
@@ -108,6 +112,7 @@ public static class TeamContracts
             TeamId = team.Id,
             MemberId = member.MemberId,
             AgentId = member.AgentId,
+            NestedTeamId = member.TeamId,
             Name = member.Name.Trim(),
             Role = ToWire(member.Role),
             SortOrder = member.SortOrder,
@@ -145,6 +150,8 @@ public static class TeamContracts
     {
         TeamStrategy.Parallel => "parallel",
         TeamStrategy.Supervisor => "supervisor",
+        TeamStrategy.GroupChat => "groupchat",
+        TeamStrategy.Debate => "debate",
         _ => "sequential",
     };
 
@@ -195,6 +202,8 @@ public static class TeamContracts
         {
             "parallel" => TeamStrategy.Parallel,
             "supervisor" => TeamStrategy.Supervisor,
+            "groupchat" or "group_chat" or "group-chat" => TeamStrategy.GroupChat,
+            "debate" => TeamStrategy.Debate,
             _ => TeamStrategy.Sequential,
         };
 
@@ -213,6 +222,9 @@ public sealed class TeamMemberDto
     public string MemberId { get; set; } = string.Empty;
 
     public string AgentId { get; set; } = string.Empty;
+
+    /// <summary>嵌套团队 ID；非空时该成员执行另一个团队。</summary>
+    public string? TeamId { get; set; }
 
     public string Name { get; set; } = string.Empty;
 
@@ -257,6 +269,8 @@ public sealed class TeamDto
 
     public int MaxHandoffs { get; set; }
 
+    public int MaxRounds { get; set; }
+
     public int MaxRetries { get; set; }
 
     public string? SupervisorMemberId { get; set; }
@@ -294,6 +308,7 @@ public sealed class TeamDto
             MaxTokens = entity.MaxTokens,
             MaxWallClockSeconds = entity.MaxWallClockSeconds,
             MaxHandoffs = entity.MaxHandoffs,
+            MaxRounds = entity.MaxRounds,
             MaxRetries = entity.MaxRetries,
             SupervisorMemberId = entity.SupervisorMemberId,
             Enabled = entity.Enabled,
@@ -332,6 +347,8 @@ public sealed class TeamUpsertRequest
     public int? MaxWallClockSeconds { get; set; }
 
     public int? MaxHandoffs { get; set; }
+
+    public int? MaxRounds { get; set; }
 
     public int? MaxRetries { get; set; }
 
@@ -380,6 +397,12 @@ public sealed class TeamRunSummaryDto
     public string? OwnerUserId { get; set; }
 
     public string? CreatedBy { get; set; }
+
+    public string? ParentRunId { get; set; }
+
+    public int Depth { get; set; }
+
+    public bool ResumeFromCheckpoint { get; set; }
 
     public int AgentCount { get; set; }
 
@@ -434,6 +457,9 @@ public sealed class TeamRunSummaryDto
             Summary = null,
             OwnerUserId = entity.OwnerUserId,
             CreatedBy = entity.CreatedBy,
+            ParentRunId = entity.ParentRunId,
+            Depth = entity.Depth,
+            ResumeFromCheckpoint = entity.ResumeFromCheckpoint,
             AgentCount = agentCount,
             CompletedCount = completed,
             FailedCount = failed,
@@ -465,6 +491,9 @@ public sealed class TeamRunDetailDto
     public IReadOnlyList<TeamArtifactDto> Artifacts { get; set; } = [];
 
     public TeamRunResult? Result { get; set; }
+
+    /// <summary>是否存在可恢复检查点。</summary>
+    public bool HasCheckpoint { get; set; }
 }
 
 public sealed class TeamAgentRunDto
@@ -543,6 +572,8 @@ public sealed class TeamHandoffDto
 
     public string? Brief { get; set; }
 
+    public string? PayloadJson { get; set; }
+
     public string Status { get; set; } = string.Empty;
 
     public DateTime CreatedAt { get; set; }
@@ -554,6 +585,7 @@ public sealed class TeamHandoffDto
         ToMemberId = entity.ToMemberId,
         Reason = entity.Reason,
         Brief = entity.Brief,
+        PayloadJson = entity.PayloadJson,
         Status = entity.Status,
         CreatedAt = entity.CreatedAt,
     };

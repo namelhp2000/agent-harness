@@ -24,7 +24,7 @@ public sealed record TransactionProbeResult(bool RolledBack, bool Committed, int
 /// </summary>
 public sealed class HarnessDatabase : IDisposable
 {
-    public const int SchemaVersion = 25;
+    public const int SchemaVersion = 26;
 
     private static readonly Regex PasswordPattern = new(
         @"(?i)\b(password|pwd)\s*=\s*[^;]*",
@@ -198,7 +198,8 @@ public sealed class HarnessDatabase : IDisposable
             typeof(TeamAgentRunEntity),
             typeof(TeamHandoffEntity),
             typeof(TeamArtifactEntity),
-            typeof(TeamRunEventEntity));
+            typeof(TeamRunEventEntity),
+            typeof(TeamCheckpointEntity));
 
         // SQL Server：TEXT 为旧类型且不支持中文/默认值/索引，启动时统一升级为 nvarchar(max)。
         this.ApplySqlServerTextCompatibility();
@@ -323,6 +324,12 @@ public sealed class HarnessDatabase : IDisposable
         if (previousVersion < 25)
         {
             this.Log?.Invoke("数据库已升级到 schema v25：多智能体团队与运行表已就绪。");
+        }
+
+        // v26：群聊/辩论轮次、嵌套团队、检查点与运行恢复字段上线；旧行保持默认值。
+        if (previousVersion < 26)
+        {
+            this.Log?.Invoke("数据库已升级到 schema v26：多智能体支持群聊/辩论、嵌套团队与检查点恢复。");
         }
 
         this.SetMeta("schema.version", SchemaVersion.ToString());

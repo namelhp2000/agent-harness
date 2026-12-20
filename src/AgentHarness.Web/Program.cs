@@ -14,6 +14,7 @@ using AgentHarness.Hosting;
 using AgentHarness.Hosting.Logging;
 using AgentHarness.Hosting.Notifications;
 using AgentHarness.Hosting.Seed;
+using AgentHarness.Hosting.Seed.Seeds;
 using AgentHarness.Hosting.Security;
 using AgentHarness.Web;
 using AgentHarness.Web.Logging;
@@ -42,6 +43,12 @@ try
         if (!seedReport.Executed)
         {
             logger.Info("seed", "启动种子已跳过：" + seedReport.SkippedReason);
+        }
+
+        int repaired = await DemoTeamSeedRepair.ApplyAsync(database);
+        if (repaired > 0)
+        {
+            logger.Info("seed", $"已为 {repaired} 个内置团队成员补齐只读 toolAllow。");
         }
 
         await DatabaseConfigStore.ApplyAsync(database, config, repoRoot);

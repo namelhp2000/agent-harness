@@ -796,3 +796,28 @@ python3 scripts/e2e_full_chain.py --base http://localhost:5170
 | UI | 1440/1024/390/320、亮暗、键盘；无横向溢出、无控制台错误 |
 
 运行可见范围已确认（保持现状）：viewer 只能查看本人发起的团队运行。
+
+### 27.7 多智能体 v2：能力补齐与故障修复（2026-12-20）
+
+| 项 | 结果 |
+| --- | --- |
+| 群聊/辩论 | `MaxRounds` 1-20、按 SortOrder 轮转、辩论两方+评审、终止标记只看末行、连续无效发言 partial |
+| 嵌套团队 | 成员 `teamId`；定义期团队环/自引用/重复委派/超深；运行期 MaxDepth；子团队独立 TeamRun、父预算封顶、usage 回传 |
+| 检查点恢复 | `ah_team_run_checkpoints`；成员/轮次边界；租约过期有检查点自动续跑、无检查点 interrupted；`/recover`；已完成成员不重跑 |
+| handoff | Pending/Accepted/Completed/Rejected；结构化 payload；brief 8000 截断；payload 16000 拒绝；自交/监督者回流/重复目标/环拒绝 |
+| 种子 | 三套种子显式只读 `toolAllow`（5 个共有工具）；旧库仅补空值，不覆盖用户收窄 |
+| 事件 | 里程碑全部落 `ah_team_run_events`；SSE afterSeq 跨实例续传；delta 仍本实例 |
+| 五轮 | 82/82；UI 17/17；修复后连续两次全量通过 |
+| 构建/单测 | 0 警告 0 错误；148/148 |
+| 真实模型 | Ollama 环境阻塞，真实调用 0；Mock + 慢速桩单独统计 |
+
+故障与修复：
+
+| 问题 | 修复 |
+| --- | --- |
+| 种子只读工具含 default 未注册工具，监督者失败 | 收窄为 read_file/list_directory/search_files/grep/now |
+| Mock 回显简报 `[[FINAL]]` 导致辩论首轮终止 | 终止标记只匹配最后一行 |
+| 辩论评审无 `team_message` | 评审后补发事件 |
+| `[SugarTable]` 并入 XML 注释，事件落到 `TeamRunEventEntity` | 恢复注释换行，表名回到 `ah_team_run_events` |
+| `TeamRepository.UpdateAsync` 漏写 `MaxRounds` | 补齐更新列 |
+| 乐观锁测试用 `version-1` 在 Version=0 时无效 | 测试改用 `version+1`，服务端行为不变 |

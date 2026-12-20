@@ -25,9 +25,10 @@ public sealed class TeamBudgetTracker
     private long _outputTokens;
     private string? _stopReason;
 
-    public TeamBudgetTracker(TeamBudgetSnapshot budget)
+    public TeamBudgetTracker(TeamBudgetSnapshot budget, DateTimeOffset? startedAt = null)
     {
         this.Budget = budget;
+        this._startedAt = startedAt ?? DateTimeOffset.UtcNow;
         this.Deadline = budget.MaxWallClockSeconds > 0
             ? this._startedAt.AddSeconds(budget.MaxWallClockSeconds)
             : (DateTimeOffset?)null;
@@ -84,6 +85,35 @@ public sealed class TeamBudgetTracker
 
             TimeSpan remaining = deadline - DateTimeOffset.UtcNow;
             return remaining < TimeSpan.Zero ? TimeSpan.Zero : remaining;
+        }
+    }
+
+    /// <summary>剩余 token 预算；未配置上限时为 null。嵌套团队用它约束子团队预算。</summary>
+    public long? RemainingTokens
+    {
+        get
+        {
+            lock (this._gate)
+            {
+                if (this.Budget.MaxTokens <= 0)
+                {
+                    return null;
+                }
+
+                return Math.Max(0, this.Budget.MaxTokens - (this._inputTokens + this._outputTokens));
+            }
+        }
+    }
+
+    /// <summary>从检查点恢复用量计数；不重算墙钟起点（由调用方传入）。</summary>
+    public void RestoreUsage(int agentRuns, int handoffs, long inputTokens, long outputTokens)
+    {
+        lock (this._gate)
+        {
+            this._agentRuns = Math.Max(this._agentRuns, agentRuns);
+            this._handoffs = Math.Max(this._handoffs, handoffs);
+            this._inputTokens = Math.Max(this._inputTokens, inputTokens);
+            this._outputTokens = Math.Max(this._outputTokens, outputTokens);
         }
     }
 

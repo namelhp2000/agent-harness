@@ -54,13 +54,14 @@ public sealed class TeamRunManager : IAsyncDisposable
         this._stopping = stoppingToken;
         try
         {
-            IReadOnlyList<string> reclaimed = await this._runs.ReclaimExpiredAsync(DateTime.UtcNow).ConfigureAwait(false);
-            IReadOnlyList<string> paused = await this._runs.ReclaimOrphanPausedAsync(DateTime.UtcNow).ConfigureAwait(false);
+            TeamReclaimOutcome reclaimed = await this._runs.ReclaimExpiredAsync(DateTime.UtcNow).ConfigureAwait(false);
+            TeamReclaimOutcome paused = await this._runs.ReclaimOrphanPausedAsync(DateTime.UtcNow).ConfigureAwait(false);
             if (reclaimed.Count + paused.Count > 0)
             {
-                this._logger.Warn("team", $"启动恢复：{reclaimed.Count} 个过期运行标记 interrupted，{paused.Count} 个暂停运行标记 interrupted。");
-                await this.PublishInterruptedAsync(reclaimed, "运行所在实例离线，租约过期。").ConfigureAwait(false);
-                await this.PublishInterruptedAsync(paused, "运行已暂停且所在实例离线。").ConfigureAwait(false);
+                this._logger.Warn("team", $"启动恢复：{reclaimed.Interrupted.Count + paused.Interrupted.Count} 个运行标记 interrupted，{reclaimed.Requeued.Count + paused.Requeued.Count} 个从检查点重新排队。");
+                await this.PublishInterruptedAsync(reclaimed.Interrupted, "运行所在实例离线，租约过期。").ConfigureAwait(false);
+                await this.PublishInterruptedAsync(paused.Interrupted, "运行已暂停且所在实例离线。").ConfigureAwait(false);
+                await this.PublishRecoveredAsync(reclaimed.Requeued.Concat(paused.Requeued).ToList()).ConfigureAwait(false);
             }
 
             IReadOnlyList<TeamRunEntity> queued = await this._runs.ListByStatusAsync("queued").ConfigureAwait(false);
@@ -102,13 +103,19 @@ public sealed class TeamRunManager : IAsyncDisposable
 
             try
             {
-                IReadOnlyList<string> reclaimed = await this._runs.ReclaimExpiredAsync(DateTime.UtcNow).ConfigureAwait(false);
-                IReadOnlyList<string> paused = await this._runs.ReclaimOrphanPausedAsync(DateTime.UtcNow).ConfigureAwait(false);
+                TeamReclaimOutcome reclaimed = await this._runs.ReclaimExpiredAsync(DateTime.UtcNow).ConfigureAwait(false);
+                TeamReclaimOutcome paused = await this._runs.ReclaimOrphanPausedAsync(DateTime.UtcNow).ConfigureAwait(false);
                 if (reclaimed.Count + paused.Count > 0)
                 {
-                    this._logger.Warn("team", $"租约回收：{reclaimed.Count} 个过期运行标记 interrupted，{paused.Count} 个暂停运行标记 interrupted。");
-                    await this.PublishInterruptedAsync(reclaimed, "运行所在实例离线，租约过期。").ConfigureAwait(false);
-                    await this.PublishInterruptedAsync(paused, "运行已暂停且所在实例离线。").ConfigureAwait(false);
+                    this._logger.Warn("team", $"租约回收：{reclaimed.Interrupted.Count + paused.Interrupted.Count} 个运行标记 interrupted，{reclaimed.Requeued.Count + paused.Requeued.Count} 个从检查点重新排队。");
+                    await this.PublishInterruptedAsync(reclaimed.Interrupted, "运行所在实例离线，租约过期。").ConfigureAwait(false);
+                    await this.PublishInterruptedAsync(paused.Interrupted, "运行已暂停且所在实例离线。").ConfigureAwait(false);
+                    IReadOnlyList<string> requeued = reclaimed.Requeued.Concat(paused.Requeued).ToList();
+                    await this.PublishRecoveredAsync(requeued).ConfigureAwait(false);
+                    foreach (string runId in requeued)
+                    {
+                        _ = Task.Run(() => this.DispatchAsync(runId), CancellationToken.None);
+                    }
                 }
 
                 IReadOnlyList<TeamRunEntity> queued = await this._runs.ListByStatusAsync("queued").ConfigureAwait(false);
@@ -347,6 +354,19 @@ public sealed class TeamRunManager : IAsyncDisposable
         }
     }
 
+    /// <summary>从检查点重新排队后补发事件，便于客户端区分“明确失败”和“将恢复”。</summary>
+    private async Task PublishRecoveredAsync(IReadOnlyList<string> runIds)
+    {
+        foreach (string runId in runIds)
+        {
+            await this.PersistEventAsync(
+                runId,
+                "team_run_recovered",
+                new { runId, resumedFromCheckpoint = true },
+                CancellationToken.None).ConfigureAwait(false);
+        }
+    }
+
     internal async Task SaveArtifactAsync(
         string runId,
         string? agentRunId,
@@ -402,27 +422,87 @@ public sealed class TeamRunManager : IAsyncDisposable
         TeamDefinition? team = TeamContracts.DeserializeDefinition(run.TeamSnapshotJson);
         if (team is null)
         {
-            await this._runs.CompleteAsync(
-                runId,
-                this._instanceId,
-                "failed",
-                null,
-                null,
-                "团队定义快照缺失或损坏，运行已明确失败。",
-                "invalid_snapshot",
-                DateTime.UtcNow).ConfigureAwait(false);
-            await this.PersistEventAsync(runId, "run_complete", new { runId, status = "failed", error = "团队定义快照缺失或损坏。" })
-                .ConfigureAwait(false);
+            await this.FailWithoutTeamAsync(runId, "团队定义快照缺失或损坏，运行已明确失败。", "invalid_snapshot").ConfigureAwait(false);
             return;
         }
 
-        using var control = new TeamRunControl(this._stopping);
+        await this.ExecuteClaimedAsync(run, team, this._stopping).ConfigureAwait(false);
+    }
+
+    private async Task FailWithoutTeamAsync(string runId, string error, string reason)
+    {
+        await this._runs.CompleteAsync(
+            runId,
+            this._instanceId,
+            "failed",
+            null,
+            null,
+            error,
+            reason,
+            DateTime.UtcNow).ConfigureAwait(false);
+        await this.PersistEventAsync(runId, "run_complete", new { runId, status = "failed", error })
+            .ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// 执行已认领的运行：加载检查点、构建观察者/执行器、编排、落终态。
+    /// 嵌套团队与顶层运行共用此方法，保证事件与状态语义一致。
+    /// </summary>
+    private async Task<TeamRunResult> ExecuteClaimedAsync(
+        TeamRunEntity run,
+        TeamDefinition team,
+        CancellationToken parentToken)
+    {
+        string runId = run.Id;
+        using var control = new TeamRunControl(parentToken);
         var active = new ActiveRun(runId, control);
         this._active[runId] = active;
-        using var heartbeatCts = CancellationTokenSource.CreateLinkedTokenSource(this._stopping);
+        using var heartbeatCts = CancellationTokenSource.CreateLinkedTokenSource(parentToken, control.Token);
         Task heartbeat = this.HeartbeatAsync(runId, control, heartbeatCts.Token);
+        TeamRunResult result = TeamRunResult.Empty(runId);
         try
         {
+            TeamCheckpointState? restored = null;
+            if (run.ResumeFromCheckpoint)
+            {
+                TeamCheckpointEntity? checkpoint = await this._runs
+                    .GetLatestCheckpointAsync(runId, CancellationToken.None)
+                    .ConfigureAwait(false);
+                if (checkpoint is not null)
+                {
+                    try
+                    {
+                        restored = JsonSerializer.Deserialize<TeamCheckpointState>(checkpoint.PayloadJson, TeamContracts.JsonOptions);
+                    }
+                    catch (JsonException)
+                    {
+                        restored = null;
+                    }
+                }
+
+                if (restored is null)
+                {
+                    result = new TeamRunResult
+                    {
+                        RunId = runId,
+                        Status = TeamRunStatus.Failed,
+                        Error = "检查点损坏或缺失，无法安全恢复；已明确失败。",
+                    };
+                    await this._runs.CompleteAsync(
+                        runId,
+                        this._instanceId,
+                        "failed",
+                        null,
+                        null,
+                        result.Error,
+                        "checkpoint_invalid",
+                        DateTime.UtcNow).ConfigureAwait(false);
+                    await this.PersistEventAsync(runId, "run_complete", new { runId, status = "failed", error = result.Error })
+                        .ConfigureAwait(false);
+                    return result;
+                }
+            }
+
             var observer = new PersistingTeamObserver(this, runId, run.OwnerUserId);
             var executor = new TeamMemberAgentExecutor(
                 this,
@@ -432,12 +512,21 @@ public sealed class TeamRunManager : IAsyncDisposable
                 run.OwnerUserId,
                 run.ParentAgentId);
             var orchestrator = new TeamOrchestrator();
+            var sink = new RepositoryCheckpointSink(this, runId);
             await this.PersistEventAsync(
                 runId,
                 "team_run_started",
-                new { runId, teamId = team.Id, strategy = run.Strategy, attempt = run.Attempt }).ConfigureAwait(false);
+                new
+                {
+                    runId,
+                    teamId = team.Id,
+                    strategy = run.Strategy,
+                    attempt = run.Attempt,
+                    depth = run.Depth,
+                    resumed = restored is not null,
+                }).ConfigureAwait(false);
 
-            TeamRunResult result = await orchestrator.RunAsync(
+            result = await orchestrator.RunAsync(
                 team,
                 runId,
                 run.Goal,
@@ -445,7 +534,10 @@ public sealed class TeamRunManager : IAsyncDisposable
                 executor,
                 observer,
                 control,
-                control.Token).ConfigureAwait(false);
+                control.Token,
+                restored,
+                sink,
+                run.Depth).ConfigureAwait(false);
 
             TeamRunStatus status = result.Status;
             if (status is TeamRunStatus.Queued or TeamRunStatus.Running or TeamRunStatus.Paused)
@@ -471,7 +563,7 @@ public sealed class TeamRunManager : IAsyncDisposable
                 // 租约已失效或被其他实例接管：终态由回收器写成 interrupted 并补发 run_complete，
                 // 这里不能再用本实例的计算结果广播终态，避免 SSE 与数据库状态冲突。
                 this._logger.Warn("team", $"团队运行 {runId} 终态未写入：租约已失效或已被取消，等待回收器写入 interrupted。");
-                return;
+                return result;
             }
 
             await this.PersistEventAsync(
@@ -496,6 +588,12 @@ public sealed class TeamRunManager : IAsyncDisposable
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
             this._logger.Warn("team", $"团队运行 {runId} 异常：{ex.Message}");
+            result = new TeamRunResult
+            {
+                RunId = runId,
+                Status = TeamRunStatus.Failed,
+                Error = ex.Message,
+            };
             await this._runs.CompleteAsync(
                 runId,
                 this._instanceId,
@@ -522,6 +620,145 @@ public sealed class TeamRunManager : IAsyncDisposable
 
             this._active.TryRemove(runId, out _);
         }
+
+        return result;
+    }
+
+    /// <summary>手动从检查点恢复 interrupted 运行。</summary>
+    public async Task<bool> RecoverAsync(string runId, CancellationToken cancellationToken = default)
+    {
+        bool requeued = await this._runs.RequeueInterruptedAsync(runId, cancellationToken).ConfigureAwait(false);
+        if (!requeued)
+        {
+            return false;
+        }
+
+        await this.PersistEventAsync(
+            runId,
+            "team_run_recovered",
+            new { runId, resumedFromCheckpoint = true, trigger = "manual" },
+            cancellationToken).ConfigureAwait(false);
+        _ = Task.Run(() => this.DispatchAsync(runId), CancellationToken.None);
+        return true;
+    }
+
+    /// <summary>
+    /// 同步执行一个嵌套团队（成员引用 TeamId）：独立 TeamRun、独立预算上限、共享父取消令牌。
+    /// 子团队用量计入子运行，同时由父成员结果汇总回父预算。
+    /// </summary>
+    public async Task<TeamRunResult> RunNestedAsync(
+        string teamId,
+        string goal,
+        string? inputJson,
+        string parentRunId,
+        string? parentAgentId,
+        int depth,
+        string? ownerUserId,
+        long? tokenCeiling,
+        CancellationToken cancellationToken = default)
+    {
+        if (depth < 1 || depth > TeamValidation.MaxDepthUpperBound)
+        {
+            return NestedFailure($"嵌套深度 {depth} 超出允许范围 1-{TeamValidation.MaxDepthUpperBound}。");
+        }
+
+        AgentTeamEntity? entity = await this._teams.GetAsync(teamId, cancellationToken).ConfigureAwait(false);
+        if (entity is null)
+        {
+            return NestedFailure($"嵌套团队 '{teamId}' 不存在。");
+        }
+
+        IReadOnlyList<AgentTeamMemberEntity> members = await this._teams
+            .ListMembersAsync(teamId, cancellationToken)
+            .ConfigureAwait(false);
+        TeamDefinition definition = TeamContracts.ToDefinition(entity, members);
+        if (tokenCeiling is { } ceiling)
+        {
+            definition = CapTokens(definition, ceiling);
+        }
+
+        TeamValidationResult validation = TeamValidation.ValidateBeforeRun(definition, depth);
+        if (!validation.Ok)
+        {
+            return NestedFailure($"嵌套团队 '{teamId}' 不满足运行条件：{string.Join("；", validation.Errors)}");
+        }
+
+        DateTime now = DateTime.UtcNow;
+        string runId = $"tr-{now:yyyyMMddHHmmss}-{RandomSuffix()}";
+        var child = new TeamRunEntity
+        {
+            Id = runId,
+            TeamId = definition.Id,
+            TeamName = definition.Name,
+            Strategy = TeamContracts.ToWire(definition.Strategy),
+            FailurePolicy = TeamContracts.ToWire(definition.FailurePolicy),
+            Status = "queued",
+            Goal = goal,
+            InputJson = inputJson,
+            BudgetJson = JsonSerializer.Serialize(TeamBudgetSnapshot.From(definition), TeamContracts.JsonOptions),
+            TeamSnapshotJson = TeamContracts.SerializeDefinition(definition),
+            OwnerUserId = ownerUserId,
+            ParentAgentId = parentAgentId,
+            ParentRunId = parentRunId,
+            Depth = depth,
+            CreatedBy = ownerUserId,
+            CreatedAt = now,
+        };
+        await this._runs.InsertAsync(child, cancellationToken).ConfigureAwait(false);
+        await this.PersistEventAsync(
+            runId,
+            "team_run_queued",
+            new { runId, teamId = definition.Id, strategy = child.Strategy, parentRunId, depth },
+            cancellationToken).ConfigureAwait(false);
+
+        if (!await this._runs
+                .TryClaimAsync(runId, this._instanceId, DateTime.UtcNow, LeaseDuration, cancellationToken)
+                .ConfigureAwait(false))
+        {
+            return NestedFailure("嵌套团队运行认领失败。");
+        }
+
+        TeamRunEntity? claimed = await this._runs.GetAsync(runId, cancellationToken).ConfigureAwait(false);
+        return claimed is null
+            ? NestedFailure("嵌套团队运行创建后不可读。")
+            : await this.ExecuteClaimedAsync(claimed, definition, cancellationToken).ConfigureAwait(false);
+    }
+
+    private static TeamRunResult NestedFailure(string error) => new()
+    {
+        RunId = string.Empty,
+        Status = TeamRunStatus.Failed,
+        Error = error,
+    };
+
+    /// <summary>用父团队剩余 token 约束子团队预算；子团队自身更小则保持原值。</summary>
+    private static TeamDefinition CapTokens(TeamDefinition team, long ceiling)
+    {
+        int cap = (int)Math.Clamp(ceiling, 0, int.MaxValue);
+        if (team.MaxTokens > 0 && team.MaxTokens <= cap)
+        {
+            return team;
+        }
+
+        return new TeamDefinition
+        {
+            Id = team.Id,
+            Name = team.Name,
+            Description = team.Description,
+            Strategy = team.Strategy,
+            FailurePolicy = team.FailurePolicy,
+            MaxMembers = team.MaxMembers,
+            MaxConcurrency = team.MaxConcurrency,
+            MaxDepth = team.MaxDepth,
+            MaxTokens = cap,
+            MaxWallClockSeconds = team.MaxWallClockSeconds,
+            MaxHandoffs = team.MaxHandoffs,
+            MaxRounds = team.MaxRounds,
+            MaxRetries = team.MaxRetries,
+            SupervisorMemberId = team.SupervisorMemberId,
+            Enabled = team.Enabled,
+            Members = team.Members,
+        };
     }
 
     private async Task HeartbeatAsync(string runId, TeamRunControl control, CancellationToken cancellationToken)
@@ -612,6 +849,41 @@ public sealed class TeamRunManager : IAsyncDisposable
         public string RunId { get; }
 
         public TeamRunControl Control { get; }
+    }
+
+    /// <summary>检查点写入端：序列化策略进度并追加到检查点表，同时发里程碑事件。</summary>
+    private sealed class RepositoryCheckpointSink : ITeamCheckpointSink
+    {
+        private readonly TeamRunManager _manager;
+        private readonly string _runId;
+
+        public RepositoryCheckpointSink(TeamRunManager manager, string runId)
+        {
+            this._manager = manager;
+            this._runId = runId;
+        }
+
+        public async Task SaveAsync(TeamCheckpointState state, CancellationToken cancellationToken = default)
+        {
+            string json = JsonSerializer.Serialize(state, TeamContracts.JsonOptions);
+            await this._manager._runs
+                .AppendCheckpointAsync(this._runId, state.Strategy, json, cancellationToken)
+                .ConfigureAwait(false);
+            await this._manager.PersistEventAsync(
+                this._runId,
+                "team_checkpoint",
+                new
+                {
+                    runId = this._runId,
+                    strategy = state.Strategy,
+                    round = state.Round,
+                    members = state.Members.Count,
+                    used = state.UsedMembers.Count,
+                    inputTokens = state.InputTokens,
+                    outputTokens = state.OutputTokens,
+                },
+                cancellationToken).ConfigureAwait(false);
+        }
     }
 
     /// <summary>编排观察者：把子运行、交接、产物、里程碑写入数据库并广播。</summary>
@@ -742,7 +1014,7 @@ public sealed class TeamRunManager : IAsyncDisposable
 
         public async Task OnHandoffAsync(TeamHandoff handoff, CancellationToken cancellationToken = default)
         {
-            await this._manager._runs.AddHandoffAsync(new TeamHandoffEntity
+            await this._manager._runs.UpsertHandoffAsync(new TeamHandoffEntity
             {
                 Id = handoff.Id,
                 RunId = this._runId,
@@ -750,7 +1022,8 @@ public sealed class TeamRunManager : IAsyncDisposable
                 ToMemberId = handoff.ToMemberId,
                 Reason = handoff.Reason,
                 Brief = TeamRunManager.Truncate(handoff.Brief, 20_000),
-                Status = "completed",
+                PayloadJson = handoff.PayloadJson,
+                Status = handoff.Status.ToString().ToLowerInvariant(),
                 CreatedAt = handoff.CreatedAt.UtcDateTime,
                 CompletedAt = handoff.CompletedAt?.UtcDateTime,
             }, cancellationToken).ConfigureAwait(false);
@@ -765,6 +1038,8 @@ public sealed class TeamRunManager : IAsyncDisposable
                     fromMemberId = handoff.FromMemberId,
                     toMemberId = handoff.ToMemberId,
                     reason = handoff.Reason,
+                    status = handoff.Status.ToString().ToLowerInvariant(),
+                    hasPayload = !string.IsNullOrWhiteSpace(handoff.PayloadJson),
                     briefPreview = TeamRunManager.Truncate(handoff.Brief, 600),
                 },
                 cancellationToken).ConfigureAwait(false);

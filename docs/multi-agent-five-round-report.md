@@ -364,3 +364,77 @@ UI 指标：1440/1024/390/320 的 `scrollWidth - innerWidth` 均为 0；没有 c
 - 群聊/辩论仍只有扩展点，无 UI/测试。
 - 团队成员继承 agent 全部工具时，小模型可能误调用写工具进入审批等待；生产配置应显式收窄成员工具。
 
+## 13. v2 五轮（2026-12-20，群聊/辩论 + 嵌套 + 检查点）
+
+### 13.1 环境与真实模型说明
+
+| 项 | 结果 |
+| --- | --- |
+| 服务 | 5170 / 5171 双实例，同一 SQLite（schema v26），`HARNESS_MODEL_PROVIDER=mock` |
+| 真实模型 | **环境阻塞**：本轮无 `/tmp/ollama`、11434 无监听，未重新下载；真实模型调用记 0 |
+| 模型替身 | 离线 Mock（全部编排轮次）+ 本地 OpenAI 兼容慢速桩（5199，可调 2/10/20s，用于超时、取消、SIGKILL 恢复） |
+| 编排 API | 真实 HTTP；事件读取真实 SSE `GET /api/team-runs/{id}/events?afterSeq=` |
+| 浏览器 | Playwright + 本机 Chromium 1228，1440/1024/390/320，亮/暗主题 |
+
+不把 Mock/桩结果写成“真实模型成功”。下文的模型调用均为 Mock 或慢速桩，真实 Ollama 数据为空。
+
+### 13.2 五轮统计（最终全量重跑）
+
+| 轮次 | 通过/总数 | 覆盖 |
+| --- | --- | --- |
+| R1 矩阵/种子/配置/权限 | 22/22 | 三套种子与只读 toolAllow、群聊/辩论创建校验、MaxDepth=0 拒绝、创建嵌套、团队环拒绝、重复 ID、工具越权、viewer/operator RBAC、乐观锁 |
+| R2 群聊/辩论 | 13/13 | 群聊有界轮次、summary、`team_message`/`team_checkpoint`/`run_complete` SSE、辩论两方+评审、空目标、缺失团队 |
+| R3 嵌套 + 检查点 | 21/21 | 父子运行、`team_nested_start/complete`、子运行深度/成员、SIGKILL 5170 后 5171 自动从检查点恢复、已完成成员不重跑、恢复事件、手动 recover 409 |
+| R4 故障与安全 | 17/17 | 墙钟超时、取消终态、监督者交接状态机、跨用户 403（详情/SSE）、未认证 401、跨实例 SSE/afterSeq、暂停后另一实例恢复 |
+| R5 API 回归与并发 | 9/9 | agents/sessions/notifications/tools/skills/mcp 回归、分页、5 并发全部终态 |
+| **合计** | **82/82** | 修复后连续两次全量通过 |
+
+Playwright R5 UI 单列：
+
+| 检查 | 结果 |
+| --- | --- |
+| 登录、多智能体页面、三套种子可见 | 通过 |
+| 设计器含嵌套团队字段、策略含群聊/辩论、辩论显示最大轮次 | 通过 |
+| 运行监控含运行树/时间线/预算 | 通过 |
+| 暗色主题、1024/390/320 无横向溢出、窄屏卡片、键盘焦点、无控制台错误 | 通过 |
+| **UI 合计** | **17/17** |
+
+### 13.3 关键运行证据
+
+- **群聊**：`MaxRounds=2`、2 成员，运行 `completed`；`team_message` 逐轮出现，`team_checkpoint` 每轮一条，Agent 数 ≤ 4。
+- **辩论**：`pro → con → judge` 三段均落 `ah_team_agent_runs`；评审发言进入 `team_message`；summary 为评审结论。
+- **嵌套**：父运行 `completed`；事件 `team_nested_start` / `team_nested_complete` 带 `childRunId`；子运行 `parentRunId=父`、`depth=1`、2 个成员；父成员结果完成。
+- **SIGKILL 恢复**：慢速顺序团队（fast=Mock，slow=慢速桩 10s）。kill 5170 后，5171 在租约过期后自动重新排队；最终 `completed`，`fast` 成员 AgentRun 计数 = 1（未重跑），`slow` 恢复后完成；`team_run_recovered` 与历史 `team_checkpoint` 可由 SSE 回放。
+- **超时/取消**：墙钟 2s 的运行落 `timedout`；20s 慢速运行取消后落 `cancelled`。
+- **handoff**：监督者运行 `completed`；事件状态含 `completed`，无 `fromMemberId == toMemberId`；重复目标/自交/超大载荷由单测覆盖。
+- **跨实例/权限**：5171 回放 5170 运行事件；`afterSeq` 续传无重复；viewer 读他人运行与 SSE 均 403；未认证 401。
+- **并发**：5 个群聊运行全部到达终态，无永久 running。
+
+### 13.4 修复项（修复后整体重跑）
+
+1. **种子工具收窄过度**：初版只读列表包含 `todos_get_remaining` / `memory_*` / `get_agent_mode`，default 档案运行时未注册，监督者成员直接失败。收窄为 5 个三档案共有工具；旧库启动仅补齐空 `ToolAllowJson`。
+2. **终止标记误判**：Mock 回显简报中的 `[[FINAL]]` 导致辩论首轮即终止。改为只检查输出最后一行。
+3. **辩论评审无事件**：评审发言进入转录但未发 `team_message`；已补事件。
+4. **事件表名回退**：`[SugarTable]` 被误并入 XML 注释，SqlSugar 落到 `TeamRunEventEntity` 表；已恢复 `ah_team_run_events`。
+5. **团队更新漏字段**：`UpdateAsync` 未写 `MaxRounds`；已补。
+6. **乐观锁测试口径**：新建团队 Version=0，测试用 `version-1` 无法制造冲突；改为 `version+1`，服务端行为未变。
+
+### 13.5 截图
+
+- [监控抽屉（亮色，含运行树/时间线/预算）](screenshots/multi-agent-v2-monitor-light.png)
+- [1440 亮色](screenshots/multi-agent-v2-1440-light.png)
+- [1440 暗色](screenshots/multi-agent-v2-1440-dark.png)
+- [1024 暗色](screenshots/multi-agent-v2-1024-dark.png)
+- [390 暗色](screenshots/multi-agent-v2-390-dark.png)
+- [320 暗色](screenshots/multi-agent-v2-320-dark.png)
+
+### 13.6 未验证/限制（不写成通过）
+
+- **真实 Ollama/厂商模型未运行**：本轮环境阻塞，真实模型数据为空；Mock 与慢速桩不计为真实模型。
+- 群聊/辩论的模型质量、长上下文退化未验证；只有有界性与协议正确性证据。
+- 嵌套团队只验证一层与深度校验；多层（2-4 层）未做真实运行。
+- 成员内部副作用不幂等；群聊半轮崩溃会重跑该轮。
+- 跨实例逐 token delta 不广播；只有里程碑事件与 `afterSeq` 续传。
+- 团队级 ACL、OpenTelemetry 指标未实现。
+- 小时级长稳、跨机共享库、PostgreSQL/MySQL 未验证。
+

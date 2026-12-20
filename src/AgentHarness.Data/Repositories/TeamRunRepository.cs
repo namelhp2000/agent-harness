@@ -122,8 +122,11 @@ public sealed class TeamRunRepository
         return affected > 0;
     }
 
-    /// <summary>回收过期租约：running 且租约过期 → interrupted。返回被回收的运行 ID。</summary>
-    public async Task<IReadOnlyList<string>> ReclaimExpiredAsync(DateTime now, CancellationToken cancellationToken = default)
+    /// <summary>
+    /// 回收过期租约：有检查点的运行重新排队并从检查点继续；没有检查点的标记 interrupted。
+    /// 返回被回收/重新排队的运行 ID，调用方负责补发事件与调度。
+    /// </summary>
+    public async Task<TeamReclaimOutcome> ReclaimExpiredAsync(DateTime now, CancellationToken cancellationToken = default)
     {
         cancellationToken.ThrowIfCancellationRequested();
         using SqlSugarClient db = this._database.CreateIsolatedClient();
@@ -134,39 +137,65 @@ public sealed class TeamRunRepository
             .ConfigureAwait(false);
         if (expired.Count == 0)
         {
-            return [];
+            return TeamReclaimOutcome.Empty;
         }
 
-        int affected = await db.Updateable<TeamRunEntity>()
-            .SetColumns(row => new TeamRunEntity
-            {
-                Status = "interrupted",
-                Error = "运行所在实例离线，租约过期；已开始的子运行不会自动重放。",
-                CancelReason = "lease_expired",
-                CompletedAt = now,
-                Version = row.Version + 1,
-            })
-            .Where(row => expired.Contains(row.Id) && row.Status == "running")
-            .ExecuteCommandAsync()
-            .ConfigureAwait(false);
-        if (affected > 0)
-        {
-            await MarkAgentRunsInterruptedAsync(db, now, "运行所在实例离线，租约过期；该子运行已被标记 interrupted。")
-                .ConfigureAwait(false);
-            return expired;
-        }
-
-        return [];
-    }
-
-    /// <summary>把已判定 interrupted 的运行下悬挂的子运行同步标记，避免运行树出现永久 running。</summary>
-    private static async Task MarkAgentRunsInterruptedAsync(SqlSugarClient db, DateTime now, string reason)
-    {
-        List<string> runIds = await db.Queryable<TeamRunEntity>()
-            .Where(row => row.Status == "interrupted" && row.CancelReason == "lease_expired")
-            .Select(row => row.Id)
+        List<string> checkpointed = await db.Queryable<TeamCheckpointEntity>()
+            .Where(row => expired.Contains(row.RunId))
+            .Select(row => row.RunId)
+            .Distinct()
             .ToListAsync()
             .ConfigureAwait(false);
+        List<string> requeue = expired.Intersect(checkpointed, StringComparer.Ordinal).ToList();
+        List<string> interrupted = expired.Except(checkpointed, StringComparer.Ordinal).ToList();
+
+        if (interrupted.Count > 0)
+        {
+            await db.Updateable<TeamRunEntity>()
+                .SetColumns(row => new TeamRunEntity
+                {
+                    Status = "interrupted",
+                    Error = "运行所在实例离线，租约过期；无检查点，已开始的子运行不会自动重放。",
+                    CancelReason = "lease_expired",
+                    CompletedAt = now,
+                    Version = row.Version + 1,
+                })
+                .Where(row => interrupted.Contains(row.Id) && row.Status == "running")
+                .ExecuteCommandAsync()
+                .ConfigureAwait(false);
+            await MarkAgentRunsInterruptedAsync(db, now, interrupted, "运行所在实例离线，租约过期；该子运行已被标记 interrupted。")
+                .ConfigureAwait(false);
+        }
+
+        if (requeue.Count > 0)
+        {
+            await db.Updateable<TeamRunEntity>()
+                .SetColumns(row => new TeamRunEntity
+                {
+                    Status = "queued",
+                    ResumeFromCheckpoint = true,
+                    LeaseOwner = null,
+                    LeaseUntil = null,
+                    Error = null,
+                    CancelReason = null,
+                    CompletedAt = null,
+                    Version = row.Version + 1,
+                })
+                .Where(row => requeue.Contains(row.Id) && row.Status == "running")
+                .ExecuteCommandAsync()
+                .ConfigureAwait(false);
+        }
+
+        return new TeamReclaimOutcome(interrupted, requeue);
+    }
+
+    /// <summary>把指定运行下悬挂的子运行同步标记 interrupted。</summary>
+    private static async Task MarkAgentRunsInterruptedAsync(
+        SqlSugarClient db,
+        DateTime now,
+        IReadOnlyList<string> runIds,
+        string reason)
+    {
         if (runIds.Count == 0)
         {
             return;
@@ -275,11 +304,11 @@ public sealed class TeamRunRepository
         await db.Storageable(agentRun).WhereColumns(row => row.Id).ExecuteCommandAsync().ConfigureAwait(false);
     }
 
-    public async Task AddHandoffAsync(TeamHandoffEntity handoff, CancellationToken cancellationToken = default)
+    public async Task UpsertHandoffAsync(TeamHandoffEntity handoff, CancellationToken cancellationToken = default)
     {
         cancellationToken.ThrowIfCancellationRequested();
         using SqlSugarClient db = this._database.CreateIsolatedClient();
-        await db.Insertable(handoff).ExecuteCommandAsync().ConfigureAwait(false);
+        await db.Storageable(handoff).WhereColumns(row => row.Id).ExecuteCommandAsync().ConfigureAwait(false);
     }
 
     public async Task AddArtifactAsync(TeamArtifactEntity artifact, CancellationToken cancellationToken = default)
@@ -368,8 +397,86 @@ public sealed class TeamRunRepository
         throw new InvalidOperationException($"团队事件序号分配失败：{runId}");
     }
 
-    private static bool IsUniqueViolation(Exception exception)
+    /// <summary>追加检查点；序号在运行内单调递增，恢复时取最大序号。</summary>
+    public async Task AppendCheckpointAsync(
+        string runId,
+        string strategy,
+        string payloadJson,
+        CancellationToken cancellationToken = default)
     {
+        cancellationToken.ThrowIfCancellationRequested();
+        using SqlSugarClient db = this._database.CreateIsolatedClient();
+        for (int attempt = 0; attempt < 6; attempt++)
+        {
+            long max = await db.Queryable<TeamCheckpointEntity>()
+                .Where(row => row.RunId == runId)
+                .MaxAsync(row => row.Seq)
+                .ConfigureAwait(false);
+            try
+            {
+                await db.Insertable(new TeamCheckpointEntity
+                {
+                    RunId = runId,
+                    Seq = max + 1,
+                    Strategy = strategy,
+                    PayloadJson = payloadJson,
+                    CreatedAt = DateTime.UtcNow,
+                }).ExecuteCommandAsync().ConfigureAwait(false);
+                return;
+            }
+            catch (Exception ex) when (IsUniqueViolation(ex) && attempt < 5)
+            {
+                await Task.Delay(10 * (attempt + 1), cancellationToken).ConfigureAwait(false);
+            }
+        }
+
+        throw new InvalidOperationException($"团队检查点序号分配失败：{runId}");
+    }
+
+    public async Task<TeamCheckpointEntity?> GetLatestCheckpointAsync(
+        string runId,
+        CancellationToken cancellationToken = default)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        using SqlSugarClient db = this._database.CreateIsolatedClient();
+        return await db.Queryable<TeamCheckpointEntity>()
+            .Where(row => row.RunId == runId)
+            .OrderBy(row => row.Seq, OrderByType.Desc)
+            .FirstAsync()
+            .ConfigureAwait(false);
+    }
+
+    public async Task<bool> HasCheckpointAsync(string runId, CancellationToken cancellationToken = default)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        using SqlSugarClient db = this._database.CreateIsolatedClient();
+        return await db.Queryable<TeamCheckpointEntity>().AnyAsync(row => row.RunId == runId).ConfigureAwait(false);
+    }
+
+    /// <summary>显式从检查点恢复：仅 interrupted 且存在检查点的运行可重新排队。</summary>
+    public async Task<bool> RequeueInterruptedAsync(string runId, CancellationToken cancellationToken = default)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        using SqlSugarClient db = this._database.CreateIsolatedClient();
+        int affected = await db.Updateable<TeamRunEntity>()
+            .SetColumns(row => new TeamRunEntity
+            {
+                Status = "queued",
+                ResumeFromCheckpoint = true,
+                LeaseOwner = null,
+                LeaseUntil = null,
+                Error = null,
+                CancelReason = null,
+                CompletedAt = null,
+                Version = row.Version + 1,
+            })
+            .Where(row => row.Id == runId && row.Status == "interrupted")
+            .ExecuteCommandAsync()
+            .ConfigureAwait(false);
+        return affected > 0;
+    }
+
+    private static bool IsUniqueViolation(Exception exception)    {
         for (Exception? current = exception; current is not null; current = current.InnerException)
         {
             if (current.Message.Contains("UNIQUE constraint", StringComparison.OrdinalIgnoreCase) ||
@@ -432,8 +539,8 @@ public sealed class TeamRunRepository
             .ConfigureAwait(false);
     }
 
-    /// <summary>启动恢复：把非终态但已无租约归属的 paused 运行标记为 interrupted（不重放）。</summary>
-    public async Task<IReadOnlyList<string>> ReclaimOrphanPausedAsync(DateTime now, CancellationToken cancellationToken = default)
+    /// <summary>启动恢复：无检查点的 paused 运行标记 interrupted；有检查点的重新排队继续。</summary>
+    public async Task<TeamReclaimOutcome> ReclaimOrphanPausedAsync(DateTime now, CancellationToken cancellationToken = default)
     {
         cancellationToken.ThrowIfCancellationRequested();
         using SqlSugarClient db = this._database.CreateIsolatedClient();
@@ -444,29 +551,56 @@ public sealed class TeamRunRepository
             .ConfigureAwait(false);
         if (orphans.Count == 0)
         {
-            return [];
+            return TeamReclaimOutcome.Empty;
         }
 
-        int affected = await db.Updateable<TeamRunEntity>()
-            .SetColumns(row => new TeamRunEntity
-            {
-                Status = "interrupted",
-                Error = "运行已暂停且所在实例离线，恢复时已明确标记为 interrupted。",
-                CancelReason = "lease_expired",
-                CompletedAt = now,
-                Version = row.Version + 1,
-            })
-            .Where(row => orphans.Contains(row.Id) && row.Status == "paused")
-            .ExecuteCommandAsync()
+        List<string> checkpointed = await db.Queryable<TeamCheckpointEntity>()
+            .Where(row => orphans.Contains(row.RunId))
+            .Select(row => row.RunId)
+            .Distinct()
+            .ToListAsync()
             .ConfigureAwait(false);
-        if (affected > 0)
+        List<string> requeue = orphans.Intersect(checkpointed, StringComparer.Ordinal).ToList();
+        List<string> interrupted = orphans.Except(checkpointed, StringComparer.Ordinal).ToList();
+
+        if (interrupted.Count > 0)
         {
-            await MarkAgentRunsInterruptedAsync(db, now, "运行已暂停且所在实例离线，该子运行已被标记 interrupted。")
+            await db.Updateable<TeamRunEntity>()
+                .SetColumns(row => new TeamRunEntity
+                {
+                    Status = "interrupted",
+                    Error = "运行已暂停且所在实例离线，恢复时已明确标记为 interrupted。",
+                    CancelReason = "lease_expired",
+                    CompletedAt = now,
+                    Version = row.Version + 1,
+                })
+                .Where(row => interrupted.Contains(row.Id) && row.Status == "paused")
+                .ExecuteCommandAsync()
                 .ConfigureAwait(false);
-            return orphans;
+            await MarkAgentRunsInterruptedAsync(db, now, interrupted, "运行已暂停且所在实例离线，该子运行已被标记 interrupted。")
+                .ConfigureAwait(false);
         }
 
-        return [];
+        if (requeue.Count > 0)
+        {
+            await db.Updateable<TeamRunEntity>()
+                .SetColumns(row => new TeamRunEntity
+                {
+                    Status = "queued",
+                    ResumeFromCheckpoint = true,
+                    LeaseOwner = null,
+                    LeaseUntil = null,
+                    Error = null,
+                    CancelReason = null,
+                    CompletedAt = null,
+                    Version = row.Version + 1,
+                })
+                .Where(row => requeue.Contains(row.Id) && row.Status == "paused")
+                .ExecuteCommandAsync()
+                .ConfigureAwait(false);
+        }
+
+        return new TeamReclaimOutcome(interrupted, requeue);
     }
 
     public async Task<(int Agents, int Completed, int Failed, int Handoffs)> GetRunCountsAsync(
@@ -544,4 +678,12 @@ public sealed class TeamRunRepository
 
         return result;
     }
+}
+
+/// <summary>租约回收结果：interrupted 明确失败；requeued 从检查点继续。</summary>
+public sealed record TeamReclaimOutcome(IReadOnlyList<string> Interrupted, IReadOnlyList<string> Requeued)
+{
+    public static readonly TeamReclaimOutcome Empty = new([], []);
+
+    public int Count => this.Interrupted.Count + this.Requeued.Count;
 }

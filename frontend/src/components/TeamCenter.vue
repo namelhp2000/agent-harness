@@ -11,7 +11,7 @@ import PermissionButton from './PermissionButton.vue'
 import ListPager from './ListPager.vue'
 
 type MemberRole = 'lead' | 'worker' | 'supervisor' | 'reviewer'
-type Strategy = 'sequential' | 'parallel' | 'supervisor'
+type Strategy = 'sequential' | 'parallel' | 'supervisor' | 'groupchat' | 'debate'
 
 interface AgentOption {
   id: string
@@ -25,6 +25,7 @@ interface AgentOption {
 interface DraftMember {
   memberId: string
   agentId: string
+  teamId: string | null
   name: string
   role: MemberRole
   sortOrder: number
@@ -48,6 +49,7 @@ interface TeamDraft {
   maxTokens: number
   maxWallClockSeconds: number
   maxHandoffs: number
+  maxRounds: number
   maxRetries: number
   supervisorMemberId: string | null
   enabled: boolean
@@ -129,6 +131,7 @@ const tokenPercent = computed(() => {
 const scopeToolsSource = computed(() => (scopeMember.value ? agentMap.value[scopeMember.value.agentId]?.tools ?? [] : []))
 const scopeSkillsSource = computed(() => (scopeMember.value ? agentMap.value[scopeMember.value.agentId]?.skills ?? [] : []))
 const scopeMcpSource = computed(() => (scopeMember.value ? agentMap.value[scopeMember.value.agentId]?.mcpServers ?? [] : []))
+const nestedTeamOptions = computed(() => teams.value.filter(team => team.id !== form.id))
 
 onMounted(async () => {
   window.addEventListener('resize', onResize)
@@ -150,14 +153,14 @@ function blankTeam(): TeamDraft {
   return {
     id: '', name: '', description: '', strategy: 'sequential', failurePolicy: 'fail_fast',
     maxMembers: 12, maxConcurrency: 3, maxDepth: 1, maxTokens: 100000,
-    maxWallClockSeconds: 900, maxHandoffs: 12, maxRetries: 0,
+    maxWallClockSeconds: 900, maxHandoffs: 12, maxRounds: 3, maxRetries: 0,
     supervisorMemberId: null, enabled: true, version: 0, members: [],
   }
 }
 
 function blankMember(index: number): DraftMember {
   return {
-    memberId: `member-${index + 1}`, agentId: '', name: '', role: 'worker',
+    memberId: `member-${index + 1}`, agentId: '', teamId: null, name: '', role: 'worker',
     sortOrder: index * 10, weight: 1, enabled: true,
     toolAllow: null, skillAllow: null, mcpAllow: null, instructions: null,
   }
@@ -235,6 +238,7 @@ function openEdit(team: TeamDto) {
     maxTokens: team.maxTokens,
     maxWallClockSeconds: team.maxWallClockSeconds,
     maxHandoffs: team.maxHandoffs,
+    maxRounds: team.maxRounds ?? 3,
     maxRetries: team.maxRetries,
     supervisorMemberId: team.supervisorMemberId || null,
     enabled: team.enabled,
@@ -249,6 +253,7 @@ function toDraftMember(member: TeamMemberDto): DraftMember {
   return {
     memberId: member.memberId,
     agentId: member.agentId,
+    teamId: member.teamId || null,
     name: member.name,
     role: member.role as MemberRole,
     sortOrder: member.sortOrder,
@@ -270,8 +275,19 @@ function removeMember(index: number) {
 }
 
 function onAgentChanged(member: DraftMember) {
+  member.teamId = null
   const agent = agentMap.value[member.agentId]
   if (agent && !member.name) member.name = agent.name
+  member.toolAllow = null
+  member.skillAllow = null
+  member.mcpAllow = null
+}
+
+function onNestedTeamChanged(member: DraftMember) {
+  if (!member.teamId) return
+  member.agentId = ''
+  const team = teams.value.find(item => item.id === member.teamId)
+  if (team && !member.name) member.name = team.name
   member.toolAllow = null
   member.skillAllow = null
   member.mcpAllow = null
@@ -304,6 +320,18 @@ async function submitTeam() {
   if (!form.id.trim()) formErrors.value.push('团队 ID 不能为空。')
   if (!form.name.trim()) formErrors.value.push('团队名称不能为空。')
   if (!form.members.length) formErrors.value.push('至少需要一个成员。')
+  for (const member of form.members) {
+    if (!member.agentId && !member.teamId) {
+      formErrors.value.push(`成员 ${member.memberId || '(未命名)'} 必须选择 Agent 或嵌套团队。`)
+    }
+    if (member.agentId && member.teamId) {
+      formErrors.value.push(`成员 ${member.memberId} 不能同时引用 Agent 与嵌套团队。`)
+    }
+  }
+  if ((form.strategy === 'groupchat' || form.strategy === 'debate') &&
+      form.members.filter(member => member.enabled && member.role !== 'supervisor').length < 2) {
+    formErrors.value.push('群聊/辩论至少需要两个启用的非监督者成员。')
+  }
   if (form.strategy === 'supervisor' && !form.supervisorMemberId) {
     const candidate = form.members.find(member => member.role === 'supervisor') || form.members[0]
     form.supervisorMemberId = candidate?.memberId || null
@@ -322,6 +350,7 @@ async function submitTeam() {
     maxTokens: form.maxTokens,
     maxWallClockSeconds: form.maxWallClockSeconds,
     maxHandoffs: form.maxHandoffs,
+    maxRounds: form.maxRounds,
     maxRetries: form.maxRetries,
     supervisorMemberId: form.supervisorMemberId,
     enabled: form.enabled,
@@ -329,6 +358,7 @@ async function submitTeam() {
     members: form.members.map(member => ({
       memberId: member.memberId.trim(),
       agentId: member.agentId,
+      teamId: member.teamId,
       name: member.name.trim(),
       role: member.role,
       sortOrder: member.sortOrder,
@@ -555,6 +585,25 @@ function handleEvent(event: string, data: any) {
       timeline.value.push({ type: 'start', at, title: '运行已恢复' })
       void refreshDetail()
       break
+    case 'team_run_recovered':
+      timeline.value.push({ type: 'start', at, title: '从检查点恢复运行', detail: '已完成的成员不会重复执行' })
+      void refreshDetail()
+      break
+    case 'team_checkpoint':
+      timeline.value.push({ type: 'checkpoint', at, title: `检查点 · 轮次 ${data.round ?? 0}`, detail: `${data.members ?? 0} 个成员结果` })
+      break
+    case 'team_message':
+      timeline.value.push({ type: 'message', at, title: `${data.memberId} 第 ${(data.round ?? 0) + 1} 轮发言`, detail: data.textPreview })
+      break
+    case 'team_message_invalid':
+      timeline.value.push({ type: 'warn', at, title: `${data.memberId} 无效发言`, detail: data.error })
+      break
+    case 'team_nested_start':
+      timeline.value.push({ type: 'start', at, title: `${data.memberId} 启动嵌套团队 ${data.childTeamId}`, detail: `深度 ${data.depth}` })
+      break
+    case 'team_nested_complete':
+      timeline.value.push({ type: 'complete', at, title: `${data.memberId} 嵌套团队 ${data.status}`, detail: data.childRunId })
+      break
     case 'run_complete':
       timeline.value.push({ type: 'complete', at, title: `运行 ${data.status}`, detail: data.error })
       void refreshDetail()
@@ -582,6 +631,16 @@ async function resumeRun() {
     await api.resumeTeamRun(activeRunId.value)
     ElMessage.success('已恢复')
     await refreshDetail()
+  } catch (error) { ElMessage.error(readError(error)) }
+}
+
+async function recoverRun() {
+  if (!activeRunId.value) return
+  try {
+    await api.recoverTeamRun(activeRunId.value)
+    ElMessage.success('已从检查点恢复，已完成成员不会重跑')
+    await refreshDetail()
+    await loadRuns()
   } catch (error) { ElMessage.error(readError(error)) }
 }
 
@@ -652,7 +711,10 @@ function statusText(status: string) {
 }
 
 function strategyText(strategy: string) {
-  return { sequential: '顺序', parallel: '并行', supervisor: '监督者' }[strategy] || strategy
+  return {
+    sequential: '顺序', parallel: '并行', supervisor: '监督者',
+    groupchat: '群聊', debate: '辩论',
+  }[strategy] || strategy
 }
 
 function roleText(role: string) {
@@ -695,7 +757,7 @@ function readError(error: unknown) {
         <div class="admin-toolbar">
           <div>
             <b>团队定义</b>
-            <span class="admin-sub">顺序 / 并行 / 监督者交接；预算与失败策略在启动时快照。</span>
+            <span class="admin-sub">顺序 / 并行 / 监督者交接 / 群聊 / 辩论；预算与失败策略在启动时快照。</span>
           </div>
           <div class="toolbar-actions">
             <el-input
@@ -902,6 +964,8 @@ function readError(error: unknown) {
               <el-option label="顺序 pipeline" value="sequential" />
               <el-option label="并行 fan-out/fan-in" value="parallel" />
               <el-option label="监督者 + 交接" value="supervisor" />
+              <el-option label="群聊（有界轮次）" value="groupchat" />
+              <el-option label="辩论（正反 + 评审）" value="debate" />
             </el-select>
           </el-form-item>
           <el-form-item label="失败策略">
@@ -923,6 +987,9 @@ function readError(error: unknown) {
           <el-form-item label="token 预算"><el-input-number v-model="form.maxTokens" :min="0" :step="1000" /></el-form-item>
           <el-form-item label="墙钟（秒）"><el-input-number v-model="form.maxWallClockSeconds" :min="0" :step="30" /></el-form-item>
           <el-form-item label="移交上限"><el-input-number v-model="form.maxHandoffs" :min="0" /></el-form-item>
+          <el-form-item v-if="form.strategy === 'groupchat' || form.strategy === 'debate'" label="最大轮次">
+            <el-input-number v-model="form.maxRounds" :min="1" :max="20" />
+          </el-form-item>
           <el-form-item label="失败重试"><el-input-number v-model="form.maxRetries" :min="0" :max="3" /></el-form-item>
           <el-form-item v-if="form.strategy === 'supervisor'" label="监督者成员">
             <el-select v-model="form.supervisorMemberId" clearable style="width: 100%" placeholder="自动（role=supervisor）">
@@ -933,7 +1000,7 @@ function readError(error: unknown) {
 
         <div class="members-head">
           <b>成员</b>
-          <span class="muted">成员只能收窄 Agent 工具/技能/MCP；留空表示继承档案。</span>
+          <span class="muted">成员只能收窄 Agent 工具/技能/MCP；留空表示继承档案。引用的嵌套团队受 MaxDepth 与环检测约束。</span>
           <el-button size="small" @click="addMember">添加成员</el-button>
         </div>
         <div class="member-list">
@@ -942,8 +1009,13 @@ function readError(error: unknown) {
               <el-form-item label="成员 ID">
                 <el-input v-model="member.memberId" maxlength="64" />
               </el-form-item>
+              <el-form-item label="嵌套团队">
+                <el-select v-model="member.teamId" filterable clearable style="width: 100%" placeholder="引用另一个团队" @change="onNestedTeamChanged(member)">
+                  <el-option v-for="team in nestedTeamOptions" :key="team.id" :label="`${team.name} (${team.id})`" :value="team.id" />
+                </el-select>
+              </el-form-item>
               <el-form-item label="Agent">
-                <el-select v-model="member.agentId" filterable style="width: 100%" @change="onAgentChanged(member)">
+                <el-select v-model="member.agentId" filterable clearable style="width: 100%" :disabled="!!member.teamId" @change="onAgentChanged(member)">
                   <el-option v-for="agent in agents" :key="agent.id" :label="`${agent.name} (${agent.id})`" :value="agent.id" />
                 </el-select>
               </el-form-item>
@@ -972,7 +1044,7 @@ function readError(error: unknown) {
               <el-input v-model="member.instructions" type="textarea" :rows="2" placeholder="只写该成员需要知道的角色约束；不会共享父会话历史。" />
             </el-form-item>
             <div class="member-actions">
-              <el-button size="small" @click="openScope(member)">能力收窄</el-button>
+              <el-button size="small" :disabled="!!member.teamId" @click="openScope(member)">能力收窄</el-button>
               <el-button size="small" type="danger" plain :disabled="form.members.length <= 1" @click="removeMember(index)">移除</el-button>
             </div>
           </div>
@@ -1056,6 +1128,10 @@ function readError(error: unknown) {
                 size="small" type="primary" aria-label="恢复运行" @click="resumeRun"
               >恢复</el-button>
               <el-button
+                v-if="canRun && detail.run.status === 'interrupted' && detail.hasCheckpoint"
+                size="small" type="warning" aria-label="从检查点恢复" @click="recoverRun"
+              >从检查点恢复</el-button>
+              <el-button
                 v-if="canCancel && !isTerminal(detail.run.status)"
                 size="small" type="danger" plain aria-label="取消运行" @click="cancelRun()"
               >取消</el-button>
@@ -1069,7 +1145,7 @@ function readError(error: unknown) {
             </div>
             <el-progress :percentage="tokenPercent" :status="tokenPercent >= 100 ? 'exception' : undefined" :show-text="false" />
             <div class="budget-labels muted">
-              <span>墙钟 {{ formatDuration(detail.usage.wallClockMs) }} · 交接 {{ detail.usage.handoffs }} / {{ detail.budget?.maxHandoffs || '不限' }}</span>
+              <span>墙钟 {{ formatDuration(detail.usage.wallClockMs) }} · 交接 {{ detail.usage.handoffs }} / {{ detail.budget?.maxHandoffs || '不限' }}<template v-if="detail.budget?.maxRounds"> · 轮次上限 {{ detail.budget.maxRounds }}</template></span>
               <span>成员 {{ detail.usage.agentRuns }} · 完成 {{ detail.agents.filter(a => a.status === 'completed').length }}</span>
             </div>
           </div>

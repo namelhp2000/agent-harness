@@ -477,8 +477,9 @@ pending ──start──> running ──ok────────> completed
 | 权重非法值 | API 归一化 | 直接 400 | 静默修正会掩盖配置错误 |
 | 监督者校验 | 需要非监督者成员 | 需要“除监督者外至少一个启用成员” | 显式把唯一成员指为监督者时旧规则会漏判 |
 
-未实现/保持预留：群聊与辩论策略、嵌套团队工具、跨实例逐 token 广播、按部门/团队的 ACL。
-这些取舍与验证边界见 `docs/multi-agent-five-round-report.md` 第 10 节。
+v2 已补齐：群聊/辩论策略、嵌套团队、检查点恢复、handoff 强化与种子工具收窄（见第 15 节）。
+仍未实现/保持预留：跨实例逐 token 广播、按部门/团队的 ACL、OpenTelemetry 指标导出。
+这些取舍与验证边界见 `docs/multi-agent-five-round-report.md` 第 13 节。
 
 ## 14. 内置团队种子（补充设计）
 
@@ -513,4 +514,135 @@ pending ──start──> running ──ok────────> completed
 ### 14.5 与真实模型的关系
 
 真实模型验证使用的临时 model/agent 不写入种子；测试后删除并恢复默认模型。种子团队本身在 Mock 与真实 Ollama 下均可运行；小模型可能误用工具或输出非法决策，后者由 `supervisor_decision_invalid` 事件与回退选择兜底。
+
+## 15. v2 增量设计：群聊/辩论、嵌套团队、检查点与 handoff 强化
+
+### 15.1 目标与不变量
+
+目标：在**不新增平行运行时**的前提下，把开源对照中判定为 P0/P1 的缺口补进现有 `TeamRun → AgentRun → Handoff → Artifact` 闭环。
+
+不变量：
+
+1. 顶层 `TeamRun` 仍是唯一调度单元；嵌套团队创建**独立 TeamRun**，不复用父运行 ID。
+2. 子智能体权限 ≤ 成员声明 ≤ Agent 档案；任何策略都不能扩大工具范围。
+3. 群聊/辩论必须有界：轮次、转录、交接、token、墙钟、取消至少一道硬边界。
+4. 检查点只保证“已完成成员不重跑”，不承诺成员内部副作用幂等。
+5. 没有检查点或检查点损坏时，恢复必须**明确失败**，不能静默从头重放。
+
+### 15.2 策略扩展与状态
+
+`TeamStrategy` 新增 `GroupChat`、`Debate`；`TeamDefinition.MaxRounds`（1-20）随运行快照固化。
+
+| 策略 | 发言者选择 | 终止条件 | 预算/取消 |
+| --- | --- | --- | --- |
+| GroupChat | 启用成员按 `SortOrder` 轮转 | 轮次耗尽；末行含终止标记；连续 2 次无效发言 | 每次发言走 `RunMemberAsync`，受 token/墙钟/取消约束 |
+| Debate | 前两名成员按轮次交替；第三名及以后的首个 `Reviewer/Lead` 做评审 | 轮次耗尽或提前命中终止标记；评审后结束 | 评审同样计入成员预算 |
+
+终止标记只匹配**最后一行**：`[[FINAL]]` 结尾、`FINAL:` 开头、“已达成共识”“结论已明确”。这样即使模型回显了简报中的 `[[FINAL]]` 提示，也不会误终止。
+
+共享转录上限 6000 字符，超出丢弃最旧发言；每轮结束写检查点，半轮崩溃从该轮起点重跑，不重复已完成轮次。
+
+### 15.3 嵌套团队
+
+数据模型：
+
+- `TeamMemberDefinition.TeamId` / `AgentTeamMemberEntity.NestedTeamId`：与 `AgentId` 二选一。
+- `TeamRunEntity.ParentRunId` / `Depth`：子运行指向父运行。
+- `TeamRunEntity.ResumeFromCheckpoint`：恢复标记。
+
+校验分三层：
+
+1. 单团队：成员必须二选一；引用自身直接拒绝；有嵌套成员时 `MaxDepth >= 1`。
+2. 团队图（保存/启动前）：DFS 检测团队环、缺失团队、同一团队重复委派、`depth+1 > MaxDepth`。
+3. 运行期：`TeamMemberAgentExecutor` 再检查 `context.Depth + 1 <= context.Team.MaxDepth`；`MaxDepthUpperBound=4` 兜底。
+
+执行与预算：
+
+- 子团队创建独立 `TeamRun`（`ParentRunId`、`Depth`、`TeamSnapshotJson`），同步等待完成。
+- 子团队 token 上限 = `min(子团队 MaxTokens, 父团队剩余 token)`；父成员结果回传子团队 usage，父预算继续累计。
+- 父取消令牌链到子运行；父运行暂停只阻止新成员，不强制中断正在执行的子团队。
+
+### 15.4 检查点与恢复
+
+检查点表：`ah_team_run_checkpoints(Id, RunId, Seq, Strategy, PayloadJson, CreatedAt)`，唯一 `(RunId, Seq)`。
+
+载荷 `TeamCheckpointState`：
+
+```json
+{
+  "strategy": "sequential",
+  "round": 1,
+  "startedAt": "2026-12-20T09:00:00Z",
+  "agentRuns": 2,
+  "handoffs": 1,
+  "inputTokens": 1200,
+  "outputTokens": 800,
+  "members": [{ "memberId": "research", "agentRunId": "ar-...-01", "status": "completed", "text": "..." }],
+  "transcript": [{ "memberId": "pro", "text": "..." }],
+  "usedMembers": ["researcher"]
+}
+```
+
+写入时机：
+
+| 策略 | 写入点 |
+| --- | --- |
+| sequential / parallel / supervisor | 每个成员结束后（并发 fan-out 用信号量串行化） |
+| groupchat / debate | 每轮结束（`AutoCheckpoint=false`，避免半轮重复） |
+
+恢复流程：
+
+1. 实例启动/周期回收发现租约过期。
+2. 有检查点 → 状态改回 `queued`、`ResumeFromCheckpoint=true`，发 `team_run_recovered`；无检查点 → `interrupted`（保持原有语义）。
+3. 认领后加载最近检查点；损坏或缺失 → `failed` + `checkpoint_invalid`，不重放。
+4. 编排器用 `RestoredResults` 重建前序上下文；`completed` 成员按成员 ID 跳过，失败成员允许重试。
+5. 手动入口：`POST /api/team-runs/{id}/recover`，仅 `interrupted` 且存在检查点时可用。
+
+### 15.5 handoff 协议强化
+
+状态机：`Pending → Accepted → Completed | Rejected`。
+
+| 校验 | 失败结果 |
+| --- | --- |
+| 交给自身或监督者 | `handoff_self`，拒绝 |
+| 重复交给已接受过的成员 | `handoff_duplicate_target`，拒绝 |
+| 同一对成员连续 >3 次 | `handoff_loop`，拒绝 |
+| 上下文包 >16000 字符 | `handoff_payload_too_large`，拒绝 |
+| 简报 >8000 字符 | 截断 + `team_handoff_truncated`，接受 |
+| 目标成员执行失败/取消 | `Rejected`，监督者进入下一轮 |
+
+结构化载荷来自监督者 JSON 的 `context`/`payload` 字段，原样存入 `ah_team_handoffs.PayloadJson`；`handoff` 事件携带 `status` 与 `hasPayload`。
+
+### 15.6 API 与前端
+
+新增：
+
+- `POST /api/team-runs/{id}/recover`：从检查点恢复；409 覆盖非 interrupted、无检查点、状态已变化。
+- 团队 DTO 增加 `maxRounds`、成员 `teamId`；运行 DTO 增加 `parentRunId`、`depth`、`resumeFromCheckpoint`、`hasCheckpoint`；交接 DTO 增加 `payloadJson`。
+
+前端：
+
+- 设计器新增群聊/辩论策略、最大轮次、嵌套团队选择；选择嵌套团队后禁用 Agent 选择并清空能力收窄。
+- 监控抽屉在 `interrupted + hasCheckpoint` 时显示“从检查点恢复”。
+- 时间线新增 `team_message`、`team_message_invalid`、`team_checkpoint`、`team_run_recovered`、`team_nested_start/complete`。
+
+### 15.7 失败语义
+
+| 场景 | 终态/行为 |
+| --- | --- |
+| 群聊连续两次无效发言 | `partial` + `Error`，保留已有发言 |
+| 辩论任一方失败且 `fail_fast` | `failed`，错误汇总 |
+| 轮次/转录/载荷超限 | 拒绝或截断，事件可观测 |
+| 团队环/重复委派/超深 | 保存/启动 400，不创建运行 |
+| 子团队预算上限 | 子运行 `budget_exhausted`，父成员按失败/部分成功处理 |
+| 检查点损坏 | `failed` + `checkpoint_invalid` |
+| 无检查点租约过期 | `interrupted`（不自动重放） |
+
+### 15.8 限制
+
+- 成员内部副作用不幂等；恢复以成员/轮次为边界。
+- 群聊半轮崩溃会重跑该轮。
+- 嵌套子运行不在主运行树内联展开，通过 `childRunId` 单独查看。
+- 跨实例逐 token delta 不广播；里程碑事件与 `afterSeq` 可续传。
+- 团队级 ACL 未引入，仍由 RBAC + owner 数据范围控制。
 

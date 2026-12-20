@@ -1,5 +1,7 @@
+using System.Text.Json;
 using AgentHarness.Data;
 using AgentHarness.Hosting.Seed;
+using SqlSugar;
 
 namespace AgentHarness.Hosting.Seed.Seeds;
 
@@ -87,7 +89,49 @@ public sealed class DemoTeamSeed : ISqlSugarEntitySeedData<AgentTeamEntity>
     ];
 }
 
-/// <summary>内置演示团队成员；自然键为 TeamId|MemberId。</summary>
+/// <summary>
+/// 内置团队成员的只读工具收窄修复：仅补齐 ToolAllowJson 为空的内置行，
+/// 不覆盖用户自行配置过的能力收窄；供旧库升级使用。
+/// </summary>
+public static class DemoTeamSeedRepair
+{
+    public static async Task<int> ApplyAsync(HarnessDatabase database)
+    {
+        using SqlSugarClient db = database.CreateIsolatedClient();
+        string[] demoIds = [DemoTeamSeed.SupervisorTeamId, DemoTeamSeed.SequentialTeamId, DemoTeamSeed.ParallelTeamId];
+        List<string> teamIds = await db.Queryable<AgentTeamEntity>()
+            .Where(team => demoIds.Contains(team.Id))
+            .Select(team => team.Id)
+            .ToListAsync()
+            .ConfigureAwait(false);
+        if (teamIds.Count == 0)
+        {
+            return 0;
+        }
+
+        List<int> memberIds = await db.Queryable<AgentTeamMemberEntity>()
+            .Where(member => teamIds.Contains(member.TeamId) && member.ToolAllowJson == null)
+            .Select(member => member.Id)
+            .ToListAsync()
+            .ConfigureAwait(false);
+        if (memberIds.Count == 0)
+        {
+            return 0;
+        }
+
+        string json = JsonSerializer.Serialize(DemoTeamMemberSeed.ReadOnlyTools);
+        await db.Updateable<AgentTeamMemberEntity>()
+            .SetColumns(member => new AgentTeamMemberEntity
+            {
+                ToolAllowJson = json,
+                UpdatedAt = DateTime.UtcNow,
+            })
+            .In(memberIds.Cast<object>().ToArray())
+            .ExecuteCommandAsync()
+            .ConfigureAwait(false);
+        return memberIds.Count;
+    }
+}
 [SeedData(46, Profile = SeedProfiles.Minimal, Layer = SeedLayers.Core)]
 [IgnoreUpdateSeed]
 public sealed class DemoTeamMemberSeed : ISqlSugarEntitySeedData<AgentTeamMemberEntity>
@@ -103,7 +147,7 @@ public sealed class DemoTeamMemberSeed : ISqlSugarEntitySeedData<AgentTeamMember
         Member(DemoTeamSeed.SupervisorTeamId, "researcher", "researcher", "研究员", "worker", 10,
             "只做调查与总结，给出事实、引用与不确定性；不要修改文件。"),
         Member(DemoTeamSeed.SupervisorTeamId, "coder", "coder", "编码者", "worker", 20,
-            "根据研究员结论实现改动；只输出变更说明与验证结果。"),
+            "根据研究员结论给出实现方案与验证步骤；不要直接写入文件。"),
 
         // sequential：研究 → 写作 → 审校
         Member(DemoTeamSeed.SequentialTeamId, "research", "researcher", "研究员", "worker", 0,
@@ -120,6 +164,19 @@ public sealed class DemoTeamMemberSeed : ISqlSugarEntitySeedData<AgentTeamMember
             "从安全、权限与数据隔离角度独立调查，输出要点与风险。"),
         Member(DemoTeamSeed.ParallelTeamId, "research-c", "researcher", "研究员 C", "worker", 20,
             "从测试、可观测性与运维角度独立调查，输出要点与风险。"),
+    ];
+
+    /// <summary>
+    /// 种子成员统一收窄为只读工具：避免小模型误调用写工具触发审批而卡住演示。
+    /// 只保留 default/researcher/coder 三个档案都实际注册的基础工具。
+    /// </summary>
+    public static readonly IReadOnlyList<string> ReadOnlyTools =
+    [
+        "read_file",
+        "list_directory",
+        "search_files",
+        "grep",
+        "now",
     ];
 
     private static AgentTeamMemberEntity Member(
@@ -139,6 +196,7 @@ public sealed class DemoTeamMemberSeed : ISqlSugarEntitySeedData<AgentTeamMember
         SortOrder = sortOrder,
         Weight = 1,
         Enabled = true,
+        ToolAllowJson = JsonSerializer.Serialize(ReadOnlyTools),
         Instructions = instructions,
         CreatedAt = DateTime.UtcNow,
         UpdatedAt = DateTime.UtcNow,

@@ -624,6 +624,8 @@ export const api = {
     request<{ paused: boolean }>(`/api/team-runs/${encodeURIComponent(id)}/pause`, { method: 'POST' }),
   resumeTeamRun: (id: string) =>
     request<{ resumed: boolean }>(`/api/team-runs/${encodeURIComponent(id)}/resume`, { method: 'POST' }),
+  recoverTeamRun: (id: string) =>
+    request<{ recovered: boolean }>(`/api/team-runs/${encodeURIComponent(id)}/recover`, { method: 'POST' }),
   teamArtifact: (runId: string, artifactId: string) =>
     request<{ id: string; content: string; name: string }>(
       `/api/team-runs/${encodeURIComponent(runId)}/artifacts/${encodeURIComponent(artifactId)}`),

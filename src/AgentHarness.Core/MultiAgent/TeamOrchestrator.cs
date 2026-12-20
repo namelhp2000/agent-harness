@@ -10,6 +10,9 @@ public sealed class TeamExecutionContext
 {
     private readonly List<TeamAgentResult> _results = [];
     private readonly List<TeamHandoff> _handoffs = [];
+    private readonly List<TeamCheckpointMessage> _transcript = [];
+    private readonly HashSet<string> _usedMembers = new(StringComparer.OrdinalIgnoreCase);
+    private readonly SemaphoreSlim _checkpointGate = new(1, 1);
     private int _agentSequence;
     private int _handoffSequence;
     private int _lastHandoffPairCount;
@@ -22,7 +25,10 @@ public sealed class TeamExecutionContext
         string? inputJson,
         ITeamAgentExecutor executor,
         ITeamRunObserver observer,
-        TeamRunControl control)
+        TeamRunControl control,
+        TeamCheckpointState? restored = null,
+        ITeamCheckpointSink? checkpointSink = null,
+        int depth = 0)
     {
         this.Team = team;
         this.RunId = runId;
@@ -31,7 +37,44 @@ public sealed class TeamExecutionContext
         this.Executor = executor;
         this.Observer = observer;
         this.Control = control;
-        this.Budget = new TeamBudgetTracker(TeamBudgetSnapshot.From(team));
+        this.Restored = restored;
+        this.CheckpointSink = checkpointSink;
+        this.Depth = depth;
+        this.Budget = new TeamBudgetTracker(TeamBudgetSnapshot.From(team), restored?.StartedAt);
+        this.Round = restored?.Round ?? 0;
+        if (restored is not null)
+        {
+            foreach (TeamCheckpointMember member in restored.Members)
+            {
+                var result = new TeamAgentResult
+                {
+                    AgentRunId = member.AgentRunId,
+                    MemberId = member.MemberId,
+                    AgentId = member.AgentId,
+                    Status = Enum.TryParse(member.Status, ignoreCase: true, out TeamAgentStatus status)
+                        ? status
+                        : TeamAgentStatus.Completed,
+                    Text = member.Text,
+                    Error = member.Error,
+                    ChildTeamRunId = member.ChildTeamRunId,
+                    SortOrder = member.SortOrder,
+                    InputTokens = member.InputTokens,
+                    OutputTokens = member.OutputTokens,
+                };
+                this._results.Add(result);
+                this._agentSequence = Math.Max(this._agentSequence, ParseSequence(member.AgentRunId));
+            }
+
+            this._handoffSequence = restored.Handoffs;
+            this._transcript.AddRange(restored.Transcript);
+            foreach (string memberId in restored.UsedMembers)
+            {
+                this._usedMembers.Add(memberId);
+            }
+
+            this.Budget.RestoreUsage(restored.AgentRuns, restored.Handoffs, restored.InputTokens, restored.OutputTokens);
+            this.RestoredResults = this._results.ToList();
+        }
     }
 
     public TeamDefinition Team { get; }
@@ -50,12 +93,132 @@ public sealed class TeamExecutionContext
 
     public TeamBudgetTracker Budget { get; }
 
+    /// <summary>恢复来源；null 表示全新运行。</summary>
+    public TeamCheckpointState? Restored { get; }
+
+    /// <summary>检查点写入端；null 表示不落检查点（单测/CLI）。</summary>
+    public ITeamCheckpointSink? CheckpointSink { get; }
+
+    /// <summary>当前团队在嵌套链中的深度（顶层为 0）。</summary>
+    public int Depth { get; }
+
+    /// <summary>群聊/辩论当前轮次（0 基）。</summary>
+    public int Round { get; set; }
+
+    /// <summary>成员结束后是否自动写检查点；群聊/辩论按轮次写，避免半轮重复。</summary>
+    public bool AutoCheckpoint { get; set; } = true;
+
     public IReadOnlyList<TeamAgentResult> Results => this._results;
 
     public IReadOnlyList<TeamHandoff> Handoffs => this._handoffs;
 
+    public IReadOnlyList<TeamCheckpointMessage> Transcript => this._transcript;
+
+    public IReadOnlySet<string> UsedMembers => this._usedMembers;
+
+    /// <summary>运行开始前恢复出来的成员结果快照。</summary>
+    public IReadOnlyList<TeamAgentResult> RestoredResults { get; private set; } = [];
+
+    public bool IsResumed => this.Restored is not null;
+
     /// <summary>登记未启动的成员（fail_fast 跳过），不触发执行事件。</summary>
     public void AddSkipped(TeamAgentResult result) => this._results.Add(result);
+
+    /// <summary>把成员标记为已交接，重启恢复后不再重复委派。</summary>
+    public void MarkUsed(string memberId) => this._usedMembers.Add(memberId);
+
+    /// <summary>追加一条群聊/辩论发言，按总字符上限裁剪最旧内容。</summary>
+    public void AddTranscript(string memberId, string text)
+    {
+        if (string.IsNullOrWhiteSpace(text))
+        {
+            return;
+        }
+
+        this._transcript.Add(new TeamCheckpointMessage { MemberId = memberId, Text = text });
+        int total = this._transcript.Sum(item => item.Text.Length);
+        while (total > TeamLimits.MaxTranscriptChars && this._transcript.Count > 1)
+        {
+            total -= this._transcript[0].Text.Length;
+            this._transcript.RemoveAt(0);
+        }
+    }
+
+    /// <summary>把当前进度写入检查点；并发 fan-out 时串行化，避免交错覆盖。</summary>
+    public async Task SaveCheckpointAsync(CancellationToken cancellationToken = default)
+    {
+        if (this.CheckpointSink is null)
+        {
+            return;
+        }
+
+        await this._checkpointGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            var state = new TeamCheckpointState
+            {
+                Strategy = this.Team.Strategy.ToString().ToLowerInvariant(),
+                Round = this.Round,
+                StartedAt = this.Budget.StartedAt,
+                AgentRuns = this.Budget.AgentRuns,
+                Handoffs = this.Budget.Handoffs,
+                InputTokens = this.Budget.InputTokens,
+                OutputTokens = this.Budget.OutputTokens,
+                Members = this._results.Select(result => new TeamCheckpointMember
+                {
+                    MemberId = result.MemberId,
+                    AgentRunId = result.AgentRunId,
+                    AgentId = result.AgentId,
+                    Status = result.Status.ToString().ToLowerInvariant(),
+                    Text = result.Text,
+                    Error = result.Error,
+                    ChildTeamRunId = result.ChildTeamRunId,
+                    SortOrder = result.SortOrder,
+                    InputTokens = result.InputTokens,
+                    OutputTokens = result.OutputTokens,
+                }).ToList(),
+                Transcript = this._transcript.ToList(),
+                UsedMembers = this._usedMembers.ToList(),
+            };
+            await this.CheckpointSink.SaveAsync(state, cancellationToken).ConfigureAwait(false);
+        }
+        finally
+        {
+            this._checkpointGate.Release();
+        }
+    }
+
+    /// <summary>成员边界自动检查点：失败不阻塞编排，只记录事件。</summary>
+    private async Task TryCheckpointAsync(CancellationToken cancellationToken)
+    {
+        if (!this.AutoCheckpoint)
+        {
+            return;
+        }
+
+        try
+        {
+            await this.SaveCheckpointAsync(CancellationToken.None).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            await this.Observer.OnEventAsync(
+                "team_checkpoint_failed",
+                new { runId = this.RunId, error = ex.Message },
+                cancellationToken).ConfigureAwait(false);
+        }
+    }
+
+    private static int ParseSequence(string? agentRunId)
+    {
+        if (string.IsNullOrWhiteSpace(agentRunId))
+        {
+            return 0;
+        }
+
+        int index = agentRunId.LastIndexOf('-');
+        return index >= 0 && int.TryParse(agentRunId[(index + 1)..], out int value) ? value : 0;
+    }
 
     /// <summary>运行一个成员：预算检查、暂停等待、重试、超时、事件与结果登记。</summary>
     public async Task<TeamAgentResult> RunMemberAsync(
@@ -96,6 +259,7 @@ public sealed class TeamExecutionContext
                 cancellationToken).ConfigureAwait(false);
             await this.Observer.OnAgentFinishedAsync(result, brief, cancellationToken).ConfigureAwait(false);
             this._results.Add(result);
+            await this.TryCheckpointAsync(cancellationToken).ConfigureAwait(false);
             return result;
         }
 
@@ -130,7 +294,7 @@ public sealed class TeamExecutionContext
                         ParentAgentRunId = parentAgentRunId,
                         HandoffFromMemberId = handoffFromMemberId,
                         Attempt = attempt,
-                        Depth = 0,
+                        Depth = this.Depth,
                     },
                     timeoutCts.Token).ConfigureAwait(false);
             }
@@ -210,24 +374,56 @@ public sealed class TeamExecutionContext
 
         await this.Observer.OnAgentFinishedAsync(result, brief, cancellationToken).ConfigureAwait(false);
         this._results.Add(result);
+        await this.TryCheckpointAsync(cancellationToken).ConfigureAwait(false);
         return result;
     }
 
-    /// <summary>登记一次交接；连续同一对成员超过 3 次视为环，返回 false。</summary>
-    public async Task<bool> RegisterHandoffAsync(
+    /// <summary>
+    /// 登记一次交接：校验自交、监督者回流、重复目标、交接环与载荷大小；
+    /// 通过后状态为 Pending，等待接受/拒绝。
+    /// </summary>
+    public async Task<TeamHandoff?> RegisterHandoffAsync(
         TeamMemberDefinition from,
         TeamMemberDefinition to,
         string reason,
         string brief,
+        string? payloadJson = null,
         CancellationToken cancellationToken = default)
     {
-        if (string.Equals(from.MemberId, to.MemberId, StringComparison.OrdinalIgnoreCase))
+        TeamMemberDefinition? supervisor = this.Team.ResolveSupervisor();
+        if (string.Equals(from.MemberId, to.MemberId, StringComparison.OrdinalIgnoreCase) ||
+            (supervisor is not null && string.Equals(to.MemberId, supervisor.MemberId, StringComparison.OrdinalIgnoreCase)))
         {
             await this.Observer.OnEventAsync(
                 "error",
-                new { runId = this.RunId, code = "handoff_self", message = $"禁止交接给自身（{from.MemberId}）。" },
+                new { runId = this.RunId, code = "handoff_self", message = $"禁止交接给自身或监督者（{to.MemberId}）。" },
                 cancellationToken).ConfigureAwait(false);
-            return false;
+            return null;
+        }
+
+        if (!string.IsNullOrWhiteSpace(payloadJson) && payloadJson.Length > TeamLimits.MaxHandoffPayloadChars)
+        {
+            await this.Observer.OnEventAsync(
+                "error",
+                new
+                {
+                    runId = this.RunId,
+                    code = "handoff_payload_too_large",
+                    message = $"交接上下文包 {payloadJson.Length} 字符，超过上限 {TeamLimits.MaxHandoffPayloadChars}。",
+                },
+                cancellationToken).ConfigureAwait(false);
+            return null;
+        }
+
+        if (this._handoffs.Any(item =>
+                item.Status != TeamHandoffStatus.Rejected &&
+                string.Equals(item.ToMemberId, to.MemberId, StringComparison.OrdinalIgnoreCase)))
+        {
+            await this.Observer.OnEventAsync(
+                "error",
+                new { runId = this.RunId, code = "handoff_duplicate_target", message = $"成员 {to.MemberId} 已接受过交接，禁止重复委派。" },
+                cancellationToken).ConfigureAwait(false);
+            return null;
         }
 
         string pair = from.MemberId + "->" + to.MemberId;
@@ -247,7 +443,17 @@ public sealed class TeamExecutionContext
                 "error",
                 new { runId = this.RunId, code = "handoff_loop", message = $"检测到交接环：{pair} 连续 {this._lastHandoffPairCount} 次。" },
                 cancellationToken).ConfigureAwait(false);
-            return false;
+            return null;
+        }
+
+        string resolvedBrief = brief;
+        if (resolvedBrief.Length > TeamLimits.MaxHandoffBriefChars)
+        {
+            resolvedBrief = resolvedBrief[..TeamLimits.MaxHandoffBriefChars] + "…";
+            await this.Observer.OnEventAsync(
+                "team_handoff_truncated",
+                new { runId = this.RunId, from = from.MemberId, to = to.MemberId, limit = TeamLimits.MaxHandoffBriefChars },
+                cancellationToken).ConfigureAwait(false);
         }
 
         var handoff = new TeamHandoff(
@@ -256,13 +462,47 @@ public sealed class TeamExecutionContext
             from.MemberId,
             to.MemberId,
             reason,
-            brief,
-            TeamHandoffStatus.Completed,
+            resolvedBrief,
+            TeamHandoffStatus.Pending,
             DateTimeOffset.UtcNow,
-            DateTimeOffset.UtcNow);
+            null,
+            payloadJson);
         this._handoffs.Add(handoff);
         await this.Observer.OnHandoffAsync(handoff, cancellationToken).ConfigureAwait(false);
-        return true;
+        return handoff;
+    }
+
+    /// <summary>接受交接：接受后才启动目标成员，拒绝时由策略回退。</summary>
+    public async Task<TeamHandoff> AcceptHandoffAsync(TeamHandoff handoff, CancellationToken cancellationToken = default)
+    {
+        TeamHandoff accepted = handoff with { Status = TeamHandoffStatus.Accepted };
+        this.ReplaceHandoff(accepted);
+        await this.Observer.OnHandoffAsync(accepted, cancellationToken).ConfigureAwait(false);
+        return accepted;
+    }
+
+    /// <summary>交接终态：目标成员完成后标记 Completed，失败/取消标记 Rejected。</summary>
+    public async Task CompleteHandoffAsync(
+        TeamHandoff handoff,
+        TeamHandoffStatus status,
+        CancellationToken cancellationToken = default)
+    {
+        TeamHandoff completed = handoff with { Status = status, CompletedAt = DateTimeOffset.UtcNow };
+        this.ReplaceHandoff(completed);
+        await this.Observer.OnHandoffAsync(completed, cancellationToken).ConfigureAwait(false);
+    }
+
+    private void ReplaceHandoff(TeamHandoff handoff)
+    {
+        int index = this._handoffs.FindIndex(item => string.Equals(item.Id, handoff.Id, StringComparison.Ordinal));
+        if (index >= 0)
+        {
+            this._handoffs[index] = handoff;
+        }
+        else
+        {
+            this._handoffs.Add(handoff);
+        }
     }
 
     /// <summary>构造隔离简报：只包含目标、显式输入、前序结果摘要，不回灌父会话全文。</summary>
@@ -334,9 +574,58 @@ public sealed class TeamExecutionContext
         }
 
         builder.AppendLine("## 输出格式（必须是单个 JSON 对象，不要 Markdown 代码块）");
-        builder.AppendLine("{\"action\":\"delegate\",\"memberId\":\"成员标识\",\"reason\":\"为什么选择他\",\"brief\":\"给该成员的自包含任务简报\"}");
+        builder.AppendLine("{\"action\":\"delegate\",\"memberId\":\"成员标识\",\"reason\":\"为什么选择他\",\"brief\":\"给该成员的自包含任务简报\",\"context\":{\"可选\":\"结构化上下文\"}}");
         builder.AppendLine("或 {\"action\":\"finish\",\"summary\":\"面向用户的最终汇总\"}");
         builder.AppendLine("不确定时选择 delegate；没有合适成员或已经满足目标时选择 finish。");
+        return builder.ToString();
+    }
+
+    /// <summary>群聊/辩论简报：共享转录有界，只要求当前发言者输出本轮观点。</summary>
+    public string BuildChatBrief(
+        TeamMemberDefinition member,
+        int round,
+        int maxRounds,
+        string? stance = null)
+    {
+        var builder = new StringBuilder();
+        builder.AppendLine(this.Team.Strategy == TeamStrategy.Debate ? "## 团队辩论" : "## 团队群聊");
+        builder.Append("团队目标：").AppendLine(this.Goal);
+        builder.Append("当前轮次：").Append(round + 1).Append('/').AppendLine(Math.Max(1, maxRounds).ToString());
+        builder.Append("你的成员标识：").Append(member.MemberId)
+            .Append("；角色：").Append(member.Role.ToString().ToLowerInvariant()).AppendLine();
+        if (!string.IsNullOrWhiteSpace(stance))
+        {
+            builder.Append("你的立场：").AppendLine(stance);
+        }
+
+        if (!string.IsNullOrWhiteSpace(member.Instructions))
+        {
+            builder.AppendLine("成员附加要求：");
+            builder.AppendLine(member.Instructions);
+        }
+
+        if (!string.IsNullOrWhiteSpace(this.InputJson))
+        {
+            builder.AppendLine("显式输入（仅这些内容对你可见）：");
+            builder.AppendLine(this.InputJson);
+        }
+
+        if (this._transcript.Count > 0)
+        {
+            builder.AppendLine("已有发言（按时间顺序，已按长度裁剪）：");
+            foreach (TeamCheckpointMessage message in this._transcript)
+            {
+                builder.Append("- ").Append(message.MemberId).Append("：").AppendLine(Truncate(message.Text, 1200));
+            }
+        }
+        else
+        {
+            builder.AppendLine("你首先发言。");
+        }
+
+        builder.AppendLine("## 输出要求");
+        builder.AppendLine("只输出本轮发言，不要复述完整历史；给出明确观点、理由与可执行的下一步。");
+        builder.AppendLine("如果团队已经达成最终结论，请在最后一行写 [[FINAL]] 并给出结论。");
         return builder.ToString();
     }
 
@@ -382,7 +671,8 @@ public sealed class TeamExecutionContext
                 memberId,
                 ReadString(root, "reason"),
                 ReadString(root, "brief"),
-                ReadString(root, "summary"));
+                ReadString(root, "summary"),
+                ReadRawObject(root, "context") ?? ReadRawObject(root, "payload"));
         }
         catch (JsonException)
         {
@@ -478,6 +768,12 @@ public sealed class TeamExecutionContext
             ? element.GetString()
             : null;
 
+    private static string? ReadRawObject(JsonElement root, string name)
+        => root.TryGetProperty(name, out JsonElement element) &&
+           element.ValueKind is JsonValueKind.Object or JsonValueKind.Array or JsonValueKind.String
+            ? element.ValueKind == JsonValueKind.String ? element.GetString() : element.GetRawText()
+            : null;
+
     private static string Truncate(string value, int maxChars)
         => value.Length <= maxChars ? value : value[..maxChars] + "…";
 }
@@ -500,6 +796,8 @@ public sealed class TeamStrategyRegistry
         this.Register(new SequentialTeamStrategy());
         this.Register(new ParallelTeamStrategy());
         this.Register(new SupervisorTeamStrategy());
+        this.Register(new GroupChatTeamStrategy());
+        this.Register(new DebateTeamStrategy());
     }
 
     public void Register(ITeamStrategy strategy) => this._strategies[strategy.Strategy] = strategy;
@@ -526,7 +824,11 @@ public sealed class SequentialTeamStrategy : ITeamStrategy
             return context.BuildResult(TeamRunStatus.Failed, "团队没有可执行成员。");
         }
 
-        var prior = new List<TeamAgentResult>();
+        var prior = new List<TeamAgentResult>(context.RestoredResults);
+        HashSet<string> completedMembers = context.RestoredResults
+            .Where(item => item.Status == TeamAgentStatus.Completed)
+            .Select(item => item.MemberId)
+            .ToHashSet(StringComparer.OrdinalIgnoreCase);
         await context.Observer.OnEventAsync(
             "team_run_start",
             new
@@ -534,6 +836,8 @@ public sealed class SequentialTeamStrategy : ITeamStrategy
                 runId = context.RunId,
                 teamId = context.Team.Id,
                 strategy = context.Team.Strategy.ToString().ToLowerInvariant(),
+                resumed = context.IsResumed,
+                restored = completedMembers.Count,
                 members = members.Select(item => new { memberId = item.MemberId, agentId = item.AgentId, role = item.Role.ToString().ToLowerInvariant() }).ToList(),
             },
             cancellationToken).ConfigureAwait(false);
@@ -544,6 +848,12 @@ public sealed class SequentialTeamStrategy : ITeamStrategy
             if (context.Control.IsCancellationRequested)
             {
                 break;
+            }
+
+            if (completedMembers.Contains(member.MemberId))
+            {
+                // 已完成的成员有副作用，恢复时不得重复执行。
+                continue;
             }
 
             string brief = context.BuildBrief(member, prior);
@@ -598,11 +908,18 @@ public sealed class ParallelTeamStrategy : ITeamStrategy
 
     public async Task<TeamRunResult> ExecuteAsync(TeamExecutionContext context, CancellationToken cancellationToken = default)
     {
-        IReadOnlyList<TeamMemberDefinition> members = context.Team.ExecutableMembers
+        IReadOnlyList<TeamMemberDefinition> allMembers = context.Team.ExecutableMembers
             .OrderBy(member => member.SortOrder)
             .ThenBy(member => member.MemberId, StringComparer.Ordinal)
             .ToList();
-        if (members.Count == 0)
+        HashSet<string> completedMembers = context.RestoredResults
+            .Where(item => item.Status == TeamAgentStatus.Completed)
+            .Select(item => item.MemberId)
+            .ToHashSet(StringComparer.OrdinalIgnoreCase);
+        IReadOnlyList<TeamMemberDefinition> members = allMembers
+            .Where(member => !completedMembers.Contains(member.MemberId))
+            .ToList();
+        if (allMembers.Count == 0)
         {
             return context.BuildResult(TeamRunStatus.Failed, "团队没有可执行成员。");
         }
@@ -614,8 +931,10 @@ public sealed class ParallelTeamStrategy : ITeamStrategy
                 runId = context.RunId,
                 teamId = context.Team.Id,
                 strategy = "parallel",
+                resumed = context.IsResumed,
+                restored = completedMembers.Count,
                 concurrency = Math.Max(1, context.Budget.Budget.MaxConcurrency),
-                members = members.Select(item => new { memberId = item.MemberId, agentId = item.AgentId, role = item.Role.ToString().ToLowerInvariant() }).ToList(),
+                members = allMembers.Select(item => new { memberId = item.MemberId, agentId = item.AgentId, role = item.Role.ToString().ToLowerInvariant() }).ToList(),
             },
             cancellationToken).ConfigureAwait(false);
 
@@ -690,6 +1009,8 @@ public sealed class SupervisorTeamStrategy : ITeamStrategy
                 teamId = context.Team.Id,
                 strategy = "supervisor",
                 supervisor = supervisor.MemberId,
+                resumed = context.IsResumed,
+                restored = context.RestoredResults.Count,
                 members = context.Team.Members
                     .Where(item => item.Enabled)
                     .Select(item => new { memberId = item.MemberId, agentId = item.AgentId, role = item.Role.ToString().ToLowerInvariant() })
@@ -697,12 +1018,17 @@ public sealed class SupervisorTeamStrategy : ITeamStrategy
             },
             cancellationToken).ConfigureAwait(false);
 
-        var prior = new List<TeamAgentResult>();
-        var used = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var prior = new List<TeamAgentResult>(context.RestoredResults);
+        var used = new HashSet<string>(context.UsedMembers, StringComparer.OrdinalIgnoreCase);
+        foreach (TeamAgentResult restored in context.RestoredResults.Where(item => item.Status == TeamAgentStatus.Completed))
+        {
+            used.Add(restored.MemberId);
+        }
+
         string? finalSummary = null;
         TeamAgentResult? lastSupervisor = null;
 
-        for (int round = 0; round <= Math.Max(1, context.Budget.Budget.MaxHandoffs + 1); round++)
+        for (int round = context.Round; round <= Math.Max(1, context.Budget.Budget.MaxHandoffs + 1); round++)
         {
             await context.Control.WaitWhilePausedAsync(cancellationToken).ConfigureAwait(false);
             if (context.Control.IsCancellationRequested || context.Budget.StopReason is not null)
@@ -793,20 +1119,24 @@ public sealed class SupervisorTeamStrategy : ITeamStrategy
             string brief = string.IsNullOrWhiteSpace(decision?.Brief)
                 ? context.BuildBrief(target, prior)
                 : decision!.Brief!;
-            bool accepted = await context.RegisterHandoffAsync(
+            TeamHandoff? handoff = await context.RegisterHandoffAsync(
                     supervisor,
                     target,
                     fallbackTarget ? "监督者未选择可用成员，编排器回退选择" : decision?.Reason ?? "监督者选择",
                     brief,
+                    decision?.ContextJson,
                     cancellationToken)
                 .ConfigureAwait(false);
-            if (!accepted)
+            if (handoff is null)
             {
                 finalSummary = BuildFallbackSummary(prior);
                 break;
             }
 
+            TeamHandoff accepted = await context.AcceptHandoffAsync(handoff, cancellationToken).ConfigureAwait(false);
             used.Add(target.MemberId);
+            context.MarkUsed(target.MemberId);
+            context.Round = round + 1;
             TeamAgentResult workerResult = await context.RunMemberAsync(
                 target,
                 brief,
@@ -814,6 +1144,10 @@ public sealed class SupervisorTeamStrategy : ITeamStrategy
                 handoffFromMemberId: supervisor.MemberId,
                 cancellationToken: cancellationToken).ConfigureAwait(false);
             prior.Add(workerResult);
+            await context.CompleteHandoffAsync(
+                accepted,
+                workerResult.Status == TeamAgentStatus.Completed ? TeamHandoffStatus.Completed : TeamHandoffStatus.Rejected,
+                CancellationToken.None).ConfigureAwait(false);
 
             if (workerResult.Status is TeamAgentStatus.Failed or TeamAgentStatus.TimedOut &&
                 context.Team.FailurePolicy == TeamFailurePolicy.FailFast)
@@ -864,6 +1198,355 @@ public sealed class SupervisorTeamStrategy : ITeamStrategy
         => value.Length <= maxChars ? value : value[..maxChars] + "…";
 }
 
+/// <summary>群聊/辩论共用的小工具：轮次边界、终止标记与转录汇总。</summary>
+internal static class TeamChatSupport
+{
+    public static int ClampRounds(int configured)
+        => Math.Clamp(configured <= 0 ? 3 : configured, 1, TeamLimits.MaxRoundsUpperBound);
+
+    public static bool IsTermination(string? text)
+    {
+        if (string.IsNullOrWhiteSpace(text))
+        {
+            return false;
+        }
+
+        // 只看最后一行：成员简报/提示词可能被模型回显，不能在全文里误判终止标记。
+        string lastLine = text
+            .Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+            .LastOrDefault() ?? string.Empty;
+        return lastLine.EndsWith("[[FINAL]]", StringComparison.OrdinalIgnoreCase) ||
+               lastLine.StartsWith("FINAL:", StringComparison.OrdinalIgnoreCase) ||
+               lastLine.Contains("已达成共识", StringComparison.OrdinalIgnoreCase) ||
+               lastLine.Contains("结论已明确", StringComparison.OrdinalIgnoreCase);
+    }
+
+    public static string BuildSummary(IReadOnlyList<TeamCheckpointMessage> transcript, int maxChars = 1600)
+    {
+        if (transcript.Count == 0)
+        {
+            return string.Empty;
+        }
+
+        var builder = new StringBuilder();
+        foreach (TeamCheckpointMessage message in transcript)
+        {
+            builder.Append("【").Append(message.MemberId).Append("】").AppendLine(message.Text);
+            if (builder.Length >= maxChars)
+            {
+                break;
+            }
+        }
+
+        return builder.Length <= maxChars ? builder.ToString() : builder.ToString(0, maxChars) + "…";
+    }
+}
+
+/// <summary>
+/// 群聊：有界轮次 + 确定性发言者选择（按 SortOrder 轮转）+ 终止标记。
+/// 共享转录按长度裁剪；每轮结束写检查点，恢复时不会重复已完成轮次。
+/// </summary>
+public sealed class GroupChatTeamStrategy : ITeamStrategy
+{
+    public TeamStrategy Strategy => TeamStrategy.GroupChat;
+
+    public async Task<TeamRunResult> ExecuteAsync(TeamExecutionContext context, CancellationToken cancellationToken = default)
+    {
+        context.AutoCheckpoint = false;
+        IReadOnlyList<TeamMemberDefinition> members = context.Team.ExecutableMembers
+            .OrderBy(member => member.SortOrder)
+            .ThenBy(member => member.MemberId, StringComparer.Ordinal)
+            .ToList();
+        if (members.Count < 2)
+        {
+            return context.BuildResult(TeamRunStatus.Failed, "群聊策略至少需要两个可执行成员。");
+        }
+
+        int maxRounds = TeamChatSupport.ClampRounds(context.Team.MaxRounds);
+        int startRound = Math.Clamp(context.Round, 0, maxRounds);
+        var prior = new List<TeamAgentResult>(context.RestoredResults);
+        await context.Observer.OnEventAsync(
+            "team_run_start",
+            new
+            {
+                runId = context.RunId,
+                teamId = context.Team.Id,
+                strategy = "groupchat",
+                maxRounds,
+                startRound,
+                resumed = context.IsResumed,
+                members = members.Select(item => new { memberId = item.MemberId, agentId = item.AgentId, role = item.Role.ToString().ToLowerInvariant() }).ToList(),
+            },
+            cancellationToken).ConfigureAwait(false);
+
+        bool terminated = false;
+        int invalidStreak = 0;
+        string? terminalReason = null;
+
+        for (int round = startRound; round < maxRounds; round++)
+        {
+            await context.Control.WaitWhilePausedAsync(cancellationToken).ConfigureAwait(false);
+            if (context.Control.IsCancellationRequested || context.Budget.StopReason is not null)
+            {
+                break;
+            }
+
+            context.Round = round;
+            foreach (TeamMemberDefinition member in members)
+            {
+                await context.Control.WaitWhilePausedAsync(cancellationToken).ConfigureAwait(false);
+                if (context.Control.IsCancellationRequested || context.Budget.StopReason is not null)
+                {
+                    break;
+                }
+
+                string brief = context.BuildChatBrief(member, round, maxRounds);
+                TeamAgentResult result = await context.RunMemberAsync(member, brief, cancellationToken: cancellationToken).ConfigureAwait(false);
+                prior.Add(result);
+
+                if (result.Status == TeamAgentStatus.Completed && !string.IsNullOrWhiteSpace(result.Text))
+                {
+                    invalidStreak = 0;
+                    context.AddTranscript(member.MemberId, result.Text!);
+                    await context.Observer.OnEventAsync(
+                        "team_message",
+                        new
+                        {
+                            runId = context.RunId,
+                            round,
+                            memberId = member.MemberId,
+                            agentRunId = result.AgentRunId,
+                            textPreview = Truncate(result.Text!, 800),
+                        },
+                        cancellationToken).ConfigureAwait(false);
+
+                    if (TeamChatSupport.IsTermination(result.Text))
+                    {
+                        terminated = true;
+                        break;
+                    }
+
+                    continue;
+                }
+
+                invalidStreak++;
+                await context.Observer.OnEventAsync(
+                    "team_message_invalid",
+                    new
+                    {
+                        runId = context.RunId,
+                        round,
+                        memberId = member.MemberId,
+                        agentRunId = result.AgentRunId,
+                        status = result.Status.ToString().ToLowerInvariant(),
+                        error = result.Error,
+                    },
+                    cancellationToken).ConfigureAwait(false);
+
+                if (invalidStreak >= 2)
+                {
+                    terminalReason = "连续两次无效发言，群聊已终止。";
+                    break;
+                }
+
+                if (result.Status is TeamAgentStatus.Failed or TeamAgentStatus.TimedOut &&
+                    context.Team.FailurePolicy == TeamFailurePolicy.FailFast)
+                {
+                    TeamRunStatus failed = context.ResolveStatus(failFastTriggered: true, out string? error);
+                    return context.BuildResult(failed, error);
+                }
+
+                if (result.Status is TeamAgentStatus.BudgetExhausted or TeamAgentStatus.TimedOut)
+                {
+                    break;
+                }
+            }
+
+            context.Round = round + 1;
+            try
+            {
+                await context.SaveCheckpointAsync(CancellationToken.None).ConfigureAwait(false);
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                await context.Observer.OnEventAsync(
+                    "team_checkpoint_failed",
+                    new { runId = context.RunId, error = ex.Message },
+                    CancellationToken.None).ConfigureAwait(false);
+            }
+
+            if (terminated || terminalReason is not null)
+            {
+                break;
+            }
+        }
+
+        string summary = TeamChatSupport.BuildSummary(context.Transcript);
+        if (string.IsNullOrWhiteSpace(summary))
+        {
+            summary = BuildFallback(prior);
+        }
+
+        TeamRunStatus status = context.ResolveStatus(failFastTriggered: false, out string? failure);
+        if (terminalReason is not null && status == TeamRunStatus.Completed)
+        {
+            status = TeamRunStatus.Partial;
+            failure = terminalReason;
+        }
+
+        return context.BuildResult(status, failure, summary);
+    }
+
+    private static string BuildFallback(IReadOnlyList<TeamAgentResult> prior)
+        => string.Join(
+            "\n",
+            prior.Where(item => !string.IsNullOrWhiteSpace(item.Text))
+                .Select(item => $"【{item.MemberId}】{Truncate(item.Text!, 800)}"));
+
+    private static string Truncate(string value, int maxChars)
+        => value.Length <= maxChars ? value : value[..maxChars] + "…";
+}
+
+/// <summary>
+/// 辩论：两方交替发言（有界轮次），可选评审成员做最终裁决。
+/// 与群聊共享转录与检查点语义，终止标记可提前结束。
+/// </summary>
+public sealed class DebateTeamStrategy : ITeamStrategy
+{
+    public TeamStrategy Strategy => TeamStrategy.Debate;
+
+    public async Task<TeamRunResult> ExecuteAsync(TeamExecutionContext context, CancellationToken cancellationToken = default)
+    {
+        context.AutoCheckpoint = false;
+        IReadOnlyList<TeamMemberDefinition> members = context.Team.ExecutableMembers
+            .OrderBy(member => member.SortOrder)
+            .ThenBy(member => member.MemberId, StringComparer.Ordinal)
+            .ToList();
+        if (members.Count < 2)
+        {
+            return context.BuildResult(TeamRunStatus.Failed, "辩论策略至少需要两个可执行成员。");
+        }
+
+        IReadOnlyList<TeamMemberDefinition> sides = members.Take(2).ToList();
+        TeamMemberDefinition? judge = members.Skip(2).FirstOrDefault(member => member.Role is TeamMemberRole.Reviewer or TeamMemberRole.Lead)
+            ?? members.Skip(2).FirstOrDefault();
+        int maxRounds = TeamChatSupport.ClampRounds(context.Team.MaxRounds);
+        int startRound = Math.Clamp(context.Round, 0, maxRounds);
+        var prior = new List<TeamAgentResult>(context.RestoredResults);
+        await context.Observer.OnEventAsync(
+            "team_run_start",
+            new
+            {
+                runId = context.RunId,
+                teamId = context.Team.Id,
+                strategy = "debate",
+                maxRounds,
+                startRound,
+                sides = sides.Select(item => item.MemberId).ToList(),
+                judge = judge?.MemberId,
+                resumed = context.IsResumed,
+            },
+            cancellationToken).ConfigureAwait(false);
+
+        bool terminated = false;
+        for (int round = startRound; round < maxRounds; round++)
+        {
+            await context.Control.WaitWhilePausedAsync(cancellationToken).ConfigureAwait(false);
+            if (context.Control.IsCancellationRequested || context.Budget.StopReason is not null)
+            {
+                break;
+            }
+
+            context.Round = round;
+            TeamMemberDefinition speaker = sides[round % sides.Count];
+            string stance = round % 2 == 0 ? "正方：支持方案并给出证据" : "反方：指出风险并提出替代方案";
+            string brief = context.BuildChatBrief(speaker, round, maxRounds, stance) + "\n请针对上一轮观点提出反驳或改进。\n";
+            TeamAgentResult result = await context.RunMemberAsync(speaker, brief, cancellationToken: cancellationToken).ConfigureAwait(false);
+            prior.Add(result);
+
+            if (result.Status == TeamAgentStatus.Completed && !string.IsNullOrWhiteSpace(result.Text))
+            {
+                context.AddTranscript(speaker.MemberId, result.Text!);
+                await context.Observer.OnEventAsync(
+                    "team_message",
+                    new
+                    {
+                        runId = context.RunId,
+                        round,
+                        memberId = speaker.MemberId,
+                        agentRunId = result.AgentRunId,
+                        textPreview = Truncate(result.Text!, 800),
+                    },
+                    cancellationToken).ConfigureAwait(false);
+                if (TeamChatSupport.IsTermination(result.Text))
+                {
+                    terminated = true;
+                }
+            }
+            else if (result.Status is TeamAgentStatus.Failed or TeamAgentStatus.TimedOut &&
+                     context.Team.FailurePolicy == TeamFailurePolicy.FailFast)
+            {
+                TeamRunStatus failed = context.ResolveStatus(failFastTriggered: true, out string? error);
+                return context.BuildResult(failed, error);
+            }
+
+            context.Round = round + 1;
+            try
+            {
+                await context.SaveCheckpointAsync(CancellationToken.None).ConfigureAwait(false);
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                await context.Observer.OnEventAsync(
+                    "team_checkpoint_failed",
+                    new { runId = context.RunId, error = ex.Message },
+                    CancellationToken.None).ConfigureAwait(false);
+            }
+
+            if (terminated || context.Budget.StopReason is not null)
+            {
+                break;
+            }
+        }
+
+        string summary = string.Empty;
+        if (judge is not null && !context.Control.IsCancellationRequested && context.Budget.StopReason is null)
+        {
+            string judgeBrief = context.BuildChatBrief(judge, Math.Max(0, context.Round - 1), maxRounds, "评审：综合双方观点")
+                               + "\n请给出最终裁决、理由与可执行结论，并在最后一行写 [[FINAL]]。\n";
+            TeamAgentResult verdict = await context.RunMemberAsync(judge, judgeBrief, cancellationToken: cancellationToken).ConfigureAwait(false);
+            prior.Add(verdict);
+            if (verdict.Status == TeamAgentStatus.Completed && !string.IsNullOrWhiteSpace(verdict.Text))
+            {
+                context.AddTranscript(judge.MemberId, verdict.Text!);
+                await context.Observer.OnEventAsync(
+                    "team_message",
+                    new
+                    {
+                        runId = context.RunId,
+                        round = Math.Max(0, context.Round - 1),
+                        memberId = judge.MemberId,
+                        agentRunId = verdict.AgentRunId,
+                        textPreview = Truncate(verdict.Text!, 800),
+                    },
+                    cancellationToken).ConfigureAwait(false);
+                summary = verdict.Text!;
+            }
+        }
+
+        if (string.IsNullOrWhiteSpace(summary))
+        {
+            summary = TeamChatSupport.BuildSummary(context.Transcript);
+        }
+
+        TeamRunStatus status = context.ResolveStatus(failFastTriggered: false, out string? failure);
+        return context.BuildResult(status, failure, summary);
+    }
+
+    private static string Truncate(string value, int maxChars)
+        => value.Length <= maxChars ? value : value[..maxChars] + "…";
+}
+
 /// <summary>团队编排器：选择策略并统一处理暂停/取消/预算后的终态。</summary>
 public sealed class TeamOrchestrator
 {
@@ -880,7 +1563,10 @@ public sealed class TeamOrchestrator
         ITeamAgentExecutor executor,
         ITeamRunObserver? observer,
         TeamRunControl control,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        TeamCheckpointState? restored = null,
+        ITeamCheckpointSink? checkpointSink = null,
+        int depth = 0)
     {
         var context = new TeamExecutionContext(
             team,
@@ -889,7 +1575,10 @@ public sealed class TeamOrchestrator
             inputJson,
             executor,
             observer ?? NullTeamRunObserver.Instance,
-            control);
+            control,
+            restored,
+            checkpointSink,
+            depth);
         try
         {
             ITeamStrategy strategy = this._registry.Resolve(team.Strategy);

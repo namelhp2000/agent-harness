@@ -134,6 +134,7 @@ public static class TeamApi
             if (errors.Count == 0)
             {
                 errors.AddRange(TeamValidation.ValidateCapabilities(definition, manager.CapabilityCatalog).Errors);
+                errors.AddRange((await ValidateNestedAsync(manager, definition, cancellationToken).ConfigureAwait(false)).Errors);
             }
 
             if (errors.Count > 0)
@@ -174,6 +175,7 @@ public static class TeamApi
             if (errors.Count == 0)
             {
                 errors.AddRange(TeamValidation.ValidateCapabilities(definition, manager.CapabilityCatalog).Errors);
+                errors.AddRange((await ValidateNestedAsync(manager, definition, cancellationToken).ConfigureAwait(false)).Errors);
             }
 
             if (errors.Count > 0)
@@ -264,9 +266,11 @@ public static class TeamApi
                 .ConfigureAwait(false);
             TeamDefinition definition = TeamContracts.ToDefinition(entity, members);
             TeamValidationResult validation = TeamValidation.ValidateBeforeRun(definition, 0);
-            if (!validation.Ok)
+            TeamValidationResult nested = await ValidateNestedAsync(manager, definition, cancellationToken).ConfigureAwait(false);
+            if (!validation.Ok || !nested.Ok)
             {
-                return Results.BadRequest(new { error = "团队不满足运行条件。", code = "team_invalid", fields = validation.Errors });
+                var fields = validation.Errors.Concat(nested.Errors).ToList();
+                return Results.BadRequest(new { error = "团队不满足运行条件。", code = "team_invalid", fields });
             }
 
             AuthPrincipal? principal = context.GetPrincipal();
@@ -370,6 +374,7 @@ public static class TeamApi
                 Handoffs = handoffs.Select(TeamHandoffDto.From).ToList(),
                 Artifacts = artifacts.Select(TeamArtifactDto.From).ToList(),
                 Result = result,
+                HasCheckpoint = await manager.Runs.HasCheckpointAsync(id, cancellationToken).ConfigureAwait(false),
             });
         });
 
@@ -440,6 +445,41 @@ public static class TeamApi
                 : Results.Conflict(new { error = "只有 paused 状态可以恢复。", code = "run_not_paused" });
         });
 
+        // 从最近检查点恢复 interrupted 运行：已完成成员不重复执行。
+        app.MapPost("/api/team-runs/{id}/recover", async (string id, HttpContext context, CancellationToken cancellationToken) =>
+        {
+            TeamRunEntity? run = await manager.Runs.GetAsync(id, cancellationToken).ConfigureAwait(false);
+            if (run is null)
+            {
+                return Results.NotFound(new { error = "运行不存在。", code = "run_not_found" });
+            }
+
+            AuthPrincipal? principal = context.GetPrincipal();
+            if (!CanAccess(run, principal))
+            {
+                return Results.Json(new { error = "无权访问该团队运行。", code = "run_forbidden" }, statusCode: StatusCodes.Status403Forbidden);
+            }
+
+            if (run.Status != "interrupted")
+            {
+                return Results.Conflict(new { error = "只有 interrupted 状态可以从检查点恢复。", code = "run_not_interrupted" });
+            }
+
+            if (!await manager.Runs.HasCheckpointAsync(id, cancellationToken).ConfigureAwait(false))
+            {
+                return Results.Conflict(new { error = "该运行没有可用检查点，无法恢复。", code = "checkpoint_missing" });
+            }
+
+            bool recovered = await manager.RecoverAsync(id, cancellationToken).ConfigureAwait(false);
+            if (!recovered)
+            {
+                return Results.Conflict(new { error = "恢复失败，运行状态已变化。", code = "run_not_interrupted" });
+            }
+
+            await RecordAuditAsync(state, "recover", id, principal?.User.Id, "从检查点恢复团队运行").ConfigureAwait(false);
+            return Results.Ok(new { recovered = true, id });
+        });
+
         app.MapGet("/api/team-runs/{id}/artifacts/{artifactId}", async (
             string id,
             string artifactId,
@@ -490,6 +530,36 @@ public static class TeamApi
         });
     }
 
+    /// <summary>加载团队引用图并校验环/重复委派/深度；无嵌套成员时直接通过。</summary>
+    private static async Task<TeamValidationResult> ValidateNestedAsync(
+        TeamRunManager manager,
+        TeamDefinition definition,
+        CancellationToken cancellationToken)
+    {
+        if (!definition.Members.Any(member => !string.IsNullOrWhiteSpace(member.TeamId)))
+        {
+            return TeamValidationResult.Success;
+        }
+
+        IReadOnlyList<AgentTeamEntity> all = await manager.Teams.ListAllAsync(cancellationToken).ConfigureAwait(false);
+        var graph = new Dictionary<string, TeamDefinition>(StringComparer.OrdinalIgnoreCase);
+        foreach (AgentTeamEntity entity in all)
+        {
+            if (string.Equals(entity.Id, definition.Id, StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            IReadOnlyList<AgentTeamMemberEntity> members = await manager.Teams
+                .ListMembersAsync(entity.Id, cancellationToken)
+                .ConfigureAwait(false);
+            graph[entity.Id] = TeamContracts.ToDefinition(entity, members);
+        }
+
+        graph[definition.Id] = definition;
+        return TeamValidation.ValidateNestedGraph(definition, graph);
+    }
+
     private static TeamBudgetSnapshot? ParseBudget(string? json)
     {
         if (string.IsNullOrWhiteSpace(json))
@@ -534,6 +604,7 @@ public static class TeamApi
         {
             MemberId = (member.MemberId ?? string.Empty).Trim(),
             AgentId = (member.AgentId ?? string.Empty).Trim(),
+            TeamId = string.IsNullOrWhiteSpace(member.TeamId) ? null : member.TeamId.Trim(),
             Name = (member.Name ?? string.Empty).Trim(),
             Role = ParseRole(member.Role),
             SortOrder = member.SortOrder,
@@ -558,6 +629,7 @@ public static class TeamApi
             MaxTokens = request.MaxTokens ?? existing?.MaxTokens ?? 100_000,
             MaxWallClockSeconds = request.MaxWallClockSeconds ?? existing?.MaxWallClockSeconds ?? 900,
             MaxHandoffs = request.MaxHandoffs ?? existing?.MaxHandoffs ?? 12,
+            MaxRounds = request.MaxRounds ?? existing?.MaxRounds ?? 3,
             MaxRetries = request.MaxRetries ?? existing?.MaxRetries ?? 0,
             SupervisorMemberId = request.SupervisorMemberId ?? existing?.SupervisorMemberId,
             Enabled = request.Enabled ?? existing?.Enabled ?? true,
@@ -569,6 +641,7 @@ public static class TeamApi
     {
         MemberId = member.MemberId,
         AgentId = member.AgentId,
+        TeamId = member.TeamId,
         Name = member.Name,
         Role = TeamContracts.ToWire(member.Role),
         SortOrder = member.SortOrder,
@@ -589,6 +662,8 @@ public static class TeamApi
     {
         "parallel" => TeamStrategy.Parallel,
         "supervisor" => TeamStrategy.Supervisor,
+        "groupchat" or "group_chat" or "group-chat" => TeamStrategy.GroupChat,
+        "debate" => TeamStrategy.Debate,
         "sequential" => TeamStrategy.Sequential,
         _ => (TeamStrategy)(-1),
     };

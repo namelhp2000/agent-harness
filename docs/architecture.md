@@ -2296,6 +2296,7 @@ sequenceDiagram
 | `ah_team_handoffs` | 交接 | From/To、Reason、Brief、Status、CreatedAt |
 | `ah_team_artifacts` | 产物 | AgentRunId、MemberId、Name、Kind、Content、Hash、SizeChars |
 | `ah_team_run_events` | 里程碑事件 | RunId+Seq 唯一、Type、PayloadJson、At |
+| `ah_team_run_checkpoints` | 运行检查点 | RunId+Seq 唯一、Strategy、PayloadJson、CreatedAt（v2） |
 
 迁移：`HarnessDatabase.SchemaVersion = 25`，`InitTables` 幂等注册新实体；旧库原地升级，不改旧表语义。
 
@@ -2328,7 +2329,8 @@ sequenceDiagram
 - `/api/team-runs`：启动、列表（分页/状态/团队过滤）、详情（运行树/交接/产物/预算/用量）、
   cancel/pause/resume、artifact、events。
 - 事件命名空间：`team_run_*`、`team_agent_*`、`handoff`、`task_complete`、`tool_start/end`、
-  `approval_required/decided`、`team_budget_warning`、`run_complete` 等；旧对话事件不变。
+  `approval_required/decided`、`team_budget_warning`、`run_complete`；v2 新增 `team_message`、
+  `team_message_invalid`、`team_checkpoint`、`team_run_recovered`、`team_nested_start/complete`；旧对话事件不变。
 - SSE：先按 `afterSeq` 回放持久化事件，再接实时 Hub；5s 心跳；终态退出；`id:` 为运行内 Seq。
 - 数据范围：拥有 `teams.run` 且 DataScope=all 可读全部运行；viewer 只读本人运行（已确认，保持现状）。
 
@@ -2343,17 +2345,22 @@ sequenceDiagram
   - `demo-sequential`：research(researcher) → writer(default) → reviewer(coder)；
   - `demo-parallel`：三个 researcher worker 并行 fan-out/fan-in。
   - 自然键为团队 `Id` 与 `TeamId|MemberId`；全新库插入 3/9，旧库只补缺失，重复执行 inserted=0，用户改动与 manual 同名团队不被覆盖；只定义不自动运行。详见 `docs/multi-agent-seeds.md`。
+  - v2 起种子成员显式 `toolAllow` 只读工具（read_file / list_directory / search_files / grep / now）；
+    旧库启动时仅对 ToolAllowJson 为空的内置成员补齐，不覆盖用户已配置的收窄。
 
 ### 42.7 前端
 
 - `TeamCenter.vue`：团队/运行双 Tab；团队 CRUD、成员与能力收窄、预算与失败策略；
-  运行监控抽屉（运行树、时间线、逐 Agent 输出、预算条、暂停/恢复/取消、失败与预算提示）。
+  运行监控抽屉（运行树、时间线、逐 Agent 输出、预算条、暂停/恢复/取消/从检查点恢复、失败与预算提示）；
+  设计器支持群聊/辩论、最大轮次与嵌套团队选择；v2 事件进入时间线。
 - 沿用配置中心风格；亮/暗/跟随系统；1440/1024/390/320 无横向溢出；窄屏卡片 `tabindex=0`，
   Enter 打开编辑或监控；SSE 使用 `afterSeq` 续传，终态停止。
 
 ### 42.8 边界
 
-- 群聊/辩论未实现（仅扩展点）；嵌套团队工具未提供，`MaxDepth` 当前不产生递归。
+- 群聊/辩论已实现：轮次 1-20、按 SortOrder 轮转、终止标记、无效发言熔断、轮次检查点。
+- 嵌套团队已实现：成员 `teamId` 引用另一个团队，定义期检测环/重复/超深，运行期 `MaxDepth` 与父级取消/预算生效。
+- 检查点恢复：成员/轮次边界落 `ah_team_run_checkpoints`；有检查点自动续跑并跳过已完成成员，无检查点仍 `interrupted`。
 - 逐 token delta 只在 owner 实例广播；跨实例依赖里程碑事件回放。
-- 租约恢复遵循“至多一次副作用”，已开始子运行不自动重放。
-- 真实厂商模型、跨机共享库、数据库替换未在本轮验证；详见五轮报告第 10 节。
+- 租约恢复对“成员内部副作用”仍是最多一次语义，不承诺幂等。
+- 真实厂商模型、跨机共享库、数据库替换未在本轮验证；详见五轮报告第 13 节。

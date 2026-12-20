@@ -54,7 +54,15 @@ public sealed class TeamSeedTests
             Assert.Contains(member.AgentId, agentIds);
             Assert.True(member.Enabled);
             Assert.True(member.Weight is >= 1 and <= 100);
-            Assert.Null(member.ToolAllowJson);
+            Assert.False(string.IsNullOrWhiteSpace(member.ToolAllowJson));
+            var errors = new List<string>();
+            IReadOnlyList<string>? tools = TeamValidation.ParseAllowList(member.ToolAllowJson, "工具", errors);
+            Assert.NotNull(tools);
+            Assert.Empty(errors);
+            Assert.All(tools!, tool => Assert.Contains(tool, DemoTeamMemberSeed.ReadOnlyTools));
+            Assert.DoesNotContain("write_file", tools!);
+            Assert.DoesNotContain("run_command", tools!);
+            Assert.DoesNotContain("edit_file", tools!);
             Assert.Null(member.SkillAllowJson);
             Assert.Null(member.McpAllowJson);
         });
@@ -124,16 +132,21 @@ public sealed class TeamSeedTests
         Members = Members
             .Where(member => member.TeamId == entity.Id)
             .OrderBy(member => member.SortOrder)
-            .Select(member => new TeamMemberDefinition
+            .Select(member =>
             {
-                MemberId = member.MemberId,
-                AgentId = member.AgentId,
-                Name = member.Name,
-                Role = Enum.Parse<TeamMemberRole>(member.Role, ignoreCase: true),
-                SortOrder = member.SortOrder,
-                Weight = member.Weight,
-                Enabled = member.Enabled,
-                Instructions = member.Instructions,
+                var errors = new List<string>();
+                return new TeamMemberDefinition
+                {
+                    MemberId = member.MemberId,
+                    AgentId = member.AgentId,
+                    Name = member.Name,
+                    Role = Enum.Parse<TeamMemberRole>(member.Role, ignoreCase: true),
+                    SortOrder = member.SortOrder,
+                    Weight = member.Weight,
+                    Enabled = member.Enabled,
+                    ToolAllow = TeamValidation.ParseAllowList(member.ToolAllowJson, "工具", errors),
+                    Instructions = member.Instructions,
+                };
             })
             .ToList(),
     };

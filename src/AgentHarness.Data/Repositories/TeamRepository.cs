@@ -120,6 +120,7 @@ public sealed class TeamRepository
                     MaxTokens = team.MaxTokens,
                     MaxWallClockSeconds = team.MaxWallClockSeconds,
                     MaxHandoffs = team.MaxHandoffs,
+                    MaxRounds = team.MaxRounds,
                     MaxRetries = team.MaxRetries,
                     SupervisorMemberId = team.SupervisorMemberId,
                     Enabled = team.Enabled,

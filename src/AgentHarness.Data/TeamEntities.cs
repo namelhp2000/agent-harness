@@ -40,6 +40,9 @@ public sealed class AgentTeamEntity
     [SugarColumn(ColumnName = nameof(MaxHandoffs), DefaultValue = "12", ColumnDescription = "交接上限")]
     public int MaxHandoffs { get; set; } = 12;
 
+    [SugarColumn(ColumnName = nameof(MaxRounds), DefaultValue = "3", ColumnDescription = "群聊/辩论轮次上限")]
+    public int MaxRounds { get; set; } = 3;
+
     [SugarColumn(ColumnName = nameof(MaxRetries), DefaultValue = "0", ColumnDescription = "单成员失败重试次数")]
     public int MaxRetries { get; set; }
 
@@ -83,8 +86,11 @@ public sealed class AgentTeamMemberEntity
     [SugarColumn(ColumnName = nameof(MemberId), Length = 64, ColumnDescription = "团队内成员标识")]
     public string MemberId { get; set; } = string.Empty;
 
-    [SugarColumn(ColumnName = nameof(AgentId), Length = 64, ColumnDescription = "Agent 档案 ID")]
+    [SugarColumn(ColumnName = nameof(AgentId), Length = 64, IsNullable = true, ColumnDescription = "Agent 档案 ID（嵌套团队时为空）")]
     public string AgentId { get; set; } = string.Empty;
+
+    [SugarColumn(ColumnName = nameof(NestedTeamId), Length = 64, IsNullable = true, ColumnDescription = "嵌套团队 ID")]
+    public string? NestedTeamId { get; set; }
 
     [SugarColumn(ColumnName = nameof(Name), Length = 128, DefaultValue = "''", ColumnDescription = "成员显示名")]
     public string Name { get; set; } = string.Empty;
@@ -177,6 +183,12 @@ public sealed class TeamRunEntity
 
     [SugarColumn(ColumnName = nameof(Depth), DefaultValue = "0", ColumnDescription = "运行深度")]
     public int Depth { get; set; }
+
+    [SugarColumn(ColumnName = nameof(ParentRunId), Length = 64, IsNullable = true, ColumnDescription = "父 TeamRun（嵌套团队）")]
+    public string? ParentRunId { get; set; }
+
+    [SugarColumn(ColumnName = nameof(ResumeFromCheckpoint), DefaultValue = "0", ColumnDescription = "是否从检查点恢复")]
+    public bool ResumeFromCheckpoint { get; set; }
 
     [SugarColumn(ColumnName = nameof(LeaseOwner), Length = 64, IsNullable = true, ColumnDescription = "租约持有者")]
     public string? LeaseOwner { get; set; }
@@ -301,6 +313,9 @@ public sealed class TeamHandoffEntity
     [SugarColumn(ColumnName = nameof(Brief), ColumnDataType = "TEXT", IsNullable = true, ColumnDescription = "交接简报")]
     public string? Brief { get; set; }
 
+    [SugarColumn(ColumnName = nameof(PayloadJson), ColumnDataType = "TEXT", IsNullable = true, ColumnDescription = "结构化上下文包")]
+    public string? PayloadJson { get; set; }
+
     [SugarColumn(ColumnName = nameof(Status), Length = 24, DefaultValue = "'completed'", ColumnDescription = "状态")]
     public string Status { get; set; } = "completed";
 
@@ -369,4 +384,28 @@ public sealed class TeamRunEventEntity
 
     [SugarColumn(ColumnName = nameof(At), ColumnDescription = "发生时间（UTC）")]
     public DateTime At { get; set; } = DateTime.UtcNow;
+}
+
+/// <summary>运行检查点：成员边界落库，重启后从最近检查点继续。</summary>
+[SugarTable("ah_team_run_checkpoints", "多智能体运行检查点")]
+[SugarIndex("ux_ah_team_run_checkpoints_run_seq", nameof(RunId), OrderByType.Asc, nameof(Seq), OrderByType.Asc, true)]
+public sealed class TeamCheckpointEntity
+{
+    [SugarColumn(ColumnName = nameof(Id), IsPrimaryKey = true, IsIdentity = true, ColumnDescription = "自增主键")]
+    public int Id { get; set; }
+
+    [SugarColumn(ColumnName = nameof(RunId), Length = 64, ColumnDescription = "TeamRun ID")]
+    public string RunId { get; set; } = string.Empty;
+
+    [SugarColumn(ColumnName = nameof(Seq), ColumnDataType = "bigint", ColumnDescription = "检查点序号")]
+    public long Seq { get; set; }
+
+    [SugarColumn(ColumnName = nameof(Strategy), Length = 24, ColumnDescription = "策略快照")]
+    public string Strategy { get; set; } = "sequential";
+
+    [SugarColumn(ColumnName = nameof(PayloadJson), ColumnDataType = "TEXT", ColumnDescription = "检查点载荷 JSON")]
+    public string PayloadJson { get; set; } = "{}";
+
+    [SugarColumn(ColumnName = nameof(CreatedAt), ColumnDescription = "创建时间（UTC）")]
+    public DateTime CreatedAt { get; set; } = DateTime.UtcNow;
 }
