@@ -240,7 +240,11 @@ public sealed record ElicitationAnswer(string Id, string Answer, IReadOnlyList<s
 /// </summary>
 public static class ElicitationValidation
 {
-    public const int MaxQuestions = 5;
+    /// <summary>
+    /// 单次反问最多展示的问题数。超过时截断（不整条失败），并在工具结果中告知模型，
+    /// 避免“问了 6 个问题就整轮失败、用户无法作答”的死角。
+    /// </summary>
+    public const int MaxQuestions = 10;
 
     public const int MaxQuestionLength = 500;
 
@@ -255,7 +259,7 @@ public static class ElicitationValidation
     public const int MaxAnswerLength = 4000;
 
     /// <summary>「其他」自定义内容的长度上限（等价于一个更长的选项值）。</summary>
-    public const int MaxOtherLength = 200;
+    public const int MaxOtherLength = 1000;
 
     /// <summary>「其他」的默认展示名。</summary>
     public const string DefaultOtherLabel = "其他";
@@ -274,9 +278,10 @@ public static class ElicitationValidation
             return "至少需要一个问题（questions 不能为空）。";
         }
 
+        // 题目过多时截断而不是整条拒绝：用户仍能回答前 N 题，模型会收到“已截断”的说明。
         if (questions.Count > MaxQuestions)
         {
-            return $"一次最多提 {MaxQuestions} 个问题（当前 {questions.Count} 个）。";
+            questions = questions.Take(MaxQuestions).ToList();
         }
 
         var result = new List<ElicitationQuestion>(questions.Count);
@@ -368,7 +373,8 @@ public static class ElicitationValidation
                 return $"第 {number} 题是 {type} 题，不支持 allowOther。";
             }
 
-            bool allowOther = isChoice && question.AllowOther;
+            // 自由回答是一等能力：选择题始终提供「其他/自定义回答」，不再依赖模型显式声明。
+            bool allowOther = isChoice;
             int capacity = options.Count + (allowOther ? 1 : 0);
             int minSelections = Math.Max(0, question.MinSelections);
             int? maxSelections = question.MaxSelections;
@@ -477,7 +483,8 @@ public static class ElicitationValidation
                 maxLength,
                 allowOther,
                 otherLabel,
-                type == ElicitationTypes.Text || (isChoice && question.AllowFreeText)));
+                // 文本题、确认题（可附说明）、选择题（可自由填写）都允许自由回答。
+                true));
         }
 
         normalized = result;
@@ -710,6 +717,12 @@ public static class ElicitationValidation
         {
             if (selected.Count == 0)
             {
+                // 兼容旧客户端：确认题可能只回传文本形式的 yes/no。
+                if (text.Length > 0 && ElicitationTypes.IsConfirmValue(text))
+                {
+                    return null;
+                }
+
                 return question.Required ? prefix + "请选择「确认」或「取消」。" : null;
             }
 
@@ -718,9 +731,10 @@ public static class ElicitationValidation
                 return prefix + "确认题只能回答 yes 或 no。";
             }
 
-            if (text.Length > 0 && !ElicitationTypes.IsConfirmValue(text))
+            // 允许附带说明（自由文本），由组合阶段拼成「是（说明：…）」。
+            if (text.Length > MaxAnswerLength)
             {
-                return prefix + "确认题不接受额外文本。";
+                return prefix + $"补充说明过长，最多 {MaxAnswerLength} 个字符。";
             }
 
             return null;
@@ -762,7 +776,10 @@ public static class ElicitationValidation
             }
         }
 
-        int selectionCount = selected.Count + (otherSelected ? 1 : 0);
+        // 单选题：自定义回答与选项是“二选一”，用户同时填了两者时以自定义为准，不判成多选。
+        int selectionCount = question.Multiple
+            ? selected.Count + (otherSelected ? 1 : 0)
+            : (otherSelected || selected.Count > 0 ? 1 : 0);
         if (text.Length == 0 && selectionCount == 0 && otherText.Length == 0)
         {
             return question.Required ? prefix + "请先选择或输入回答。" : null;
@@ -828,14 +845,12 @@ public static class ElicitationValidation
 
         if (question.IsConfirm)
         {
-            if (selected.Count == 0)
-            {
-                return text.Length > 0 && ElicitationTypes.IsConfirmValue(text)
-                    ? ConfirmText(text)
-                    : "（未回答）";
-            }
-
-            return ConfirmText(selected[0]);
+            string verdict = selected.Count > 0
+                ? ConfirmText(selected[0])
+                : (text.Length > 0 && ElicitationTypes.IsConfirmValue(text) ? ConfirmText(text) : "（未回答）");
+            return text.Length > 0 && !ElicitationTypes.IsConfirmValue(text)
+                ? $"{verdict}（说明：{text}）"
+                : verdict;
         }
 
         if (question.IsText)

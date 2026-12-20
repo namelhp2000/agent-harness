@@ -678,6 +678,8 @@ async function openSession(id: string) {
     selectedBranchId.value = ''
     closeFind()
     liveRunId = null
+    // 切换会话时先清空上一会话的问题卡片，避免把 A 会话的卡片显示在 B 会话上。
+    elicitationQueue.value = []
     restoreElicitation(detail)
     sidebarOpen.value = false
     await scrollToBottom()
@@ -1605,10 +1607,11 @@ function normalizeQuestion(raw: Record<string, any>, index: number): Elicitation
     maxSelections: raw.maxSelections == null ? null : Number(raw.maxSelections),
     minLength: raw.minLength == null ? null : Number(raw.minLength),
     maxLength: raw.maxLength == null ? null : Number(raw.maxLength),
-    // 没有候选选项时「其他」等同于自由输入，不单独渲染；确认题不需要选项。
-    allowOther: raw.allowOther === true && options.length > 0 && (type === 'single' || type === 'multi'),
+    // 自由回答是一等能力：单选/多选始终展示「其他/自定义回答」，不再依赖模型显式声明。
+    allowOther: (type === 'single' || type === 'multi') && options.length > 0,
     otherLabel: raw.otherLabel ? String(raw.otherLabel) : '其他',
-    allowFreeText: type === 'text' ? true : type === 'confirm' ? false : raw.allowFreeText === true,
+    // 选择题用独立的「其他」输入框，不再叠加“补充说明”，避免两个输入框让用户困惑。
+    allowFreeText: type === 'text' || type === 'confirm',
   }
 }
 
@@ -1657,22 +1660,36 @@ function restoreElicitation(detail: SessionDetail) {
   pushElicitation(normalizeElicitationPrompt(pending as unknown as Record<string, any>))
 }
 
+/** 自定义回答长度上限，与服务端 ElicitationValidation.MaxOtherLength 保持一致。 */
+const MAX_OTHER_LENGTH = 1000
+
+/** 回车提交：中文 IME 组合输入期间不提交，避免拼音上屏时误触。 */
+function submitElicitOnEnter(event: KeyboardEvent) {
+  if (event.isComposing || event.keyCode === 229) return
+  void submitElicitation()
+}
+
 /** 单题前端预校验：与服务端同一套规则，减少一次往返；绕过时服务端仍会拒绝。 */
 function validateQuestion(question: ElicitationQuestion, draft: ElicitDraft): string {
   const text = draft.answer.trim()
   const otherText = draft.otherText.trim()
-  const count = draft.selected.length + (draft.other ? 1 : 0)
+  // 自定义回答与选项一样是有效答案，不再要求“必须命中预设 value”。
+  const hasCustom = otherText.length > 0
+  // 单选题：自定义回答优先于选项，二者同时存在也只算一个有效答案。
+  const count = question.type === 'single'
+    ? (draft.selected.length || hasCustom ? 1 : 0)
+    : draft.selected.length + (hasCustom ? 1 : 0)
 
-  if (draft.other && !otherText) {
-    return `选择了「${question.otherLabel || '其他'}」后需要填写具体内容。`
-  }
-
-  if (otherText.length > 200) {
-    return `「${question.otherLabel || '其他'}」内容最多 200 个字符（当前 ${otherText.length}）。`
+  if (otherText.length > MAX_OTHER_LENGTH) {
+    return `「${question.otherLabel || '其他'}」内容最多 ${MAX_OTHER_LENGTH} 个字符（当前 ${otherText.length}）。`
   }
 
   if (question.type === 'confirm') {
-    return draft.selected.length ? '' : (question.required ? '请选择「确认」或「取消」。' : '')
+    if (!draft.selected.length) {
+      return question.required ? '请选择「确认」或「取消」。' : ''
+    }
+    if (text.length > 4000) return '补充说明最多 4000 个字符。'
+    return ''
   }
 
   if (question.type === 'text') {
@@ -1687,7 +1704,7 @@ function validateQuestion(question: ElicitationQuestion, draft: ElicitDraft): st
   }
 
   if (!text && count === 0) {
-    return question.required ? '请先选择或输入回答。' : ''
+    return question.required ? '请选择选项，或填写「其他/自定义回答」。' : ''
   }
 
   if (question.type === 'single' && count > 1) {
@@ -1703,11 +1720,6 @@ function validateQuestion(question: ElicitationQuestion, draft: ElicitDraft): st
   }
 
   if (text.length > 4000) return '回答过长，最多 4000 个字符。'
-
-  if (text && !question.allowFreeText &&
-      !question.options.some((option) => (option.label || option.value) === text)) {
-    return '该问题只接受给定选项，请直接选择。'
-  }
 
   if (text && question.minLength && text.length < question.minLength) {
     return `回答至少需要 ${question.minLength} 个字符（当前 ${text.length}）。`
@@ -1813,8 +1825,10 @@ async function submitElicitation() {
     return {
       questionId: question.id,
       answer: draft.answer.trim(),
-      selected: [...draft.selected],
-      otherSelected: draft.other,
+      // 单选题填了自定义内容时不再上传选项，避免“既选又填”被服务端判成多选。
+      selected: question.type === 'single' && draft.otherText.trim() ? [] : [...draft.selected],
+      // 只要填了自定义内容就视为选择了「其他」，服务端据此组合自然语言答案。
+      otherSelected: draft.other || draft.otherText.trim().length > 0,
       otherText: draft.otherText.trim(),
     }
   })
@@ -1860,6 +1874,7 @@ function describeElicitationAnswer(prompt: ElicitationPrompt) {
     const parts: string[] = []
     if (question.type === 'confirm') {
       parts.push(draft.selected[0] === 'no' ? '否' : draft.selected[0] === 'yes' ? '是' : '（未回答）')
+      if (draft.answer.trim()) parts.push(`说明：${draft.answer.trim()}`)
     } else if (question.type === 'text') {
       parts.push(draft.answer.trim() || '（未填写）')
     } else {
@@ -1867,7 +1882,7 @@ function describeElicitationAnswer(prompt: ElicitationPrompt) {
         parts.push(`已选：${draft.selected.map((value) =>
           question.options.find((option) => option.value === value)?.label || value).join('、')}`)
       }
-      if (draft.other) parts.push(`${question.otherLabel || '其他'}：${draft.otherText.trim()}`)
+      if (draft.otherText.trim()) parts.push(`${question.otherLabel || '其他'}：${draft.otherText.trim()}`)
       if (draft.answer.trim()) parts.push(`补充：${draft.answer.trim()}`)
       if (!parts.length) parts.push('（未填写）')
     }
@@ -2474,6 +2489,17 @@ function fail(error: unknown) {
                   <span class="elicit-option-mark" aria-hidden="true">{{ isSelected(question, 'no') ? '✓' : '' }}</span>
                   <span class="elicit-option-body"><span class="elicit-option-label">取消</span></span>
                 </button>
+                <el-input
+                  v-if="question.type === 'confirm'"
+                  v-model="draftFor(question.id).answer"
+                  class="elicit-text elicit-confirm-note"
+                  type="textarea" :autosize="{ minRows: 1, maxRows: 3 }" resize="none"
+                  maxlength="4000"
+                  :placeholder="question.placeholder || '补充说明（可选）'"
+                  :aria-label="'补充说明：' + question.question"
+                  :disabled="elicitationSubmitting"
+                  @keydown.enter.exact.prevent="submitElicitOnEnter"
+                />
               </div>
 
               <el-input
@@ -2486,7 +2512,7 @@ function fail(error: unknown) {
                 :placeholder="question.placeholder || '请输入回答'"
                 :aria-label="question.question"
                 :disabled="elicitationSubmitting"
-                @keydown.enter.exact.prevent="submitElicitation()"
+                @keydown.enter.exact.prevent="submitElicitOnEnter"
               />
 
               <template v-else>
@@ -2512,52 +2538,24 @@ function fail(error: unknown) {
                       <span v-if="option.description" class="elicit-option-desc">{{ option.description }}</span>
                     </span>
                   </button>
-                  <button
-                    v-if="question.allowOther"
-                    type="button" class="elicit-option elicit-option-other"
-                    :class="{ 'is-selected': draftFor(question.id).other }"
-                    :role="question.type === 'multi' ? 'checkbox' : 'radio'"
-                    :aria-checked="draftFor(question.id).other"
-                    :disabled="elicitationSubmitting"
-                    @click="toggleOther(question)"
-                  >
-                    <span class="elicit-option-mark" aria-hidden="true">
-                      {{ draftFor(question.id).other ? '✓' : '' }}
-                    </span>
-                    <span class="elicit-option-body">
-                      <span class="elicit-option-label">{{ question.otherLabel || '其他' }}</span>
-                    </span>
-                  </button>
                 </div>
 
                 <el-input
-                  v-if="question.allowOther && draftFor(question.id).other"
+                  v-if="question.allowOther"
                   v-model="draftFor(question.id).otherText"
                   class="elicit-other-input"
-                  maxlength="200" show-word-limit
-                  :placeholder="`请填写「${question.otherLabel || '其他'}」的具体内容`"
-                  :aria-label="`${question.otherLabel || '其他'}：${question.question}`"
+                  :maxlength="MAX_OTHER_LENGTH" show-word-limit
+                  :placeholder="`${question.otherLabel || '其他'} / 自定义回答（可直接填写，不选预设项也可以）`"
+                  :aria-label="`${question.otherLabel || '其他'} / 自定义回答：${question.question}`"
                   :disabled="elicitationSubmitting"
-                  @keydown.enter.exact.prevent="submitElicitation()"
+                  @keydown.enter.exact.prevent="submitElicitOnEnter"
                 />
 
                 <p v-if="question.type === 'multi'" class="elicit-hint">
-                  已选 {{ draftFor(question.id).selected.length + (draftFor(question.id).other ? 1 : 0) }} 项
+                  已选 {{ draftFor(question.id).selected.length + (draftFor(question.id).otherText.trim() ? 1 : 0) }} 项
                   <template v-if="question.maxSelections"> · 最多 {{ question.maxSelections }} 项</template>
                 </p>
 
-                <el-input
-                  v-if="question.allowFreeText"
-                  v-model="draftFor(question.id).answer"
-                  class="elicit-text"
-                  type="textarea" :autosize="{ minRows: 1, maxRows: 4 }" resize="none"
-                  :maxlength="question.maxLength || 4000"
-                  :show-word-limit="Boolean(question.maxLength)"
-                  :placeholder="question.placeholder || '也可以输入补充说明'"
-                  :aria-label="'补充：' + question.question"
-                  :disabled="elicitationSubmitting"
-                  @keydown.enter.exact.prevent="submitElicitation()"
-                />
               </template>
 
               <p v-if="draftFor(question.id).error" class="elicit-error elicit-q-error" role="alert">

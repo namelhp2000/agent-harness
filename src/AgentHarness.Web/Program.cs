@@ -1173,6 +1173,16 @@ app.MapPost("/api/chat", async (HttpContext context, ChatRequest request, Cancel
                         SessionEventSink.RunTerminated(recorder.Iterations, recorder.ToolCalls, cancelReason));
                 }
 
+                // 运行已终止：清掉本轮遗留的待回答反问，刷新/切换会话时不再弹出无效卡片。
+                if (runStatus is "cancelled" or "failed" or "error")
+                {
+                    if (entry.Session.StateBag.GetValue<PendingElicitationState>(ElicitationBroker.PendingStateKey) is { } stale)
+                    {
+                        state.Elicitations.Drop(stale.Id);
+                        entry.Session.StateBag.Remove(ElicitationBroker.PendingStateKey);
+                    }
+                }
+
                 // 先落运行统计/工具元数据，再保存会话，保证刷新后统计与工具卡片可还原。
                 ChatRunStore.Persist(entry.Session, recorder, runStatus, runError);
                 await state.Sessions.SaveAsync(entry, CancellationToken.None).ConfigureAwait(false);

@@ -2420,3 +2420,17 @@ sequenceDiagram
 | 断流≠用户取消 | 断流由请求断开触发，终态原因 `disconnect`；显式停止为 `user_cancel`，两者在会话详情与 UI 文案中区分 |
 | 终态可解释 | `RunStatsDto.TerminationReason` 随会话详情返回，UI 按原因给出“已完成/已取消/失败 + 是否可重试” |
 | 空闲兜底 | 真正无任何字节超过 `web.chat.streamIdleTimeoutSeconds`（默认 45s）才 abort，并退避核对服务端终态 |
+
+---
+
+## 45. 反问自由回答契约（2026-12-20）
+
+| 不变式 | 实现 |
+| --- | --- |
+| 题目数量是软边界 | 单次最多 10 题；超出截断为前 10 题并在工具结果说明，不整条失败（`ElicitationValidation.MaxQuestions`） |
+| 选项是建议不是唯一答案 | 单选/多选强制 `AllowOther/AllowFreeText=true`；自定义文本可直接作为答案，不要求命中 `value` |
+| 单选语义 | 选项与自定义同时存在时以自定义为准（计 1 项），不判成多选 |
+| text/confirm | text 完全自由；confirm 可选是/否并附说明，组合为「是（说明：…）」 |
+| 必填只要求有内容 | 空值/纯空白拒绝；非必填可跳过；总长 4000、自定义 1000 |
+| 兼容旧客户端 | 单题 `answer/selected` 仍可用；`value/values` 结构不变 |
+| 生命周期 | 运行 cancelled/failed 清理 pending 反问；切换会话清空上一会话卡片；断流仍按 `disconnect` 取消 |

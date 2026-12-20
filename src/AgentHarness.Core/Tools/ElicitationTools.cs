@@ -83,9 +83,12 @@ public static class ElicitationTools
         AskUserAsync,
         AskUserToolName,
         "向用户提出结构化问题并等待回答。仅当缺少完成任务所必需的信息时使用，不要确认显而易见的事情。\n" +
-        "推荐使用 questions 数组一次问 1-5 道题，每题字段：question（题面）、type（single/multi/text/confirm）、" +
-        "options（[{value,label,description}]，single/multi 必填）、required（是否必答）、defaultValue、placeholder、" +
-        "minSelections/maxSelections、minLength/maxLength、allowOther/otherLabel。\n" +
+        "一次最多 10 道题（超过会截断为前 10 道并告知你）。每题字段：question（题面）、" +
+        "type（single/multi/text/confirm）、options（[{value,label,description}]，single/multi 需要至少一个选项）、" +
+        "required（是否必答）、defaultValue、placeholder、minSelections/maxSelections、minLength/maxLength、" +
+        "allowOther/otherLabel。\n" +
+        "options 只是建议项：single/multi 始终允许用户填写「其他/自定义回答」，必填题只要求有实际内容，" +
+        "不要因为用户没选预设项就认为无效；用户在非必填题可以直接跳过。confirm 题可选是/否，并可附文字说明。\n" +
         "兼容旧写法：只传 question + options + multiple。题型非法、选项为空/重复、题面为空等会被拒绝并返回可读错误，" +
         "请按错误提示修正后重试；不要假设用户已经回答。",
         requiresApproval: false,
@@ -123,6 +126,7 @@ public static class ElicitationTools
             return "错误：" + mapError;
         }
 
+        int submitted = raw?.Count ?? 0;
         string? definitionError = ElicitationValidation.ValidateDefinition(raw, out IReadOnlyList<ElicitationQuestion> normalized);
         if (definitionError is not null)
         {
@@ -193,6 +197,12 @@ public static class ElicitationTools
             }
 
             string composed = ElicitationValidation.ComposeAnswerText(request, answer);
+            int dropped = submitted - normalized.Count;
+            if (dropped > 0)
+            {
+                composed = $"（本次仅展示前 {normalized.Count} 道题，另有 {dropped} 道未展示；如需继续请问。）\n" + composed;
+            }
+
             return composed.Contains('\n', StringComparison.Ordinal)
                 ? $"用户回答：\n{composed}"
                 : $"用户回答：{composed}";
@@ -283,10 +293,11 @@ public static class ElicitationTools
             MaxSelections: multiple ? legacyOptions.Count + (allowOther ? 1 : 0) : null,
             MinLength: null,
             MaxLength: maxLength is > 0 ? Math.Min(maxLength.Value, ElicitationValidation.MaxAnswerLength) : null,
-            // 没有候选项时「其他」等同于自由输入，旧参数下直接忽略，避免让模型为兼容写法报错。
-            AllowOther: allowOther && legacyOptions.Count > 0,
+            // 自由回答是一等能力：旧参数下只要带选项就始终提供「其他」，不依赖模型显式声明。
+            AllowOther: legacyOptions.Count > 0,
             OtherLabel: otherLabel,
-            AllowFreeText: allowFreeText || legacyOptions.Count == 0));
+            // 自由回答始终可用：没有选项时是文本题，有选项时也允许「其他/自定义」。
+            AllowFreeText: true));
         return result;
     }
 

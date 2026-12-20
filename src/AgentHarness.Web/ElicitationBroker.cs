@@ -217,6 +217,9 @@ public sealed class ElicitationBroker : IElicitationBroker
         return pending.Ticket.Completion.TrySetResult(answer);
     }
 
+    /// <summary>丢弃指定请求（运行已终止时清理遗留槽位，不触发续跑）。</summary>
+    public void Drop(string id) => this.Remove(id);
+
     /// <summary>跳过问题（按未回答处理）。</summary>
     public bool TryDismiss(string id)
     {
