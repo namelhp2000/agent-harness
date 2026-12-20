@@ -407,6 +407,20 @@ public sealed class TeamExecutionContext
             }
 
             stopwatch.Stop();
+            // 执行器可能不响应取消令牌：批次已取消后返回的“完成”不能当成成功结果，
+            // 否则 fail_fast / 团队取消的运行树会出现误导性的 Completed。
+            if (cancellationToken.IsCancellationRequested && executed.Status == TeamAgentStatus.Completed)
+            {
+                executed.Status = this.Control.IsCancellationRequested
+                    ? (this.Control.CancelReason == RunTerminationReasons.Timeout
+                        ? TeamAgentStatus.TimedOut
+                        : TeamAgentStatus.Cancelled)
+                    : TeamAgentStatus.Cancelled;
+                executed.Error ??= this.Control.IsCancellationRequested
+                    ? "团队运行已取消，成员结果未被采纳。"
+                    : "同批成员失败（fail_fast），本成员结果未被采纳。";
+            }
+
             executed.Attempt = attempt;
             executed.DurationMs = (long)stopwatch.Elapsed.TotalMilliseconds;
             this.Budget.AddUsage(executed.InputTokens, executed.OutputTokens);
