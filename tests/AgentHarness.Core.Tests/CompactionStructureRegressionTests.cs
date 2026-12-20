@@ -30,6 +30,31 @@ public sealed class CompactionStructureRegressionTests
     }
 
     [Fact]
+    public async Task ToolOnlyHistory_IsNotEmptiedByPipeline()
+    {
+        var session = new AgentSession { SessionId = "tool-only" };
+        var call = new ChatMessage(ChatRole.Assistant);
+        call.Contents.Add(new FunctionCallContent("call_big", "big_tool", JsonUtils.ParseSafe("{}"), "{}"));
+        session.ChatHistory.Add(call);
+        var result = new ChatMessage(ChatRole.Tool);
+        result.Contents.Add(new FunctionResultContent("call_big", "big_tool", new string('y', 5000)));
+        session.ChatHistory.Add(result);
+
+        ICompactionStrategy pipeline = CompactionStrategies.Create("pipeline", ["toolResults", "sliding"]);
+        await pipeline.CompactAsync(session, new ScriptedChatClient(), new CompactionPreferences
+        {
+            TokenBudget = 1_000_000,
+            ToolResultThreshold = 300,
+            MinRetainedMessages = 2,
+        });
+
+        Assert.NotEmpty(session.ChatHistory);
+        FunctionResultContent compacted = session.ChatHistory.SelectMany(message => message.FunctionResults).First();
+        Assert.True(compacted.Result.Length < 2000);
+        Assert.Contains("已压缩", compacted.Result);
+    }
+
+    [Fact]
     public async Task SlidingCompaction_WithHighMinRetained_KeepsUserHeadAndCurrentTurn()
     {
         AgentSession session = BuildTurns(4);

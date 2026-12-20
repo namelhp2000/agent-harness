@@ -453,6 +453,10 @@ internal static class CompactionHelper
         // 防御性上限：每轮至少移除一条，正常不会触发；避免自定义 token 估算异常造成死循环。
         int guard = session.ChatHistory.Count + 1;
 
+        // 没有 user 消息的历史（例如工具阶段的自包含片段）不做边界裁剪：
+        // 此时不存在「轮」的概念，强行裁剪会把整段历史清空。
+        bool hasUser = FindLastUserIndex(session) >= 0;
+
         while (session.EstimateTokenCount() > target &&
                session.ChatHistory.Count > minRetained &&
                guard-- > 0)
@@ -476,14 +480,14 @@ internal static class CompactionHelper
             removed++;
             RemovePairedToolResults(session, first, removedMessages, ref removed);
 
-            if (preserveTurnBoundary)
+            if (preserveTurnBoundary && hasUser)
             {
                 removed += TrimLeadingPartialTurn(session, lastUserIndex - 1, removedMessages);
             }
         }
 
         // 主循环可能因为达到 minRetained 而提前结束，此时仍需修复头部结构。
-        if (preserveTurnBoundary)
+        if (preserveTurnBoundary && hasUser)
         {
             removed += TrimLeadingPartialTurn(session, FindLastUserIndex(session), removedMessages);
         }
