@@ -1614,10 +1614,8 @@ public static class ConfigLoader
     {
         string? Get(string name) => Environment.GetEnvironmentVariable(name);
 
-        config.Model.Provider = Get("HARNESS_MODEL_PROVIDER") ?? config.Model.Provider;
-        config.Model.Model = Get("HARNESS_MODEL") ?? config.Model.Model;
-        config.Model.BaseUrl = Get("HARNESS_BASE_URL") ?? config.Model.BaseUrl;
-        config.Model.ApiVersion = Get("HARNESS_API_VERSION") ?? config.Model.ApiVersion;
+        ApplyModelEnvironmentOverrides(config);
+        ApplyToolSwitchEnvironmentOverrides(config);
 
         if (int.TryParse(Get("HARNESS_MAX_ITERATIONS"), out int maxIterations))
         {
@@ -1694,28 +1692,6 @@ public static class ConfigLoader
             config.Web.ApprovalTimeoutSeconds = approvalTimeout;
         }
 
-        if (Get("HARNESS_ENABLE_SHELL") is { Length: > 0 } shellFlag)
-        {
-            config.Tools.EnableShellTool = IsTrue(shellFlag);
-            config.Tools.Shell.Enabled = config.Tools.EnableShellTool;
-        }
-
-        if (Get("HARNESS_ENABLE_HTTP") is { Length: > 0 } httpFlag)
-        {
-            config.Tools.EnableHttpTool = IsTrue(httpFlag);
-            config.Tools.Http.Enabled = config.Tools.EnableHttpTool;
-        }
-
-        if (Get("HARNESS_ENABLE_TODO") is { Length: > 0 } todoFlag)
-        {
-            config.Tools.EnableTodo = IsTrue(todoFlag);
-        }
-
-        if (Get("HARNESS_ENABLE_AGENT_MODE") is { Length: > 0 } modeFlag)
-        {
-            config.Agent.EnableAgentMode = IsTrue(modeFlag);
-        }
-
         if (Get("HARNESS_ENABLE_COMPACTION") is { Length: > 0 } compactionFlag)
         {
             config.Compaction.Enabled = IsTrue(compactionFlag);
@@ -1781,6 +1757,56 @@ public static class ConfigLoader
             config.Skills.Paths = skillPaths
                 .Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
                 .ToList();
+        }
+    }
+
+    /// <summary>
+    /// 部署级环境覆盖：数据库配置最后生效是既定设计（保护管理端修改），但模型端点、
+    /// 模型名、凭据来源与工具总开关属于「部署环境事实」，必须在数据库覆盖之后再次生效，
+    /// 否则已有数据库的实例无法通过 HARNESS_BASE_URL / HARNESS_MODEL / HARNESS_ENABLE_SHELL
+    /// 切换模型服务或开启命令工具。其余配置仍以数据库为准。
+    /// </summary>
+    public static void ApplyDeploymentOverrides(HarnessConfig config)
+    {
+        ApplyModelEnvironmentOverrides(config);
+        ApplyToolSwitchEnvironmentOverrides(config);
+        NormalizeModelSettings(config.Model);
+    }
+
+    private static void ApplyModelEnvironmentOverrides(HarnessConfig config)
+    {
+        string? Get(string name) => Environment.GetEnvironmentVariable(name);
+
+        config.Model.Provider = Get("HARNESS_MODEL_PROVIDER") ?? config.Model.Provider;
+        config.Model.Model = Get("HARNESS_MODEL") ?? config.Model.Model;
+        config.Model.BaseUrl = Get("HARNESS_BASE_URL") ?? config.Model.BaseUrl;
+        config.Model.ApiVersion = Get("HARNESS_API_VERSION") ?? config.Model.ApiVersion;
+    }
+
+    private static void ApplyToolSwitchEnvironmentOverrides(HarnessConfig config)
+    {
+        string? Get(string name) => Environment.GetEnvironmentVariable(name);
+
+        if (Get("HARNESS_ENABLE_SHELL") is { Length: > 0 } shellFlag)
+        {
+            config.Tools.EnableShellTool = IsTrue(shellFlag);
+            config.Tools.Shell.Enabled = config.Tools.EnableShellTool;
+        }
+
+        if (Get("HARNESS_ENABLE_HTTP") is { Length: > 0 } httpFlag)
+        {
+            config.Tools.EnableHttpTool = IsTrue(httpFlag);
+            config.Tools.Http.Enabled = config.Tools.EnableHttpTool;
+        }
+
+        if (Get("HARNESS_ENABLE_TODO") is { Length: > 0 } todoFlag)
+        {
+            config.Tools.EnableTodo = IsTrue(todoFlag);
+        }
+
+        if (Get("HARNESS_ENABLE_AGENT_MODE") is { Length: > 0 } modeFlag)
+        {
+            config.Agent.EnableAgentMode = IsTrue(modeFlag);
         }
     }
 
