@@ -93,17 +93,17 @@
 
 | 截图 | 说明 |
 | --- | --- |
-| [r5-01-home-1440.png](../../evidence/core-gap-five-rounds-20261220-134110/screenshots/r5-01-home-1440.png) | 登录后工作台 |
-| [r5-02-chat-1440.png](../../evidence/core-gap-five-rounds-20261220-134110/screenshots/r5-02-chat-1440.png) | 对话发送与回复 |
-| [r5-03-config-1440.png](../../evidence/core-gap-five-rounds-20261220-134110/screenshots/r5-03-config-1440.png) | 智能体配置页 |
-| [r5-05-maintenance-1440.png](../../evidence/core-gap-five-rounds-20261220-134110/screenshots/r5-05-maintenance-1440.png) | 多实例写入/存储自检卡片 |
-| [r5-06-logs-1440.png](../../evidence/core-gap-five-rounds-20261220-134110/screenshots/r5-06-logs-1440.png) | 日志分页 |
-| [r5-09-config-conflict.png](../../evidence/core-gap-five-rounds-20261220-134110/screenshots/r5-09-config-conflict.png) | 409 冲突提示 |
-| [r5-theme-dark.png](../../evidence/core-gap-five-rounds-20261220-134110/screenshots/r5-theme-dark.png) | 暗色主题持久化 |
-| [r5-config-320.png](../../evidence/core-gap-five-rounds-20261220-134110/screenshots/r5-config-320.png) | 320 视口 |
-| [r5-config-390.png](../../evidence/core-gap-five-rounds-20261220-134110/screenshots/r5-config-390.png) | 390 视口 |
-| [r5-config-1024.png](../../evidence/core-gap-five-rounds-20261220-134110/screenshots/r5-config-1024.png) | 1024 视口 |
-| [r5-config-1440.png](../../evidence/core-gap-five-rounds-20261220-134110/screenshots/r5-config-1440.png) | 1440 视口 |
+| [r5-01-home-1440.png](../evidence/core-gap-five-rounds-20261220-134110/screenshots/r5-01-home-1440.png) | 登录后工作台 |
+| [r5-02-chat-1440.png](../evidence/core-gap-five-rounds-20261220-134110/screenshots/r5-02-chat-1440.png) | 对话发送与回复 |
+| [r5-03-config-1440.png](../evidence/core-gap-five-rounds-20261220-134110/screenshots/r5-03-config-1440.png) | 智能体配置页 |
+| [r5-05-maintenance-1440.png](../evidence/core-gap-five-rounds-20261220-134110/screenshots/r5-05-maintenance-1440.png) | 多实例写入/存储自检卡片 |
+| [r5-06-logs-1440.png](../evidence/core-gap-five-rounds-20261220-134110/screenshots/r5-06-logs-1440.png) | 日志分页 |
+| [r5-09-config-conflict.png](../evidence/core-gap-five-rounds-20261220-134110/screenshots/r5-09-config-conflict.png) | 409 冲突提示 |
+| [r5-theme-dark.png](../evidence/core-gap-five-rounds-20261220-134110/screenshots/r5-theme-dark.png) | 暗色主题持久化 |
+| [r5-config-320.png](../evidence/core-gap-five-rounds-20261220-134110/screenshots/r5-config-320.png) | 320 视口 |
+| [r5-config-390.png](../evidence/core-gap-five-rounds-20261220-134110/screenshots/r5-config-390.png) | 390 视口 |
+| [r5-config-1024.png](../evidence/core-gap-five-rounds-20261220-134110/screenshots/r5-config-1024.png) | 1024 视口 |
+| [r5-config-1440.png](../evidence/core-gap-five-rounds-20261220-134110/screenshots/r5-config-1440.png) | 1440 视口 |
 
 ## 7. 架构改动与边界
 
