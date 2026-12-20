@@ -159,7 +159,7 @@ public sealed class TeamExecutionContext
         }
     }
 
-    /// <summary>登记未启动的成员（fail_fast 跳过 / 团队取消），不触发执行事件。</summary>
+    /// <summary>登记未启动的成员（fail_fast / 团队取消），不触发执行事件。</summary>
     public void AddSkipped(TeamAgentResult result) => this.AddResult(result);
 
     /// <summary>把成员标记为已交接，重启恢复后不再重复委派。</summary>
@@ -297,7 +297,8 @@ public sealed class TeamExecutionContext
                 "team_budget_warning",
                 new { runId = this.RunId, kind = budgetReason, used = this.Budget.TotalTokens, limit = this.Budget.Budget.MaxTokens },
                 cancellationToken).ConfigureAwait(false);
-            await this.Observer.OnAgentFinishedAsync(result, brief, cancellationToken).ConfigureAwait(false);
+            // 终态事件不随取消令牌丢弃：取消/超时同样需要在运行树与审计里留下成员结果。
+            await this.Observer.OnAgentFinishedAsync(result, brief, CancellationToken.None).ConfigureAwait(false);
             this.AddResult(result);
             await this.TryCheckpointAsync(cancellationToken).ConfigureAwait(false);
             return result;
@@ -414,7 +415,8 @@ public sealed class TeamExecutionContext
             break;
         }
 
-        await this.Observer.OnAgentFinishedAsync(result, brief, cancellationToken).ConfigureAwait(false);
+        // 终态事件不随取消令牌丢弃：取消/超时同样需要在运行树与审计里留下成员结果。
+        await this.Observer.OnAgentFinishedAsync(result, brief, CancellationToken.None).ConfigureAwait(false);
         this.AddResult(result);
         await this.TryCheckpointAsync(cancellationToken).ConfigureAwait(false);
         return result;
@@ -987,16 +989,26 @@ public sealed class ParallelTeamStrategy : ITeamStrategy
         int failFastTriggered = 0;
 
         Task[] tasks = members.Select(member => RunOneAsync(member)).ToArray();
-        await Task.WhenAll(tasks).ConfigureAwait(false);
+        try
+        {
+            await Task.WhenAll(tasks).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+            // 调度层取消（fail_fast / 团队取消）：成员结果已由 RunMemberAsync 或补记逻辑登记，
+            // 这里不再让取消异常冒泡，否则终态会被误判为 cancelled 并丢失 fail_fast 语义。
+        }
 
         TeamRunStatus final = context.ResolveStatus(Volatile.Read(ref failFastTriggered) == 1, out string? error);
         return context.BuildResult(final, error);
 
         async Task RunOneAsync(TeamMemberDefinition member)
         {
-            await gate.WaitAsync(failFastCts.Token).ConfigureAwait(false);
+            bool acquired = false;
             try
             {
+                await gate.WaitAsync(failFastCts.Token).ConfigureAwait(false);
+                acquired = true;
                 await context.Control.WaitWhilePausedAsync(failFastCts.Token).ConfigureAwait(false);
                 string brief = context.BuildBrief(member);
                 TeamAgentResult result = await context.RunMemberAsync(member, brief, cancellationToken: failFastCts.Token).ConfigureAwait(false);
@@ -1009,11 +1021,30 @@ public sealed class ParallelTeamStrategy : ITeamStrategy
             }
             catch (OperationCanceledException)
             {
-                // fail_fast 或团队取消：RunMemberAsync 已登记取消/超时结果。
+                // fail_fast 或团队取消：未启动的成员必须补记结果，否则运行树里会凭空少成员。
+                if (!context.HasResultFor(member.MemberId))
+                {
+                    bool cancelled = context.Control.IsCancellationRequested;
+                    context.AddSkipped(new TeamAgentResult
+                    {
+                        AgentRunId = $"ar-skipped-{member.MemberId}",
+                        MemberId = member.MemberId,
+                        AgentId = member.AgentId,
+                        Role = member.Role,
+                        Status = cancelled ? TeamAgentStatus.Cancelled : TeamAgentStatus.Skipped,
+                        Error = cancelled
+                            ? "团队运行已取消，成员未启动。"
+                            : "同批成员失败（fail_fast），本成员未启动。",
+                        SortOrder = member.SortOrder,
+                    });
+                }
             }
             finally
             {
-                gate.Release();
+                if (acquired)
+                {
+                    gate.Release();
+                }
             }
         }
     }
