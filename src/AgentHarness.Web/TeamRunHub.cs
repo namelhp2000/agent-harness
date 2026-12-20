@@ -35,6 +35,13 @@ public sealed class TeamRunHub
             channels.TryRemove(id, out Channel<TeamSseMessage>? channel))
         {
             channel.Writer.TryComplete();
+            // 最后一个订阅者离开后回收 runId 槽位，否则每个跑过的运行都会在进程里残留一个空字典。
+            // 若期间恰好有新订阅写入同一个字典，SSE 仍会按 700ms 轮询补库，不会永久丢事件。
+            if (channels.IsEmpty)
+            {
+                this._subscribers.TryRemove(
+                    new KeyValuePair<string, ConcurrentDictionary<Guid, Channel<TeamSseMessage>>>(runId, channels));
+            }
         }
     }
 
