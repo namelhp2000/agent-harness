@@ -32,7 +32,8 @@ public sealed class TeamRunRepository
         string? ownerUserId,
         int page,
         int pageSize,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        string? parentRunId = null)
     {
         cancellationToken.ThrowIfCancellationRequested();
         using SqlSugarClient db = this._database.CreateIsolatedClient();
@@ -41,6 +42,7 @@ public sealed class TeamRunRepository
             .WhereIF(!string.IsNullOrWhiteSpace(teamId), row => row.TeamId == teamId)
             .WhereIF(!string.IsNullOrWhiteSpace(status), row => row.Status == status)
             .WhereIF(!string.IsNullOrWhiteSpace(ownerUserId), row => row.OwnerUserId == ownerUserId)
+            .WhereIF(!string.IsNullOrWhiteSpace(parentRunId), row => row.ParentRunId == parentRunId)
             .OrderBy(row => row.CreatedAt, OrderByType.Desc)
             .ToPageListAsync(Math.Max(1, page), Math.Clamp(pageSize, 1, 200), total)
             .ConfigureAwait(false);
@@ -431,6 +433,167 @@ public sealed class TeamRunRepository
         }
 
         throw new InvalidOperationException($"团队检查点序号分配失败：{runId}");
+    }
+
+    /// <summary>
+    /// 检查点与里程碑事件同一事务写入：要么都可见，要么都不可见。
+    /// 返回事件 Seq；检查点序号在事务内分配，恢复时取最大 Seq。
+    /// </summary>
+    public async Task<long> AppendCheckpointAndEventAsync(
+        string runId,
+        string strategy,
+        string checkpointJson,
+        string eventType,
+        string eventJson,
+        int keepCheckpoints,
+        CancellationToken cancellationToken = default)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        using SqlSugarClient db = this._database.CreateIsolatedClient();
+        for (int attempt = 0; attempt < 6; attempt++)
+        {
+            long checkpointSeq = await db.Queryable<TeamCheckpointEntity>()
+                .Where(row => row.RunId == runId)
+                .MaxAsync(row => row.Seq)
+                .ConfigureAwait(false);
+            long eventSeq = await db.Queryable<TeamRunEventEntity>()
+                .Where(row => row.RunId == runId)
+                .MaxAsync(row => row.Seq)
+                .ConfigureAwait(false);
+            try
+            {
+                db.Ado.BeginTran();
+                await db.Insertable(new TeamCheckpointEntity
+                {
+                    RunId = runId,
+                    Seq = checkpointSeq + 1,
+                    Strategy = strategy,
+                    PayloadJson = checkpointJson,
+                    CreatedAt = DateTime.UtcNow,
+                }).ExecuteCommandAsync().ConfigureAwait(false);
+                await db.Insertable(new TeamRunEventEntity
+                {
+                    RunId = runId,
+                    Seq = eventSeq + 1,
+                    Type = eventType,
+                    PayloadJson = eventJson,
+                    At = DateTime.UtcNow,
+                }).ExecuteCommandAsync().ConfigureAwait(false);
+                if (keepCheckpoints > 0 && checkpointSeq + 1 > keepCheckpoints)
+                {
+                    long border = checkpointSeq + 1 - keepCheckpoints;
+                    await db.Deleteable<TeamCheckpointEntity>()
+                        .Where(row => row.RunId == runId && row.Seq <= border)
+                        .ExecuteCommandAsync()
+                        .ConfigureAwait(false);
+                }
+
+                db.Ado.CommitTran();
+                return eventSeq + 1;
+            }
+            catch (Exception ex) when (IsUniqueViolation(ex) && attempt < 5)
+            {
+                db.Ado.RollbackTran();
+                await Task.Delay(10 * (attempt + 1), cancellationToken).ConfigureAwait(false);
+            }
+            catch
+            {
+                db.Ado.RollbackTran();
+                throw;
+            }
+        }
+
+        throw new InvalidOperationException($"团队检查点/事件事务写入失败：{runId}");
+    }
+
+    /// <summary>检查点保留策略：只保留最近 N 条，避免运行时间越长表越大。</summary>
+    public async Task<int> TrimCheckpointsAsync(string runId, int keep, CancellationToken cancellationToken = default)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        if (keep <= 0)
+        {
+            return 0;
+        }
+
+        using SqlSugarClient db = this._database.CreateIsolatedClient();
+        long max = await db.Queryable<TeamCheckpointEntity>()
+            .Where(row => row.RunId == runId)
+            .MaxAsync(row => row.Seq)
+            .ConfigureAwait(false);
+        long border = max - keep;
+        if (border <= 0)
+        {
+            return 0;
+        }
+
+        return await db.Deleteable<TeamCheckpointEntity>()
+            .Where(row => row.RunId == runId && row.Seq <= border)
+            .ExecuteCommandAsync()
+            .ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// 父运行从检查点恢复前，把旧的嵌套子运行标记 interrupted：
+    /// 子运行由崩溃实例同步执行，重放父成员会产生新的子运行，旧子运行必须终止，避免重复副作用。
+    /// </summary>
+    public async Task<int> InterruptDescendantsAsync(
+        string parentRunId,
+        DateTime now,
+        string reason,
+        CancellationToken cancellationToken = default)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        using SqlSugarClient db = this._database.CreateIsolatedClient();
+        List<string> ids = await db.Queryable<TeamRunEntity>()
+            .Where(row => row.ParentRunId == parentRunId &&
+                          (row.Status == "queued" || row.Status == "running" || row.Status == "paused"))
+            .Select(row => row.Id)
+            .ToListAsync()
+            .ConfigureAwait(false);
+        if (ids.Count == 0)
+        {
+            return 0;
+        }
+
+        int affected = await db.Updateable<TeamRunEntity>()
+            .SetColumns(row => new TeamRunEntity
+            {
+                Status = "interrupted",
+                Error = reason,
+                CancelReason = "parent_recovered",
+                CompletedAt = now,
+                LeaseOwner = null,
+                LeaseUntil = null,
+                Version = row.Version + 1,
+            })
+            .Where(row => ids.Contains(row.Id) &&
+                          (row.Status == "queued" || row.Status == "running" || row.Status == "paused"))
+            .ExecuteCommandAsync()
+            .ConfigureAwait(false);
+        await MarkAgentRunsInterruptedAsync(db, now, ids, reason).ConfigureAwait(false);
+        return affected;
+    }
+
+    /// <summary>按事件类型统计（观测指标：恢复次数/拒绝原因/预算超支等）。</summary>
+    public async Task<int> CountEventsByTypeAsync(string type, CancellationToken cancellationToken = default)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        using SqlSugarClient db = this._database.CreateIsolatedClient();
+        return await db.Queryable<TeamRunEventEntity>()
+            .Where(row => row.Type == type)
+            .CountAsync()
+            .ConfigureAwait(false);
+    }
+
+    /// <summary>按交接状态统计（观测指标：交接失败/拒绝）。</summary>
+    public async Task<int> CountHandoffsByStatusAsync(string status, CancellationToken cancellationToken = default)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        using SqlSugarClient db = this._database.CreateIsolatedClient();
+        return await db.Queryable<TeamHandoffEntity>()
+            .Where(row => row.Status == status)
+            .CountAsync()
+            .ConfigureAwait(false);
     }
 
     public async Task<TeamCheckpointEntity?> GetLatestCheckpointAsync(

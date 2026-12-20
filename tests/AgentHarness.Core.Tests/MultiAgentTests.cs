@@ -944,6 +944,292 @@ public sealed class MultiAgentTests
         SortOrder = 0,
     };
 
+    [Fact]
+    public void TeamFingerprint_ChangesWithStrategyAndMembers()
+    {
+        TeamDefinition sequential = Team(TeamStrategy.Sequential, Member("a"), Member("b", sort: 10));
+        TeamDefinition parallel = Team(TeamStrategy.Parallel, Member("a"), Member("b", sort: 10));
+        TeamDefinition replaced = Team(TeamStrategy.Sequential, Member("a"), Member("c", sort: 10));
+
+        string baseline = TeamFingerprint.Compute(sequential);
+        Assert.StartsWith("sha256:", baseline, StringComparison.Ordinal);
+        Assert.Equal(baseline, TeamFingerprint.Compute(sequential));
+        Assert.NotEqual(baseline, TeamFingerprint.Compute(parallel));
+        Assert.NotEqual(baseline, TeamFingerprint.Compute(replaced));
+    }
+
+    [Fact]
+    public async Task Checkpoint_CarriesFingerprintAndRoundStep()
+    {
+        var sink = new RecordingCheckpointSink();
+        TeamDefinition team = Team(TeamStrategy.GroupChat, Member("a"), Member("b", sort: 10));
+        team = new TeamDefinition
+        {
+            Id = team.Id,
+            Name = team.Name,
+            Strategy = TeamStrategy.GroupChat,
+            FailurePolicy = team.FailurePolicy,
+            MaxMembers = team.MaxMembers,
+            MaxConcurrency = team.MaxConcurrency,
+            MaxDepth = team.MaxDepth,
+            MaxTokens = team.MaxTokens,
+            MaxWallClockSeconds = team.MaxWallClockSeconds,
+            MaxHandoffs = team.MaxHandoffs,
+            MaxRounds = 2,
+            Enabled = true,
+            Members = team.Members,
+        };
+        int spoken = 0;
+        var executor = new FakeExecutor((context, _) => Task.FromResult(Completed(context, "发言-" + context.Member.MemberId + "-" + Interlocked.Increment(ref spoken))));
+        using var control = new TeamRunControl();
+        TeamRunResult result = await new TeamOrchestrator().RunAsync(
+            team, "tr-fingerprint", "指纹", null, executor, NullTeamRunObserver.Instance, control,
+            CancellationToken.None, null, sink);
+
+        Assert.Equal(TeamRunStatus.Completed, result.Status);
+        Assert.NotEmpty(sink.States);
+        TeamCheckpointState last = sink.States.Last();
+        Assert.Equal(TeamFingerprint.Compute(team), last.TeamFingerprint);
+        Assert.Equal(2, last.Round);
+        Assert.Equal(0, last.RoundStep);
+        Assert.Equal(4, last.Members.Count);
+    }
+
+    [Fact]
+    public async Task GroupChat_StopsAtRoundBudgetBoundary()
+    {
+        var observer = new RecordingObserver();
+        var executor = new FakeExecutor((context, _) => Task.FromResult(
+            Completed(context, "观点-" + Guid.NewGuid().ToString("N"), tokens: 30)));
+        TeamDefinition team = new()
+        {
+            Id = "team-chat",
+            Name = "群聊预算",
+            Strategy = TeamStrategy.GroupChat,
+            FailurePolicy = TeamFailurePolicy.Continue,
+            MaxMembers = 4,
+            MaxConcurrency = 1,
+            MaxDepth = 1,
+            MaxTokens = 100,
+            MaxWallClockSeconds = 30,
+            MaxRounds = 5,
+            Enabled = true,
+            Members = [Member("a", sort: 0), Member("b", sort: 10)],
+        };
+
+        using var control = new TeamRunControl();
+        TeamRunResult result = await new TeamOrchestrator().RunAsync(
+            team, "tr-chat", "预算", null, executor, observer, control);
+
+        Assert.Equal(TeamRunStatus.BudgetExhausted, result.Status);
+        Assert.Equal(2, executor.Started.Count);
+        Assert.Contains(observer.Events, item => item.Type == "team_round_budget");
+        Assert.Contains("预算耗尽", result.Error, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task GroupChat_RotatesSpeakerOrderAcrossRounds()
+    {
+        var executor = new FakeExecutor((context, _) => Task.FromResult(
+            Completed(context, $"第{context.Attempt}次观点-{context.Member.MemberId}-{Guid.NewGuid():N}")));
+        TeamDefinition team = new()
+        {
+            Id = "team-chat",
+            Name = "群聊",
+            Strategy = TeamStrategy.GroupChat,
+            FailurePolicy = TeamFailurePolicy.Continue,
+            MaxMembers = 4,
+            MaxConcurrency = 1,
+            MaxDepth = 1,
+            MaxTokens = 10_000,
+            MaxWallClockSeconds = 30,
+            MaxRounds = 2,
+            Enabled = true,
+            Members = [Member("a", sort: 0), Member("b", sort: 10)],
+        };
+
+        using var control = new TeamRunControl();
+        TeamRunResult result = await new TeamOrchestrator().RunAsync(
+            team, "tr-chat", "轮转", null, executor, NullTeamRunObserver.Instance, control);
+
+        Assert.Equal(TeamRunStatus.Completed, result.Status);
+        Assert.Equal(new[] { "a", "b", "b", "a" }, executor.Started);
+    }
+
+    [Fact]
+    public async Task GroupChat_StopsOnRepeatedUtterances()
+    {
+        var observer = new RecordingObserver();
+        var executor = new FakeExecutor((context, _) => Task.FromResult(Completed(context, "完全相同的观点，没有任何新增信息。")));
+        TeamDefinition team = new()
+        {
+            Id = "team-chat",
+            Name = "群聊",
+            Strategy = TeamStrategy.GroupChat,
+            FailurePolicy = TeamFailurePolicy.Continue,
+            MaxMembers = 4,
+            MaxConcurrency = 1,
+            MaxDepth = 1,
+            MaxTokens = 10_000,
+            MaxWallClockSeconds = 30,
+            MaxRounds = 6,
+            Enabled = true,
+            Members = [Member("a", sort: 0), Member("b", sort: 10)],
+        };
+
+        using var control = new TeamRunControl();
+        TeamRunResult result = await new TeamOrchestrator().RunAsync(
+            team, "tr-chat", "重复", null, executor, observer, control);
+
+        Assert.Equal(TeamRunStatus.Partial, result.Status);
+        Assert.Contains("重复发言", result.Error, StringComparison.Ordinal);
+        Assert.Contains(observer.Events, item => item.Type == "team_repeat_detected");
+        // 第 1 轮（2 次发言）+ 第 2 轮（a 重复 1 次、b 触发熔断）= 4 次，而不是跑满 6 轮。
+        Assert.Equal(4, executor.Started.Count);
+    }
+
+    [Fact]
+    public async Task GroupChat_ResumesAtNextSpeakerWithinRound()
+    {
+        var restored = new TeamCheckpointState
+        {
+            Strategy = "groupchat",
+            Round = 1,
+            RoundStep = 1,
+            StartedAt = DateTimeOffset.UtcNow,
+            Members =
+            [
+                new TeamCheckpointMember { MemberId = "a", AgentRunId = "ar-x-01", AgentId = "agent-a", Status = "completed", Text = "r0-a" },
+                new TeamCheckpointMember { MemberId = "b", AgentRunId = "ar-x-02", AgentId = "agent-b", Status = "completed", Text = "r0-b" },
+                new TeamCheckpointMember { MemberId = "b", AgentRunId = "ar-x-03", AgentId = "agent-b", Status = "completed", Text = "r1-b" },
+            ],
+            Transcript =
+            [
+                new TeamCheckpointMessage { MemberId = "a", Text = "r0-a" },
+                new TeamCheckpointMessage { MemberId = "b", Text = "r0-b" },
+                new TeamCheckpointMessage { MemberId = "b", Text = "r1-b" },
+            ],
+        };
+        var executor = new FakeExecutor((context, _) => Task.FromResult(Completed(context, "新发言-" + Guid.NewGuid().ToString("N"))));
+        TeamDefinition team = new()
+        {
+            Id = "team-chat",
+            Name = "群聊",
+            Strategy = TeamStrategy.GroupChat,
+            FailurePolicy = TeamFailurePolicy.Continue,
+            MaxMembers = 4,
+            MaxConcurrency = 1,
+            MaxDepth = 1,
+            MaxTokens = 10_000,
+            MaxWallClockSeconds = 30,
+            MaxRounds = 2,
+            Enabled = true,
+            Members = [Member("a", sort: 0), Member("b", sort: 10)],
+        };
+
+        using var control = new TeamRunControl();
+        TeamRunResult result = await new TeamOrchestrator().RunAsync(
+            team, "tr-chat", "恢复", null, executor, NullTeamRunObserver.Instance, control,
+            CancellationToken.None, restored);
+
+        Assert.Equal(TeamRunStatus.Completed, result.Status);
+        // 第 1 轮偏移 1：顺序为 b,a；RoundStep=1 跳过已完成的 b，只补 a。
+        Assert.Equal(new[] { "a" }, executor.Started);
+    }
+
+    [Fact]
+    public async Task Debate_DoesNotRepeatJudgeAfterVerdictCheckpoint()
+    {
+        var restored = new TeamCheckpointState
+        {
+            Strategy = "debate",
+            Round = 2,
+            RoundStep = 1,
+            StartedAt = DateTimeOffset.UtcNow,
+            Members =
+            [
+                new TeamCheckpointMember { MemberId = "a", AgentRunId = "ar-x-01", AgentId = "agent-a", Status = "completed", Text = "正方发言" },
+                new TeamCheckpointMember { MemberId = "b", AgentRunId = "ar-x-02", AgentId = "agent-b", Status = "completed", Text = "反方发言" },
+                new TeamCheckpointMember { MemberId = "judge", AgentRunId = "ar-x-03", AgentId = "agent-judge", Status = "completed", Text = "最终裁决 [[FINAL]]" },
+            ],
+        };
+        var executor = new FakeExecutor((context, _) => Task.FromResult(Completed(context, "不应发生")));
+        TeamDefinition team = new()
+        {
+            Id = "team-debate",
+            Name = "辩论",
+            Strategy = TeamStrategy.Debate,
+            FailurePolicy = TeamFailurePolicy.Continue,
+            MaxMembers = 4,
+            MaxConcurrency = 1,
+            MaxDepth = 1,
+            MaxTokens = 10_000,
+            MaxWallClockSeconds = 30,
+            MaxRounds = 2,
+            Enabled = true,
+            Members = [Member("a", sort: 0), Member("b", sort: 10), Member("judge", "reviewer", sort: 20)],
+        };
+
+        using var control = new TeamRunControl();
+        TeamRunResult result = await new TeamOrchestrator().RunAsync(
+            team, "tr-debate", "恢复裁决", null, executor, NullTeamRunObserver.Instance, control,
+            CancellationToken.None, restored);
+
+        Assert.Equal(TeamRunStatus.Completed, result.Status);
+        Assert.Empty(executor.Started);
+        Assert.Contains("最终裁决", result.Summary, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void Budget_ReservationPreventsParallelOverspend()
+    {
+        var tracker = new TeamBudgetTracker(new TeamBudgetSnapshot(4, 2, 1, 100, 60, 2, 0, 3));
+        Assert.Equal(100, tracker.AvailableTokens);
+
+        Assert.True(tracker.TryReserveTokens(60, out long first));
+        Assert.Equal(60, first);
+        Assert.Equal(40, tracker.AvailableTokens);
+
+        Assert.True(tracker.TryReserveTokens(60, out long second));
+        Assert.Equal(40, second);
+        Assert.Equal(0, tracker.AvailableTokens);
+
+        Assert.False(tracker.TryReserveTokens(1, out long third));
+        Assert.Equal(0, third);
+
+        tracker.ReleaseReservation(first);
+        Assert.Equal(60, tracker.AvailableTokens);
+        tracker.AddUsage(10, 10);
+        Assert.Equal(40, tracker.AvailableTokens);
+        tracker.ReleaseReservation(second);
+        Assert.Equal(80, tracker.AvailableTokens);
+    }
+
+    [Fact]
+    public void Context_DepthCeilingTakesMinimumOfChain()
+    {
+        TeamDefinition team = Team(TeamStrategy.Sequential, Member("a"));
+        team = new TeamDefinition
+        {
+            Id = team.Id,
+            Name = team.Name,
+            Strategy = team.Strategy,
+            FailurePolicy = team.FailurePolicy,
+            MaxMembers = team.MaxMembers,
+            MaxConcurrency = team.MaxConcurrency,
+            MaxDepth = 3,
+            MaxTokens = team.MaxTokens,
+            MaxWallClockSeconds = team.MaxWallClockSeconds,
+            MaxHandoffs = team.MaxHandoffs,
+            Enabled = true,
+            Members = team.Members,
+        };
+        using var control = new TeamRunControl();
+        var executor = new FakeExecutor((context, _) => Task.FromResult(Completed(context, "ok")));
+        var narrowed = new TeamExecutionContext(team, "tr-depth", "深度", null, executor, NullTeamRunObserver.Instance, control, depth: 2, depthCeiling: 2);
+        Assert.Equal(2, narrowed.DepthCeiling);
+    }
+
     private static TeamAgentResult Completed(TeamAgentExecutionContext context, string text, int tokens = 5)
     {
         TeamAgentResult result = TeamAgentResult.Create(context);
@@ -962,6 +1248,21 @@ public sealed class MultiAgentTests
         result.Error = error;
         result.DurationMs = 1;
         return result;
+    }
+
+    private sealed class RecordingCheckpointSink : ITeamCheckpointSink
+    {
+        public List<TeamCheckpointState> States { get; } = [];
+
+        public Task SaveAsync(TeamCheckpointState state, CancellationToken cancellationToken = default)
+        {
+            lock (this.States)
+            {
+                this.States.Add(state);
+            }
+
+            return Task.CompletedTask;
+        }
     }
 
     private sealed class FakeExecutor : ITeamAgentExecutor

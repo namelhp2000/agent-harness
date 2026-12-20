@@ -159,8 +159,36 @@
 ## 5. 限制（不写成通过）
 
 1. 真实 Ollama/厂商模型本轮仍不可用，真实模型调用 0；Mock/慢速桩单独统计。
-2. 嵌套真实运行只验证一层；2-4 层仅定义期校验与单测。
-3. 成员内部副作用不幂等；群聊半轮崩溃会重跑该轮。
+2. 嵌套真实运行只验证一层；2-4 层仅定义期校验与单测（P0 架构审计阶段已补两层真实运行）。
+3. 成员内部副作用不幂等；**已在 P0 架构审计阶段用 RoundStep 修复群聊半轮崩溃重放**（见 §6）。
 4. 跨实例逐 token delta 不广播；里程碑与 `afterSeq` 可续传。
-5. 无 OpenTelemetry/指标导出；无团队级 ACL。
+5. 无 OpenTelemetry/指标导出；无团队级 ACL（P0 架构审计阶段已补 `/api/team-runs/metrics` 聚合指标，仍未接 OpenTelemetry）。
 6. 小时级长稳、跨机共享库、PostgreSQL/MySQL 未验证。
+
+## 6. P0 架构审计复核（2026-12-20，`docs/multi-agent-p0-architecture-audit.md`）
+
+审计结论：**P0 三项在修复后已落实**；修复前存在 7 类架构级缺口，本轮全部修复（子团队检查点续跑保留为限制）。
+
+| 缺口 | 修复 | 复验 |
+| --- | --- | --- |
+| 群聊/辩论轮内检查点缺失，崩溃后重放整轮 | `TeamCheckpointState.RoundStep` + 每发言后落检查点（`TeamModels.cs:448`、`TeamOrchestrator.cs:1407-1460`） | 恢复后 `team_agent_start`/`team_message` 数量不变 |
+| 终止只靠末行标记，重复内容可跑满轮次 | 规范化文本 + 连续重复熔断 + `team_repeat_detected`（`TeamOrchestrator.cs:1265-1277、1424-1440`） | mock 重复输出触发 `partial`，R2 通过 |
+| 轮次预算未前置检查、预算截断仍报 completed | 轮次前 `CheckBudget` + `team_round_budget`；截断改报 `budget_exhausted`（`TeamOrchestrator.cs:1352-1374、1516-1530`） | 单测 `GroupChat_StopsAtRoundBudgetBoundary`；R2 预算快照/终态通过 |
+| 发言顺序固定、恢复不幂等 | 按轮轮转 + `RoundStep` | 单测 `GroupChat_RotatesSpeakerOrderAcrossRounds` |
+| 检查点与事件两次独立写 | `AppendCheckpointAndEventAsync` 单事务（`TeamRunRepository.cs:442-508`） | 事件数=检查点行数（R2） |
+| 检查点无保留上限 | 每运行保留 24 条（`TeamRunManager.cs:22`、`TeamRunRepository.cs:510-537`） | 30 成员运行：事件 >24、行 ≤24 |
+| 被引用团队可删除/停用、引用方不重校验 | `team_referenced` 保护 + `ValidateReferrersAsync`（`TeamApi.cs:179-190、243-253、667-724`） | 删除 409、停用 400、改图 400 `引用方` |
+| 并行嵌套预算各自封顶导致超支 | 预留/释放（`TeamBudget.cs:145-180`、`TeamMemberAgentExecutor.cs:68-102`） | 父 200、两子预算合计 ≤200 |
+| `MaxDepth` 可被每层声明绕过 | 深度上限沿链取小（`TeamRunManager.cs:756-762`） | 篡改被引用团队 MaxDepth=0 后运行明确失败 |
+| 父恢复与旧子运行重复执行 | `InterruptDescendantsAsync` + `team_descendants_superseded`（`TeamRunRepository.cs:539-575`） | 子运行 interrupted、事件存在 |
+| 恢复不校验配置 | `TeamFingerprint` + `config_fingerprint_mismatch`（`TeamModels.cs:480-520`、`TeamRunManager.cs:517-548`） | 篡改指纹 → failed |
+| recover 不区分有效租约、拒绝不可观测 | `run_lease_active` 409 + 三类拒绝事件（`TeamApi.cs:521-556`） | R4 通过 |
+| 无可观测指标 | `GET /api/team-runs/metrics`（`TeamApi.cs:359-393`） | 恢复/拒绝/预算/交接计数 |
+| 子运行无法按父检索 | `parentRunId` 过滤（`TeamRunRepository.cs:29-51`） | R3 子运行可查 |
+
+五轮数据：HTTP/SSE **84/84**、Playwright **14/14**、单测 **159/159**、构建 0 警告 0 错误。
+
+保留限制：
+
+1. 子团队检查点不随父恢复继续：父恢复先终止旧子运行，再重跑该嵌套成员（避免同一子团队并发执行两次）。
+2. 跨实例逐 token delta 不在 P0 范围。

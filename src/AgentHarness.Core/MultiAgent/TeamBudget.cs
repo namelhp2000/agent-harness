@@ -23,6 +23,7 @@ public sealed class TeamBudgetTracker
     private int _handoffs;
     private long _inputTokens;
     private long _outputTokens;
+    private long _reservedTokens;
     private string? _stopReason;
 
     public TeamBudgetTracker(TeamBudgetSnapshot budget, DateTimeOffset? startedAt = null)
@@ -102,6 +103,75 @@ public sealed class TeamBudgetTracker
 
                 return Math.Max(0, this.Budget.MaxTokens - (this._inputTokens + this._outputTokens));
             }
+        }
+    }
+
+    /// <summary>可分配 token：扣除已用和已被并发子运行预留的部分，避免并行嵌套超支。</summary>
+    public long? AvailableTokens
+    {
+        get
+        {
+            lock (this._gate)
+            {
+                if (this.Budget.MaxTokens <= 0)
+                {
+                    return null;
+                }
+
+                return Math.Max(0, this.Budget.MaxTokens - this._inputTokens - this._outputTokens - this._reservedTokens);
+            }
+        }
+    }
+
+    /// <summary>当前已预留但未结算的 token 数。</summary>
+    public long ReservedTokens
+    {
+        get { lock (this._gate) { return this._reservedTokens; } }
+    }
+
+    /// <summary>轮次/步骤边界的前置预算检查；返回 null 表示仍可继续。</summary>
+    public string? CheckBudget()
+    {
+        lock (this._gate)
+        {
+            return this.CheckLocked();
+        }
+    }
+
+    /// <summary>
+    /// 为嵌套子运行预留 token：granted 是本次可用上限，结算时调用 <see cref="ReleaseReservation"/> 归还。
+    /// 无上限（MaxTokens=0）时返回 false，调用方按“不限”处理。
+    /// </summary>
+    public bool TryReserveTokens(long requested, out long granted)
+    {
+        lock (this._gate)
+        {
+            if (this.Budget.MaxTokens <= 0)
+            {
+                granted = 0;
+                return false;
+            }
+
+            long available = Math.Max(0, this.Budget.MaxTokens - this._inputTokens - this._outputTokens - this._reservedTokens);
+            if (available <= 0)
+            {
+                this._stopReason ??= TeamBudgetReasons.Tokens;
+                granted = 0;
+                return false;
+            }
+
+            granted = Math.Min(Math.Max(1, requested), available);
+            this._reservedTokens += granted;
+            return true;
+        }
+    }
+
+    /// <summary>结算预留：仅释放预留额度；实际消耗仍由 <see cref="AddUsage"/> 记账。</summary>
+    public void ReleaseReservation(long reserved)
+    {
+        lock (this._gate)
+        {
+            this._reservedTokens = Math.Max(0, this._reservedTokens - Math.Max(0, reserved));
         }
     }
 

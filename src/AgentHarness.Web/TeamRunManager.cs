@@ -17,6 +17,9 @@ public sealed class TeamRunManager : IAsyncDisposable
 {
     private static readonly TimeSpan LeaseDuration = TimeSpan.FromSeconds(30);
     private static readonly TimeSpan HeartbeatInterval = TimeSpan.FromSeconds(5);
+
+    /// <summary>每个运行保留的检查点数量；轮内检查点会产生多条，需要上限。</summary>
+    private const int CheckpointRetention = 24;
     private readonly WebHostState _state;
     private readonly TeamRepository _teams;
     private readonly TeamRunRepository _runs;
@@ -432,7 +435,7 @@ public sealed class TeamRunManager : IAsyncDisposable
             return;
         }
 
-        await this.ExecuteClaimedAsync(run, team, this._stopping).ConfigureAwait(false);
+        await this.ExecuteClaimedAsync(run, team, this._stopping, team.MaxDepth).ConfigureAwait(false);
     }
 
     private async Task FailWithoutTeamAsync(string runId, string error, string reason)
@@ -457,7 +460,8 @@ public sealed class TeamRunManager : IAsyncDisposable
     private async Task<TeamRunResult> ExecuteClaimedAsync(
         TeamRunEntity run,
         TeamDefinition team,
-        CancellationToken parentToken)
+        CancellationToken parentToken,
+        int depthCeiling)
     {
         string runId = run.Id;
         using var control = new TeamRunControl(parentToken);
@@ -507,6 +511,61 @@ public sealed class TeamRunManager : IAsyncDisposable
                         .ConfigureAwait(false);
                     return result;
                 }
+
+                // 配置指纹：检查点记录的是“产生它时的团队快照”，与本次快照不一致时拒绝恢复，
+                // 避免用新策略/新成员重放旧进度导致语义错乱。
+                string fingerprint = TeamFingerprint.Compute(team);
+                if (!string.IsNullOrWhiteSpace(restored.TeamFingerprint) &&
+                    !string.Equals(restored.TeamFingerprint, fingerprint, StringComparison.Ordinal))
+                {
+                    const string mismatch = "团队配置指纹与检查点不一致，已拒绝恢复（请重新发起运行）。";
+                    await this.PersistEventAsync(
+                        runId,
+                        "team_run_recover_rejected",
+                        new
+                        {
+                            runId,
+                            reason = "config_fingerprint_mismatch",
+                            checkpoint = restored.TeamFingerprint,
+                            current = fingerprint,
+                        }).ConfigureAwait(false);
+                    await this._runs.CompleteAsync(
+                        runId,
+                        this._instanceId,
+                        "failed",
+                        null,
+                        null,
+                        mismatch,
+                        "checkpoint_config_mismatch",
+                        DateTime.UtcNow).ConfigureAwait(false);
+                    await this.PersistEventAsync(runId, "run_complete", new { runId, status = "failed", error = mismatch })
+                        .ConfigureAwait(false);
+                    return new TeamRunResult { RunId = runId, Status = TeamRunStatus.Failed, Error = mismatch };
+                }
+
+                if (string.IsNullOrWhiteSpace(restored.TeamFingerprint))
+                {
+                    await this.PersistEventAsync(
+                        runId,
+                        "team_checkpoint_fingerprint_missing",
+                        new { runId, note = "旧版检查点无指纹，按快照继续恢复。" }).ConfigureAwait(false);
+                }
+
+                // 崩溃实例中的嵌套子运行不会随父恢复继续：先统一标记 interrupted，
+                // 父成员重放时创建新的子运行，避免同一子团队被并发执行两次。
+                int superseded = await this._runs
+                    .InterruptDescendantsAsync(
+                        runId,
+                        DateTime.UtcNow,
+                        "父运行已从检查点恢复，旧的嵌套子运行被终止以避免重复副作用。")
+                    .ConfigureAwait(false);
+                if (superseded > 0)
+                {
+                    await this.PersistEventAsync(
+                        runId,
+                        "team_descendants_superseded",
+                        new { runId, count = superseded, note = "父恢复时终止了未完成的旧嵌套子运行。" }).ConfigureAwait(false);
+                }
             }
 
             var observer = new PersistingTeamObserver(this, runId, run.OwnerUserId);
@@ -543,7 +602,8 @@ public sealed class TeamRunManager : IAsyncDisposable
                 control.Token,
                 restored,
                 sink,
-                run.Depth).ConfigureAwait(false);
+                run.Depth,
+                depthCeiling).ConfigureAwait(false);
 
             TeamRunStatus status = result.Status;
             if (status is TeamRunStatus.Queued or TeamRunStatus.Running or TeamRunStatus.Paused)
@@ -669,7 +729,8 @@ public sealed class TeamRunManager : IAsyncDisposable
         int depth,
         string? ownerUserId,
         long? tokenCeiling,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        int depthCeiling = 0)
     {
         if (depth < 1 || depth > TeamValidation.MaxDepthUpperBound)
         {
@@ -689,6 +750,15 @@ public sealed class TeamRunManager : IAsyncDisposable
         if (tokenCeiling is { } ceiling)
         {
             definition = CapTokens(definition, ceiling);
+        }
+
+        // 深度上限沿链传递：根团队 MaxDepth 与当前团队 MaxDepth 取小，避免子团队放大嵌套深度。
+        int effectiveCeiling = depthCeiling > 0
+            ? Math.Min(depthCeiling, definition.MaxDepth)
+            : definition.MaxDepth;
+        if (depth > effectiveCeiling)
+        {
+            return NestedFailure($"嵌套深度 {depth} 超过允许上限 {effectiveCeiling}（父链与当前团队 MaxDepth 取小）。");
         }
 
         TeamValidationResult validation = TeamValidation.ValidateBeforeRun(definition, depth);
@@ -735,7 +805,7 @@ public sealed class TeamRunManager : IAsyncDisposable
         TeamRunEntity? claimed = await this._runs.GetAsync(runId, cancellationToken).ConfigureAwait(false);
         return claimed is null
             ? NestedFailure("嵌套团队运行创建后不可读。")
-            : await this.ExecuteClaimedAsync(claimed, definition, cancellationToken).ConfigureAwait(false);
+            : await this.ExecuteClaimedAsync(claimed, definition, cancellationToken, effectiveCeiling).ConfigureAwait(false);
     }
 
     private static TeamRunResult NestedFailure(string error) => new()
@@ -880,23 +950,32 @@ public sealed class TeamRunManager : IAsyncDisposable
         public async Task SaveAsync(TeamCheckpointState state, CancellationToken cancellationToken = default)
         {
             string json = JsonSerializer.Serialize(state, TeamContracts.JsonOptions);
-            await this._manager._runs
-                .AppendCheckpointAsync(this._runId, state.Strategy, json, cancellationToken)
+            var payload = new
+            {
+                runId = this._runId,
+                strategy = state.Strategy,
+                round = state.Round,
+                roundStep = state.RoundStep,
+                members = state.Members.Count,
+                used = state.UsedMembers.Count,
+                inputTokens = state.InputTokens,
+                outputTokens = state.OutputTokens,
+                fingerprint = state.TeamFingerprint,
+            };
+            string eventJson = JsonSerializer.Serialize(payload, TeamContracts.JsonOptions);
+
+            // 检查点与 team_checkpoint 事件在同一事务内写入：不会出现“事件可见但检查点丢失”。
+            long seq = await this._manager._runs
+                .AppendCheckpointAndEventAsync(
+                    this._runId,
+                    state.Strategy,
+                    json,
+                    "team_checkpoint",
+                    eventJson,
+                    CheckpointRetention,
+                    cancellationToken)
                 .ConfigureAwait(false);
-            await this._manager.PersistEventAsync(
-                this._runId,
-                "team_checkpoint",
-                new
-                {
-                    runId = this._runId,
-                    strategy = state.Strategy,
-                    round = state.Round,
-                    members = state.Members.Count,
-                    used = state.UsedMembers.Count,
-                    inputTokens = state.InputTokens,
-                    outputTokens = state.OutputTokens,
-                },
-                cancellationToken).ConfigureAwait(false);
+            this._manager.Hub.Publish(this._runId, "team_checkpoint", payload, seq);
         }
     }
 

@@ -176,6 +176,19 @@ public static class TeamApi
             {
                 errors.AddRange(TeamValidation.ValidateCapabilities(definition, manager.CapabilityCatalog).Errors);
                 errors.AddRange((await ValidateNestedAsync(manager, definition, cancellationToken).ConfigureAwait(false)).Errors);
+                errors.AddRange((await ValidateReferrersAsync(manager, definition, cancellationToken).ConfigureAwait(false)).Errors);
+                if (existing.Enabled && !definition.Enabled)
+                {
+                    IReadOnlyList<string> referencing = await ListReferencingTeamIdsAsync(manager, id, cancellationToken).ConfigureAwait(false);
+                    foreach (string referrer in referencing)
+                    {
+                        AgentTeamEntity? owner = await manager.Teams.GetAsync(referrer, cancellationToken).ConfigureAwait(false);
+                        if (owner is { Enabled: true })
+                        {
+                            errors.Add($"团队被 '{referrer}' 引用，无法停用；请先解除嵌套引用。");
+                        }
+                    }
+                }
             }
 
             if (errors.Count > 0)
@@ -225,6 +238,17 @@ public static class TeamApi
             if (await manager.Runs.HasActiveRunsAsync(id, cancellationToken).ConfigureAwait(false))
             {
                 return Results.Conflict(new { error = "团队存在排队/运行中/暂停的运行，请先取消。", code = "team_in_use" });
+            }
+
+            IReadOnlyList<string> referencing = await ListReferencingTeamIdsAsync(manager, id, cancellationToken).ConfigureAwait(false);
+            if (referencing.Count > 0)
+            {
+                return Results.Conflict(new
+                {
+                    error = $"团队被 {string.Join("、", referencing)} 引用，删除会产生悬空引用；请先解除嵌套引用。",
+                    code = "team_referenced",
+                    referrers = referencing,
+                });
             }
 
             bool deleted = await manager.Teams.DeleteAsync(id, cancellationToken).ConfigureAwait(false);
@@ -303,6 +327,7 @@ public static class TeamApi
         app.MapGet("/api/team-runs", async (
             string? teamId,
             string? status,
+            string? parentRunId,
             int? page,
             int? pageSize,
             HttpContext context,
@@ -316,7 +341,7 @@ public static class TeamApi
             AuthPrincipal? principal = context.GetPrincipal();
             string? owner = CanSeeAllRuns(principal) ? null : principal?.User.Id;
             (IReadOnlyList<TeamRunEntity> runs, int total) = await manager.Runs
-                .ListAsync(teamId, status, owner, page ?? 1, pageSize ?? 20, cancellationToken)
+                .ListAsync(teamId, status, owner, page ?? 1, pageSize ?? 20, cancellationToken, parentRunId)
                 .ConfigureAwait(false);
             Dictionary<string, (int Agents, int Completed, int Failed, int Handoffs)> stats = await manager.Runs
                 .GetRunStatsAsync(runs.Select(run => run.Id).ToList(), cancellationToken)
@@ -328,6 +353,43 @@ public static class TeamApi
                     stats.TryGetValue(run.Id, out var value) ? value : (0, 0, 0, 0)))
                 .ToList();
             return Results.Ok(new { enabled = true, items, total, page = page ?? 1, pageSize = pageSize ?? 20 });
+        });
+
+        // 观测指标：恢复次数/拒绝原因/预算超支/交接失败，供审计与运维排障使用。
+        app.MapGet("/api/team-runs/metrics", async (HttpContext context, CancellationToken cancellationToken) =>
+        {
+            if (state.Database is null)
+            {
+                return Results.NotFound(new { error = "数据库未启用。" });
+            }
+
+            if (!CanSeeAllRuns(context.GetPrincipal()))
+            {
+                return Results.Json(new { error = "无权查看团队运行指标。", code = "run_forbidden" }, statusCode: StatusCodes.Status403Forbidden);
+            }
+
+            int queued = await manager.Runs.CountByStatusAsync("queued", cancellationToken).ConfigureAwait(false);
+            int running = await manager.Runs.CountByStatusAsync("running", cancellationToken).ConfigureAwait(false);
+            int paused = await manager.Runs.CountByStatusAsync("paused", cancellationToken).ConfigureAwait(false);
+            int completed = await manager.Runs.CountByStatusAsync("completed", cancellationToken).ConfigureAwait(false);
+            int failed = await manager.Runs.CountByStatusAsync("failed", cancellationToken).ConfigureAwait(false);
+            int interrupted = await manager.Runs.CountByStatusAsync("interrupted", cancellationToken).ConfigureAwait(false);
+            int budgetExhausted = await manager.Runs.CountByStatusAsync("budget_exhausted", cancellationToken).ConfigureAwait(false);
+            int recoveries = await manager.Runs.CountEventsByTypeAsync("team_run_recovered", cancellationToken).ConfigureAwait(false);
+            int recoverRejected = await manager.Runs.CountEventsByTypeAsync("team_run_recover_rejected", cancellationToken).ConfigureAwait(false);
+            int checkpoints = await manager.Runs.CountEventsByTypeAsync("team_checkpoint", cancellationToken).ConfigureAwait(false);
+            int budgetWarnings = await manager.Runs.CountEventsByTypeAsync("team_budget_warning", cancellationToken).ConfigureAwait(false);
+            int handoffRejected = await manager.Runs.CountHandoffsByStatusAsync("rejected", cancellationToken).ConfigureAwait(false);
+            int handoffPending = await manager.Runs.CountHandoffsByStatusAsync("pending", cancellationToken).ConfigureAwait(false);
+
+            return Results.Ok(new
+            {
+                runs = new { queued, running, paused, completed, failed, interrupted, budgetExhausted },
+                recovery = new { recovered = recoveries, rejected = recoverRejected },
+                checkpoints,
+                budget = new { warnings = budgetWarnings, exhaustedRuns = budgetExhausted },
+                handoff = new { rejected = handoffRejected, pending = handoffPending },
+            });
         });
 
         app.MapGet("/api/team-runs/{id}", async (string id, HttpContext context, CancellationToken cancellationToken) =>
@@ -460,13 +522,34 @@ public static class TeamApi
                 return Results.Json(new { error = "无权访问该团队运行。", code = "run_forbidden" }, statusCode: StatusCodes.Status403Forbidden);
             }
 
+            if (run.Status == "running" && run.LeaseUntil is { } leaseUntil && leaseUntil > DateTime.UtcNow)
+            {
+                await manager.PersistEventAsync(
+                    id,
+                    "team_run_recover_rejected",
+                    new { runId = id, reason = "lease_active", leaseUntil }).ConfigureAwait(false);
+                return Results.Conflict(new
+                {
+                    error = "运行租约仍然有效，说明实例仍在执行；请等待租约过期或先取消。",
+                    code = "run_lease_active",
+                });
+            }
+
             if (run.Status != "interrupted")
             {
+                await manager.PersistEventAsync(
+                    id,
+                    "team_run_recover_rejected",
+                    new { runId = id, reason = "not_interrupted", status = run.Status }).ConfigureAwait(false);
                 return Results.Conflict(new { error = "只有 interrupted 状态可以从检查点恢复。", code = "run_not_interrupted" });
             }
 
             if (!await manager.Runs.HasCheckpointAsync(id, cancellationToken).ConfigureAwait(false))
             {
+                await manager.PersistEventAsync(
+                    id,
+                    "team_run_recover_rejected",
+                    new { runId = id, reason = "checkpoint_missing" }).ConfigureAwait(false);
                 return Results.Conflict(new { error = "该运行没有可用检查点，无法恢复。", code = "checkpoint_missing" });
             }
 
@@ -558,6 +641,71 @@ public static class TeamApi
 
         graph[definition.Id] = definition;
         return TeamValidation.ValidateNestedGraph(definition, graph);
+    }
+
+    /// <summary>被修改团队的所有引用方（反查成员 NestedTeamId），用于删除/停用保护。</summary>
+    private static async Task<IReadOnlyList<string>> ListReferencingTeamIdsAsync(
+        TeamRunManager manager,
+        string teamId,
+        CancellationToken cancellationToken)
+    {
+        IReadOnlyList<AgentTeamMemberEntity> members = await manager.Teams
+            .ListReferencingMembersAsync(teamId, cancellationToken)
+            .ConfigureAwait(false);
+        return members
+            .Select(member => member.TeamId)
+            .Where(id => !string.Equals(id, teamId, StringComparison.OrdinalIgnoreCase))
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .OrderBy(id => id, StringComparer.Ordinal)
+            .ToList();
+    }
+
+    /// <summary>
+    /// 修改被引用团队后，重新校验“能到达该团队”的所有引用方：
+    /// 深度/环/重复委派可能因本次修改而失效，不能只校验被编辑团队自身。
+    /// </summary>
+    private static async Task<TeamValidationResult> ValidateReferrersAsync(
+        TeamRunManager manager,
+        TeamDefinition definition,
+        CancellationToken cancellationToken)
+    {
+        var errors = new List<string>();
+        IReadOnlyList<string> referrers = await ListReferencingTeamIdsAsync(manager, definition.Id, cancellationToken).ConfigureAwait(false);
+        if (referrers.Count == 0)
+        {
+            return new TeamValidationResult(errors);
+        }
+
+        IReadOnlyList<AgentTeamEntity> all = await manager.Teams.ListAllAsync(cancellationToken).ConfigureAwait(false);
+        var graph = new Dictionary<string, TeamDefinition>(StringComparer.OrdinalIgnoreCase);
+        foreach (AgentTeamEntity entity in all)
+        {
+            if (string.Equals(entity.Id, definition.Id, StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            IReadOnlyList<AgentTeamMemberEntity> members = await manager.Teams
+                .ListMembersAsync(entity.Id, cancellationToken)
+                .ConfigureAwait(false);
+            graph[entity.Id] = TeamContracts.ToDefinition(entity, members);
+        }
+
+        graph[definition.Id] = definition;
+        foreach (string referrer in referrers)
+        {
+            if (!graph.TryGetValue(referrer, out TeamDefinition? root))
+            {
+                continue;
+            }
+
+            foreach (string error in TeamValidation.ValidateNestedGraph(root, graph).Errors)
+            {
+                errors.Add($"引用方 '{referrer}'：{error}");
+            }
+        }
+
+        return new TeamValidationResult(errors);
     }
 
     private static TeamBudgetSnapshot? ParseBudget(string? json)

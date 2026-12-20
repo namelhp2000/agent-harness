@@ -590,7 +590,46 @@ function handleEvent(event: string, data: any) {
       void refreshDetail()
       break
     case 'team_checkpoint':
-      timeline.value.push({ type: 'checkpoint', at, title: `检查点 · 轮次 ${data.round ?? 0}`, detail: `${data.members ?? 0} 个成员结果` })
+      timeline.value.push({
+        type: 'checkpoint', at,
+        title: `检查点 · 轮次 ${(data.round ?? 0) + 1}${data.roundStep ? ` / 步骤 ${data.roundStep}` : ''}`,
+        detail: `${data.members ?? 0} 个成员结果`,
+      })
+      break
+    case 'team_repeat_detected':
+      timeline.value.push({
+        type: 'warn', at,
+        title: `${data.memberId} 重复发言（连续 ${data.streak ?? 1} 次）`,
+        detail: '编排器会熔断重复内容，避免无界循环',
+      })
+      break
+    case 'team_round_budget':
+      timeline.value.push({
+        type: 'warn', at,
+        title: `第 ${(data.round ?? 0) + 1} 轮预算不足：${data.reason ?? 'tokens'}`,
+        detail: `${data.used ?? ''}/${data.limit ?? ''}`,
+      })
+      break
+    case 'team_descendants_superseded':
+      timeline.value.push({
+        type: 'warn', at,
+        title: `父运行恢复：已终止 ${data.count ?? 0} 个旧嵌套子运行`,
+        detail: '避免子团队被重复执行',
+      })
+      void refreshDetail()
+      break
+    case 'team_run_recover_rejected':
+      timeline.value.push({
+        type: 'error', at,
+        title: `恢复被拒绝：${data.reason ?? ''}`,
+        detail: data.status || data.leaseUntil || '',
+      })
+      break
+    case 'team_checkpoint_fingerprint_missing':
+      timeline.value.push({ type: 'checkpoint', at, title: '旧版检查点无配置指纹', detail: data.note })
+      break
+    case 'team_agent_retry':
+      timeline.value.push({ type: 'warn', at, title: `${data.memberId} 第 ${data.attempt} 次重试`, detail: data.error })
       break
     case 'team_message':
       timeline.value.push({ type: 'message', at, title: `${data.memberId} 第 ${(data.round ?? 0) + 1} 轮发言`, detail: data.textPreview })

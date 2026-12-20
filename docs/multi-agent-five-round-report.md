@@ -487,3 +487,66 @@ Playwright R5 UI 单列：
 - delta 不跨实例；无 OpenTelemetry；无团队级 ACL。
 - 未把“部分（设计取舍）”的类型化状态/可观测性写成已落实。
 
+
+---
+
+## 15. P0 架构审计五轮（2026-12-20，审计后重跑）
+
+审计文档：[multi-agent-p0-architecture-audit.md](multi-agent-p0-architecture-audit.md)。本轮只审 P0（群聊/辩论、嵌套团队、检查点恢复），先修架构级缺口，再整体重跑五轮；任何失败修复后五轮全部重跑。
+
+### 15.1 结论
+
+| P0 项 | 结论 | 关键依据 |
+| --- | --- | --- |
+| 群聊/辩论 | 已落实 | 轮内 `RoundStep` 检查点、重复发言熔断、轮次预算前置、发言轮转、检查点+事件同事务 |
+| 嵌套团队 | 已落实（1 项限制） | 引用保护/引用方重校验、预算预留、深度沿链取小、父恢复回收陈旧子运行、`parentRunId` 可查 |
+| 检查点恢复 | 已落实（1 项限制） | 配置指纹、并发 recover 单成功、租约未过期拒绝、已完成成员不重跑、保留 24 条 |
+
+保留限制：子团队检查点不随父恢复续跑（父恢复终止旧子运行后重跑嵌套成员）；跨实例逐 token delta 不在 P0。
+
+### 15.2 五轮结果
+
+| 轮次 | 覆盖 | 结果 |
+| --- | --- | --- |
+| R1 | 链路静态复核、schema/表结构、种子、RBAC、旧库可读、UI 入口 | 14/14 |
+| R2 | 群聊/辩论：轮次/轮转/终止/重复/预算/检查点事务/跨实例 SSE/MaxRounds 边界 | 18/18 |
+| R3 | 嵌套：可查/权限、删除停用保护、引用方重校验、两层嵌套、预算预留、取消、运行期深度封顶 | 17/17 |
+| R4 | 恢复：正常/并发/租约/无检查点/指纹/群聊不重复/父子回收/保留/双实例回收/指标 | 17/17 |
+| R5 | 旧功能回归、分页、单智能体对话、5 路并发、指标权限 | 18/18 |
+| **HTTP/SSE 合计** | `p0_rounds.py` | **84/84** |
+| **Playwright** | `p0_ui.py`：监控、恢复、预算、检查点时间线、亮暗、320/390/1024/1440、脚本错误 | **14/14** |
+| **总计** | — | **98/98** |
+
+单测 **159/159**（新增 8 项：指纹、轮内恢复、轮转、重复熔断、轮次预算、裁决不重放、预算预留、深度 ceiling）；构建 **0 警告 0 错误**。
+
+### 15.3 修复的架构问题
+
+1. 群聊/辩论轮内崩溃重放整轮 → `RoundStep` + 每发言落检查点。
+2. 终止只靠末行标记 → 重复发言规范化熔断（`team_repeat_detected`）。
+3. 轮次预算滞后、预算截断报 completed → 轮次前检查 + `budget_exhausted`。
+4. 固定发言顺序 → 按轮轮转。
+5. 检查点与事件两次写 → 单事务。
+6. 检查点无保留上限 → 24 条。
+7. 被引用团队可删除/停用、改图不重校验引用方 → `team_referenced` + `ValidateReferrersAsync`。
+8. 并行嵌套预算各自封顶 → 预留/释放。
+9. `MaxDepth` 可被每层声明绕过 → 沿链取小。
+10. 父恢复与旧子运行重复执行 → `InterruptDescendantsAsync`。
+11. 恢复不校验配置 → 配置指纹拒绝。
+12. recover 不区分有效租约、拒绝不可观测 → `run_lease_active` + 拒绝事件。
+13. 无聚合指标 → `GET /api/team-runs/metrics`。
+14. 子运行无法按父检索 → `parentRunId` 过滤。
+
+### 15.4 关键运行数据
+
+- 群聊：事件 Seq 单调、`team_checkpoint` 事件数=检查点行数；跨实例同 run 事件数一致。
+- 嵌套：父 completed、子 `depth=1`、`parentRunId` 命中 1 条；两层嵌套子运行 `depth=2`；父 200 token 时两个子预算合计 ≤200。
+- 恢复：`team_agent_start` 事件数恢复前后不变；并发 recover 结果 `[200,409]`；租约有效 409 `run_lease_active`；指纹篡改恢复后 failed。
+- 保留：30 成员顺序运行产生 >24 条 `team_checkpoint` 事件，检查点行 ≤24。
+- 双实例：租约过期由另一实例回收并重执行，`team_run_recovered` 存在。
+- UI：interrupted+检查点显示“从检查点恢复”，点击后完成；亮/暗、320/390/1024/1440 无横向溢出。
+
+截图：`docs/screenshots/multi-agent-p0-monitor-light.png`、`multi-agent-p0-monitor-recovered.png`、`multi-agent-p0-monitor-dark.png`、`multi-agent-p0-responsive-320.png`、`multi-agent-p0-responsive-390.png`。
+
+### 15.5 真实模型与限制
+
+Ollama 仍不可用（无 `ollama`、11434 未监听），未重复下载；真实模型调用 0，编排证据来自 Mock。故障注入使用直连 SQLite 修改租约/状态/检查点（不是真实进程 kill）；子团队检查点不随父续跑；逐 token delta 不跨实例；小时级长稳、跨机库、团队 ACL、OpenTelemetry 未验证。

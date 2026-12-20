@@ -2372,3 +2372,39 @@ sequenceDiagram
 - 群聊/辩论 `MaxRounds` 保存即校验 1-20；取消先写终态再取消令牌，避免“已取消但返回 409”。
 - 交接状态在监控 UI 可见；种子成员只读工具在旧库只补空值、不覆盖用户配置。
 - 部分项保持明确取舍：类型化消息总线、OpenTelemetry 指标、团队级 ACL 未实现，不计为通过。
+
+---
+
+## 43. 多智能体 P0 架构加固（2026-12-20）
+
+审计：`docs/multi-agent-p0-architecture-audit.md`。只加固 P0 三项，不改变既有策略语义与 RBAC 模型。
+
+### 43.1 不变式（新增/强化）
+
+| 不变式 | 实现 |
+| --- | --- |
+| 群聊/辩论上下文有界 | 转录 6000 字符、单条 1200 字符、轮次 1-20；`TeamLimits` + `AddTranscript`/`BuildChatBrief` |
+| 轮内恢复不重放 | `TeamCheckpointState.RoundStep`；每条发言后落检查点，恢复从下一步继续 |
+| 终止可解释 | 末行标记 + 连续无效发言 + 规范化重复发言熔断（`team_repeat_detected`） |
+| 预算前置 | 成员启动前 + 每轮开始前 `CheckBudget()`；轮次截断 → `budget_exhausted` |
+| 检查点与事件原子 | 单事务插入 checkpoint + `team_checkpoint`，事务内分配 Seq；每运行保留 24 条 |
+| 配置兼容 | `TeamFingerprint`（策略/预算/成员引用/白名单摘要）；不一致拒绝恢复并留事件 |
+| 恢复唯一性 | `interrupted → queued` 条件 UPDATE；租约有效 → 409 `run_lease_active` |
+| 嵌套引用完整 | 删除被引用团队 409；停用被启用的引用方阻止；改图后对引用方重跑图校验 |
+| 预算逐层汇总 | 嵌套子运行按“剩余/同批嵌套成员数”预留，子预算=预留额度，结算释放 |
+| 深度沿链生效 | `depthCeiling = min(父链, 当前 MaxDepth)`，运行期二次校验 |
+| 父恢复不重复子团队 | 恢复前把 `ParentRunId=父` 的 queued/running/paused 子运行标记 interrupted（`team_descendants_superseded`） |
+| 子运行可查 | `GET /api/team-runs?parentRunId=`；子运行继承 owner，跨用户 403 |
+| 可观测 | `GET /api/team-runs/metrics`：runs 状态、恢复成功/拒绝、检查点、预算告警/耗尽、交接 rejected/pending |
+
+### 43.2 事务与锁
+
+- 检查点写入：`TeamRunRepository.AppendCheckpointAndEventAsync` 单事务；`ITeamCheckpointSink` 只调用一次。
+- 租约：`TryClaim`/`RenewLease`/`Complete`/`Reclaim` 全部条件 UPDATE；心跳 5s、租约 30s、回收 10s。
+- 预算：`TeamBudgetTracker` 单锁；`TryReserveTokens`/`ReleaseReservation` 与 `AddUsage` 分离，避免并行嵌套超支。
+
+### 43.3 明确限制
+
+1. 子团队检查点不随父恢复续跑：父恢复终止旧子运行后重跑该嵌套成员。
+2. 跨实例逐 token delta 不广播；里程碑与 `afterSeq` 可续传。
+3. 真实模型（Ollama）未在本环境验证；编排证据来自离线 Mock。

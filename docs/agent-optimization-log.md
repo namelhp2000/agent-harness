@@ -846,3 +846,29 @@ python3 scripts/e2e_full_chain.py --base http://localhost:5170
 | 取消后日志误报 interrupted | 收尾失败先读终态，已 cancelled 记 info |
 
 真实模型：Ollama 仍不可用，真实调用 0；Mock + 慢速桩单独统计。
+
+### 27.9 P0 架构审计与加固（2026-12-20）
+
+新增 `docs/multi-agent-p0-architecture-audit.md`，只审 P0 三条链路，逐段写输入输出/状态迁移/失败分支/幂等/锁/可观测，并明确回答“P0 是否全部落实”：修复前部分落实，修复后全部落实（2 项保留限制）。
+
+| 架构问题 | 修复 |
+| --- | --- |
+| 群聊/辩论轮内崩溃重放整轮 | `TeamCheckpointState.RoundStep` + 每发言落检查点（`TeamModels.cs`、`TeamOrchestrator.cs`） |
+| 终止只靠末行标记 | 规范化文本 + 连续重复熔断 + `team_repeat_detected` |
+| 轮次预算滞后、截断仍报 completed | 轮次前 `CheckBudget` + `team_round_budget`；截断改报 `budget_exhausted` |
+| 固定发言顺序 | 按轮轮转（`(round + step) % count`） |
+| 检查点与事件两次写 | `AppendCheckpointAndEventAsync` 单事务 |
+| 检查点无上限 | 每运行保留 24 条 |
+| 辩论裁决可重放 | 裁决后 `RoundStep=1`，恢复跳过评审 |
+| 被引用团队可删除/停用 | 409 `team_referenced`；启用引用方存在时禁止停用 |
+| 改图不校验引用方 | `ValidateReferrersAsync` 对直接引用方重跑环/深度/重复委派 |
+| 并行嵌套预算超支 | `TryReserveTokens`/`ReleaseReservation`，子预算=预留额度 |
+| `MaxDepth` 可被绕过 | 深度上限沿链取小，运行期二次校验 |
+| 父恢复与旧子运行重复 | `InterruptDescendantsAsync` + `team_descendants_superseded` |
+| 恢复不校验配置 | `TeamFingerprint`，不一致 `failed` + `config_fingerprint_mismatch` |
+| recover 租约/拒绝不可观测 | `run_lease_active` + 三类 `team_run_recover_rejected` |
+| 无聚合指标 | `GET /api/team-runs/metrics` |
+| 子运行不可按父查 | `GET /api/team-runs?parentRunId=` |
+| UI 不展示新事件 | 时间线新增轮内步骤/重复/轮次预算/父恢复回收/恢复拒绝/重试 |
+
+数据：HTTP/SSE 84/84、Playwright 14/14、单测 159/159、构建 0/0。真实模型仍为 0（Ollama 不可用，未重复下载）。

@@ -51,6 +51,19 @@ public sealed class TeamRepository
             .ConfigureAwait(false);
     }
 
+    /// <summary>查询引用了指定团队的成员（用于删除/停用前的悬空引用保护）。</summary>
+    public async Task<IReadOnlyList<AgentTeamMemberEntity>> ListReferencingMembersAsync(
+        string nestedTeamId,
+        CancellationToken cancellationToken = default)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        using SqlSugarClient db = this._database.CreateIsolatedClient();
+        return await db.Queryable<AgentTeamMemberEntity>()
+            .Where(row => row.NestedTeamId == nestedTeamId)
+            .ToListAsync()
+            .ConfigureAwait(false);
+    }
+
     public async Task<Dictionary<string, int>> CountMembersAsync(IEnumerable<string> teamIds, CancellationToken cancellationToken = default)
     {
         cancellationToken.ThrowIfCancellationRequested();

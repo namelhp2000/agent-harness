@@ -1,3 +1,5 @@
+using System.Security.Cryptography;
+using System.Text;
 using System.Text.Json.Serialization;
 
 namespace AgentHarness.Core.MultiAgent;
@@ -203,6 +205,12 @@ public sealed class TeamAgentExecutionContext
     public int Attempt { get; init; }
 
     public int Depth { get; init; }
+
+    /// <summary>嵌套链上允许的最大绝对深度（根团队 MaxDepth 与各级团队 MaxDepth 取小）。</summary>
+    public int MaxDepthCeiling { get; init; } = int.MaxValue;
+
+    /// <summary>同批可能并发执行的嵌套团队成员数量；用于把剩余 token 公平预留，避免并行超支。</summary>
+    public int NestedSiblingCount { get; init; } = 1;
 }
 
 /// <summary>成员执行结果（结构化，聚合与部分失败的基础）。</summary>
@@ -436,6 +444,12 @@ public sealed class TeamCheckpointState
 
     public int Round { get; set; }
 
+    /// <summary>轮内进度：当前轮已完成的发言/步骤数；恢复时从下一步继续，避免重复副作用。</summary>
+    public int RoundStep { get; set; }
+
+    /// <summary>团队配置指纹；恢复时与运行快照比对，不一致拒绝恢复。</summary>
+    public string? TeamFingerprint { get; set; }
+
     public DateTimeOffset StartedAt { get; set; } = DateTimeOffset.UtcNow;
 
     public int AgentRuns { get; set; }
@@ -457,4 +471,50 @@ public sealed class TeamCheckpointState
 public interface ITeamCheckpointSink
 {
     Task SaveAsync(TeamCheckpointState state, CancellationToken cancellationToken = default);
+}
+
+/// <summary>
+/// 团队配置指纹：策略、预算硬边界、成员引用与能力白名单的规范化摘要。
+/// 运行快照不可变，恢复时用指纹确认“检查点与当前快照同一配置”，不同则拒绝恢复。
+/// </summary>
+public static class TeamFingerprint
+{
+    public static string Compute(TeamDefinition team)
+    {
+        var builder = new StringBuilder();
+        builder.Append(team.Id).Append('|')
+            .Append(team.Strategy.ToString().ToLowerInvariant()).Append('|')
+            .Append(team.FailurePolicy.ToString().ToLowerInvariant()).Append('|')
+            .Append(team.MaxMembers).Append('|')
+            .Append(team.MaxConcurrency).Append('|')
+            .Append(team.MaxDepth).Append('|')
+            .Append(team.MaxTokens).Append('|')
+            .Append(team.MaxWallClockSeconds).Append('|')
+            .Append(team.MaxHandoffs).Append('|')
+            .Append(team.MaxRounds).Append('|')
+            .Append(team.MaxRetries).Append('|')
+            .Append(team.SupervisorMemberId ?? string.Empty).AppendLine();
+        foreach (TeamMemberDefinition member in team.Members.OrderBy(item => item.MemberId, StringComparer.Ordinal))
+        {
+            builder.Append(member.MemberId).Append('|')
+                .Append(member.AgentId ?? string.Empty).Append('|')
+                .Append(member.TeamId ?? string.Empty).Append('|')
+                .Append(member.Role.ToString().ToLowerInvariant()).Append('|')
+                .Append(member.SortOrder).Append('|')
+                .Append(member.Weight).Append('|')
+                .Append(member.Enabled ? '1' : '0').Append('|')
+                .Append(JoinAllow(member.ToolAllow)).Append('|')
+                .Append(JoinAllow(member.SkillAllow)).Append('|')
+                .Append(JoinAllow(member.McpAllow)).Append('|')
+                .Append(member.Instructions ?? string.Empty)
+                .AppendLine();
+        }
+
+        return "sha256:" + Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(builder.ToString()))).ToLowerInvariant();
+    }
+
+    private static string JoinAllow(IReadOnlyList<string>? values)
+        => values is null
+            ? "-"
+            : string.Join(",", values.OrderBy(value => value, StringComparer.OrdinalIgnoreCase));
 }

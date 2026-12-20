@@ -44,10 +44,11 @@ public sealed class TeamMemberAgentExecutor : ITeamAgentExecutor
         CancellationToken cancellationToken)
     {
         int childDepth = context.Depth + 1;
-        if (childDepth > context.Team.MaxDepth)
+        int allowedDepth = Math.Min(context.Team.MaxDepth, context.MaxDepthCeiling);
+        if (childDepth > allowedDepth)
         {
             result.Status = TeamAgentStatus.Failed;
-            result.Error = $"嵌套深度 {childDepth} 超过团队 MaxDepth={context.Team.MaxDepth}。";
+            result.Error = $"嵌套深度 {childDepth} 超过允许上限 {allowedDepth}（父链与团队 MaxDepth 取小）。";
             return result;
         }
 
@@ -64,16 +65,41 @@ public sealed class TeamMemberAgentExecutor : ITeamAgentExecutor
             },
             cancellationToken).ConfigureAwait(false);
 
-        TeamRunResult child = await this._manager.RunNestedAsync(
-            context.Member.TeamId!,
-            context.Brief,
-            null,
-            this._runId,
-            string.IsNullOrWhiteSpace(context.Member.AgentId) ? null : context.Member.AgentId,
-            childDepth,
-            this._ownerUserId,
-            context.Budget.RemainingTokens,
-            cancellationToken).ConfigureAwait(false);
+        TeamRunResult child;
+        long reserved = 0;
+        long? childCeiling = null;
+        if (context.Budget.AvailableTokens is { } available)
+        {
+            // 同批嵌套成员按剩余额度均分预留：并行 fan-out 时不会各自拿走“全部剩余 token”而超支。
+            long share = Math.Max(1, available / Math.Max(1, context.NestedSiblingCount));
+            if (!context.Budget.TryReserveTokens(share, out reserved))
+            {
+                result.Status = TeamAgentStatus.BudgetExhausted;
+                result.Error = "父团队 token 预算已耗尽，嵌套子团队未启动。";
+                return result;
+            }
+
+            childCeiling = reserved;
+        }
+
+        try
+        {
+            child = await this._manager.RunNestedAsync(
+                context.Member.TeamId!,
+                context.Brief,
+                null,
+                this._runId,
+                string.IsNullOrWhiteSpace(context.Member.AgentId) ? null : context.Member.AgentId,
+                childDepth,
+                this._ownerUserId,
+                childCeiling,
+                cancellationToken,
+                context.MaxDepthCeiling).ConfigureAwait(false);
+        }
+        finally
+        {
+            context.Budget.ReleaseReservation(reserved);
+        }
 
         result.ChildTeamRunId = string.IsNullOrWhiteSpace(child.RunId) ? null : child.RunId;
         result.InputTokens = child.Usage.InputTokens;
