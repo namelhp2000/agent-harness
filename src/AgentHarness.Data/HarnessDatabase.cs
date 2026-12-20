@@ -24,7 +24,7 @@ public sealed record TransactionProbeResult(bool RolledBack, bool Committed, int
 /// </summary>
 public sealed class HarnessDatabase : IDisposable
 {
-    public const int SchemaVersion = 26;
+    public const int SchemaVersion = 28;
 
     private static readonly Regex PasswordPattern = new(
         @"(?i)\b(password|pwd)\s*=\s*[^;]*",
@@ -330,6 +330,18 @@ public sealed class HarnessDatabase : IDisposable
         if (previousVersion < 26)
         {
             this.Log?.Invoke("数据库已升级到 schema v26：多智能体支持群聊/辩论、嵌套团队与检查点恢复。");
+        }
+
+        // v27：会话增加“内部会话”标记，团队子会话不再进入普通会话列表；旧库按 payload 幂等回填。
+        if (previousVersion < 27)
+        {
+            this.BackfillVersion27();
+        }
+
+        // v28：团队运行支持独立的审批模式；旧运行保持 NULL（沿用进程默认）。
+        if (previousVersion < 28)
+        {
+            this.Log?.Invoke("数据库已升级到 schema v28：团队运行支持独立审批模式（旧运行沿用全局默认）。");
         }
 
         this.SetMeta("schema.version", SchemaVersion.ToString());
@@ -984,6 +996,35 @@ public sealed class HarnessDatabase : IDisposable
         catch (Exception ex)
         {
             this.Warning = "schema v21 审批规则作用域回填失败：" + ex.Message;
+            this.Log?.Invoke(this.Warning);
+        }
+    }
+
+    /// <summary>
+    /// v27：历史会话里由团队子运行创建的会话（payload 含 team_run_id）回填为内部会话。
+    /// 只按 payload 幂等匹配，不猜测标题，避免误伤普通会话；重复执行无副作用。
+    /// </summary>
+    private void BackfillVersion27()
+    {
+        try
+        {
+            if (this._db.DbMaintenance.IsAnyTable("ah_sessions", false))
+            {
+                int updated = this._db.Updateable<SessionEntity>()
+                    .SetColumns(row => new SessionEntity { IsInternal = true })
+                    .Where(row => !row.IsInternal && row.PayloadJson.Contains("\"team_run_id\""))
+                    .ExecuteCommand();
+                if (updated > 0)
+                {
+                    this.Log?.Invoke($"schema v27：{updated} 个团队子会话回填为内部会话（普通列表默认隐藏）。");
+                }
+            }
+
+            this.Log?.Invoke("数据库已升级到 schema v27：会话支持内部标记，团队子会话不再进入普通会话列表。");
+        }
+        catch (Exception ex)
+        {
+            this.Warning = "schema v27 团队子会话回填失败：" + ex.Message;
             this.Log?.Invoke(this.Warning);
         }
     }

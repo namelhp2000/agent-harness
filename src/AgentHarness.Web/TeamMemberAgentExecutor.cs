@@ -20,6 +20,8 @@ public sealed class TeamMemberAgentExecutor : ITeamAgentExecutor
     private readonly string _runId;
     private readonly string? _ownerUserId;
     private readonly string? _parentAgentId;
+    private readonly IReadOnlyList<TeamBudgetTracker> _ancestorBudgets;
+    private readonly ApprovalMode? _approvalMode;
 
     public TeamMemberAgentExecutor(
         TeamRunManager manager,
@@ -27,7 +29,9 @@ public sealed class TeamMemberAgentExecutor : ITeamAgentExecutor
         TeamRuntimeFactory runtimeFactory,
         string runId,
         string? ownerUserId,
-        string? parentAgentId)
+        string? parentAgentId,
+        IReadOnlyList<TeamBudgetTracker>? ancestorBudgets = null,
+        ApprovalMode? approvalMode = null)
     {
         this._manager = manager;
         this._state = state;
@@ -35,6 +39,8 @@ public sealed class TeamMemberAgentExecutor : ITeamAgentExecutor
         this._runId = runId;
         this._ownerUserId = ownerUserId;
         this._parentAgentId = parentAgentId;
+        this._ancestorBudgets = ancestorBudgets ?? [];
+        this._approvalMode = approvalMode;
     }
 
     /// <summary>嵌套团队成员：同步执行子团队，用量与结果回传给父成员。</summary>
@@ -84,6 +90,8 @@ public sealed class TeamMemberAgentExecutor : ITeamAgentExecutor
 
         try
         {
+            // 祖先预算链：嵌套成员等用户时，父/祖父团队的墙钟也一并暂停。
+            var ancestorChain = new List<TeamBudgetTracker>(this._ancestorBudgets) { context.Budget };
             child = await this._manager.RunNestedAsync(
                 context.Member.TeamId!,
                 context.Brief,
@@ -94,7 +102,8 @@ public sealed class TeamMemberAgentExecutor : ITeamAgentExecutor
                 this._ownerUserId,
                 childCeiling,
                 cancellationToken,
-                context.MaxDepthCeiling).ConfigureAwait(false);
+                context.MaxDepthCeiling,
+                ancestorChain).ConfigureAwait(false);
         }
         finally
         {
@@ -181,6 +190,7 @@ public sealed class TeamMemberAgentExecutor : ITeamAgentExecutor
 
         HarnessRuntime? runtime = null;
         SessionEntry? sessionEntry = null;
+        var waits = new BudgetWaitScope(context.Budget, this._ancestorBudgets);
         try
         {
             runtime = await this._runtimeFactory
@@ -189,6 +199,14 @@ public sealed class TeamMemberAgentExecutor : ITeamAgentExecutor
             sessionEntry = await this._state.Sessions.GetOrCreateAsync(null, cancellationToken).ConfigureAwait(false);
             sessionEntry.Session.StateBag.SetValue("web_owner", this._ownerUserId ?? string.Empty);
             sessionEntry.Session.StateBag.SetValue(ApprovalBroker.AgentStateKey, context.Member.AgentId);
+            if (this._approvalMode is { } runMode)
+            {
+                // 团队级审批模式落到每个子会话：成员共享同一策略，但与普通会话/其他团队隔离。
+                sessionEntry.Session.StateBag.SetValue(
+                    ApprovalBroker.SessionModeStateKey,
+                    ApprovalBroker.ToName(runMode));
+            }
+
             sessionEntry.Session.StateBag.SetValue("team_run_id", this._runId);
             sessionEntry.Session.StateBag.SetValue("team_agent_run_id", context.AgentRunId);
             sessionEntry.Session.StateBag.SetValue("team_member_id", context.Member.MemberId);
@@ -272,6 +290,8 @@ public sealed class TeamMemberAgentExecutor : ITeamAgentExecutor
                         break;
 
                     case ApprovalRequestedEvent approval:
+                        // 审批等待属于“等用户”，暂停团队墙钟；超时/拒绝也会走 ApprovalDecided 收尾。
+                        waits.BeginApproval();
                         _ = this._manager.PersistEventAsync(
                             this._runId,
                             "approval_required",
@@ -288,6 +308,7 @@ public sealed class TeamMemberAgentExecutor : ITeamAgentExecutor
                         break;
 
                     case ApprovalDecidedEvent decided:
+                        waits.EndApproval();
                         _ = this._manager.PersistEventAsync(
                             this._runId,
                             "approval_decided",
@@ -304,6 +325,8 @@ public sealed class TeamMemberAgentExecutor : ITeamAgentExecutor
                     // 反问与单智能体同构：团队事件流里给出问题与子会话 ID，
                     // 前端据此渲染问题卡片，回答走 /api/sessions/{sessionId}/elicitations/{id}。
                     case UserInputRequestedEvent asked:
+                        // 反问等待同样不计入团队墙钟；回答/取消/超时都会结束这一段等待。
+                        waits.Begin("input:" + asked.Id);
                         _ = this._manager.PersistEventAsync(
                             this._runId,
                             "user_input_required",
@@ -338,6 +361,7 @@ public sealed class TeamMemberAgentExecutor : ITeamAgentExecutor
                         break;
 
                     case UserInputResolvedEvent answered:
+                        waits.End("input:" + answered.Id);
                         _ = this._manager.PersistEventAsync(
                             this._runId,
                             "user_input_resolved",
@@ -353,6 +377,7 @@ public sealed class TeamMemberAgentExecutor : ITeamAgentExecutor
                         break;
 
                     case UserInputCancelledEvent cancelled:
+                        waits.End("input:" + cancelled.Id);
                         _ = this._manager.PersistEventAsync(
                             this._runId,
                             "user_input_cancelled",
@@ -445,6 +470,8 @@ public sealed class TeamMemberAgentExecutor : ITeamAgentExecutor
         }
         finally
         {
+            // 运行异常/取消时可能还挂着未配对的等待 scope：统一释放，避免团队墙钟永久暂停。
+            waits.Dispose();
             if (sessionEntry is not null)
             {
                 try
@@ -466,6 +493,127 @@ public sealed class TeamMemberAgentExecutor : ITeamAgentExecutor
                 catch (Exception ex)
                 {
                     this._state.Logger.Warn("team", $"成员运行时释放失败：{ex.Message}");
+                }
+            }
+        }
+    }
+
+    /// <summary>
+    /// 成员运行期间的用户等待登记：把审批/反问的等待区间同步到本团队及祖先团队的墙钟预算，
+    /// 保证 wallClockMs 只统计真正的处理时间。Begin/End 成对出现，Dispose 兜底清空。
+    /// </summary>
+    private sealed class BudgetWaitScope : IDisposable
+    {
+        private readonly List<TeamBudgetTracker> _budgets;
+        private readonly object _gate = new();
+        private readonly Dictionary<string, WaitHandle> _open = new(StringComparer.Ordinal);
+        private readonly Queue<string> _approvals = new();
+        private long _approvalSeq;
+        private bool _disposed;
+
+        public BudgetWaitScope(TeamBudgetTracker budget, IReadOnlyList<TeamBudgetTracker>? ancestors)
+        {
+            this._budgets = ancestors is { Count: > 0 }
+                ? [budget, .. ancestors]
+                : [budget];
+        }
+
+        public void Begin(string key)
+        {
+            lock (this._gate)
+            {
+                if (this._disposed || this._open.ContainsKey(key))
+                {
+                    return;
+                }
+
+                this._open[key] = new WaitHandle(this._budgets);
+            }
+        }
+
+        public void End(string key)
+        {
+            WaitHandle? handle = null;
+            lock (this._gate)
+            {
+                if (this._open.Remove(key, out WaitHandle? found))
+                {
+                    handle = found;
+                }
+            }
+
+            handle?.Dispose();
+        }
+
+        public void BeginApproval()
+        {
+            string key = "approval:" + Interlocked.Increment(ref this._approvalSeq);
+            this.Begin(key);
+            lock (this._gate)
+            {
+                this._approvals.Enqueue(key);
+            }
+        }
+
+        public void EndApproval()
+        {
+            string? key = null;
+            lock (this._gate)
+            {
+                if (this._approvals.Count > 0)
+                {
+                    key = this._approvals.Dequeue();
+                }
+            }
+
+            if (key is not null)
+            {
+                this.End(key);
+            }
+        }
+
+        public void Dispose()
+        {
+            List<WaitHandle> handles;
+            lock (this._gate)
+            {
+                if (this._disposed)
+                {
+                    return;
+                }
+
+                this._disposed = true;
+                handles = this._open.Values.ToList();
+                this._open.Clear();
+                this._approvals.Clear();
+            }
+
+            foreach (WaitHandle handle in handles)
+            {
+                handle.Dispose();
+            }
+        }
+
+        private sealed class WaitHandle : IDisposable
+        {
+            private readonly List<IDisposable> _scopes;
+            private int _disposed;
+
+            public WaitHandle(IReadOnlyList<TeamBudgetTracker> budgets)
+            {
+                this._scopes = budgets.Select(budget => budget.BeginUserWait()).ToList();
+            }
+
+            public void Dispose()
+            {
+                if (Interlocked.Exchange(ref this._disposed, 1) == 1)
+                {
+                    return;
+                }
+
+                foreach (IDisposable scope in this._scopes)
+                {
+                    scope.Dispose();
                 }
             }
         }

@@ -372,6 +372,9 @@ public sealed class TeamRunStartRequest
     public string? SessionId { get; set; }
 
     public string? ParentAgentId { get; set; }
+
+    /// <summary>可选：运行级审批模式（readonly/all/deny）；为空沿用进程默认。</summary>
+    public string? ApprovalMode { get; set; }
 }
 
 public sealed class TeamRunSummaryDto
@@ -403,6 +406,9 @@ public sealed class TeamRunSummaryDto
     public int Depth { get; set; }
 
     public bool ResumeFromCheckpoint { get; set; }
+
+    /// <summary>运行级审批模式覆盖；null 表示沿用进程默认。</summary>
+    public string? ApprovalMode { get; set; }
 
     public int AgentCount { get; set; }
 
@@ -460,6 +466,7 @@ public sealed class TeamRunSummaryDto
             ParentRunId = entity.ParentRunId,
             Depth = entity.Depth,
             ResumeFromCheckpoint = entity.ResumeFromCheckpoint,
+            ApprovalMode = entity.ApprovalMode,
             AgentCount = agentCount,
             CompletedCount = completed,
             FailedCount = failed,

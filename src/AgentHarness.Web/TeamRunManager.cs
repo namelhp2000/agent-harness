@@ -3,6 +3,8 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using AgentHarness.Abstractions.Agent;
+using AgentHarness.Abstractions.Tools;
+using AgentHarness.Core.Concurrency;
 using AgentHarness.Core.Diagnostics;
 using AgentHarness.Core.MultiAgent;
 using AgentHarness.Data;
@@ -27,7 +29,8 @@ public sealed class TeamRunManager : IAsyncDisposable
     private readonly IHarnessLogger _logger;
     private readonly string _instanceId;
     private readonly ConcurrentDictionary<string, ActiveRun> _active = new(StringComparer.Ordinal);
-    private readonly ConcurrentDictionary<string, SemaphoreSlim> _eventGates = new(StringComparer.Ordinal);
+    private readonly KeyedSemaphoreGate _eventGates = new();
+    private readonly ConcurrentDictionary<string, string> _runApprovalModes = new(StringComparer.Ordinal);
     private CancellationToken _stopping = CancellationToken.None;
     private Task? _reaper;
     private int _disposed;
@@ -44,6 +47,9 @@ public sealed class TeamRunManager : IAsyncDisposable
     }
 
     public TeamRunHub Hub { get; }
+
+    /// <summary>当前保留的事件闸门数量；运行结束后应回落，用于观测是否泄漏。</summary>
+    public int EventGateCount => this._eventGates.Count;
 
     public TeamRepository Teams => this._teams;
 
@@ -129,6 +135,9 @@ public sealed class TeamRunManager : IAsyncDisposable
                         _ = Task.Run(() => this.DispatchAsync(run.Id), CancellationToken.None);
                     }
                 }
+
+                // 兜底回收：终态运行即便有迟到事件重新创建过闸门，也会在下一轮巡检中被清掉。
+                await this.SweepEventGatesAsync().ConfigureAwait(false);
             }
             catch (OperationCanceledException)
             {
@@ -141,6 +150,24 @@ public sealed class TeamRunManager : IAsyncDisposable
         }
     }
 
+    /// <summary>回收终态运行的残留事件闸门（租约回收循环每 10 秒调用一次）。</summary>
+    private async Task SweepEventGatesAsync()
+    {
+        foreach (string runId in this._eventGates.SnapshotKeys())
+        {
+            if (this._active.ContainsKey(runId))
+            {
+                continue;
+            }
+
+            TeamRunEntity? run = await this._runs.GetAsync(runId, CancellationToken.None).ConfigureAwait(false);
+            if (run is null || TeamContracts.IsTerminal(run.Status))
+            {
+                this._eventGates.Retire(runId);
+            }
+        }
+    }
+
     /// <summary>创建并立即排队运行；返回 queued 实体。</summary>
     public async Task<TeamRunEntity> StartRunAsync(
         TeamDefinition team,
@@ -149,7 +176,8 @@ public sealed class TeamRunManager : IAsyncDisposable
         string? ownerSessionId,
         string? parentAgentId,
         string? userId,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        string? approvalMode = null)
     {
         TeamValidationResult validation = TeamValidation.ValidateBeforeRun(team, 0);
         if (!validation.Ok)
@@ -176,6 +204,7 @@ public sealed class TeamRunManager : IAsyncDisposable
             ParentAgentId = parentAgentId,
             Depth = 0,
             CreatedBy = userId,
+            ApprovalMode = approvalMode,
             CreatedAt = now,
             Version = 0,
             TeamSnapshotJson = TeamContracts.SerializeDefinition(team),
@@ -193,6 +222,30 @@ public sealed class TeamRunManager : IAsyncDisposable
 
     public ActiveRun? GetActive(string runId)
         => this._active.TryGetValue(runId, out ActiveRun? active) ? active : null;
+
+    /// <summary>运行级审批模式：数据库快照 + 运行中热更新缓存；未设置时回退进程默认。</summary>
+    public ApprovalMode? ResolveApprovalMode(TeamRunEntity run)
+    {
+        string? name = this._runApprovalModes.TryGetValue(run.Id, out string? cached)
+            ? cached
+            : run.ApprovalMode;
+        return ApprovalBroker.TryParseModeName(name, out ApprovalMode mode) ? mode : null;
+    }
+
+    /// <summary>修改运行级审批模式；对同一运行后续启动的成员立即生效。</summary>
+    public async Task<bool> SetApprovalModeAsync(
+        string runId,
+        string modeName,
+        CancellationToken cancellationToken = default)
+    {
+        bool saved = await this._runs.SetApprovalModeAsync(runId, modeName, cancellationToken).ConfigureAwait(false);
+        if (saved)
+        {
+            this._runApprovalModes[runId] = modeName;
+        }
+
+        return saved;
+    }
 
     public async Task<bool> PauseAsync(string runId, CancellationToken cancellationToken = default)
     {
@@ -262,6 +315,11 @@ public sealed class TeamRunManager : IAsyncDisposable
                     actor,
                 },
                 cancellationToken).ConfigureAwait(false);
+            if (active is null)
+            {
+                // queued 运行被取消时没有执行器收尾，这里负责回收事件闸门。
+                this._eventGates.Retire(runId);
+            }
         }
 
         return cancelled;
@@ -321,16 +379,16 @@ public sealed class TeamRunManager : IAsyncDisposable
         try
         {
             string json = JsonSerializer.Serialize(payload, TeamContracts.JsonOptions);
-            SemaphoreSlim gate = this._eventGates.GetOrAdd(runId, _ => new SemaphoreSlim(1, 1));
-            await gate.WaitAsync(cancellationToken).ConfigureAwait(false);
-            try
+            // 运行已不在本实例活跃表：写完后顺手回收闸门，覆盖运行结束后的迟到 fire-and-forget 事件。
+            bool retireAfterWrite = !this._active.ContainsKey(runId);
+            using IDisposable gate = await this._eventGates
+                .AcquireAsync(runId, cancellationToken)
+                .ConfigureAwait(false);
+            long seq = await this._runs.AppendEventAsync(runId, type, json, cancellationToken).ConfigureAwait(false);
+            this.Hub.Publish(runId, type, payload, seq);
+            if (retireAfterWrite)
             {
-                long seq = await this._runs.AppendEventAsync(runId, type, json, cancellationToken).ConfigureAwait(false);
-                this.Hub.Publish(runId, type, payload, seq);
-            }
-            finally
-            {
-                gate.Release();
+                this._eventGates.Retire(runId);
             }
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
@@ -360,6 +418,7 @@ public sealed class TeamRunManager : IAsyncDisposable
                     cancelReason = "lease_expired",
                 },
                 CancellationToken.None).ConfigureAwait(false);
+            this._eventGates.Retire(runId);
         }
     }
 
@@ -373,6 +432,7 @@ public sealed class TeamRunManager : IAsyncDisposable
                 "team_run_recovered",
                 new { runId, resumedFromCheckpoint = true },
                 CancellationToken.None).ConfigureAwait(false);
+            this._eventGates.Retire(runId);
         }
     }
 
@@ -451,6 +511,7 @@ public sealed class TeamRunManager : IAsyncDisposable
             DateTime.UtcNow).ConfigureAwait(false);
         await this.PersistEventAsync(runId, "run_complete", new { runId, status = "failed", error })
             .ConfigureAwait(false);
+        this._eventGates.Retire(runId);
     }
 
     /// <summary>
@@ -461,7 +522,8 @@ public sealed class TeamRunManager : IAsyncDisposable
         TeamRunEntity run,
         TeamDefinition team,
         CancellationToken parentToken,
-        int depthCeiling)
+        int depthCeiling,
+        IReadOnlyList<TeamBudgetTracker>? ancestorBudgets = null)
     {
         string runId = run.Id;
         using var control = new TeamRunControl(parentToken);
@@ -575,7 +637,9 @@ public sealed class TeamRunManager : IAsyncDisposable
                 this._runtimeFactory,
                 runId,
                 run.OwnerUserId,
-                run.ParentAgentId);
+                run.ParentAgentId,
+                ancestorBudgets,
+                this.ResolveApprovalMode(run));
             var orchestrator = new TeamOrchestrator();
             var sink = new RepositoryCheckpointSink(this, runId);
             await this.PersistEventAsync(
@@ -693,6 +757,8 @@ public sealed class TeamRunManager : IAsyncDisposable
             }
 
             this._active.TryRemove(runId, out _);
+            // 运行终态已落库：回收事件闸门，避免长期运行的单实例按 runId 无界增长。
+            this._eventGates.Retire(runId);
         }
 
         return result;
@@ -730,7 +796,8 @@ public sealed class TeamRunManager : IAsyncDisposable
         string? ownerUserId,
         long? tokenCeiling,
         CancellationToken cancellationToken = default,
-        int depthCeiling = 0)
+        int depthCeiling = 0,
+        IReadOnlyList<TeamBudgetTracker>? ancestorBudgets = null)
     {
         if (depth < 1 || depth > TeamValidation.MaxDepthUpperBound)
         {
@@ -769,6 +836,8 @@ public sealed class TeamRunManager : IAsyncDisposable
 
         DateTime now = DateTime.UtcNow;
         string runId = $"tr-{now:yyyyMMddHHmmss}-{RandomSuffix()}";
+        // 子团队继承父运行的审批模式（未设置则继续回退进程默认），保证嵌套团队权限口径一致。
+        string? inheritedApprovalMode = (await this._runs.GetAsync(parentRunId, cancellationToken).ConfigureAwait(false))?.ApprovalMode;
         var child = new TeamRunEntity
         {
             Id = runId,
@@ -784,6 +853,7 @@ public sealed class TeamRunManager : IAsyncDisposable
             OwnerUserId = ownerUserId,
             ParentAgentId = parentAgentId,
             ParentRunId = parentRunId,
+            ApprovalMode = inheritedApprovalMode,
             Depth = depth,
             CreatedBy = ownerUserId,
             CreatedAt = now,
@@ -805,7 +875,7 @@ public sealed class TeamRunManager : IAsyncDisposable
         TeamRunEntity? claimed = await this._runs.GetAsync(runId, cancellationToken).ConfigureAwait(false);
         return claimed is null
             ? NestedFailure("嵌套团队运行创建后不可读。")
-            : await this.ExecuteClaimedAsync(claimed, definition, cancellationToken, effectiveCeiling).ConfigureAwait(false);
+            : await this.ExecuteClaimedAsync(claimed, definition, cancellationToken, effectiveCeiling, ancestorBudgets).ConfigureAwait(false);
     }
 
     private static TeamRunResult NestedFailure(string error) => new()

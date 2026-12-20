@@ -998,7 +998,12 @@ app.MapPost("/api/chat", async (HttpContext context, ChatRequest request, Cancel
         var sink = new SseEventSink(
             state.ResolveToolCategory,
             current.Web.ApprovalTimeoutSeconds,
-            (toolName, category) => state.Approvals.ShouldPrompt(sessionId, toolName, category, entryAgent.Profile.Id),
+            (toolName, category) => state.Approvals.ShouldPrompt(
+                sessionId,
+                toolName,
+                category,
+                entryAgent.Profile.Id,
+                state.Approvals.ResolveMode(entry.Session)),
             entryAgent.Profile.ShowReasoning);
 
         // 采集运行统计与工具元数据：只观察事件，不改变 SSE 输出；结束后写入会话 StateBag。
@@ -1563,14 +1568,66 @@ app.MapPost("/api/approvals/{callId}", async (string callId, ApprovalDecisionReq
     });
 });
 
-app.MapPost("/api/approval-mode", (ApprovalModeRequest request) =>
+app.MapPost("/api/approval-mode", async (
+    ApprovalModeRequest request,
+    HttpContext context,
+    CancellationToken cancellationToken) =>
 {
-    if (!state.Approvals.TrySetMode(request.Mode))
+    if (!ApprovalBroker.TryParseModeName(request.Mode, out ApprovalMode mode))
     {
         return Results.BadRequest(new { error = "未知审批模式，可选：readonly / all / deny。" });
     }
 
-    return Results.Ok(new { mode = state.Approvals.ModeName });
+    string? sessionId = string.IsNullOrWhiteSpace(request.SessionId) ? null : request.SessionId.Trim();
+    if (sessionId is null)
+    {
+        state.Approvals.TrySetMode(request.Mode);
+        return Results.Ok(new { mode = state.Approvals.ModeName, scope = "global" });
+    }
+
+    // 会话级覆盖：只影响该会话（含团队成员子会话），不再改动其他用户/其他团队。
+    SessionEntry? entry = await state.Sessions.FindAsync(sessionId, cancellationToken).ConfigureAwait(false);
+    if (entry is null)
+    {
+        return Results.NotFound(new { error = "会话不存在。" });
+    }
+
+    if (!CanModifyOwner(context, entry.Session.StateBag.GetValue<string>("web_owner")))
+    {
+        return Results.Json(new { error = "无权修改其他用户会话的审批模式。" }, statusCode: 403);
+    }
+
+    entry.Session.StateBag.SetValue(ApprovalBroker.SessionModeStateKey, ApprovalBroker.ToName(mode));
+    await state.Sessions.SaveAsync(entry, cancellationToken).ConfigureAwait(false);
+    state.Approvals.ResolvePendingForSession(sessionId, mode == ApprovalMode.ApproveAll);
+    return Results.Ok(new
+    {
+        mode = ApprovalBroker.ToName(mode),
+        scope = "session",
+        sessionId,
+    });
+});
+
+app.MapGet("/api/approval-mode", async (string? sessionId, CancellationToken cancellationToken) =>
+{
+    if (string.IsNullOrWhiteSpace(sessionId))
+    {
+        return Results.Ok(new { mode = state.Approvals.ModeName, scope = "global" });
+    }
+
+    SessionEntry? entry = await state.Sessions.FindAsync(sessionId.Trim(), cancellationToken).ConfigureAwait(false);
+    if (entry is null)
+    {
+        return Results.NotFound(new { error = "会话不存在。" });
+    }
+
+    return Results.Ok(new
+    {
+        mode = ApprovalBroker.ToName(state.Approvals.ResolveMode(entry.Session)),
+        scope = "session",
+        sessionId = entry.Session.SessionId,
+        overridden = !string.IsNullOrWhiteSpace(entry.Session.StateBag.GetValue<string>(ApprovalBroker.SessionModeStateKey)),
+    });
 });
 
 // 自己的审批规则：普通用户查看/撤销自己触发的 session/agent 规则；global 仍需 approval.rules。

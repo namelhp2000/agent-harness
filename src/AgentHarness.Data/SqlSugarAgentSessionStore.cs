@@ -41,6 +41,7 @@ public sealed class SqlSugarAgentSessionStore : IAgentSessionStore
             CreatedAt = session.CreatedAt,
             UpdatedAt = session.UpdatedAt,
             OwnerUserId = string.IsNullOrWhiteSpace(owner) ? null : owner,
+            IsInternal = IsInternalSession(session),
             PayloadJson = payload,
         };
 
@@ -116,7 +117,7 @@ public sealed class SqlSugarAgentSessionStore : IAgentSessionStore
             .ConfigureAwait(false);
 
         return rows
-            .Where(row => row.MessageCount > 0)
+            .Where(row => row.MessageCount > 0 && !row.IsInternal)
             .Select(row => new SessionSummary(row.SessionId, row.UpdatedAt, row.MessageCount, row.TokenEstimate)
             {
                 Title = string.IsNullOrWhiteSpace(row.Title) ? null : row.Title,
@@ -141,6 +142,11 @@ public sealed class SqlSugarAgentSessionStore : IAgentSessionStore
 
     public async Task<int> CountAsync()
         => await this._database.Db.Queryable<SessionEntity>().CountAsync().ConfigureAwait(false);
+
+    /// <summary>团队成员的子会话带 team_run_id：标记为内部会话，普通列表不展示。</summary>
+    private static bool IsInternalSession(AgentSession session)
+        => !string.IsNullOrWhiteSpace(session.StateBag.GetValue<string>("team_run_id"))
+           || session.StateBag.GetValue<bool>("web_internal");
 
     private static string DeriveTitle(AgentSession session)
     {

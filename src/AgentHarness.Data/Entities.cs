@@ -397,6 +397,13 @@ public sealed class SessionEntity
     [SugarColumn(ColumnName = nameof(OwnerUserId), Length = 64, IsNullable = true, ColumnDescription = "所属用户 ID；NULL 为历史共享会话")]
     public string? OwnerUserId { get; set; }
 
+    /// <summary>
+    /// 内部会话：团队成员的子会话。数据照常保留（团队详情可跳转），但不进入普通会话列表，
+    /// 避免一次团队运行把侧栏刷出多条“团队任务简报”会话。
+    /// </summary>
+    [SugarColumn(ColumnName = nameof(IsInternal), DefaultValue = "0", ColumnDescription = "内部会话（团队子会话），列表默认隐藏")]
+    public bool IsInternal { get; set; }
+
     [SugarColumn(ColumnName = nameof(PayloadJson), ColumnDataType = "TEXT", ColumnDescription = "完整会话 JSON")]
     public string PayloadJson { get; set; } = "{}";
 }

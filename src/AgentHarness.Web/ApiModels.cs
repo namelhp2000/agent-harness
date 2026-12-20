@@ -41,7 +41,8 @@ public sealed record InjectRequest(string Message);
 
 public sealed record ApprovalDecisionRequest(bool Approved, string? Scope);
 
-public sealed record ApprovalModeRequest(string Mode);
+/// <summary>审批模式切换：sessionId 为空时切换进程级默认，否则只覆盖指定会话。</summary>
+public sealed record ApprovalModeRequest(string Mode, string? SessionId = null);
 
 public sealed record ApprovalRuleRequest(
     string? Tool,
