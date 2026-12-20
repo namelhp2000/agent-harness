@@ -237,6 +237,12 @@ public static class RbacMiddleware
                 return Any("agents.toggle");
             }
 
+            // 复制会新建一条档案，语义上属于创建：只授予 agents.edit 不能绕过创建权限。
+            if (post && value.EndsWith("/duplicate", StringComparison.OrdinalIgnoreCase))
+            {
+                return Any("agents.create");
+            }
+
             if (HttpMethods.IsDelete(method))
             {
                 return Any("agents.delete");

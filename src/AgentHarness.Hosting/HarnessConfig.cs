@@ -608,8 +608,8 @@ public sealed class ResultSpillSettings
     /// <summary>模型可见预览字符数。</summary>
     public int PreviewChars { get; set; } = 2000;
 
-    /// <summary>单个 spill 文件字符上限。</summary>
-    public int MaxPerFileChars { get; set; } = 1_000_000;
+    /// <summary>单个 spill 文件字符上限（默认 24M，覆盖 20MB 级输出；仍受总量/数量上限约束）。</summary>
+    public int MaxPerFileChars { get; set; } = 24_000_000;
 
     /// <summary>spill 目录总字节上限（按最旧优先清理）。</summary>
     public long MaxTotalBytes { get; set; } = 64L * 1024 * 1024;

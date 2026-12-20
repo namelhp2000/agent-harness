@@ -1,0 +1,57 @@
+[
+  {
+    "name": "无容器运行时（环境阻塞，不声称 OS 级隔离）",
+    "status": "PASS",
+    "detail": "{\"docker\": null, \"podman\": null, \"bwrap\": null, \"nsjail\": null, \"firejail\": null, \"unshare\": \"/usr/bin/unshare\"}"
+  },
+  {
+    "name": "用户命名空间可用但 PID 命名空间被拒绝（不足以做逃逸验证）",
+    "status": "PASS",
+    "detail": "{\"userns\": {\"code\": 0, \"out\": \"userns-ok\"}, \"pidns\": {\"code\": 1, \"out\": \"unshare: unshare failed: 不允许的操作\"}, \"mountns\": {\"code\": 0, \"out\": \"mountns-ok\"}}"
+  },
+  {
+    "name": "启用了命令工具的实例启动并登录",
+    "status": "PASS",
+    "detail": ""
+  },
+  {
+    "name": "命令工具模块已启用（3s 超时）",
+    "status": "PASS",
+    "detail": "HTTP 200 {\"ok\": true, \"saved\": true, \"applied\": true, \"message\": \"工具配置已更新\", \"entity\": {\"name\": \"shell\", \"kind\": \"module\", \"category\": \"shell\", \"enabled\": true, \"descript"
+  },
+  {
+    "name": "沙箱状态可查询且为进程级实现",
+    "status": "PASS",
+    "detail": "{\"enabled\": true, \"source\": \"appsettings\", \"config\": {\"implementation\": \"process\", \"customProvider\": \"\", \"workspaceRoot\": \"/workspace/agent-harness/workspace\", \"effectiveRoot\": \"/workspace/agent-harness/workspace\", \"environmentWhitelist\": [], \"maxStdoutChars\": 200000, \"maxStderrChars\": 200000, \"defa"
+  },
+  {
+    "name": "命令在沙箱内执行成功",
+    "status": "PASS",
+    "detail": "exit_code=0\n--- stdout ---\nCARGO_HOME=/home/trae/.cargo\nCARGO_REGISTRIES_CRATES_IO_INDEX=sparse+https://mirrors.aliyun.com/crates.io-index/\nCOMPOSER_REPO_PACKAGIST=https://mirrors.aliyun.com/composer/"
+  },
+  {
+    "name": "敏感环境变量未泄漏给子进程",
+    "status": "PASS",
+    "detail": "已检查 HARNESS_SANDBOX_SECRET / HARNESS_ADMIN_PASSWORD"
+  },
+  {
+    "name": "白名单环境变量仍可用（PATH）",
+    "status": "PASS",
+    "detail": "PATH 存在"
+  },
+  {
+    "name": "超时命令被终止（进程级超时）",
+    "status": "PASS",
+    "detail": "status=Failed seconds=3.14 result=错误：命令执行超时（3s）已被终止。\n部分输出：\n"
+  },
+  {
+    "name": "工作目录限定在沙箱根内",
+    "status": "PASS",
+    "detail": "exit_code=0\n--- stdout ---\n/workspace/agent-harness/workspace\n\n--- stderr ---\n"
+  },
+  {
+    "name": "不声称 OS 级隔离（仅进程级边界已验证）",
+    "status": "PASS",
+    "detail": "docker/podman/bwrap 缺失，PID 命名空间被拒绝；结论：环境阻塞"
+  }
+]

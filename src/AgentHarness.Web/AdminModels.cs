@@ -68,6 +68,12 @@ public sealed record AgentUpsertRequest(
     bool? Enabled,
     bool? IsDefault);
 
+/// <summary>
+/// 复制智能体：新标识必填（不合法或冲突时拒绝），名称缺省为「原名称 副本」。
+/// 只复制绑定与运行参数，不复制任何密钥（档案本身只引用模型名，密钥存于模型档案/环境变量）。
+/// </summary>
+public sealed record AgentDuplicateRequest(string? Id, string? Name);
+
 public sealed record AdminToolDto(
     string Name,
     string Kind,

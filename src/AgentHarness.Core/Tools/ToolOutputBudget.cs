@@ -7,8 +7,12 @@ namespace AgentHarness.Core.Tools;
 /// </summary>
 public static class ToolOutputBudget
 {
-    /// <summary>单次工具调用允许捕获的硬上限（防止内存放大）。</summary>
-    public const int HardCaptureChars = 2_000_000;
+    /// <summary>
+    /// 单次工具调用允许捕获的硬上限（防止内存放大）。
+    /// 24M 字符可覆盖 20MB 级文本输出（ASCII 20MB ≈ 20M 字符），
+    /// 超过仍会被裸切；峰值内存由捕获上限 + 落盘字节数共同决定，测试见 docs/agent-unverified-closure.md。
+    /// </summary>
+    public const int HardCaptureChars = 24_000_000;
 
     /// <summary>spill 启用时的全量捕获建议值：足够覆盖常见脚本/命令输出，又不会失控。</summary>
     public const int FullCaptureChars = 200_000;

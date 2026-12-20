@@ -5572,3 +5572,20 @@ python3 scripts/e2e_harness_v3.py --round 1|2|3
   - 证据：`evidence/e2e-20261220-101020/`（每轮 `checks.json`、`steps.log`、截图、SSE 原文）。
 - 未验证：真实模型密钥、第三方远程 MCP、OS 级隔离、>1MB 工具输出、旧库迁移、界面“复制智能体”。
 - 详见 `docs/agent-e2e-harness-analysis.md`、`docs/agent-e2e-five-round-report.md`。
+
+## 9. 未验证项闭环五轮（2026-12-20）
+
+- 构建：`dotnet build AgentHarness.sln -warnaserror` 0 警告 0 错误；`npm run build` 通过。
+- 单测：117/117（新增 `LargeOutputSpillTests` 6 项：1MB/5MB/20MB 完整性、分块回读、单条上限、总量拒绝）。
+- 五轮：**129 通过 / 0 失败 / 0 未验证**（R1 31、R2 23、R3 16、R4 19、R5 40）。
+- 补充：旧库迁移 72/72（v14/v16/v19/v20）；本地模型桩 11/11（非真实厂商）；
+  容器探测 + 进程级沙箱 11/11（OS 隔离环境阻塞）。
+- 关键数字：1/5/20MB spill 文件字节 1,052,100 / 5,250,245 / 20,976,052；预览 ≤2,102 字符；
+  ΔRSS 11.2/28.2/162.1MB；`/api/meta` p50 4.5ms；首 token 0.007s（Mock）；
+  双实例热重载 ≤15s，并发保存 [200,200]。
+- 本轮修复：下游超时误报为工具级 120s（含无意义重试）；新增复制智能体 API/UI/RBAC/审计；
+  spill 上限、流式写盘与分块读取。
+- 证据：`evidence/unverified-20261220-110523/`、`evidence/unverified-migrate-20261220-103948/`、
+  `evidence/unverified-model-20261220-110350/`、`evidence/unverified-sandbox-20261220-110505/`。
+- 未验证：真实厂商模型、MySQL/PostgreSQL、容器/OS 隔离、真实手机与蜂窝网络、高并发多写实例。
+- 详见 `docs/agent-unverified-closure.md`、`docs/agent-unverified-five-round-report.md`。

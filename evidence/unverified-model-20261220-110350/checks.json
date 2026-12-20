@@ -1,0 +1,57 @@
+[
+  {
+    "name": "环境中没有可用的厂商模型密钥",
+    "status": "PASS",
+    "detail": "匹配变量名=无"
+  },
+  {
+    "name": "服务启动并登录",
+    "status": "PASS",
+    "detail": ""
+  },
+  {
+    "name": "创建本地 OpenAI 兼容模型档案",
+    "status": "PASS",
+    "detail": "HTTP 200 {\"ok\": true, \"saved\": true, \"applied\": true, \"message\": \"模型档案已创建\", \"entity\": {\"name\": \"local-stub\", \"provider\": \"openai-compatible\", \"model\": \"stub-model\", \"bas"
+  },
+  {
+    "name": "创建使用桩模型的智能体",
+    "status": "PASS",
+    "detail": "HTTP 200"
+  },
+  {
+    "name": "分片流式 + 工具调用增量被正确解析",
+    "status": "PASS",
+    "detail": "tool=now status=Succeeded text=TOOL_DONE"
+  },
+  {
+    "name": "429 限流后自动重试成功",
+    "status": "PASS",
+    "detail": "attempts=3 text=RETRY_OK seconds=3.08"
+  },
+  {
+    "name": "模型超时被终止并回传错误（不悬挂）",
+    "status": "PASS",
+    "detail": "seconds=18.21 error=无法连接模型服务 http://127.0.0.1:5181/v1/chat/completions（openai/stub-model）：请求超时。请检查 baseUrl、网络与代理设置。；可调大 model.timeoutSeconds 或确认服务是否过载 done=False"
+  },
+  {
+    "name": "超时后服务仍健康",
+    "status": "PASS",
+    "detail": ""
+  },
+  {
+    "name": "默认档案切到桩模型（供 UI 验证）",
+    "status": "PASS",
+    "detail": "HTTP 200 agent=default"
+  },
+  {
+    "name": "模型页展示本地兼容桩档案",
+    "status": "PASS",
+    "detail": "AH Agent Harness CONSOLE 模型 1 系统管理员 导航 工作台 对话工作台 配置中心 智能体 模型 工具 MCP 技能 字典管理 系统参数 系统管理 用户管理 菜单管理 角色管理 系统维护 日志中心 公告管理 个人中心 系统管理员 admin 配置中心 · 模型  页签由后端菜单下发，当前账号可见 5 / 5 个页签。  智能体 5 模型 7 工具 25 MCP 9 技能 2"
+  },
+  {
+    "name": "浏览器对话走桩模型返回",
+    "status": "PASS",
+    "detail": "统管理员 admin 新建会话 今天 4 STUB_UI：你好 2 条 · 14 tok TIMEOUT_SCENARIO：验证超时处理 1 条 · 13 tok 429_SCENARIO：验证限流重试 2 条 · 18 tok TOOL_SCENARIO：请先调用时间工具再总结 4 条 · 61 tok 能力、运行统计与检查点在右侧面板 STUB_UI：你好 2 条  本轮运行已完成  你  STUB_UI：你好  复制 AI  STUB_OK  复制 本轮运行 迭代 1 · 工具 0 · 86 ms 已完成 详情 发送 Enter 发送 · Shift+Enter 换行 输入 / 触发命令"
+  }
+]

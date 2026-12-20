@@ -1313,6 +1313,57 @@ function openAgent(row?: AdminAgent) {
   editorVisible.value = true
 }
 
+/* ---------------- 复制智能体 ---------------- */
+
+const duplicateVisible = ref(false)
+const duplicating = ref(false)
+const duplicateSource = ref<AdminAgent | null>(null)
+const duplicateForm = reactive({ id: '', name: '' })
+const duplicateErrors = reactive<{ id?: string; name?: string }>({})
+
+/** 复制入口：默认新标识为「源 id-copy」，名称加「副本」后缀，用户可改。 */
+function openDuplicate(row: AdminAgent) {
+  duplicateSource.value = row
+  duplicateErrors.id = ''
+  duplicateErrors.name = ''
+  duplicateForm.id = `${row.id}-copy`.replace(/[^A-Za-z0-9_-]/g, '-').slice(0, 64)
+  duplicateForm.name = `${row.name} 副本`.slice(0, 128)
+  duplicateVisible.value = true
+}
+
+async function submitDuplicate() {
+  const source = duplicateSource.value
+  if (!source) return
+  duplicateErrors.id = ''
+  duplicateErrors.name = ''
+  const id = duplicateForm.id.trim()
+  if (!/^[A-Za-z0-9_-]{1,64}$/.test(id)) {
+    duplicateErrors.id = '只能包含字母、数字、下划线和短横线（1-64）'
+    return
+  }
+  if (agents.value.some((item) => item.id.toLowerCase() === id.toLowerCase())) {
+    duplicateErrors.id = '该标识已存在，请换一个'
+    return
+  }
+
+  duplicating.value = true
+  try {
+    const result = await api.duplicateAgent(source.id, {
+      id,
+      name: duplicateForm.name.trim() || undefined,
+    })
+    duplicateVisible.value = false
+    report(result, '智能体已复制')
+    await loadAll()
+  } catch (error) {
+    const message = error instanceof ApiError ? error.message : String(error)
+    duplicateErrors.id = message
+    ElMessage.error(message)
+  } finally {
+    duplicating.value = false
+  }
+}
+
 /** 表单变更即校验（提示仍按 touched 过滤），保存前不依赖一次集中校验。 */
 watch(agentForm, () => {
   if (editorVisible.value && editorType.value === 'agents') validateAgent()
@@ -2401,10 +2452,11 @@ function emptyDescription(kind: TabName) {
               />
             </template>
           </el-table-column>
-          <el-table-column label="操作" width="280" fixed="right" align="right">
+          <el-table-column label="操作" width="330" fixed="right" align="right">
             <template #default="{ row }">
               <PermissionButton code="agents.view" text :icon="View" @click="openEffective(row)">生效配置</PermissionButton>
               <PermissionButton code="agents.edit" text type="primary" :icon="Edit" @click="openAgent(row)">编辑</PermissionButton>
+              <PermissionButton code="agents.create" text :icon="Document" @click="openDuplicate(row)">复制</PermissionButton>
               <PermissionButton v-if="!row.isDefault" code="agents.default" text :icon="Star" @click="makeDefault(row)">默认</PermissionButton>
               <PermissionButton v-if="!row.isDefault" code="agents.delete" text type="danger" :icon="Delete" @click="remove('agents', row.id)">删除</PermissionButton>
             </template>
@@ -4204,6 +4256,30 @@ function emptyDescription(kind: TabName) {
         <el-button v-if="importResult?.filteredAgents?.length" @click="configureFilteredAgents">配置相关智能体</el-button>
         <el-button @click="importVisible = false">关闭</el-button>
         <PermissionButton code="skills.import" type="primary" :loading="importing" @click="submitImport">开始导入</PermissionButton>
+      </template>
+    </el-dialog>
+
+    <el-dialog
+      v-model="duplicateVisible" class="duplicate-dialog" width="min(460px, 94vw)"
+      title="复制智能体" append-to-body destroy-on-close
+    >
+      <el-form label-position="top" @submit.prevent>
+        <el-form-item label="源智能体">
+          <el-input :model-value="duplicateSource ? `${duplicateSource.name}（${duplicateSource.id}）` : ''" disabled />
+        </el-form-item>
+        <el-form-item label="新标识 id" :error="duplicateErrors.id">
+          <el-input v-model="duplicateForm.id" maxlength="64" placeholder="只能包含字母、数字、下划线和短横线" />
+        </el-form-item>
+        <el-form-item label="显示名称" :error="duplicateErrors.name">
+          <el-input v-model="duplicateForm.name" maxlength="128" />
+        </el-form-item>
+        <p class="field-hint">
+          复制工具 / 技能 / MCP 绑定与运行参数；不复制任何密钥（模型档案仍按名称引用）；新档案不会是默认档案。
+        </p>
+      </el-form>
+      <template #footer>
+        <el-button @click="duplicateVisible = false">取消</el-button>
+        <el-button type="primary" :loading="duplicating" @click="submitDuplicate">复制</el-button>
       </template>
     </el-dialog>
 

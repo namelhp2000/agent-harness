@@ -1,0 +1,32 @@
+{
+  "enabled": true,
+  "source": "appsettings",
+  "config": {
+    "implementation": "process",
+    "customProvider": "",
+    "workspaceRoot": "/workspace/agent-harness/workspace",
+    "effectiveRoot": "/workspace/agent-harness/workspace",
+    "environmentWhitelist": [],
+    "maxStdoutChars": 200000,
+    "maxStderrChars": 200000,
+    "defaultTimeoutSeconds": 60,
+    "maxTimeoutSeconds": 600,
+    "availableImplementations": [
+      "process"
+    ],
+    "dangerous": false
+  },
+  "implementations": [
+    "process"
+  ],
+  "defaults": {
+    "implementation": "process",
+    "customProvider": "",
+    "workspaceRoot": "",
+    "environmentWhitelist": [],
+    "maxStdoutChars": 200000,
+    "maxStderrChars": 200000,
+    "defaultTimeoutSeconds": 60,
+    "maxTimeoutSeconds": 600
+  }
+}

@@ -582,3 +582,36 @@ python3 scripts/e2e_full_chain.py --base http://localhost:5170
 
 - 单测 110/110（新增 `SkillScanCacheTests` 6 项：签名稳定性、内容/脚本变化失效、缓存复用、缺失目录、计数器）。
 - 五轮 82/85（0 失败、3 项未验证），见 `docs/agent-e2e-five-round-report.md`。
+
+## 12. 未验证项闭环（2026-12-20）
+
+目标：把上一轮 8 个未验证项逐项闭环，先可行性判定再实现/验证，禁止把本地桩写成真实厂商。
+详细台账：[agent-unverified-closure.md](agent-unverified-closure.md)；五轮：[agent-unverified-five-round-report.md](agent-unverified-five-round-report.md)。
+
+### 12.1 代码改动
+
+| 项 | 改动 | 风险 |
+| --- | --- | --- |
+| 大输出 | `ToolOutputBudget.HardCaptureChars` 2M→24M；spill 单文件 1M→24M；`Save` 64KB 流式写盘；`Read` 按 offset 分块（单次 ≤32k）；`read_tool_result` 不二次落盘；新增 spill 计数器 | 峰值内存随捕获上限增长，已用 20MB/26MB 压测（峰值 RSS 402.8MB） |
+| 超时语义 | `ToolExecutionMiddleware` 区分“本层 CTS 到期”与“下游取消”：下游超时不再误报 120s，也不再无意义重试 | 仅错误文案与重试分支，状态仍为 TimedOut |
+| 复制智能体 | 新增 `POST /api/admin/agents/{id}/duplicate`、RBAC `agents.create`、`agent.duplicate` 审计、配置页按钮/对话框 | 新端点，删除即回滚；不复制密钥与默认标记 |
+| 测试支撑 | Mock 增加“调用工具 <名称> <JSON>”钩子 | 仅离线 Mock；真实模型路径不受影响 |
+
+### 12.2 数据
+
+| 指标 | 结果 |
+| --- | --- |
+| 1MB / 5MB / 20MB spill 文件字节 | 1,052,100 / 5,250,245 / 20,976,052（与工具输出完全一致） |
+| 模型可见预览 | ≤2,102 字符（严格有界） |
+| 分块回读 | offset=700,000、8000 字符逐字符一致；单次上限 32k |
+| 26MB 输入 | 落盘 24,000,060 字节 + “单条上限”标记 |
+| ΔRSS（1/5/20MB） | 11.2 / 28.2 / 162.1 MB |
+| 双实例热重载 | ≤15s；并发保存 [200,200]；configVersion=11 |
+| `/api/meta` p50 / 首 token | 4.5ms / 0.007s（Mock） |
+
+### 12.3 测试与结论
+
+- 单测 117/117；五轮 129/129（0 失败、0 未验证）。
+- 旧库迁移 72/72（v14/v16/v19/v20 → v22）。
+- 真实第三方远程 MCP（DeepWiki）已验证；本地独立进程覆盖鉴权/`${VAR}`/超时/重连/1MB。
+- 真实厂商模型（无密钥）、MySQL/PostgreSQL、容器隔离、真机：环境阻塞，未计入通过。

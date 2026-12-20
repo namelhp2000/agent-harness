@@ -357,6 +357,8 @@ export const api = {
   agentEffective: (id: string) => request<any>(`/api/admin/agents/${encodeURIComponent(id)}/effective`),
   createAgent: (body: unknown) => request<MutationResult>('/api/admin/agents', json(body)),
   updateAgent: (id: string, body: unknown) => request<MutationResult>(`/api/admin/agents/${encodeURIComponent(id)}`, put(body)),
+  duplicateAgent: (id: string, body: unknown) =>
+    request<MutationResult>(`/api/admin/agents/${encodeURIComponent(id)}/duplicate`, json(body)),
   deleteAgent: (id: string) => request<MutationResult>(`/api/admin/agents/${encodeURIComponent(id)}`, { method: 'DELETE' }),
   setDefaultAgent: (id: string) => request<MutationResult>(`/api/admin/agents/${encodeURIComponent(id)}/default`, { method: 'POST' }),
   toggleAgent: (id: string, enabled: boolean) =>

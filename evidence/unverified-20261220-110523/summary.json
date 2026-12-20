@@ -1,0 +1,44 @@
+{
+  "stamp": "20261220-110523",
+  "rounds": [
+    {
+      "round": "R1-large-output",
+      "pass": 31,
+      "fail": 0,
+      "skip": 0,
+      "total": 31
+    },
+    {
+      "round": "R2-migration",
+      "pass": 23,
+      "fail": 0,
+      "skip": 0,
+      "total": 23
+    },
+    {
+      "round": "R3-remote-mcp",
+      "pass": 16,
+      "fail": 0,
+      "skip": 0,
+      "total": 16
+    },
+    {
+      "round": "R4-duplicate-multi",
+      "pass": 19,
+      "fail": 0,
+      "skip": 0,
+      "total": 19
+    },
+    {
+      "round": "R5-regression",
+      "pass": 40,
+      "fail": 0,
+      "skip": 0,
+      "total": 40
+    }
+  ],
+  "pass": 129,
+  "fail": 0,
+  "skip": 0,
+  "total": 129
+}

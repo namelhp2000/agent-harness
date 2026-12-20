@@ -180,6 +180,60 @@ public static partial class AdminApi
             return result;
         });
 
+        app.MapPost("/api/admin/agents/{sourceId}/duplicate", async (string sourceId, AgentDuplicateRequest request, AuthService auth, HttpContext context) =>
+        {
+            if (state.Database is null)
+            {
+                return Results.BadRequest(new { error = "数据库未启用，无法管理配置。" });
+            }
+
+            var repo = new AgentConfigRepository(state.Database);
+            AgentConfigEntity? source = await repo.FindAsync(sourceId);
+            if (source is null)
+            {
+                return Results.NotFound(new { error = $"智能体 '{sourceId}' 不存在。" });
+            }
+
+            string id = (request.Id ?? string.Empty).Trim();
+            if (!IdPattern.IsMatch(id))
+            {
+                return Invalid("id 只能包含字母、数字、下划线和短横线（1-64）。");
+            }
+
+            if (await repo.ExistsAsync(id))
+            {
+                return Results.Conflict(new { error = $"智能体 '{id}' 已存在。" });
+            }
+
+            string sourceName = string.IsNullOrWhiteSpace(source.Name) ? source.Id : source.Name.Trim();
+            string name = string.IsNullOrWhiteSpace(request.Name) ? $"{sourceName} 副本" : request.Name.Trim();
+            AgentUpsertRequest upsert = ToDuplicateRequest(source, id, name);
+            List<string> errors = ValidateAgent(upsert, existing: null, id, state.Config);
+            if (errors.Count > 0)
+            {
+                return Invalid(errors);
+            }
+
+            // 复制品一律不是默认档案：避免把“默认”语义隐式带到新档案上。
+            AgentConfigEntity entity = BuildAgentEntity(upsert, existing: null, id, isDefault: false);
+            await repo.InsertAsync(entity);
+            IResult result = await ApplyWithRollbackAsync(
+                state,
+                "智能体已复制",
+                ToDto(entity),
+                async () => await repo.DeleteAsync(id));
+            await AuditConfigChangeAsync(
+                auth,
+                context,
+                "agents",
+                "agent.duplicate",
+                "agent",
+                id,
+                $"source={sourceId}; name={entity.Name}; model={entity.Model}; enabled={entity.Enabled}; " +
+                $"tools={entity.ToolsJson}; skills={entity.SkillsJson}; mcp={entity.McpServersJson}; secrets=not-copied");
+            return result;
+        });
+
         app.MapDelete("/api/admin/agents/{id}", async (string id, AuthService auth, HttpContext context) =>
         {
             if (state.Database is null)
@@ -393,6 +447,32 @@ public static partial class AdminApi
         _ = id;
         return errors;
     }
+
+    /// <summary>把已有档案转换成“新增请求”，用于复制：绑定与运行参数原样带过去，默认标记不带。</summary>
+    private static AgentUpsertRequest ToDuplicateRequest(AgentConfigEntity source, string id, string name) => new(
+        id,
+        name,
+        source.Description,
+        source.Model,
+        source.Instructions,
+        source.Mode,
+        source.MaxIterations,
+        source.MaxToolCalls,
+        source.MaxToolResultChars,
+        source.ToolTimeoutSeconds,
+        source.Temperature,
+        source.MaxOutputTokens,
+        source.CompactionTokenBudget,
+        source.EnableAgentMode,
+        source.EnableTodo,
+        source.EnableMemory,
+        source.EnableSkills,
+        source.EnableCompaction,
+        Deserialize(source.ToolsJson, new AdminToolSelectionDto([], [], [])),
+        Deserialize(source.SkillsJson, new AdminSkillSelectionDto([], [], [], null, [], null, [])),
+        Deserialize(source.McpServersJson, new List<string>()),
+        source.Enabled,
+        IsDefault: false);
 
     private static List<string>? ParseMcpServers(string? json)
     {

@@ -2100,3 +2100,19 @@ IntersectionObserver（200px 预取）在进入视口时调用 `highlightCodeEle
 - `runtime`：配置版本、最近一次应用结果、档案数、默认档案、工具数、每档案指纹前缀。
 
 该接口只读、不含配置正文与密钥，用于基线与优化后对比以及线上定位“慢在装配还是慢在存储”。
+
+### 39. 未验证项闭环后的边界（2026-12-20）
+
+- **大输出**：工具输出先受 `HardCaptureChars`（24M 字符）约束，再由投影层按阈值落盘；
+  spill 写盘为 64KB 分块，读取为 `FileStream + StreamReader` 的 offset/limit 分块（单次 ≤32k），
+  模型只会看到有界预览 + `spillId`。`read_tool_result` 自身结果不落盘，避免递归。
+  单条超 `MaxPerFileChars` 会截断并写标记，单条超 `MaxTotalBytes` 拒绝落盘。
+- **超时语义**：`ToolExecutionMiddleware` 以 `ownTimeout` 区分本层超时与下游取消，
+  下游取消不重试并按实际耗时回报，避免把 MCP/HTTP 的 5s 超时写成工具级 120s。
+- **复制智能体**：`POST /api/admin/agents/{sourceId}/duplicate` 复制模型引用、运行参数与
+  工具/技能/MCP 绑定，不复制密钥与默认标记；RBAC 要求 `agents.create`，写 `agent.duplicate` 审计。
+- **配置优先级**：数据库工具模块（`ah_tools.settingsJson`）优先于 `appsettings`/`HARNESS_CFG__*`，
+  调整 `file.maxReadBytes`、`shell.enabled` 等必须走管理 API/配置页，改环境变量不会生效。
+- **多实例**：配置版本号存库，实例按 `web.configWatchSeconds` 轮询；保存失败会回滚数据库并重建运行时。
+- **MCP**：HTTP/SSE 传输支持自定义 headers、`${VAR}` 展开（缺失时点名变量）、超时与自动重连；
+  真实第三方端点（DeepWiki）与本地独立进程均已验证，但 OS 级隔离仍不可用。

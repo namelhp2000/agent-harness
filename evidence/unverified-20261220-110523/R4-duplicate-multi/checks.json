@@ -1,0 +1,97 @@
+[
+  {
+    "name": "创建带绑定的源档案",
+    "status": "PASS",
+    "detail": "HTTP 200 {\"ok\": true, \"saved\": true, \"applied\": true, \"message\": \"智能体已创建\", \"entity\": {\"id\": \"r4-src\", \"name\": \"复制源档案\", \"description\": \"带绑定的源档案\", \"model\": \"default\", \"instructions\": null, \"mode\": \"execute\", \"ma"
+  },
+  {
+    "name": "复制 API 成功",
+    "status": "PASS",
+    "detail": "HTTP 200 {\"ok\": true, \"saved\": true, \"applied\": true, \"message\": \"智能体已复制\", \"entity\": {\"id\": \"r4-copy\", \"name\": \"复制品\", \"description\": \"带绑定的源档案\", \"model\": \"default\", \"instructions\": null, \"mode\": \"execute\", \"maxIterations\": 9, \"maxToolCalls\": 21, \"maxToolResultChars\": 32000, \"toolTimeoutSeconds\": 120, \"tempera"
+  },
+  {
+    "name": "复制品绑定与运行参数等价",
+    "status": "PASS",
+    "detail": "srcTools={'selection': {'include': ['read_file', 'time'], 'exclude': [], 'excludeCategories': []}, 'filterActive': True, 'count': 2, 'systemCount': 1, 'configurableCount': 1, 'exposed': [{'name': 'ask_user', 'description': '向用户提出结构化问题并等待回答。仅当缺少完成任务所必需的信息时使用，不要确认显而易见的事情。\\n推荐使用 questions 数组一次问 1-5 道题，每题字段：question（题面）、type（single/multi/text/confirm）、options（[{value,label,description}]，single/multi 必填）、required（是否必答）、defaultValue、placeholder、minSelections/maxSelections、minLength/maxLength、allowOther/otherLabel。\\n兼容旧写法：只传 question + options + multiple。题型非法、选项为空/重复、题面为空等会被拒绝并返回可读错误，请按错误提示修正后重试；不要假设用户已经回答。', 'category': 'elicitation', 'requiresApproval': False, 'system': True, 'parallelSafe': False}, {'name': 'read_file', 'description': '读取工作区内某个文本文件的内容，可指定起始行 offset 与最大行数 limit。', 'category': 'file', 'requiresApproval': False, 'system': False, 'parallelSafe': True}], 'filtered': [{'name': 'create_directory', 'category': 'file'}, {'name': 'delete_file', 'category': 'file'}, {'name': 'edit_file', 'category': 'file'}, {'name': 'grep', 'category': 'file'}, {'name': 'list_directory', 'category': 'file'}, {'name': 'read_tool_result', 'category': 'file'}, {'name': 'search_files', 'category': 'file'}, {'name': 'write_file', 'category': 'file'}, {'name': 'demo__echo_text', 'category': 'mcp'}, {'name': 'demo__get_current_time', 'category': 'mcp'}, {'name': 'demo__prompt__code_review', 'category': 'mcp'}, {'name': 'demo__resource__harness-handbook', 'category': 'mcp'}, {'name': 'demo__resource__server-status', 'category': 'mcp'}, {'name': 'demo__sum_numbers', 'category': 'mcp'}, {'name': 'demo__word_count', 'category': 'mcp'}, {'name': 'http_get', 'category': 'network'}, {'name': 'now', 'category': 'system'}], 'byCategory': {'elicitation': 1, 'file': 1}} copyTools={'selection': {'include': ['read_file', 'time'], 'exclude': [], 'excludeCategories': []}, 'filterActive': True, 'count': 2, 'systemCount': 1, 'configurableCount': 1, 'exposed': [{'name': 'ask_user', 'description': '向用户提出结"
+  },
+  {
+    "name": "复制品不复制默认标记",
+    "status": "PASS",
+    "detail": "isDefault=False"
+  },
+  {
+    "name": "复制品不含任何密钥字段",
+    "status": "PASS",
+    "detail": "[]"
+  },
+  {
+    "name": "命名冲突返回 409",
+    "status": "PASS",
+    "detail": "HTTP 409 {\"error\": \"智能体 'r4-copy' 已存在。\"}"
+  },
+  {
+    "name": "非法 id 返回 400",
+    "status": "PASS",
+    "detail": "HTTP 400"
+  },
+  {
+    "name": "禁用档案可复制且保持禁用、不进入运行时",
+    "status": "PASS",
+    "detail": "enabled=False runtime=['default', 'coder', 'planner', 'r4-copy', 'r4-src', 'researcher']"
+  },
+  {
+    "name": "空绑定复制后工具表与源一致",
+    "status": "PASS",
+    "detail": "base=37 copy=37"
+  },
+  {
+    "name": "复制写入审计（含来源与不复制密钥标记）",
+    "status": "PASS",
+    "detail": "entries=3"
+  },
+  {
+    "name": "创建只读账号",
+    "status": "PASS",
+    "detail": "HTTP 200 {\"user\": {\"id\": \"a3ab8ee4aaa74cba9f03388173ac0841\", \"username\": \"r4-viewer\", \"displayName\": \"只读账号\", \"enabled\": true, \"mustChangePassword\": false, \"roleIds\": [\"5"
+  },
+  {
+    "name": "viewer 复制被拒绝（agents.create）",
+    "status": "PASS",
+    "detail": "HTTP 403 {\"error\": \"无权限执行该操作（需要 agents.create）。\", \"code\": \"forbidden\", \"permission\": \"agents.create\"}"
+  },
+  {
+    "name": "浏览器复制后列表出现新档案",
+    "status": "PASS",
+    "detail": "AH Agent Harness CONSOLE 智能体 1 系统管理员 导航 工作台 对话工作台 配置中心 智能体 模型 工具 MCP 技能 字典管理 系统参数 系统管理 用户管理 菜单管理 角色管理 系统维护 日志中心 公告管理 个人中心 系统管理员 admin 配置中心 · 智能体  页签由后端菜单下发，当前账号可见 5 / 5 个页签。  智能体 10 模型 6 工具 25 MCP 9 技能 2 智能体  为每个智能体绑定模型、指令与能力范围  刷新 新增智能体 智能体 \t 模型 / 模式 \t 能力范围 \t 启用 \t 操作 HarnessAgent default 默认 \t defau"
+  },
+  {
+    "name": "第二实例启动并登录",
+    "status": "PASS",
+    "detail": ""
+  },
+  {
+    "name": "实例 A 保存后实例 B 轮询热重载可见",
+    "status": "PASS",
+    "detail": "≤15s"
+  },
+  {
+    "name": "实例 B 修改后实例 A 热重载生效",
+    "status": "PASS",
+    "detail": "name=由 B 修改"
+  },
+  {
+    "name": "双实例并发保存均成功且数据一致",
+    "status": "PASS",
+    "detail": "http=[200, 200] names=并发-A/并发-B"
+  },
+  {
+    "name": "必需 MCP 失败时保存回滚且不残留",
+    "status": "PASS",
+    "detail": "HTTP 400 exists=False body={\"error\": \"运行期应用失败，已自动回滚：MCP 服务器已创建；配置已保存，运行期应用失败：MCP 服务器 'r4-broken' 连接失败：无法启动 MCP 服务器 'r4-broken'（/nonexistent/definitely-missing）：An error occurred trying to start process '/nonexistent/definitely-missing' with workin"
+  },
+  {
+    "name": "配置版本号随写入递增",
+    "status": "PASS",
+    "detail": "configVersion=11"
+  }
+]

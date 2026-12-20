@@ -1,0 +1,117 @@
+[
+  {
+    "name": "迁移脚本 v14/v16/v19/v20 全部通过",
+    "status": "PASS",
+    "detail": "{\"stamp\": \"20261220-103948\", \"versions\": {\"v14\": {\"passed\": 18, \"failed\": 0, \"total\": 18}, \"v16\": {\"passed\": 18, \"failed\": 0, \"total\": 18}, \"v19\": {\"passed\": 18, \"failed\": 0, \"total\": 18}, \"v20\": {\"passed\": 18, \"failed\": 0, \"total\": 18}}, \"passed\": 72, \"failed\": 0}"
+  },
+  {
+    "name": "v14: 迁移脚本逐项通过",
+    "status": "PASS",
+    "detail": "ok"
+  },
+  {
+    "name": "v14: 升级后 schema=22 且旧档案存在",
+    "status": "PASS",
+    "detail": "schema=22 legacy=True"
+  },
+  {
+    "name": "v14: 旧档案装配工具可用",
+    "status": "PASS",
+    "detail": "HTTP 200 tools=6"
+  },
+  {
+    "name": "v14: 会话事件存在",
+    "status": "PASS",
+    "detail": "events=1"
+  },
+  {
+    "name": "v14: 浏览器可见旧档案",
+    "status": "PASS",
+    "detail": "AH Agent Harness CONSOLE 智能体 2 系统管理员 导航 工作台 对话工作台 配置中心 智能体 模型 工具 MCP 技能 字典管理 系统参数 系统管理 用户管理 菜单管理 角色管理 系统维护 日志中心 公告管理 个人中心 系统管理员 admin 配置中心 · 智能体  页签由后端菜单下发，当前账号可见 5 / 5 个页签。  智能体 5 模型 6 工具 25 MCP 9 技能 2 智能体  为每个智能体绑定模型、指令与能力范围  刷新 新增智能体 智能体 \t 模型 / 模式 \t 能力范围 \t 启用 \t 操作 HarnessAgent default 默认 \t default execute openai / gpt-4o-mini \t 工具 include 0 / exclude 0 MCP 全部 · 技能 不限 \t \t 生效配置 编辑 复制   编码助手 coder"
+  },
+  {
+    "name": "v14: 字典页可打开",
+    "status": "PASS",
+    "detail": "971 字符"
+  },
+  {
+    "name": "v14: 角色页可打开",
+    "status": "PASS",
+    "detail": "555 字符"
+  },
+  {
+    "name": "v16: 迁移脚本逐项通过",
+    "status": "PASS",
+    "detail": "ok"
+  },
+  {
+    "name": "v16: 升级后 schema=22 且旧档案存在",
+    "status": "PASS",
+    "detail": "schema=22 legacy=True"
+  },
+  {
+    "name": "v16: 旧档案装配工具可用",
+    "status": "PASS",
+    "detail": "HTTP 200 tools=6"
+  },
+  {
+    "name": "v16: 会话事件存在",
+    "status": "PASS",
+    "detail": "events=1"
+  },
+  {
+    "name": "v19: 迁移脚本逐项通过",
+    "status": "PASS",
+    "detail": "ok"
+  },
+  {
+    "name": "v19: 升级后 schema=22 且旧档案存在",
+    "status": "PASS",
+    "detail": "schema=22 legacy=True"
+  },
+  {
+    "name": "v19: 旧档案装配工具可用",
+    "status": "PASS",
+    "detail": "HTTP 200 tools=6"
+  },
+  {
+    "name": "v19: 会话事件存在",
+    "status": "PASS",
+    "detail": "events=1"
+  },
+  {
+    "name": "v20: 迁移脚本逐项通过",
+    "status": "PASS",
+    "detail": "ok"
+  },
+  {
+    "name": "v20: 升级后 schema=22 且旧档案存在",
+    "status": "PASS",
+    "detail": "schema=22 legacy=True"
+  },
+  {
+    "name": "v20: 旧档案装配工具可用",
+    "status": "PASS",
+    "detail": "HTTP 200 tools=6"
+  },
+  {
+    "name": "v20: 会话事件存在",
+    "status": "PASS",
+    "detail": "events=4"
+  },
+  {
+    "name": "v20: 浏览器可见旧档案",
+    "status": "PASS",
+    "detail": "AH Agent Harness CONSOLE 智能体 2 系统管理员 导航 工作台 对话工作台 配置中心 智能体 模型 工具 MCP 技能 字典管理 系统参数 系统管理 用户管理 菜单管理 角色管理 系统维护 日志中心 公告管理 个人中心 系统管理员 admin 配置中心 · 智能体  页签由后端菜单下发，当前账号可见 5 / 5 个页签。  智能体 5 模型 6 工具 25 MCP 9 技能 2 智能体  为每个智能体绑定模型、指令与能力范围  刷新 新增智能体 智能体 \t 模型 / 模式 \t 能力范围 \t 启用 \t 操作 HarnessAgent default 默认 \t default execute openai / gpt-4o-mini \t 工具 include 0 / exclude 0 MCP 全部 · 技能 不限 \t \t 生效配置 编辑 复制   编码助手 coder"
+  },
+  {
+    "name": "v20: 字典页可打开",
+    "status": "PASS",
+    "detail": "971 字符"
+  },
+  {
+    "name": "v20: 角色页可打开",
+    "status": "PASS",
+    "detail": "555 字符"
+  }
+]

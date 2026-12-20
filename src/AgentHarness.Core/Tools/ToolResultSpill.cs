@@ -1,7 +1,9 @@
+using System.Buffers;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.RegularExpressions;
 using AgentHarness.Abstractions.Tools;
+using AgentHarness.Core.Diagnostics;
 
 namespace AgentHarness.Core.Tools;
 
@@ -20,8 +22,11 @@ public sealed class ToolResultSpillOptions
     /// <summary>模型可见的预览字符数。</summary>
     public int PreviewChars { get; set; } = 2000;
 
-    /// <summary>单个 spill 文件最多保留的字符数（超出截断并标注）。</summary>
-    public int MaxPerFileChars { get; set; } = 1_000_000;
+    /// <summary>
+    /// 单个 spill 文件最多保留的字符数（超出截断并标注）。
+    /// 默认 24M 字符：覆盖 20MB 级输出（ASCII 20MB ≈ 20M 字符），同时受总量上限约束。
+    /// </summary>
+    public int MaxPerFileChars { get; set; } = 24_000_000;
 
     /// <summary>spill 目录总字节上限；超限时按最旧优先清理。</summary>
     public long MaxTotalBytes { get; set; } = 64L * 1024 * 1024;
@@ -42,6 +47,12 @@ public sealed class ToolResultSpillOptions
 /// </summary>
 public sealed class ToolResultSpillStore
 {
+    /// <summary>受控读取工具名；投影层不对它的结果再次落盘（避免 spill 套 spill）。</summary>
+    public const string ReadToolName = "read_tool_result";
+
+    /// <summary>单次分块读取允许的最大字符数：保证 read_tool_result 不会把大文件整块拉进内存。</summary>
+    public const int MaxReadCharsPerCall = 32_000;
+
     private static readonly Regex IdPattern = new("^[A-Za-z0-9_-]{4,80}$", RegexOptions.Compiled | RegexOptions.CultureInvariant);
 
     private readonly object _gate = new();
@@ -65,6 +76,7 @@ public sealed class ToolResultSpillStore
 
     /// <summary>
     /// 保存超长结果；返回引用标识，未落盘（未启用/未超阈值/超总量）时返回 null。
+    /// 采用 64KB 分块写盘，不再复制整段字符串或整块编码数组，20MB 级输出只多一份文件流缓冲。
     /// </summary>
     public string? Save(string toolName, string callId, string content)
     {
@@ -74,13 +86,15 @@ public sealed class ToolResultSpillStore
             return null;
         }
 
+        using HarnessMetrics.Scope scope = HarnessMetrics.Measure("spill.save.ms");
+        HarnessMetrics.Count("spill.save");
         int perFile = Math.Max(1, this.Options.MaxPerFileChars);
-        string payload = content.Length <= perFile
-            ? content
-            : Text.TextTruncation.Truncate(content, perFile, "\n...[spill 文件达到单条上限，剩余内容未保存]");
+        int keepChars = Math.Min(content.Length, perFile);
+        bool truncatedAtFileCap = content.Length > perFile;
 
         string id = "spill-" + Hash(toolName + "|" + callId + "|" + content.Length + "|" + Guid.NewGuid().ToString("N"))[..12];
-        byte[] bytes = Encoding.UTF8.GetBytes(payload);
+        // 只对“真正会写盘的部分”做一次字节预算，避免为超大字符串分配完整字节数组。
+        long estimatedBytes = Encoding.UTF8.GetByteCount(content.AsSpan(0, keepChars)) + 256;
         lock (this._gate)
         {
             try
@@ -95,30 +109,70 @@ public sealed class ToolResultSpillStore
                 this.CleanupCore();
 
                 // 单条就超过总量上限：不落盘，让调用方退回内存截断，避免突破总量约束。
-                if (bytes.Length > Math.Max(1, this.Options.MaxTotalBytes))
+                if (estimatedBytes > Math.Max(1, this.Options.MaxTotalBytes))
                 {
+                    HarnessMetrics.Count("spill.save.rejected");
                     return null;
                 }
 
-                this.EnsureCapacity(bytes.Length);
+                this.EnsureCapacity(estimatedBytes);
 
                 string? path = this.ResolvePath(id);
                 if (path is null)
                 {
+                    HarnessMetrics.Count("spill.save.rejected");
                     return null;
                 }
 
-                File.WriteAllBytes(path, bytes);
+                this.WriteContent(path, content, keepChars, truncatedAtFileCap);
+                if (truncatedAtFileCap)
+                {
+                    HarnessMetrics.Count("spill.save.filecap");
+                }
+
                 return id;
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or NotSupportedException)
             {
+                HarnessMetrics.Count("spill.save.failed");
                 return null;
             }
         }
     }
 
-    /// <summary>按标识读取 spill 内容；不存在或标识非法返回 null。</summary>
+    /// <summary>分块写盘：单块 64KB，内存占用与文件大小无关，只与缓冲有关。</summary>
+    private void WriteContent(string path, string content, int keepChars, bool truncatedAtFileCap)
+    {
+        const int bufferChars = 64 * 1024;
+        using var stream = new FileStream(
+            path,
+            FileMode.Create,
+            FileAccess.Write,
+            FileShare.Read,
+            bufferChars,
+            FileOptions.SequentialScan);
+        using var writer = new StreamWriter(stream, new UTF8Encoding(encoderShouldEmitUTF8Identifier: false), bufferChars);
+
+        int remaining = keepChars;
+        int offset = 0;
+        while (remaining > 0)
+        {
+            int size = Math.Min(bufferChars, remaining);
+            writer.Write(content.AsSpan(offset, size));
+            offset += size;
+            remaining -= size;
+        }
+
+        if (truncatedAtFileCap)
+        {
+            writer.Write("\n...[spill 文件达到单条上限，剩余内容未保存]");
+        }
+    }
+
+    /// <summary>
+    /// 按标识分块读取 spill 内容：跳转到 offset 后最多读 MaxReadCharsPerCall 个字符，
+    /// 内存只占用一个 4KB 字符缓冲，不再整文件 ReadAllText。
+    /// </summary>
     public string? Read(string id, int offset = 0, int maxChars = 8000)
     {
         string? path = this.ResolveExisting(id);
@@ -127,15 +181,58 @@ public sealed class ToolResultSpillStore
             return null;
         }
 
+        using HarnessMetrics.Scope scope = HarnessMetrics.Measure("spill.read.ms");
+        HarnessMetrics.Count("spill.read");
+        int limit = Math.Clamp(maxChars <= 0 ? 8000 : maxChars, 1, MaxReadCharsPerCall);
+        int skip = Math.Max(0, offset);
+
         try
         {
-            string text = File.ReadAllText(path, Encoding.UTF8);
-            int start = Math.Clamp(offset, 0, text.Length);
-            int length = Math.Clamp(maxChars <= 0 ? 8000 : maxChars, 1, Math.Max(1, text.Length - start));
-            return text.Substring(start, Math.Min(length, text.Length - start));
+            using var stream = new FileStream(
+                path,
+                FileMode.Open,
+                FileAccess.Read,
+                FileShare.ReadWrite,
+                bufferSize: 4096,
+                FileOptions.SequentialScan);
+            using var reader = new StreamReader(stream, Encoding.UTF8, detectEncodingFromByteOrderMarks: false, bufferSize: 4096);
+
+            char[] buffer = ArrayPool<char>.Shared.Rent(4096);
+            try
+            {
+                while (skip > 0)
+                {
+                    int read = reader.Read(buffer, 0, Math.Min(buffer.Length, skip));
+                    if (read <= 0)
+                    {
+                        return string.Empty;
+                    }
+
+                    skip -= read;
+                }
+
+                var builder = new StringBuilder(Math.Min(limit, 8192));
+                while (builder.Length < limit)
+                {
+                    int read = reader.Read(buffer, 0, Math.Min(buffer.Length, limit - builder.Length));
+                    if (read <= 0)
+                    {
+                        break;
+                    }
+
+                    builder.Append(buffer, 0, read);
+                }
+
+                return builder.ToString();
+            }
+            finally
+            {
+                ArrayPool<char>.Shared.Return(buffer);
+            }
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
+            HarnessMetrics.Count("spill.read.failed");
             return null;
         }
     }
@@ -175,8 +272,9 @@ public sealed class ToolResultSpillStore
     public AITool CreateReadTool()
         => AIFunctionFactory.Create(
             (string id, int offset = 0, int max_chars = 8000) => this.ReadForTool(id, offset, max_chars),
-            "read_tool_result",
-            "读取先前因过长被截断保存的工具结果：传入结果预览中的 spillId，可用 offset/max_chars 分段读取。",
+            ReadToolName,
+            $"读取先前因过长被截断保存的工具结果：传入结果预览中的 spillId，可用 offset/max_chars 分段读取" +
+            $"（单次最多 {MaxReadCharsPerCall} 字符，超出按上限返回）。",
             category: "file");
 
     private string ReadForTool(string id, int offset, int maxChars)

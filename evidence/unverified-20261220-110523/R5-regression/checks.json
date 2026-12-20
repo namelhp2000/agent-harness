@@ -1,0 +1,202 @@
+[
+  {
+    "name": "默认档案绑定本地 MCP（弱网/断流用例前置）",
+    "status": "PASS",
+    "detail": "HTTP 200 agent=default"
+  },
+  {
+    "name": "页面 /home 可见且无横向溢出",
+    "status": "PASS",
+    "detail": "720 字符 overflow=0px"
+  },
+  {
+    "name": "页面 /chat 可见且无横向溢出",
+    "status": "PASS",
+    "detail": "730 字符 overflow=0px"
+  },
+  {
+    "name": "页面 /profile 可见且无横向溢出",
+    "status": "PASS",
+    "detail": "730 字符 overflow=0px"
+  },
+  {
+    "name": "页面 /config/agents 可见且无横向溢出",
+    "status": "PASS",
+    "detail": "730 字符 overflow=0px"
+  },
+  {
+    "name": "页面 /config/models 可见且无横向溢出",
+    "status": "PASS",
+    "detail": "730 字符 overflow=0px"
+  },
+  {
+    "name": "页面 /config/tools 可见且无横向溢出",
+    "status": "PASS",
+    "detail": "730 字符 overflow=0px"
+  },
+  {
+    "name": "页面 /config/mcp 可见且无横向溢出",
+    "status": "PASS",
+    "detail": "730 字符 overflow=0px"
+  },
+  {
+    "name": "页面 /config/skills 可见且无横向溢出",
+    "status": "PASS",
+    "detail": "730 字符 overflow=0px"
+  },
+  {
+    "name": "页面 /config/dicts 可见且无横向溢出",
+    "status": "PASS",
+    "detail": "730 字符 overflow=0px"
+  },
+  {
+    "name": "页面 /config/params 可见且无横向溢出",
+    "status": "PASS",
+    "detail": "730 字符 overflow=0px"
+  },
+  {
+    "name": "页面 /system/users 可见且无横向溢出",
+    "status": "PASS",
+    "detail": "730 字符 overflow=0px"
+  },
+  {
+    "name": "页面 /system/roles 可见且无横向溢出",
+    "status": "PASS",
+    "detail": "730 字符 overflow=0px"
+  },
+  {
+    "name": "页面 /system/menus 可见且无横向溢出",
+    "status": "PASS",
+    "detail": "730 字符 overflow=0px"
+  },
+  {
+    "name": "页面 /system/logs 可见且无横向溢出",
+    "status": "PASS",
+    "detail": "730 字符 overflow=0px"
+  },
+  {
+    "name": "页面 /system/maintenance 可见且无横向溢出",
+    "status": "PASS",
+    "detail": "730 字符 overflow=0px"
+  },
+  {
+    "name": "页面 /system/notices 可见且无横向溢出",
+    "status": "PASS",
+    "detail": "730 字符 overflow=0px"
+  },
+  {
+    "name": "320px · /chat 无横向溢出",
+    "status": "PASS",
+    "detail": "overflow=0px"
+  },
+  {
+    "name": "320px · /config/agents 无横向溢出",
+    "status": "PASS",
+    "detail": "overflow=0px"
+  },
+  {
+    "name": "320px · /home 无横向溢出",
+    "status": "PASS",
+    "detail": "overflow=0px"
+  },
+  {
+    "name": "320px · /profile 无横向溢出",
+    "status": "PASS",
+    "detail": "overflow=0px"
+  },
+  {
+    "name": "390px · /chat 无横向溢出",
+    "status": "PASS",
+    "detail": "overflow=0px"
+  },
+  {
+    "name": "390px · /config/agents 无横向溢出",
+    "status": "PASS",
+    "detail": "overflow=0px"
+  },
+  {
+    "name": "390px · /home 无横向溢出",
+    "status": "PASS",
+    "detail": "overflow=0px"
+  },
+  {
+    "name": "390px · /profile 无横向溢出",
+    "status": "PASS",
+    "detail": "overflow=0px"
+  },
+  {
+    "name": "1024px · /chat 无横向溢出",
+    "status": "PASS",
+    "detail": "overflow=0px"
+  },
+  {
+    "name": "1024px · /config/agents 无横向溢出",
+    "status": "PASS",
+    "detail": "overflow=0px"
+  },
+  {
+    "name": "1024px · /home 无横向溢出",
+    "status": "PASS",
+    "detail": "overflow=0px"
+  },
+  {
+    "name": "1024px · /profile 无横向溢出",
+    "status": "PASS",
+    "detail": "overflow=0px"
+  },
+  {
+    "name": "亮/暗主题均可渲染（偏好持久化）",
+    "status": "PASS",
+    "detail": "light=light dark={'mode': 'dark', 'dark': True}"
+  },
+  {
+    "name": "3G 弱网下消息仍能完成",
+    "status": "PASS",
+    "detail": "1.8s"
+  },
+  {
+    "name": "离线发送出现可见错误/失败态",
+    "status": "PASS",
+    "detail": "toast=0 tail=帮我写个文件\" -> 写文件（触发审批交互） \"有哪些 mcp 工具\" -> MCP 工具发现  注意：这是离线 Mock，接入真实模型请设置 HARNESS_MODEL_PROVIDER 等环境变量。  展开全文（2528 字） 复制 本轮运行 迭代 1 · 工具 0 · 630 ms 已完成 详情 你  离线状态下发送应失败  复制 Failed to fetch 重试本轮 本轮运行 迭代 0 · 工具 0 · 15 ms 失败 详情 发送 Enter 发送 · Shift+Enter 换行 输入 / 触发命令"
+  },
+  {
+    "name": "恢复网络后重发成功（终态一致）",
+    "status": "PASS",
+    "detail": ""
+  },
+  {
+    "name": "SSE 断流后回到终态（输入恢复，不悬挂）",
+    "status": "PASS",
+    "detail": "running=0 tail=\":10}  复制 工具调用 · 1 次 local-remote__slow 10.02 s 成功 1 展开 AI  （离线 Mock 模型）工具 local-remote__slow 已执行完毕，结果如下：  slept 10.0s  这条链路演示了：模型请求工具 → harness 审批/执行 → 结果回填 → 模型总结。配置真实模型后即可获得自然语言推理。  复制 本轮运行 迭代 2 · 工具 1 · 16.48 s 已完成 详情 发送 Enter 发送 · Shift+Enter 换行 输入 / 触发命令"
+  },
+  {
+    "name": "断流恢复后可继续对话",
+    "status": "PASS",
+    "detail": ""
+  },
+  {
+    "name": "长会话 24 轮全部完成",
+    "status": "PASS",
+    "detail": "session=95744b08dcb6"
+  },
+  {
+    "name": "长会话可滚动且渲染条数受控",
+    "status": "PASS",
+    "detail": "renderedRows=9 scroll={'found': True, 'height': 2220, 'bottom': 0, 'top': 0, 'client': 2220}"
+  },
+  {
+    "name": "/api/meta p50 < 400ms",
+    "status": "PASS",
+    "detail": "p50=4.5ms p95=7.0ms"
+  },
+  {
+    "name": "对话首 token < 3s",
+    "status": "PASS",
+    "detail": "firstDelta=0.007s total=0.05s"
+  },
+  {
+    "name": "性能计数可观测",
+    "status": "PASS",
+    "detail": "['config.apply', 'http.request', 'meta.request', 'skills.scan', 'sse.frame', 'sse.flush', 'skills.cache.hit', 'mcp.server.load', 'rules.refresh', 'meta.build', 'sse.batch', 'runtime.tool.built', 'conf"
+  }
+]

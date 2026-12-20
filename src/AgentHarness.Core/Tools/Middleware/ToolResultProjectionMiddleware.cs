@@ -33,7 +33,12 @@ public sealed class ToolResultProjectionMiddleware(ToolResultSpillStore? spill =
         int keptChars = originalChars;
 
         // 先尝试落盘：超过阈值才写文件，小结果保持原样，不改变旧行为。
-        if (spill is not null && !isError && originalChars > spill.Options.ThresholdChars)
+        // read_tool_result 自身的结果不再落盘：否则“读 spill”会生成新的 spill，形成套娃与无谓磁盘写入。
+        bool isSpillRead = string.Equals(
+            context.Call.Name,
+            ToolResultSpillStore.ReadToolName,
+            StringComparison.OrdinalIgnoreCase);
+        if (spill is not null && !isError && !isSpillRead && originalChars > spill.Options.ThresholdChars)
         {
             string? spillId = spill.Save(context.Call.Name, context.Call.CallId, text);
             if (spillId is not null)
