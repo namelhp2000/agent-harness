@@ -436,8 +436,9 @@ internal static class CompactionHelper
 
     /// <summary>
     /// 从最旧消息开始移除，直到估算 token 降到目标以下且保留消息数不少于下限。
-    /// 默认遵守两条结构不变量：开头的系统摘要不参与移除；移除后首个非系统消息必须是 user，
-    /// 避免产生「以 assistant/tool 开头」的历史（部分 Provider 会直接拒绝）。
+    /// 遵守三条结构不变量：开头的系统摘要不参与移除；移除后首个非系统消息必须是 user；
+    /// 当前轮（最后一条 user 及其之后的消息）不参与移除。
+    /// 后两条是硬约束，优先于 minRetained：宁可少于下限，也不能产出 provider 会拒绝的历史。
     /// </summary>
     public static int RemoveOldest(
         AgentSession session,
@@ -462,6 +463,13 @@ internal static class CompactionHelper
                 break;
             }
 
+            int lastUserIndex = FindLastUserIndex(session);
+            if (lastUserIndex >= 0 && index >= lastUserIndex)
+            {
+                // 只剩当前轮：不再按消息裁剪，交由工具结果截断/请求侧截断处理。
+                break;
+            }
+
             ChatMessage first = session.ChatHistory[index];
             session.ChatHistory.RemoveAt(index);
             removedMessages?.Add(first);
@@ -470,25 +478,78 @@ internal static class CompactionHelper
 
             if (preserveTurnBoundary)
             {
-                // 移除后新的首条非系统消息不是 user，说明拆散了一轮：继续移除，直到回到 user 边界。
-                while (session.ChatHistory.Count > minRetained)
-                {
-                    int boundaryIndex = FindFirstNonSystemIndex(session);
-                    if (boundaryIndex < 0 || session.ChatHistory[boundaryIndex].Role == ChatRole.User)
-                    {
-                        break;
-                    }
+                removed += TrimLeadingPartialTurn(session, lastUserIndex - 1, removedMessages);
+            }
+        }
 
-                    ChatMessage orphan = session.ChatHistory[boundaryIndex];
-                    session.ChatHistory.RemoveAt(boundaryIndex);
-                    removedMessages?.Add(orphan);
-                    removed++;
-                    RemovePairedToolResults(session, orphan, removedMessages, ref removed);
-                }
+        // 主循环可能因为达到 minRetained 而提前结束，此时仍需修复头部结构。
+        if (preserveTurnBoundary)
+        {
+            removed += TrimLeadingPartialTurn(session, FindLastUserIndex(session), removedMessages);
+        }
+
+        return removed;
+    }
+
+    /// <summary>
+    /// 移除头部「半轮」消息（assistant/tool），直到首个非系统消息是 user。
+    /// 不越过 <paramref name="lastUserIndex"/>，保证当前轮完整保留。
+    /// </summary>
+    private static int TrimLeadingPartialTurn(
+        AgentSession session,
+        int lastUserIndex,
+        List<ChatMessage>? removedMessages)
+    {
+        int removed = 0;
+        int guard = session.ChatHistory.Count + 1;
+        while (guard-- > 0)
+        {
+            int head = FindFirstNonSystemIndex(session);
+            if (head < 0 || head >= session.ChatHistory.Count)
+            {
+                break;
+            }
+
+            if (session.ChatHistory[head].Role == ChatRole.User)
+            {
+                break;
+            }
+
+            if (lastUserIndex >= 0 && head >= lastUserIndex)
+            {
+                break;
+            }
+
+            if (session.ChatHistory.Count <= 1)
+            {
+                break;
+            }
+
+            ChatMessage orphan = session.ChatHistory[head];
+            session.ChatHistory.RemoveAt(head);
+            removedMessages?.Add(orphan);
+            removed++;
+            RemovePairedToolResults(session, orphan, removedMessages, ref removed);
+            if (lastUserIndex >= 0)
+            {
+                lastUserIndex--;
             }
         }
 
         return removed;
+    }
+
+    private static int FindLastUserIndex(AgentSession session)
+    {
+        for (int i = session.ChatHistory.Count - 1; i >= 0; i--)
+        {
+            if (session.ChatHistory[i].Role == ChatRole.User)
+            {
+                return i;
+            }
+        }
+
+        return -1;
     }
 
     /// <summary>找到可移除的下标：跳过开头的系统摘要/系统指令，保留最近消息下限。</summary>
