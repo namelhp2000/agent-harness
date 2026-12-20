@@ -104,6 +104,8 @@ try
     // 事件溯源：旧会话幂等回填为初始快照事件（已迁移的会话直接跳过）。
     await state.MigrateSessionEventsAsync(CancellationToken.None);
     await state.InitializeConfigVersionAsync(CancellationToken.None);
+    // 共享目录自检：多实例部署必须确认检查点/spill/实例日志目录可写且跨实例可见。
+    await state.RunStorageSelfCheckAsync(repoRoot, CancellationToken.None);
 }
 catch (Exception ex)
 {
@@ -1506,6 +1508,68 @@ app.MapPost("/api/approval-mode", (ApprovalModeRequest request) =>
     return Results.Ok(new { mode = state.Approvals.ModeName });
 });
 
+// 自己的审批规则：普通用户查看/撤销自己触发的 session/agent 规则；global 仍需 approval.rules。
+app.MapGet("/api/approval-rules/mine", (HttpContext context) =>
+{
+    AuthActor actor = ActorFor(context);
+    List<ApprovalRuleDto> rules = state.Approvals.Rules.Rules
+        .Where(rule => !string.IsNullOrWhiteSpace(rule.CreatedBy) &&
+                       string.Equals(rule.CreatedBy, actor.Name, StringComparison.OrdinalIgnoreCase))
+        .Select(rule => new ApprovalRuleDto(
+            rule.ToolPattern,
+            rule.Category,
+            rule.DecisionName,
+            rule.EffectiveScope,
+            rule.ScopeId,
+            rule.ExpiresAt,
+            rule.CreatedBy,
+            rule.Id))
+        .ToList();
+    return Results.Ok(new { rules, count = rules.Count });
+});
+
+app.MapDelete("/api/approval-rules/mine/{id:long}", async (long id, HttpContext context) =>
+{
+    if (state.RuleRepository is null)
+    {
+        return Results.BadRequest(new { error = "数据库未启用，无法自助撤销规则。" });
+    }
+
+    ApprovalRuleEntity? entity = await state.RuleRepository.GetByIdAsync(id).ConfigureAwait(false);
+    if (entity is null)
+    {
+        return Results.NotFound(new { error = "审批规则不存在。" });
+    }
+
+    string scope = ApprovalScopes.Normalize(entity.ScopeKind);
+    AuthActor actor = ActorFor(context);
+    bool admin = HasPermission(context, "approval.rules");
+    if (!admin &&
+        (scope == ApprovalScopes.Global ||
+         !string.Equals(entity.CreatedBy, actor.Name, StringComparison.OrdinalIgnoreCase)))
+    {
+        return Results.Json(
+            new { error = "只能撤销自己创建的会话/档案规则；全局规则需要 approval.rules 权限。" },
+            statusCode: 403);
+    }
+
+    bool removed = await state.RemoveRuleByIdAsync(id).ConfigureAwait(false);
+    if (removed)
+    {
+        await auth.RecordAuditAsync(
+            "approval",
+            "rule.revoke.self",
+            actor,
+            "approval_rule",
+            id.ToString(),
+            $"scope={scope}; scopeId={entity.ScopeId}; tool={entity.ToolPattern}").ConfigureAwait(false);
+    }
+
+    return removed
+        ? Results.Ok(new { removed = true, id })
+        : Results.NotFound(new { error = "审批规则不存在。" });
+});
+
 app.MapGet("/api/approval-rules", (HttpContext context) =>
 {
     // 规则列表包含 global/agent 作用域，属于审批管理能力，避免普通用户查看或推断他人放行范围。
@@ -1682,6 +1746,64 @@ app.MapPost("/api/background-tasks/{taskId}/cancel", async (string taskId, HttpC
     return Results.Ok(new { cancelled = cancelled is not null, task = cancelled });
 });
 
+// 显式重试：仅终态任务可重试；重复点击/运行中返回 409，任务由任意实例的调度器原子认领。
+app.MapPost("/api/background-tasks/{taskId}/retry", async (
+    string taskId,
+    HttpContext context,
+    CancellationToken cancellationToken) =>
+{
+    if (state.BackgroundAgents is null)
+    {
+        return Results.NotFound(new { error = "后台智能体未启用。" });
+    }
+
+    BackgroundTaskInfo? task = await state.BackgroundAgents
+        .GetAsync(taskId, cancellationToken).ConfigureAwait(false);
+    if (task is null)
+    {
+        return Results.NotFound(new { error = "后台任务不存在。" });
+    }
+
+    bool allowed = await CanAccessBackgroundTaskAsync(context, state, task, cancellationToken).ConfigureAwait(false);
+    if (!allowed)
+    {
+        return Results.Json(new { error = "无权操作其他用户的后台任务。" }, statusCode: 403);
+    }
+
+    BackgroundRequeueOutcome outcome = await state.BackgroundAgents
+        .RetryAsync(taskId, cancellationToken).ConfigureAwait(false);
+    if (!outcome.Requeued)
+    {
+        if (!outcome.Found)
+        {
+            return Results.NotFound(new { error = "后台任务不存在。" });
+        }
+
+        return Results.Conflict(new
+        {
+            error = outcome.Status is "queued" or "running"
+                ? "任务正在排队或运行中，无需重复重试。"
+                : $"当前状态不可重试：{outcome.Status}（仅 interrupted/failed/timedout/cancelled 可重试）。",
+            code = "background_task_not_retryable",
+            status = outcome.Status,
+        });
+    }
+
+    await auth.RecordAuditAsync(
+        "background",
+        "task.retry",
+        ActorFor(context),
+        "background_task",
+        taskId,
+        $"ownerSession={task.OwnerSessionId}; agent={task.AgentId}").ConfigureAwait(false);
+    return Results.Ok(new
+    {
+        retried = true,
+        task = state.BackgroundAgents.Get(taskId),
+        message = "任务已重新入队，将由任意可用实例认领执行。",
+    });
+});
+
 app.MapGet("/api/skills/{name}", async (string name, string? agent, CancellationToken cancellationToken) =>
 {
     AgentSkill? skill = await state.FindSkillEntityAsync(name, agent, cancellationToken).ConfigureAwait(false);
@@ -1836,6 +1958,7 @@ try
     app.Lifetime.ApplicationStarted.Register(() =>
     {
         _ = WatchExternalConfigAsync(state, database, logger, configWatchCts.Token);
+        _ = RunRetentionLoopAsync(state, logger, configWatchCts.Token);
     });
 
     await app.RunAsync();
@@ -2198,8 +2321,46 @@ static async Task<bool> CanAccessBackgroundTaskAsync(
 /// 多实例配置轮询：数据库中的配置版本变化（其他实例保存过配置）且本实例没有运行中会话时，
 /// 重新加载并应用配置；失败保留旧运行时，同一版本 30 秒内不重复尝试，避免日志刷屏。
 /// </summary>
-static async Task WatchExternalConfigAsync(
+/// <summary>
+/// 保留清理调度：启动后延迟 30s 执行一次（可配），之后按 intervalHours 周期运行。
+/// 跨实例由 retention 租约串行；intervalHours=0 时只保留手动入口。
+/// </summary>
+static async Task RunRetentionLoopAsync(
     WebHostState state,
+    IHarnessLogger logger,
+    CancellationToken cancellationToken)
+{
+    try
+    {
+        if (state.Config.Retention.RunOnStartup)
+        {
+            await Task.Delay(TimeSpan.FromSeconds(30), cancellationToken).ConfigureAwait(false);
+            await state.Retention.RunAsync(manual: false, cancellationToken).ConfigureAwait(false);
+        }
+
+        int hours = state.Config.Retention.IntervalHours;
+        if (hours <= 0)
+        {
+            return;
+        }
+
+        while (!cancellationToken.IsCancellationRequested)
+        {
+            await Task.Delay(TimeSpan.FromHours(hours), cancellationToken).ConfigureAwait(false);
+            await state.Retention.RunAsync(manual: false, cancellationToken).ConfigureAwait(false);
+        }
+    }
+    catch (OperationCanceledException)
+    {
+        // 停机正常退出。
+    }
+    catch (Exception ex)
+    {
+        logger.Warn("retention", "保留清理调度异常：" + ex.Message);
+    }
+}
+
+static async Task WatchExternalConfigAsync(    WebHostState state,
     HarnessDatabase? database,
     IHarnessLogger logger,
     CancellationToken cancellationToken)
@@ -2235,6 +2396,12 @@ static async Task WatchExternalConfigAsync(
         long databaseVersion = 0;
         try
         {
+            // 本实例保存过但当时有运行中会话的配置：空闲后优先应用（不等其他实例版本变化）。
+            if (await state.TryApplyPendingReloadAsync(cancellationToken).ConfigureAwait(false))
+            {
+                logger.Info("config", "挂起配置已自动应用（运行中会话已结束）。");
+            }
+
             databaseVersion = await database.GetConfigVersionAsync().ConfigureAwait(false);
             if (databaseVersion <= state.ConfigVersion)
             {

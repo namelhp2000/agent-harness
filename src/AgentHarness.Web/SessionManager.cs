@@ -201,6 +201,9 @@ public sealed class SessionManager : IAsyncDisposable
     /// <summary>是否有会话正在运行（用于安全地重载配置）。</summary>
     public bool AnyRunning => this._entries.Values.Any(entry => entry.IsRunning);
 
+    /// <summary>当前运行中的会话数（用于配置挂起提示）。</summary>
+    public int RunningCount => this._entries.Values.Count(entry => entry.IsRunning);
+
     public static string NewId() => Guid.NewGuid().ToString("N")[..12];
 
     public async Task<SessionEntry?> FindAsync(string sessionId, CancellationToken cancellationToken)

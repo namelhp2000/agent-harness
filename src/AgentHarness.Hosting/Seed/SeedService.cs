@@ -31,6 +31,8 @@ public sealed class SeedService
     private readonly HarnessConfig _config;
     private readonly string _repoRoot;
     private readonly IHarnessLogger _logger;
+    private readonly StartupLockRepository _locks;
+    private readonly string _lockOwner;
 
     public SeedService(HarnessDatabase database, HarnessConfig config, string repoRoot, IHarnessLogger? logger = null)
     {
@@ -38,6 +40,10 @@ public sealed class SeedService
         this._config = config;
         this._repoRoot = repoRoot;
         this._logger = logger ?? new ConsoleHarnessLogger();
+        this._locks = new StartupLockRepository(database);
+        this._lockOwner = Environment.GetEnvironmentVariable("HARNESS_INSTANCE_ID") is { Length: > 0 } instance
+            ? instance
+            : $"{Environment.MachineName}-{Environment.ProcessId}";
     }
 
     public static async Task<SeedReport> RunAsync(
@@ -76,6 +82,75 @@ public sealed class SeedService
             return report;
         }
 
+        if (!await this.TryAcquireLockAsync(cancellationToken).ConfigureAwait(false))
+        {
+            report.Executed = false;
+            report.SkippedReason = "seed.lock.busy：另一实例正在执行启动种子";
+            report.CompletedAt = DateTimeOffset.UtcNow;
+            this._logger.Warn(
+                "seed",
+                $"未获取到启动种子锁（key=seed.startup，owner={this._lockOwner}），本实例跳过种子，等待下一实例完成。");
+            return report;
+        }
+
+        try
+        {
+            return await this.RunLockedAsync(report, effective, profile, cancellationToken).ConfigureAwait(false);
+        }
+        finally
+        {
+            await this._locks.ReleaseAsync("seed.startup", this._lockOwner, CancellationToken.None)
+                .ConfigureAwait(false);
+        }
+    }
+
+    /// <summary>
+    /// 获取跨实例启动种子租约：等待 lockWaitSeconds，超时返回 false（跳过而不是并发播种）。
+    /// 租约 10 分钟，进程崩溃后到期可被其他实例抢占。
+    /// </summary>
+    private async Task<bool> TryAcquireLockAsync(CancellationToken cancellationToken)
+    {
+        DateTimeOffset deadline = DateTimeOffset.UtcNow.AddSeconds(Math.Max(0, this._config.Seed.LockWaitSeconds));
+        bool waiting = false;
+        while (true)
+        {
+            if (await this._locks
+                    .TryAcquireAsync("seed.startup", this._lockOwner, TimeSpan.FromMinutes(10), cancellationToken)
+                    .ConfigureAwait(false))
+            {
+                if (waiting)
+                {
+                    HarnessMetrics.Count("seed.lock.acquired.afterWait");
+                }
+
+                return true;
+            }
+
+            if (DateTimeOffset.UtcNow >= deadline)
+            {
+                HarnessMetrics.Count("seed.lock.timeout");
+                return false;
+            }
+
+            if (!waiting)
+            {
+                waiting = true;
+                HarnessMetrics.Count("seed.lock.wait");
+                this._logger.Warn(
+                    "seed",
+                    $"另一实例正在执行启动种子，本实例最多等待 {this._config.Seed.LockWaitSeconds}s。");
+            }
+
+            await Task.Delay(300, cancellationToken).ConfigureAwait(false);
+        }
+    }
+
+    private async Task<SeedReport> RunLockedAsync(
+        SeedReport report,
+        SeedMode effective,
+        string profile,
+        CancellationToken cancellationToken)
+    {
         IReadOnlyList<CodeSeedDescriptor> seeds;
         try
         {

@@ -45,6 +45,9 @@ internal sealed record CliArguments
     /// <summary>--reset-admin-password：重置内置管理员密码后退出。</summary>
     public bool ResetAdminPassword { get; init; }
 
+    /// <summary>--emit-sqlserver-schema &lt;path&gt;：从实体注解生成 SQL Server 静态 DDL 快照后退出。</summary>
+    public string? EmitSqlServerSchema { get; init; }
+
     public static CliArguments Parse(string[] args)
     {
         string? configPath = null;
@@ -61,6 +64,7 @@ internal sealed record CliArguments
         bool seed = false;
         bool seedForce = false;
         bool resetAdminPassword = false;
+        string? emitSqlServerSchema = null;
 
         for (int i = 0; i < args.Length; i++)
         {
@@ -92,6 +96,9 @@ internal sealed record CliArguments
                     break;
                 case "--reset-admin-password":
                     resetAdminPassword = true;
+                    break;
+                case "--emit-sqlserver-schema":
+                    emitSqlServerSchema = RequireValue(args, ref i);
                     break;
                 case "--list-agents":
                     listAgents = true;
@@ -134,6 +141,7 @@ internal sealed record CliArguments
             Seed = seed,
             SeedForce = seedForce,
             ResetAdminPassword = resetAdminPassword,
+            EmitSqlServerSchema = emitSqlServerSchema,
         };
     }
 
@@ -176,6 +184,11 @@ internal static class Program
         if (cli.SelfTest)
         {
             return await SelfTestRunner.RunAsync(repoRoot, logger).ConfigureAwait(false);
+        }
+
+        if (!string.IsNullOrWhiteSpace(cli.EmitSqlServerSchema))
+        {
+            return SqlServerSchemaEmitter.Emit(repoRoot, cli.EmitSqlServerSchema);
         }
 
         HarnessConfig config;

@@ -711,8 +711,20 @@ export interface MutationResult {
   ok: boolean
   saved: boolean
   applied: boolean
+  queued?: boolean
   message?: string | null
   entity?: unknown
+}
+
+export interface MyApprovalRule {
+  tool?: string | null
+  category?: string | null
+  decision: string
+  scope: string
+  scopeId?: string | null
+  expiresAt?: string | null
+  createdBy?: string | null
+  id: number
 }
 
 export interface AuthUser {

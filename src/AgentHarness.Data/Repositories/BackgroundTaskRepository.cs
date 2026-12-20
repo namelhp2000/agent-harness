@@ -22,6 +22,17 @@ public sealed class BackgroundTaskRepository : IBackgroundTaskStore
         return rows.Select(ToInfo).ToList();
     }
 
+    public async Task<BackgroundTaskInfo?> GetAsync(string id, CancellationToken cancellationToken = default)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        using SqlSugarClient db = this._database.CreateIsolatedClient();
+        BackgroundTaskEntity? row = await db.Queryable<BackgroundTaskEntity>()
+            .Where(item => item.Id == id)
+            .FirstAsync()
+            .ConfigureAwait(false);
+        return row is null ? null : ToInfo(row);
+    }
+
     public async Task SaveAsync(BackgroundTaskInfo info, CancellationToken cancellationToken = default)
     {
         cancellationToken.ThrowIfCancellationRequested();
@@ -199,6 +210,59 @@ public sealed class BackgroundTaskRepository : IBackgroundTaskStore
             .ConfigureAwait(false);
         return rows > 0;
     }
+
+    /// <summary>
+    /// 显式重试：仅当任务处于终态且无租约时改回 queued；条件 UPDATE 保证并发/重复点击只成功一次。
+    /// 不改变 Attempt，认领时再由 TryClaimAsync +1，保持“每次执行至多一次”的语义。
+    /// </summary>
+    public async Task<BackgroundRequeueOutcome> TryRequeueAsync(
+        string id,
+        DateTimeOffset now,
+        CancellationToken cancellationToken = default)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        using SqlSugarClient db = this._database.CreateIsolatedClient();
+        BackgroundTaskEntity? row = await db.Queryable<BackgroundTaskEntity>()
+            .Where(item => item.Id == id)
+            .FirstAsync()
+            .ConfigureAwait(false);
+        if (row is null)
+        {
+            return new BackgroundRequeueOutcome(false, false, null);
+        }
+
+        string status = row.Status ?? string.Empty;
+        if (!IsRetryableStatus(status) || row.LeaseUntil is { } lease && lease > DateTime.UtcNow)
+        {
+            return new BackgroundRequeueOutcome(false, true, status);
+        }
+
+        DateTime utcNow = now.UtcDateTime;
+        int rows = await DbRetry.ExecuteAsync(
+                () => db.Updateable<BackgroundTaskEntity>()
+                    .SetColumns(item => new BackgroundTaskEntity
+                    {
+                        Status = "queued",
+                        Error = null,
+                        Result = null,
+                        ChildSessionId = null,
+                        CompletedAt = null,
+                        LeaseOwner = null,
+                        LeaseUntil = null,
+                        HeartbeatAt = null,
+                        UpdatedAt = utcNow,
+                    })
+                    .Where(item => item.Id == id && item.Status == status)
+                    .ExecuteCommandAsync(),
+                "background.retry")
+            .ConfigureAwait(false);
+        return rows > 0
+            ? new BackgroundRequeueOutcome(true, true, "queued")
+            : new BackgroundRequeueOutcome(false, true, status);
+    }
+
+    private static bool IsRetryableStatus(string status)
+        => status is "interrupted" or "failed" or "timedout" or "cancelled";
 
     public async Task DeleteAsync(string id, CancellationToken cancellationToken = default)
     {

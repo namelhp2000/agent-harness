@@ -2203,3 +2203,68 @@ sequenceDiagram
 - 文件快照/检查点/日志目录默认同机共享，多机部署需独立目录或对象存储。
 - 所有新增列/表可保留，回退对应中间件或条件更新即可恢复旧行为；详见
   [multi-instance-write-analysis.md](./multi-instance-write-analysis.md) 第 10.4 节。
+
+## 41. 核心缺口收口：启动租约、热重载排队、后台重试与保留清理（2026-12-20，schema v24）
+
+> 台账 [core-gap-register-v2.md](./core-gap-register-v2.md)；
+> 五轮 [core-gap-five-round-report.md](./core-gap-five-round-report.md)（38/38）。
+
+### 41.1 启动种子租约（`ah_startup_locks`）
+
+多实例冷启动时，种子与 schema 迁移不再并发执行：
+
+1. 表结构：`Key` 主键、`Owner`、`ExpiresAt`/`UpdatedAt`（Unix 毫秒，避免 SQLite 时区解释差异）。
+2. 获取：先条件 `UPDATE ... WHERE Key=? AND ExpiresAt < now` 抢占过期锁；失败则 `INSERT`；
+   主键冲突说明其他实例持有，返回等待。
+3. `SeedService` 等待 `seed.lockWaitSeconds`（默认 60s），超时跳过并记录
+   `seed.lock.timeout`；租约 10 分钟，进程崩溃后可被下一实例抢占。
+4. 附带修复：`HarnessDatabase.SetMeta` 改为 UPDATE→INSERT→冲突再 UPDATE，消除并发
+   初始化时 `ah_meta.Key` 唯一约束导致的启动失败。
+
+### 41.2 配置热重载挂起队列
+
+- `WebHostState.ApplyConfigAndReloadAsync` 在存在运行中会话/后台任务时不再抛业务失败，
+  而是保存最新配置到 `_pendingConfig` 并记录 `PendingReloadInfo`，抛
+  `ConfigReloadPendingException`。
+- `ConfigReloadService` 捕获该异常返回 `queued=true`；管理端统一返回 200，前端显示
+  “配置已保存，等待应用”，不再把可解释的排队当成 400 失败。
+- 跨实例配置轮询循环每轮先调用 `TryApplyPendingReloadAsync`：空闲时应用，成功后清理挂起；
+  失败保留旧运行时并下一轮重试。
+- 新增 `GET /api/admin/config/pending` 与 `pendingReload` 指标。
+
+### 41.3 后台任务显式重试
+
+- `IBackgroundTaskStore.TryRequeueAsync`：读取状态，仅 `interrupted/failed/timedout/cancelled`
+  且无有效租约时执行条件 `UPDATE ... SET status='queued' WHERE Id=? AND Status=?`；
+  并发/重复点击只有一次成功。
+- 不修改 `Attempt`，由 `TryClaimAsync` 在认领时 +1，保持“每次 Attempt 至多执行一次”。
+- `POST /api/background-tasks/{id}/retry` 返回 200/404/409；前端任务详情新增“重试任务”。
+
+### 41.4 共享目录自检与实例日志隔离
+
+- 启动写 `.harness/storage-probe/<instanceId>.json`，并对检查点、spill、实例日志目录做
+  “建目录 → 写探针 → 删除”自检；读取其他实例探针判断跨实例可见性。
+- 任一目录不可写或不可见：WARN，并在 `/api/admin/multi-instance` 的 `storage` 暴露
+  `ok/checks`，避免静默失败。
+- 实例日志目录为 `.harness/logs/<instanceId>/`；数据库日志中心仍为共享（按实例字段区分）。
+
+### 41.5 保留清理（`retention`）
+
+- 配置：`sessionEventDays=180`、`maxSessionEvents=500000`、`branchPerSession=50`、
+  `checkpointDays=30`、`intervalHours=6`、`minActiveDays=7`。
+- 事件/快照按会话整段删除，保证单会话 Seq 连续；总量超限时按最旧会话整段删除；
+  分支每会话保留最近 N 个；检查点只清理已删除/长期不活跃会话目录。
+- 有运行中会话时跳过；跨实例用 `retention` 启动租约串行；`GET/POST /api/admin/retention[/run]`。
+
+### 41.6 管理端与可观测性
+
+- `/api/admin/multi-instance` 新增 `pendingReload` 与 `storage`。
+- 计数器：`seed.lock.wait/acquired.afterWait/timeout`、`config.reload.queued/pending.applied`、
+  `background.retry`、`retention.*`。
+- 个人中心新增“我的审批规则”，普通用户可撤销自己创建的 session/agent 规则；global 仍需
+  `approval.rules`。
+
+### 41.7 边界
+
+- SQLite 单写者、后台至多一次、多机共享存储、PostgreSQL/MySQL 未实测等限制不变；
+  详见五轮报告第 7-8 节。

@@ -688,3 +688,51 @@ python3 scripts/e2e_full_chain.py --base http://localhost:5170
 - SQLite 仍是单写者；本次证明正确性/恢复性，不证明吞吐线性扩展。
 - PostgreSQL 环境无法安装（apt 镜像网络不可达），代码保持数据库无关但未做真实服务端验证。
 - 后台任务至多一次、多实例首次种子、文件快照目录仍是已知限制，详见五轮报告第 9 节。
+
+## 26. 核心缺口合并与修复（2026-12-20，schema v24）
+
+> 起点 `main@cf2768a`；台账 [core-gap-register-v2.md](core-gap-register-v2.md)；
+> 五轮 [core-gap-five-round-report.md](core-gap-five-round-report.md)（38/38）。
+
+### 26.1 台账复核结论
+
+合并 8 份文档后共 33 项：本轮开始时未修复 5 项、部分修复 2 项、已修复待抽查 15 项、
+设计取舍 5 项、环境阻塞 6 项。逐项对照当前代码与运行态，未发现“文档已修但代码缺失”的虚报；
+相反发现两处文档未记录的新问题：
+
+1. 并发启动时 `HarnessDatabase.SetMeta` 的 check-then-insert 会触发 `ah_meta.Key` 唯一约束，
+   导致其中一个实例启动失败；
+2. 启动锁若用 `DateTime` 存 SQLite，跨时区读回可能被解释为本地时间，导致锁“立即过期”。
+
+两处均已修复：`SetMeta` 改为 UPDATE→INSERT→冲突再 UPDATE；启动锁改用 Unix 毫秒 `long`。
+
+### 26.2 修复项
+
+| 编号 | 改动 | 关键点 |
+| --- | --- | --- |
+| S01 | 启动种子数据库租约 | `ah_startup_locks`；条件 UPDATE 抢占过期锁 + INSERT 竞争；等待 `seed.lockWaitSeconds` 后跳过；租约 10 分钟 |
+| S02 | 配置热重载挂起队列 | 运行中保存返回 200 `queued=true`；后台 5s 轮询空闲自动应用；`/api/admin/config/pending`；前端待应用横幅 |
+| S03 | 后台任务显式重试 | `POST /api/background-tasks/{id}/retry`；终态条件回队、Attempt+1；重复/租约冲突 409；前端“重试任务” |
+| S04 | 共享目录启动自检 | checkpoints/spill/实例日志探针；跨实例可见性；WARN + `storage` 指标；实例日志目录隔离 |
+| S05 | 保留/配额清理 | 事件按天整段、总量按最旧会话、分支每会话上限、检查点按天；`retention` 租约；手动/定时入口 |
+| S06 | SQL Server DDL 重新生成 | CLI `--emit-sqlserver-schema`，35 表/35 主键/128 默认值/66 索引/404 描述 |
+| S07 | 审批规则自助撤销 | `/api/approval-rules/mine` 列表/删除；仅本人 session/agent 规则，global 仍需 `approval.rules`；个人中心 UI |
+
+### 26.3 五轮数据
+
+| 轮次 | 结果 | 关键证据 |
+| --- | --- | --- |
+| R1 | 12/12 | schema v24、35 表、存储自检、重试 200/409、审批撤销、DDL 35 表 |
+| R2 | 8/8 | 并发冷启动无重复；持锁 40s 时 wait=1；运行中保存 `queued=true`，结束后/取消后自动应用 |
+| R3 | 10/10 | 跨实例重试 Attempt=2；租约 409/回收后 200；A 检查点 B 可读；分支 55→50，旧事件清零，近期保留 |
+| R4 | 5/5 | 外部锁 3s 6/6；kill B 重启；租约回收；挂起配置跨重启应用；integrity 全 0 |
+| R5 | 3/3 | 登录/对话/配置/通知/日志；主题三态持久化；320/390/1024/1440 无溢出 |
+
+构建 0 警告 0 错误；单测 117/117；前端构建通过。
+
+### 26.4 仍存限制
+
+- SQLite 单写者不变；本轮证明正确性与可恢复性，不证明写吞吐扩展。
+- 后台重试是显式的新 Attempt，不自动重跑；进程被杀时 running 仍先标记 interrupted。
+- 保留清理默认保守（180 天事件、50 分支/会话、30 天检查点、7 天近期保护），需按业务调整。
+- 共享目录只验证同机可见；跨机 NFS/对象存储、PostgreSQL/MySQL、真实厂商模型仍为环境阻塞。

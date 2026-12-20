@@ -5608,3 +5608,41 @@ python3 scripts/e2e_harness_v3.py --round 1|2|3
 - 证据：`evidence/multi-instance-five-rounds/`（rounds.json、instance-a/b.log、12 张截图）。
 - 未验证：PostgreSQL/MySQL 真实服务端（apt 镜像网络不可达）、真实厂商模型、多机文件共享。
 - 详见 `docs/multi-instance-write-analysis.md`、`docs/multi-instance-five-round-report.md`。
+
+## 11. 核心缺口修复五轮（2026-12-20，schema v24）
+
+起点 `main@cf2768a`。台账 `docs/core-gap-register-v2.md`；五轮 `docs/core-gap-five-round-report.md`。
+
+### 11.1 构建与单测
+
+| 项 | 结果 |
+| --- | --- |
+| `dotnet build AgentHarness.sln -warnaserror` | 0 警告 0 错误 |
+| `dotnet test tests/AgentHarness.Core.Tests` | 117/117 |
+| `npm run build`（frontend） | 通过 |
+| `dotnet run --project src/AgentHarness.Cli -- --emit-sqlserver-schema` | 35 表 / 35 主键 / 128 默认值 / 66 索引 / 404 描述 |
+
+### 11.2 五轮（真实双实例 5170/5171 + HTTP + Playwright）
+
+| 轮次 | 结果 | 关键断言 |
+| --- | --- | --- |
+| R1 | 12/12 | schema v24、35 表；存储自检 ok；后台重试 200 后 completed/Attempt=2，重复 409；审批自助列出/撤销；DDL 35 表 |
+| R2 | 8/8 | 并发冷启动 admin=1/菜单=91；人为持锁 40s 时 `seed.lock.wait=1`；运行中保存 200 `queued=true`，结束/取消后自动应用 |
+| R3 | 10/10 | 跨实例重试 Attempt=2；租约冲突 409、回收后 200；A 检查点 B 可读；旧事件清零、近期 5 条保留、分支 55→50；回放 200 |
+| R4 | 5/5 | 外部写锁 3s 下 6/6 成功；kill B 重启；租约回收 Attempt=1；挂起配置跨重启应用；integrity 全 0 |
+| R5 | 3/3 | 登录/对话/配置/409 提示/通知/日志/多实例卡片；主题三态持久化；320/390/1024/1440 无横向溢出 |
+
+证据：`evidence/core-gap-five-rounds-20261220-134110/`（`rounds.json`、`logs/instance-*.log`、17 张截图）。
+
+### 11.3 本轮发现并修复的回归
+
+| 问题 | 表现 | 修复 |
+| --- | --- | --- |
+| 并发初始化 meta 竞争 | 双实例冷启动其中一个报 `UNIQUE constraint failed: ah_meta.Key` | `SetMeta` UPDATE→INSERT→冲突再 UPDATE |
+| 启动锁时间类型 | SQLite 读回 DateTime 受时区影响，锁被误判过期 | `ExpiresAt/UpdatedAt` 改为 Unix 毫秒 `long` |
+| 保留清理类型转换 | `Select((DateTimeOffset?)UpdatedAt)` 抛 Invalid cast | 改为实体物化后读属性 |
+
+### 11.4 未验证/环境阻塞
+
+真实厂商模型、PostgreSQL/MySQL、容器/OS 隔离、真实手机、第三方远程 MCP 企业凭据、
+多机共享存储仍未具备，未计为通过。

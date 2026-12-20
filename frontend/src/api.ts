@@ -3,7 +3,7 @@ import type {
   AdminUser, AgentProfile, AgentSkillBinding, AuthAuditEntry, AuthLoginSession, AuthMe, AuthSession, BackgroundTask,
   AdminSandbox,
   MenuCatalogResponse,
-  MenuNode, Meta, MutationResult, McpTestResult, McpImportPreview, ModelTestResult, NotificationItem, NotificationPage, AnnouncementInput, PermissionDef, RolePreview,
+  MenuNode, Meta, MutationResult, MyApprovalRule, McpTestResult, McpImportPreview, ModelTestResult, NotificationItem, NotificationPage, AnnouncementInput, PermissionDef, RolePreview,
   SessionDetail, SessionSummary, SessionBranch, SkillBindingMigration,
   SkillCatalogItem, SlashCommand,
   SkillConflict, SkillDetail, SkillFileContent, SkillIntegrationSource, SkillPreviewResult, SkillTreeNode,
@@ -369,6 +369,19 @@ export const api = {
   cancelBackgroundTask: (id: string) =>
     request<{ cancelled: boolean; task?: BackgroundTask | null }>(
       `/api/background-tasks/${encodeURIComponent(id)}/cancel`, { method: 'POST' }),
+  configPending: () =>
+    request<{
+      pending: boolean
+      reload?: { message: string; requestedAt: string; waitingRuns: number; configVersion: number } | null
+    }>('/api/admin/config/pending'),
+  myApprovalRules: () =>
+    request<{ rules: MyApprovalRule[]; count: number }>('/api/approval-rules/mine'),
+  revokeMyApprovalRule: (id: number) =>
+    request<{ removed: boolean; id: number }>(
+      `/api/approval-rules/mine/${id}`, { method: 'DELETE' }),
+  retryBackgroundTask: (id: string) =>
+    request<{ retried: boolean; task?: BackgroundTask | null; message?: string }>(
+      `/api/background-tasks/${encodeURIComponent(id)}/retry`, { method: 'POST' }),
 
   adminAgents: () => request<{
     enabled: boolean

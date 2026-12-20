@@ -722,6 +722,16 @@ public static class MultiInstanceEndpoints
                     idempotencyKeys = idempotency,
                     configVersion,
                 },
+                pendingReload = state.PendingReload,
+                storage = state.StorageReport is { } report
+                    ? new
+                    {
+                        ok = report.Ok,
+                        instance = report.InstanceId,
+                        at = report.At,
+                        checks = report.Checks,
+                    }
+                    : null,
                 counters = HarnessMetrics.CounterSnapshot(),
             });
         });

@@ -353,7 +353,8 @@ public sealed record AdminMutationResult(
     bool Saved,
     bool Applied,
     string? Message,
-    object? Entity);
+    object? Entity,
+    bool Queued = false);
 
 /// <summary>重新种子请求：confirm 必须为 true；force 还需要 confirmText=RESEED。</summary>
 public sealed record SeedRunRequest(string? Mode, bool? Confirm, string? ConfirmText, string? Profile);

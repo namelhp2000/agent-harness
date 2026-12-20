@@ -159,12 +159,21 @@ public interface IBackgroundAgentHost
 }
 
 /// <summary>
+/// 后台任务重试结果：Found=false 表示任务不存在；Requeued=false 且 Found=true 表示当前状态不可重试。
+/// </summary>
+public sealed record BackgroundRequeueOutcome(bool Requeued, bool Found, string? Status);
+
+/// <summary>
 /// 后台任务持久化：落库任务状态（排队/运行/完成/失败/中断），
 /// 进程重启后仍可查询；运行中的任务在启动时标记为 Interrupted。
 /// </summary>
 public interface IBackgroundTaskStore
 {
     Task<IReadOnlyList<BackgroundTaskInfo>> LoadAsync(CancellationToken cancellationToken = default);
+
+    /// <summary>按 ID 读取持久化任务（其他实例刚插入、本进程缓存尚未加载时使用）。</summary>
+    Task<BackgroundTaskInfo?> GetAsync(string id, CancellationToken cancellationToken = default)
+        => Task.FromResult<BackgroundTaskInfo?>(null);
 
     Task SaveAsync(BackgroundTaskInfo info, CancellationToken cancellationToken = default);
 
@@ -203,6 +212,16 @@ public interface IBackgroundTaskStore
         string reason,
         CancellationToken cancellationToken = default)
         => Task.FromResult(0);
+
+    /// <summary>
+    /// 显式重试：仅允许把终态（interrupted/failed/timedout/cancelled）任务原子地改回 queued，
+    /// 由调度器重新认领；同一任务重复点击只有第一次成功（条件 UPDATE）。
+    /// </summary>
+    Task<BackgroundRequeueOutcome> TryRequeueAsync(
+        string id,
+        DateTimeOffset now,
+        CancellationToken cancellationToken = default)
+        => Task.FromResult(new BackgroundRequeueOutcome(false, false, null));
 
     /// <summary>带租约条件的状态回写：非持有者写入返回 false，避免覆盖其他实例的任务。</summary>
     async Task<bool> UpdateLeasedAsync(
@@ -546,6 +565,72 @@ public sealed class BackgroundAgentManager : IBackgroundAgentHost, IAsyncDisposa
         }
 
         return Task.FromResult<BackgroundTaskInfo?>(state.Snapshot());
+    }
+
+    /// <summary>
+    /// 读取任务详情：优先本进程缓存，未命中时回源数据库（其他实例创建的任务）。
+    /// </summary>
+    public async Task<BackgroundTaskInfo?> GetAsync(string id, CancellationToken cancellationToken = default)
+    {
+        BackgroundTaskInfo? local = this.Get(id);
+        if (local is not null || this._store is null || string.IsNullOrWhiteSpace(id))
+        {
+            return local;
+        }
+
+        BackgroundTaskInfo? persisted = await this._store.GetAsync(id, cancellationToken).ConfigureAwait(false);
+        if (persisted is not null)
+        {
+            this._persisted[id] = persisted;
+        }
+
+        return persisted;
+    }
+
+    /// <summary>
+    /// 显式重试终态任务：原子改回 queued，由任意实例的调度器重新认领。
+    /// 重复点击、运行中/排队中的任务都返回不可重试，保证同一 Attempt 至多执行一次。
+    /// </summary>
+    public async Task<BackgroundRequeueOutcome> RetryAsync(string id, CancellationToken cancellationToken = default)
+    {
+        string key = id ?? string.Empty;
+        if (this._tasks.TryGetValue(key, out BackgroundTaskState? state) &&
+            state.Info.Status is BackgroundTaskStatus.Queued or BackgroundTaskStatus.Running)
+        {
+            return new BackgroundRequeueOutcome(false, true, state.Info.Status.ToString().ToLowerInvariant());
+        }
+
+        if (this._store is null)
+        {
+            return new BackgroundRequeueOutcome(
+                false,
+                this._persisted.ContainsKey(key),
+                "store_disabled");
+        }
+
+        BackgroundRequeueOutcome outcome = await this._store
+            .TryRequeueAsync(key, DateTimeOffset.UtcNow, cancellationToken)
+            .ConfigureAwait(false);
+        if (!outcome.Requeued)
+        {
+            return outcome;
+        }
+
+        if (this._persisted.TryGetValue(key, out BackgroundTaskInfo? persisted))
+        {
+            persisted.Status = BackgroundTaskStatus.Queued;
+            persisted.Error = null;
+            persisted.Result = null;
+            persisted.ChildSessionId = null;
+            persisted.CompletedAt = null;
+            persisted.LeaseOwner = null;
+            persisted.LeaseUntil = null;
+            persisted.HeartbeatAt = null;
+        }
+
+        HarnessMetrics.Count("background.retry");
+        this._logger.Info("background", $"后台任务 {key} 已重试入队（Attempt 将在认领时 +1）。");
+        return new BackgroundRequeueOutcome(true, true, "queued");
     }
 
     /// <summary>

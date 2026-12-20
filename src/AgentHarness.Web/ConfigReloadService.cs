@@ -49,6 +49,17 @@ public sealed class ConfigReloadService
             // 自增 Id 即全局版本号；这里不再做 ah_meta 读改写，避免少记版本。
             return new AdminMutationResult(true, true, true, message, entity ?? this.BuildRuntimeSummary());
         }
+        catch (ConfigReloadPendingException ex)
+        {
+            // 已保存但挂起：不是失败，返回 200 + queued=true，前端显示“待应用”。
+            return new AdminMutationResult(
+                true,
+                true,
+                false,
+                message + "；" + ex.Message,
+                entity,
+                Queued: true);
+        }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
             // 连接 MCP 失败可能是 Win32Exception/SocketException 等，不能只捕获 IO 异常，

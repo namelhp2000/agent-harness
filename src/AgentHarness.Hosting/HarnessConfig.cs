@@ -93,6 +93,9 @@ public sealed class HarnessConfig
     /// <summary>日志中心：异常/操作/登录日志的级别、保留天数、异步队列与脱敏策略。</summary>
     public LogSettings Logs { get; set; } = new();
 
+    /// <summary>会话事件/分支/检查点的保留与配额；默认保守（180 天、50 分支/会话）。</summary>
+    public RetentionSettings Retention { get; set; } = new();
+
     /// <summary>插件加载配置：程序集路径或目录扫描。</summary>
     public PluginsSettings Plugins { get; set; } = new();
 
@@ -243,6 +246,12 @@ public sealed class SeedSettings
 
     /// <summary>随机生成初始密码时的写入位置（相对仓库根；仅权限受限账号可读）。</summary>
     public string InitialPasswordFile { get; set; } = ".harness/initial-admin-password.txt";
+
+    /// <summary>
+    /// 多实例启动时等待种子锁的最长秒数：0 表示不等待（抢不到直接跳过），默认 60。
+    /// 等待期间每 300ms 重试；另一个实例完成后本实例通常会因 missing-only 无事可做。
+    /// </summary>
+    public int LockWaitSeconds { get; set; } = 60;
 
     public bool IsForce => string.Equals(this.Mode, "force", StringComparison.OrdinalIgnoreCase);
 
@@ -595,6 +604,33 @@ public sealed class SystemPromptSettings
 
     /// <summary>prompt cache key 前缀；为空时使用 harness-{agentName}。</summary>
     public string PromptCacheKeyPrefix { get; set; } = "";
+}
+
+/// <summary>会话事件/分支/检查点保留与配额（多实例下由租约保证同一时刻只有一个实例清理）。</summary>
+public sealed class RetentionSettings
+{
+    public bool Enabled { get; set; } = true;
+
+    /// <summary>会话事件/快照保留天数；超过且会话已不活跃时整段删除。</summary>
+    public int SessionEventDays { get; set; } = 180;
+
+    /// <summary>事件总量上限；超过时按最旧会话整段删除（不破坏单会话 Seq 连续性）。</summary>
+    public int MaxSessionEvents { get; set; } = 500_000;
+
+    /// <summary>每个会话保留的分支快照数量上限，超出删除最旧分支。</summary>
+    public int BranchPerSession { get; set; } = 50;
+
+    /// <summary>检查点目录保留天数；只清理已不活跃/已删除会话的目录。</summary>
+    public int CheckpointDays { get; set; } = 30;
+
+    /// <summary>清理周期（小时）；0 表示只允许手动触发。</summary>
+    public int IntervalHours { get; set; } = 6;
+
+    /// <summary>启动后是否执行一次清理（延迟 30s，避免与种子/装配争抢）。</summary>
+    public bool RunOnStartup { get; set; } = true;
+
+    /// <summary>近期活跃保护天数：更新在此窗口内的会话永不清理。</summary>
+    public int MinActiveDays { get; set; } = 7;
 }
 
 /// <summary>超长工具结果 spill 配置（受工作区约束，带单条/总量上限与过期清理）。</summary>
@@ -2136,6 +2172,11 @@ public static class ConfigValidator
             result.Errors.Add("seed.adminPasswordEnv 不能为空（默认 HARNESS_ADMIN_PASSWORD）。");
         }
 
+        if (config.Seed.LockWaitSeconds is < 0 or > 600)
+        {
+            result.Errors.Add("seed.lockWaitSeconds 需在 0-600 之间。");
+        }
+
         if (!string.IsNullOrWhiteSpace(config.Seed.AdminPassword))
         {
             List<string> policy = Security.PasswordHasher.Validate(config.Seed.AdminPassword, "admin");
@@ -2219,8 +2260,42 @@ public static class ConfigValidator
         ValidateHooks(config.Hooks, result);
         ValidateRepoMap(config.RepoMap, result);
         ValidateSessions(config.Sessions, result);
+        ValidateRetention(config.Retention, result);
 
         return result;
+    }
+
+    private static void ValidateRetention(RetentionSettings retention, ConfigValidationResult result)
+    {
+        if (retention.SessionEventDays is < 1 or > 3650)
+        {
+            result.Errors.Add("retention.sessionEventDays 需在 1-3650 之间。");
+        }
+
+        if (retention.MaxSessionEvents is < 1000 or > 50_000_000)
+        {
+            result.Errors.Add("retention.maxSessionEvents 需在 1000-50000000 之间。");
+        }
+
+        if (retention.BranchPerSession is < 1 or > 1000)
+        {
+            result.Errors.Add("retention.branchPerSession 需在 1-1000 之间。");
+        }
+
+        if (retention.CheckpointDays is < 1 or > 3650)
+        {
+            result.Errors.Add("retention.checkpointDays 需在 1-3650 之间。");
+        }
+
+        if (retention.IntervalHours is < 0 or > 720)
+        {
+            result.Errors.Add("retention.intervalHours 需在 0-720 之间。");
+        }
+
+        if (retention.MinActiveDays is < 1 or > 365)
+        {
+            result.Errors.Add("retention.minActiveDays 需在 1-365 之间。");
+        }
     }
 
     private static void ValidateLogs(LogSettings logs, ConfigValidationResult result)

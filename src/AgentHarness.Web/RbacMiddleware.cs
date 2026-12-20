@@ -478,6 +478,17 @@ public static class RbacMiddleware
             return Any("system.reload");
         }
 
+        // 待应用配置提示：配置页可见即可查看；清理入口沿用系统维护权限。
+        if (value.Equals("/api/admin/config/pending", StringComparison.OrdinalIgnoreCase))
+        {
+            return Any(ConfigViews);
+        }
+
+        if (value.StartsWith("/api/admin/retention", StringComparison.OrdinalIgnoreCase))
+        {
+            return Any("system.maintenance");
+        }
+
         if (value.StartsWith("/api/admin/metrics", StringComparison.OrdinalIgnoreCase) ||
             value.StartsWith("/api/admin/multi-instance", StringComparison.OrdinalIgnoreCase))
         {
@@ -534,6 +545,12 @@ public static class RbacMiddleware
         if (value.StartsWith("/api/approval-mode", StringComparison.OrdinalIgnoreCase))
         {
             return Any("approval.mode");
+        }
+
+        // 自己的审批规则：登录且可对话即可查看/撤销（global 在接口内仍要求 approval.rules）。
+        if (value.StartsWith("/api/approval-rules/mine", StringComparison.OrdinalIgnoreCase))
+        {
+            return Any("chat.use");
         }
 
         if (value.StartsWith("/api/approval-rules", StringComparison.OrdinalIgnoreCase))

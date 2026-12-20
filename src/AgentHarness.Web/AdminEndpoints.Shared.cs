@@ -103,6 +103,12 @@ public static partial class AdminApi
     internal static async Task<IResult> ApplyAndRespondAsync(WebHostState state, string message, object? entity)
     {
         AdminMutationResult result = await state.ConfigReload.ApplyEffectiveAsync(message, entity);
+        if (result.Queued)
+        {
+            // 运行中会话/后台任务导致挂起：200 + queued=true，避免前端把“已保存待应用”误判为失败。
+            return Results.Ok(result);
+        }
+
         return result.Applied
             ? Results.Ok(result)
             : Results.BadRequest(new
@@ -129,9 +135,19 @@ public static partial class AdminApi
         {
             result = await state.ConfigReload.ApplyEffectiveAsync(message, entity);
         }
+        catch (ConfigReloadPendingException ex)
+        {
+            // 挂起不是失败：不回滚数据库，直接返回“已保存待应用”。
+            result = new AdminMutationResult(true, true, false, message + "；" + ex.Message, entity, Queued: true);
+        }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
             result = new AdminMutationResult(true, true, false, message + "；" + ex.Message, entity);
+        }
+
+        if (result.Queued)
+        {
+            return Results.Ok(result);
         }
 
         if (result.Applied)

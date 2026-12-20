@@ -90,6 +90,7 @@ const database = ref<AdminDatabase | null>(null)
 const agents = ref<AdminAgent[]>([])
 /** 最近一次运行时应用结果：数据库已保存但运行期失败时必须在页面持续提示，而不是只弹一次 toast。 */
 const runtimeStatus = ref<{ applied: boolean; at?: string; error?: string | null } | null>(null)
+const pendingReload = ref<{ message: string; requestedAt: string; waitingRuns: number } | null>(null)
 const models = ref<AdminModel[]>([])
 const providers = ref<AdminModelProvider[]>([])
 const plugins = ref<AdminPlugins | null>(null)
@@ -1136,6 +1137,12 @@ async function loadAll() {
     }
     plugins.value = pluginRes.status === 'fulfilled' ? pluginRes.value : null
     database.value = dbRes.status === 'fulfilled' ? dbRes.value : null
+    try {
+      const pending = await api.configPending()
+      pendingReload.value = pending.pending ? (pending.reload ?? null) : null
+    } catch {
+      pendingReload.value = null
+    }
   } finally {
     loading.value = false
   }
@@ -1157,7 +1164,9 @@ function fail(error: unknown) {
 }
 
 function report(result: MutationResult, fallback: string) {
-  if (result.applied) ElMessage.success(result.message || fallback)
+  if (result.queued) {
+    ElMessage.info(result.message || '配置已保存，将在运行中会话结束后自动应用')
+  } else if (result.applied) ElMessage.success(result.message || fallback)
   else ElMessage.warning(result.message || '配置已保存，但运行期应用失败')
   emit('changed')
   loadAll()
@@ -2416,6 +2425,13 @@ function emptyDescription(kind: TabName) {
         v-if="!enabled[tab]" type="warning" :closable="false" show-icon
         title="数据库未启用，配置管理 API 只读；请先在 appsettings 中启用 database.enabled。"
         class="config-alert"
+      />
+
+      <el-alert
+        v-if="pendingReload"
+        type="info" :closable="false" show-icon class="config-alert"
+        title="配置已保存，等待应用"
+        :description="`${pendingReload.message} 保存时间：${new Date(pendingReload.requestedAt).toLocaleString()}；当前运行中会话：${pendingReload.waitingRuns}。空闲后自动应用，无需再次保存。`"
       />
 
       <div v-if="tab === 'agents'">

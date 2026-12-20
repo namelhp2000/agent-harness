@@ -24,7 +24,7 @@ public sealed record TransactionProbeResult(bool RolledBack, bool Committed, int
 /// </summary>
 public sealed class HarnessDatabase : IDisposable
 {
-    public const int SchemaVersion = 23;
+    public const int SchemaVersion = 24;
 
     private static readonly Regex PasswordPattern = new(
         @"(?i)\b(password|pwd)\s*=\s*[^;]*",
@@ -190,7 +190,8 @@ public sealed class HarnessDatabase : IDisposable
             typeof(ConfigChangeEntity),
             typeof(InstanceEntity),
             typeof(IdempotencyKeyEntity),
-            typeof(SessionLeaseEntity));
+            typeof(SessionLeaseEntity),
+            typeof(StartupLockEntity));
 
         // SQL Server：TEXT 为旧类型且不支持中文/默认值/索引，启动时统一升级为 nvarchar(max)。
         this.ApplySqlServerTextCompatibility();
@@ -303,6 +304,12 @@ public sealed class HarnessDatabase : IDisposable
         if (previousVersion < 23)
         {
             this.Log?.Invoke("数据库已升级到 schema v23：多实例配置版本/变更表/实例心跳/幂等键/后台任务租约已就绪。");
+        }
+
+        // v24：跨实例启动租约锁（首次种子、保留清理等低频独占任务）。
+        if (previousVersion < 24)
+        {
+            this.Log?.Invoke("数据库已升级到 schema v24：跨实例启动租约锁表已就绪。");
         }
 
         this.SetMeta("schema.version", SchemaVersion.ToString());
@@ -1048,13 +1055,21 @@ public sealed class HarnessDatabase : IDisposable
     public void SetMeta(string key, string? value)
     {
         MetaEntity entity = new() { Key = key, Value = value, UpdatedAt = DateTime.UtcNow };
-        if (this._db.Queryable<MetaEntity>().Any(m => m.Key == key))
+        // 先 UPDATE 再 INSERT：多实例同时启动时避免 check-then-insert 的唯一键竞争。
+        int updated = this._db.Updateable(entity).ExecuteCommand();
+        if (updated > 0)
         {
-            this._db.Updateable(entity).ExecuteCommand();
+            return;
         }
-        else
+
+        try
         {
             this._db.Insertable(entity).ExecuteCommand();
+        }
+        catch (Exception)
+        {
+            // 另一实例已插入同一 key：退化为更新，保持最后写入值。
+            this._db.Updateable(entity).ExecuteCommand();
         }
     }
 
@@ -1063,18 +1078,8 @@ public sealed class HarnessDatabase : IDisposable
 
     public async Task SetMarkerAsync(string key)
     {
-        if (await this.HasMarkerAsync(key).ConfigureAwait(false))
-        {
-            this.SetMeta(key, DateTime.UtcNow.ToString("O"));
-            return;
-        }
-
-        await this._db.Insertable(new MetaEntity
-        {
-            Key = key,
-            Value = DateTime.UtcNow.ToString("O"),
-            UpdatedAt = DateTime.UtcNow,
-        }).ExecuteCommandAsync().ConfigureAwait(false);
+        this.SetMeta(key, DateTime.UtcNow.ToString("O"));
+        await Task.CompletedTask.ConfigureAwait(false);
     }
 
     /// <summary>事务自检：先插入后回滚，再插入后提交，验证事务边界真实生效。</summary>
