@@ -2330,7 +2330,7 @@ sequenceDiagram
 - 事件命名空间：`team_run_*`、`team_agent_*`、`handoff`、`task_complete`、`tool_start/end`、
   `approval_required/decided`、`team_budget_warning`、`run_complete` 等；旧对话事件不变。
 - SSE：先按 `afterSeq` 回放持久化事件，再接实时 Hub；5s 心跳；终态退出；`id:` 为运行内 Seq。
-- 数据范围：拥有 `teams.run` 且 DataScope=all 可读全部运行；viewer 只读本人运行。
+- 数据范围：拥有 `teams.run` 且 DataScope=all 可读全部运行；viewer 只读本人运行（已确认，保持现状）。
 
 ### 42.6 权限、工具边界与审计
 

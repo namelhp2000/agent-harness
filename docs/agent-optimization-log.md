@@ -782,3 +782,4 @@ python3 scripts/e2e_full_chain.py --base http://localhost:5170
 
 群聊/辩论仅扩展点；嵌套团队工具未提供；跨实例逐 token delta 不广播；真实厂商模型、跨机共享库、
 小时级压力未验证。取舍与需用户决策项见设计文档第 12-13 节。
+运行可见范围已确认（保持现状）：viewer 只能查看本人发起的团队运行。
