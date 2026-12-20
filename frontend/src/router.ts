@@ -11,6 +11,15 @@ export interface RouteRecord {
   group: MenuNode | null
 }
 
+export interface HashLocation {
+  /** 去掉 query 与尾部斜杠的路径，用于匹配路由/页签 key。 */
+  path: string
+  /** 原始查询串（含 `?`），没有时为空串。 */
+  query: string
+  /** path + query，用于写回地址栏与页签恢复。 */
+  full: string
+}
+
 export function buildRoutes(): RouteRecord[] {
   const records: RouteRecord[] = []
   const walk = (nodes: MenuNode[], group: MenuNode | null) => {
@@ -26,27 +35,31 @@ export function buildRoutes(): RouteRecord[] {
   return records.sort((a, b) => a.page.sort - b.page.sort)
 }
 
+/**
+ * 解析地址栏 hash：`#/config/models?keyword=x` → `{ path: '/config/models', query: '?keyword=x' }`。
+ * 页签按 path 去重，query 变化只更新当前页签的 path，不新开页签。
+ */
+export function parseHash(hash: string): HashLocation {
+  const raw = (hash || '').replace(/^#/, '')
+  if (!raw || raw === '/') return { path: '', query: '', full: '' }
+  const index = raw.indexOf('?')
+  const pathPart = index >= 0 ? raw.slice(0, index) : raw
+  const query = index >= 0 ? raw.slice(index) : ''
+  const normalized = pathPart.startsWith('/') ? pathPart.replace(/\/+$/, '') : `/${pathPart}`.replace(/\/+$/, '')
+  return { path: normalized, query, full: `${normalized}${query}` }
+}
+
 export function normalizeHash(hash: string): string {
-  const value = (hash || '').replace(/^#/, '')
-  if (!value || value === '/') return ''
-  return value.startsWith('/') ? value.replace(/\/+$/, '') : `/${value}`
+  return parseHash(hash).path
 }
 
 export function resolveRoute(hash: string): RouteRecord | null {
   const path = normalizeHash(hash)
   const routes = buildRoutes()
-  const matched = routes.find((item) => item.path === path)
-  if (matched) return matched
-  return null
+  return routes.find((item) => item.path === path) || null
 }
 
-/** 登录后的默认落地页：菜单树中排序最靠前的页面（admin 为对话，只读账号可能是配置页）。 */
+/** 登录后的默认落地页：菜单树中排序最靠前的页面（admin 为工作台，只读账号可能是配置页）。 */
 export function firstRoute(): RouteRecord | null {
   return buildRoutes()[0] ?? null
-}
-
-/** 配置页签路由（/config/agents → agents），用于把页签纳入菜单权限。 */
-export function configTabOf(page: MenuNode | null): string {
-  if (!page || page.component !== 'config') return ''
-  return page.route?.split('/').filter(Boolean).pop() || ''
 }

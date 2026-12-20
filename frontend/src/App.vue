@@ -2,13 +2,17 @@
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import {
-  ArrowDown, Bell, ChatDotRound, Clock, Close, Coin, Collection, Connection, Cpu, Delete, Edit, Expand, Fold, Grid, MagicStick, Menu,
-  Monitor, Plus, QuestionFilled, Refresh, Search, SetUp, Setting, Tools, User, UserFilled, Warning,
+  ArrowDown, Bell, ChatDotRound, Clock, Close, Connection, Delete, Edit, Expand, Fold, Grid, MagicStick, Menu,
+  Plus, QuestionFilled, Refresh, Search, User, Warning,
 } from '@element-plus/icons-vue'
 import { api, ApiError, refreshAccessToken } from './api'
 import { ensureDicts } from './dicts'
 import { auth, can, canAny, logout } from './auth'
-import { buildRoutes, firstRoute, resolveRoute } from './router'
+import { iconOf } from './icons'
+import { buildRoutes, firstRoute, parseHash, resolveRoute, type RouteRecord } from './router'
+import {
+  clearTabs, loadTabs, moveTabTo, neighborKey, normalizeTabs, saveTabs, stepTab, tabOfRoute, type TabItem,
+} from './tabs'
 import { getToken } from './token'
 import type {
   AgentProfile, ApprovalRequest, BackgroundTask, ChatImage, ElicitationOption, ElicitationPrompt, ElicitationQuestion,
@@ -20,20 +24,10 @@ import ChatComposer from './components/ChatComposer.vue'
 import ToolTimeline from './components/ToolTimeline.vue'
 import VirtualTimeline from './components/VirtualTimeline.vue'
 import ChatRightPanel from './components/ChatRightPanel.vue'
-import ConfigCenter from './components/ConfigCenter.vue'
-import TeamCenter from './components/TeamCenter.vue'
-import DictAdmin from './components/DictAdmin.vue'
-import ParamAdmin from './components/ParamAdmin.vue'
-import UserAdmin from './components/UserAdmin.vue'
-import RoleAdmin from './components/RoleAdmin.vue'
-import MenuAdmin from './components/MenuAdmin.vue'
-import ProfileView from './components/ProfileView.vue'
-import SystemView from './components/SystemView.vue'
-import LogCenterView from './components/LogCenterView.vue'
-import HomeView from './components/HomeView.vue'
 import NotificationDrawer from './components/NotificationDrawer.vue'
-import NotificationAdmin from './components/NotificationAdmin.vue'
 import ThemeToggle from './components/ThemeToggle.vue'
+import TabBar from './components/TabBar.vue'
+import PageHost from './components/PageHost.vue'
 
 const agents = ref<AgentProfile[]>([])
 const currentAgent = ref('default')
@@ -45,7 +39,19 @@ const input = ref('')
 const injection = ref('')
 const running = ref(false)
 const models = ref<string[]>([])
-const routePath = ref('')
+/** 浏览器式页签：顺序即显示顺序，固定页签始终在前。 */
+const tabs = ref<TabItem[]>([])
+const activeKey = ref('')
+/** 已挂载过的页签（懒挂载）：只渲染访问过的页面，未打开的页面不发请求。 */
+const mountedKeys = ref<string[]>([])
+/** 刷新计数：变化时页面宿主任命新 key，实现“刷新当前页签”。 */
+const tabEpochs = ref<Record<string, number>>({})
+const pageAreaRef = ref<HTMLElement | null>(null)
+/** 每个页签的纵向滚动位置（共用一个 page-area 滚动容器）。 */
+const tabScroll = new Map<string, number>()
+/** 页签栏隐藏断点（单页模式）；与导航抽屉的 720px 断点解耦。 */
+const TAB_BAR_MIN_WIDTH = 768
+const tabsHidden = ref(typeof window !== 'undefined' && window.innerWidth < TAB_BAR_MIN_WIDTH)
 const approvalQueue = ref<ApprovalRequest[]>([])
 const elicitationQueue = ref<ElicitationPrompt[]>([])
 
@@ -267,11 +273,6 @@ const liveAnnouncement = computed(() => {
 
 const agentName = computed(() => meta.value?.agentName || currentAgent.value)
 
-const iconMap: Record<string, unknown> = {
-  ChatDotRound, Setting, Cpu, Coin, Tools, Connection, MagicStick, User, UserFilled, Monitor, Menu,
-  Collection, SetUp,
-}
-
 /** 菜单树（目录/页面，按钮不进入导航），完全由后端下发；visible=false 只在侧边栏隐藏，路由仍然有效。 */
 const navGroups = computed(() =>
   auth.menuTree
@@ -384,25 +385,32 @@ function onDocumentPointerDown(event: PointerEvent) {
 
 function onViewportResize() {
   viewportWidth.value = window.innerWidth
+  tabsHidden.value = window.innerWidth < TAB_BAR_MIN_WIDTH
   if (!isMobileViewport.value) menuDrawerOpen.value = false
   if (!railCollapsed.value) closeMenuFlyout()
   else if (flyoutCode.value) positionMenuFlyout()
 }
 
 const routes = computed(() => buildRoutes())
+const activeTab = computed(() => tabs.value.find((tab) => tab.key === activeKey.value) || null)
+/** 当前激活页签的稳定路由标识（不含 query）。 */
+const routePath = computed(() => activeTab.value?.key || '')
 const currentRoute = computed(() => routes.value.find((item) => item.path === routePath.value) || null)
 const currentPage = computed(() => currentRoute.value?.page || null)
-const configTab = computed(() => currentPage.value?.component === 'config'
-  ? currentPage.value.route?.split('/').filter(Boolean).pop() || ''
-  : '')
 const isChatPage = computed(() => currentPage.value
   ? currentPage.value.component === 'chat'
   : routes.value.length > 0)
 
-// 菜单/角色/用户授权变化后，后端下发的菜单树会更新；这里重新跑一次路由守卫，
-// 让侧边栏、路由表与当前页面立即按新权限生效（无权限页面自动回退）。
+/** 页面宿主需要的已挂载页签（排除对话页，对话页内联在 App 中常驻）。 */
+const hostTabs = computed(() => tabs.value.filter((tab) => mountedKeys.value.includes(tab.key)))
+
+// 菜单/角色/用户授权变化后，后端下发的菜单树会更新；这里先丢弃无权限页签，
+// 再重新跑一次路由守卫，让侧边栏、路由表与当前页面立即按新权限生效（无权限页面自动回退）。
 watch(() => auth.menuTree, () => {
-  if (auth.token) applyRoute()
+  if (!auth.token) return
+  pruneTabs()
+  syncTabMeta()
+  applyRoute()
 })
 
 // 手机抽屉在路由变化（含浏览器前进/后退）后自动关闭。
@@ -411,8 +419,74 @@ watch(routePath, () => {
   closeMenuFlyout()
 })
 
+// 页签切换：懒挂载 + 恢复各自滚动位置；对话页是常驻 DOM，滚动位置天然保留。
+watch(activeKey, async (next, previous) => {
+  if (next && !mountedKeys.value.includes(next)) mountedKeys.value = [...mountedKeys.value, next]
+  const element = pageAreaRef.value
+  if (element) {
+    if (previous) tabScroll.set(previous, element.scrollTop)
+    await nextTick()
+    element.scrollTop = tabScroll.get(next) || 0
+  }
+  // 对话页从隐藏恢复时，若原本跟随底部则重新贴底（隐藏期间 clientHeight 为 0）。
+  if (next === '/chat' && autoScroll.value) {
+    await nextTick()
+    await virtualRef.value?.scrollToBottom()
+  }
+})
+
+// 页签状态持久化：按用户隔离，登录后恢复、显式退出时清除。
+watch([tabs, activeKey], () => {
+  if (!auth.token) return
+  if (!auth.ready) return
+  saveTabs(userTag(), { tabs: tabs.value, activeKey: activeKey.value })
+}, { deep: true })
+
+function userTag() {
+  return auth.user?.username || 'anonymous'
+}
+
+/** 恢复上次的页签；权限过滤在 restoreTabs 内完成，无权限的页签直接丢弃。 */
+function restoreTabState() {
+  const state = loadTabs(userTag(), routes.value)
+  tabs.value = state.tabs
+  activeKey.value = state.activeKey
+  mountedKeys.value = state.activeKey && state.activeKey !== '/chat' ? [state.activeKey] : ['/chat']
+}
+
+/** 权限变化后丢弃不可访问的页签；当前页签被丢弃时回退到可用页。 */
+function pruneTabs() {
+  const allowed = new Set(routes.value.map((route) => route.path))
+  const next = tabs.value.filter((tab) => allowed.has(tab.key))
+  if (next.length === tabs.value.length) return
+  const activeRemoved = !allowed.has(activeKey.value)
+  tabs.value = next
+  mountedKeys.value = mountedKeys.value.filter((key) => allowed.has(key))
+  if (activeRemoved) activeKey.value = next[0]?.key || ''
+}
+
+/**
+ * 菜单被改名或换图标后，已打开页签的标题/图标同步为最新菜单定义，
+ * 避免页签停留在打开时的旧图标（权限过滤仍由 pruneTabs 负责）。
+ */
+function syncTabMeta() {
+  const byPath = new Map(routes.value.map((route) => [route.path, route]))
+  let changed = false
+  const next = tabs.value.map((tab) => {
+    const route = byPath.get(tab.key)
+    if (!route) return tab
+    const title = route.page.name
+    const icon = route.page.icon || ''
+    if (title === tab.title && icon === tab.icon) return tab
+    changed = true
+    return { ...tab, title, icon }
+  })
+  if (changed) tabs.value = next
+}
+
 onMounted(async () => {
   viewportWidth.value = window.innerWidth
+  tabsHidden.value = window.innerWidth < TAB_BAR_MIN_WIDTH
   window.addEventListener('hashchange', applyRoute)
   window.addEventListener('online', onOnline)
   window.addEventListener('offline', onOffline)
@@ -423,6 +497,7 @@ onMounted(async () => {
   document.addEventListener('pointerdown', onDocumentPointerDown)
   // 1024/1280 等较窄桌面默认收起会话栏，让正文保持接近 760-880px 的阅读宽度。
   sidebarCollapsed.value = window.innerWidth < 1100
+  restoreTabState()
   applyRoute()
   void refreshUnread()
   // 字典：登录后拉取一次启用中的类型/项，状态标签与树形选择复用同一份数据。
@@ -534,19 +609,29 @@ function openPanel(tab: 'tools' | 'capabilities' | 'stats' | 'session') {
   rightPanelOpen.value = true
 }
 
-/** Hash 路由守卫：路由表来自后端菜单树，未授权的路径不在表中，直接回退到第一个可见页面。 */
+/**
+ * Hash 路由守卫：路由表来自后端菜单树，未授权的路径不在表中。
+ * 命中路由时确保页签存在并激活；同一路径重复点击只激活、不新开页签。
+ */
 function applyRoute() {
   // 登出后组件已卸载，残留的 hashchange 监听不应再改写地址或弹权限提示。
   if (!auth.token) return
 
+  const parsed = parseHash(location.hash)
   const matched = resolveRoute(location.hash)
   if (!matched) {
-    const fallback = firstRoute()
-    if (!fallback) {
-      routePath.value = ''
+    // 无效/无权限地址：优先回到当前页签，其次第一个页签，最后菜单里的第一个页面。
+    const fallbackTab = activeTab.value || tabs.value[0] || null
+    if (fallbackTab) {
+      if (location.hash && location.hash !== '#/' && location.hash !== '#') {
+        ElMessage.warning('当前账号没有访问该页面的权限')
+      }
+      if (location.hash !== `#${fallbackTab.path}`) location.hash = `#${fallbackTab.path}`
+      else activateKey(fallbackTab.key)
       return
     }
-
+    const fallback = firstRoute()
+    if (!fallback) return
     if (location.hash && location.hash !== '#/' && location.hash !== '#') {
       ElMessage.warning('当前账号没有访问该页面的权限')
     }
@@ -554,7 +639,36 @@ function applyRoute() {
     return
   }
 
-  routePath.value = matched.path
+  ensureTab(matched, parsed.full || matched.path)
+  activateKey(matched.path)
+}
+
+/** 页签点击：写回地址栏，保持深链、刷新与前进/后退和页签一致。 */
+function activateTab(key: string) {
+  const tab = tabs.value.find((item) => item.key === key)
+  if (!tab) return
+  if (location.hash === `#${tab.path}`) applyRoute()
+  else location.hash = `#${tab.path}`
+}
+
+/** 激活页签并保证其已挂载；query 变化只更新 path，不新开页签。 */
+function activateKey(key: string) {
+  if (!mountedKeys.value.includes(key)) mountedKeys.value = [...mountedKeys.value, key]
+  if (activeKey.value !== key) activeKey.value = key
+}
+
+/** 新页签插在当前页签右侧（固定页签之后），与浏览器习惯一致。 */
+function ensureTab(route: RouteRecord, fullPath: string) {
+  const existing = tabs.value.find((tab) => tab.key === route.path)
+  if (existing) {
+    if (fullPath && existing.path !== fullPath) existing.path = fullPath
+    return
+  }
+  const tab = tabOfRoute(route, fullPath)
+  const pinnedCount = tabs.value.filter((item) => item.pinned).length
+  const activeIndex = tabs.value.findIndex((item) => item.key === activeKey.value)
+  const insertAt = activeIndex >= 0 ? Math.max(activeIndex + 1, pinnedCount) : tabs.value.length
+  tabs.value.splice(insertAt, 0, tab)
 }
 
 function navigate(path: string) {
@@ -565,8 +679,110 @@ function navigate(path: string) {
   else location.hash = `#${path}`
 }
 
-function iconOf(node: MenuNode) {
-  return iconMap[node.icon || ''] || Setting
+/** 关闭一批页签（跳过固定页签）；当前页签被关闭时按“左侧优先，其次右侧，最后首页”落点。 */
+function closeTabs(keys: string[]) {
+  const set = new Set(keys.filter((key) => {
+    const tab = tabs.value.find((item) => item.key === key)
+    return Boolean(tab && !tab.pinned)
+  }))
+  if (!set.size) return
+
+  const previous = tabs.value
+  const activeIndex = previous.findIndex((tab) => tab.key === activeKey.value)
+  const remaining = previous.filter((tab) => !set.has(tab.key))
+  tabs.value = remaining
+  mountedKeys.value = mountedKeys.value.filter((key) => !set.has(key))
+  const epochs = { ...tabEpochs.value }
+  for (const key of set) {
+    delete epochs[key]
+    tabScroll.delete(key)
+  }
+  tabEpochs.value = epochs
+
+  if (!remaining.length) {
+    const fallback = firstRoute()
+    if (fallback) location.hash = `#${fallback.path}`
+    else activeKey.value = ''
+    return
+  }
+  if (!set.has(activeKey.value)) return
+
+  let target: TabItem | null = null
+  for (let index = activeIndex - 1; index >= 0; index -= 1) {
+    if (!set.has(previous[index].key)) { target = previous[index]; break }
+  }
+  if (!target) {
+    for (let index = activeIndex + 1; index < previous.length; index += 1) {
+      if (!set.has(previous[index].key)) { target = previous[index]; break }
+    }
+  }
+  target = target || remaining[0]
+  activeKey.value = target.key
+  if (location.hash !== `#${target.path}`) location.hash = `#${target.path}`
+}
+
+function closeTab(key: string) {
+  const tab = tabs.value.find((item) => item.key === key)
+  if (!tab) return
+  if (tab.pinned) {
+    ElMessage.info('已固定的页签不能关闭，请先在右键菜单取消固定')
+    return
+  }
+  closeTabs([key])
+}
+
+function closeSide(key: string, side: 'left' | 'right') {
+  const index = tabs.value.findIndex((tab) => tab.key === key)
+  if (index < 0) return
+  const keys = tabs.value
+    .filter((tab, position) => !tab.pinned && (side === 'left' ? position < index : position > index))
+    .map((tab) => tab.key)
+  closeTabs(keys)
+}
+
+function closeOthers(key: string) {
+  closeTabs(tabs.value.filter((tab) => tab.key !== key && !tab.pinned).map((tab) => tab.key))
+}
+
+function closeAllTabs() {
+  closeTabs(tabs.value.filter((tab) => !tab.pinned).map((tab) => tab.key))
+}
+
+function togglePin(key: string, pinned: boolean) {
+  const tab = tabs.value.find((item) => item.key === key)
+  if (!tab || tab.pinned === pinned) return
+  tab.pinned = pinned
+  tabs.value = normalizeTabs(tabs.value)
+  ElMessage.success(pinned ? `已固定「${tab.title}」` : `已取消固定「${tab.title}」`)
+}
+
+function moveTab(fromKey: string, toKey: string, before: boolean) {
+  const next = moveTabTo(tabs.value, fromKey, toKey, before)
+  if (next !== tabs.value) tabs.value = next
+}
+
+function stepTabOrder(key: string, delta: number) {
+  const next = stepTab(tabs.value, key, delta)
+  if (next !== tabs.value) tabs.value = next
+}
+
+/** 刷新当前页签：普通页面重建组件；对话页保留 SSE，只刷新元数据与当前会话。 */
+function refreshTab(key: string) {
+  const tab = tabs.value.find((item) => item.key === key)
+  if (!tab) return
+  if (tab.key === '/chat') {
+    if (running.value) {
+      ElMessage.warning('对话运行中，暂不刷新页签')
+      return
+    }
+    void loadMeta()
+    void refreshSessions()
+    if (session.value) void openSession(session.value.sessionId)
+    ElMessage.success('对话页签已刷新')
+    return
+  }
+  tabEpochs.value = { ...tabEpochs.value, [key]: (tabEpochs.value[key] || 0) + 1 }
+  ElMessage.success(`已刷新「${tab.title}」`)
 }
 
 async function onUserCommand(command: string) {
@@ -576,7 +792,15 @@ async function onUserCommand(command: string) {
     menuDrawerOpen.value = false
     closeMenuFlyout()
     sidebarOpen.value = false
+    // 显式退出：清除当前用户的页签记忆，避免换账号后串用。
+    // 先记录用户名（logout 会重置 auth.user），退出完成后再删除存储，避免保存监听把空状态写回。
+    const tag = userTag()
+    tabs.value = []
+    activeKey.value = ''
+    mountedKeys.value = []
+    tabScroll.clear()
     await logout()
+    clearTabs(tag)
     location.hash = '#/'
     ElMessage.success('已退出登录')
   }
@@ -2182,7 +2406,7 @@ function fail(error: unknown) {
     </header>
 
     <div class="workspace">
-      <div v-if="sidebarOpen" class="sidebar-backdrop" @click="sidebarOpen = false" />
+      <div v-if="isChatPage && sidebarOpen" class="sidebar-backdrop" @click="sidebarOpen = false" />
       <div
         v-if="isMobileViewport && menuDrawerOpen" class="menu-backdrop"
         @click="closeMenuDrawer"
@@ -2208,7 +2432,7 @@ function fail(error: unknown) {
             :title="group.node.name" :aria-label="group.node.name"
             @click="navigate(group.node.route || '/')"
           >
-            <el-icon><component :is="iconOf(group.node)" /></el-icon>
+            <el-icon><component :is="iconOf(group.node.icon)" /></el-icon>
             <span v-if="!railCollapsed" class="rail-label">{{ group.node.name }}</span>
           </button>
           <div v-else class="rail-group" :class="{ active: groupActive(group) }">
@@ -2225,10 +2449,10 @@ function fail(error: unknown) {
               @keydown.space.prevent="toggleMenuFlyout(group, $event)"
               @keydown.esc.stop="closeMenuFlyout"
             >
-              <el-icon><component :is="iconOf(group.node)" /></el-icon>
+              <el-icon><component :is="iconOf(group.node.icon)" /></el-icon>
             </button>
             <div v-else class="rail-group-title">
-              <el-icon><component :is="iconOf(group.node)" /></el-icon>
+              <el-icon><component :is="iconOf(group.node.icon)" /></el-icon>
               <span class="rail-label">{{ group.node.name }}</span>
             </div>
             <div v-if="!railCollapsed" class="rail-children">
@@ -2238,7 +2462,7 @@ function fail(error: unknown) {
                 :title="page.description || page.name" :aria-label="page.name"
                 @click="navigate(page.route || '/')"
               >
-                <el-icon><component :is="iconOf(page)" /></el-icon>
+                <el-icon><component :is="iconOf(page.icon)" /></el-icon>
                 <span class="rail-label">{{ page.name }}</span>
               </button>
             </div>
@@ -2273,388 +2497,390 @@ function fail(error: unknown) {
             :title="page.description || page.name" :aria-label="page.name"
             @click="navigate(page.route || '/')"
           >
-            <el-icon><component :is="iconOf(page)" /></el-icon>
+            <el-icon><component :is="iconOf(page.icon)" /></el-icon>
             <span>{{ page.name }}</span>
             <span v-if="currentPage?.code === page.code" class="rail-flyout-current">当前</span>
           </button>
         </div>
       </Teleport>
 
-      <aside v-if="isChatPage" class="sidebar" :class="{ open: sidebarOpen, collapsed: sidebarCollapsed }">
-        <div class="sidebar-head">
-          <el-button style="flex: 1" type="primary" plain :icon="Plus" @click="newSession">新建会话</el-button>
-          <el-button :icon="Refresh" circle title="刷新会话列表" @click="refreshSessions" />
-        </div>
-        <div class="session-search">
-          <el-input
-            v-model="sessionSearch" size="small" clearable placeholder="搜索会话标题"
-            :prefix-icon="Search"
-          />
-        </div>
-        <div class="session-list">
-          <template v-for="group in sessionGroups" :key="group.label">
-            <div class="session-group-title">{{ group.label }}<span>{{ group.items.length }}</span></div>
-            <div
-              v-for="item in group.items" :key="item.sessionId"
-              class="session-item" :class="{ active: item.sessionId === session?.sessionId }"
-              @click="openSession(item.sessionId)"
-            >
-              <div class="session-title" :title="item.title">{{ item.title }}</div>
-              <div class="session-meta">
-                <span>
-                  {{ item.messageCount }} 条
-                  <template v-if="chatUi.showTokenUsage"> · {{ item.tokenEstimate }} tok</template>
-                </span>
-                <span v-if="can('chat.use')" class="session-actions" @click.stop>
-                  <el-button text size="small" :icon="Edit" title="重命名" @click="renameSession(item)" />
-                  <el-button text size="small" type="danger" :icon="Delete" title="删除" @click="deleteSession(item)" />
-                </span>
-              </div>
+      <div class="content-shell">
+        <TabBar
+          v-if="!tabsHidden"
+          :tabs="tabs" :active-key="activeKey"
+          @activate="activateTab"
+          @close="closeTab"
+          @close-side="closeSide"
+          @close-others="closeOthers"
+          @close-all="closeAllTabs"
+          @pin="togglePin"
+          @refresh="refreshTab"
+          @move="moveTab"
+          @step="stepTabOrder"
+        />
+
+        <div class="content-body">
+          <aside v-show="isChatPage" class="sidebar" :class="{ open: sidebarOpen, collapsed: sidebarCollapsed }">
+            <div class="sidebar-head">
+              <el-button style="flex: 1" type="primary" plain :icon="Plus" @click="newSession">新建会话</el-button>
+              <el-button :icon="Refresh" circle title="刷新会话列表" @click="refreshSessions" />
             </div>
-          </template>
-          <div v-if="!filteredSessions.length" class="session-empty">
-            {{ sessions.length ? '没有匹配的会话' : '暂无历史会话' }}
-          </div>
-        </div>
-        <div class="sidebar-foot-note">
-          能力、运行统计与检查点在右侧面板
-        </div>
-      </aside>
-
-      <main v-if="isChatPage" class="chat-panel">
-        <div class="chat-head">
-          <el-icon><ChatDotRound /></el-icon>
-          <span class="chat-head-title">{{ currentTitle }}</span>
-          <span v-if="session" class="chat-head-sub">{{ session.messageCount }} 条</span>
-          <span v-if="sessionLoading" class="chat-head-loading">加载中…</span>
-          <span class="top-spacer" />
-          <span v-if="running" class="chat-head-live">
-            <el-icon class="is-loading"><Clock /></el-icon>
-            运行中 · 迭代 {{ stats.iterations }} · 工具 {{ stats.toolCalls }}
-          </span>
-          <span v-else-if="!online" class="chat-head-offline">连接已断开</span>
-          <button
-            v-if="timeline.length" type="button" class="chat-head-find"
-            :aria-expanded="findOpen" aria-label="在当前对话中查找"
-            @click="toggleFind"
-          ><el-icon><Search /></el-icon></button>
-        </div>
-
-        <div
-          ref="chatScroll" class="chat-scroll" role="region" aria-label="对话消息流"
-          tabindex="0" :aria-busy="running" @scroll="onScroll"
-        >
-          <p class="sr-only" role="status" aria-live="polite">{{ liveAnnouncement }}</p>
-          <div class="chat-column">
-            <div v-if="findOpen" class="find-bar" role="search">
-              <el-icon><Search /></el-icon>
-              <input
-                v-model="findText" class="find-input" placeholder="在当前对话中查找…"
-                aria-label="查找内容" @keydown.enter.prevent="findNext" @keydown.esc.prevent="closeFind"
-              />
-              <span class="find-count" role="status" aria-live="polite">
-                {{ findText.trim() ? (findMatches.length ? `${Math.max(findCursor, 0) + 1}/${findMatches.length}` : '无匹配') : '' }}
-              </span>
-              <button type="button" class="find-btn" :disabled="!findMatches.length" @click="findNext">下一条</button>
-              <button type="button" class="find-btn" @click="closeFind">关闭</button>
-            </div>
-            <div v-if="!timeline.length" class="empty-state">
-              <el-icon :size="42" color="var(--accent)"><MagicStick /></el-icon>
-              <h2>开始一次智能体运行</h2>
-              <p>
-                当前档案 <b>{{ agentName }}</b>，
-                可用工具 {{ meta?.tools.length || 0 }} 个、技能 {{ meta?.skills.length || 0 }} 个。
-                输入问题后，思考过程、工具调用、审批与流式输出会实时展示在这里。
-              </p>
-              <div class="quick-prompts">
-                <el-button size="small" @click="quickPrompt('请介绍你的能力与当前可用工具')">介绍能力</el-button>
-                <el-button size="small" @click="quickPrompt('现在几点了？')">查看时间</el-button>
-                <el-button size="small" @click="quickPrompt('列出工作目录的文件')">列目录</el-button>
-                <el-button size="small" @click="quickPrompt('用表格对比三种排序算法的时间复杂度')">Markdown 表格</el-button>
-              </div>
-              <div class="empty-hints">
-                <span>Enter 发送</span>
-                <span>Shift + Enter 换行</span>
-                <span v-if="imagesSupported">支持粘贴图片</span>
-                <span>运行统计与检查点在右侧面板</span>
-              </div>
-            </div>
-
-            <div v-if="branches.length" class="branch-bar" role="group" aria-label="会话分支">
-              <el-icon><Connection /></el-icon>
-              <span class="branch-title">分支</span>
-              <span class="branch-count">{{ branches.length }} 个历史快照</span>
-              <el-select
-                v-model="selectedBranchId" size="small" class="branch-select"
-                placeholder="切换到分支" :disabled="running || branchBusy"
-                @change="(value: string) => switchBranch(value)"
-              >
-                <el-option
-                  v-for="branch in branches" :key="branch.id"
-                  :label="`${branch.label} · ${branch.messageCount} 条`" :value="branch.id"
-                />
-              </el-select>
-              <span v-if="branchBusy" class="branch-busy">切换中…</span>
-            </div>
-
-            <VirtualTimeline
-              ref="virtualRef" :items="timelineGroups" :scroll-element="chatScroll"
-              :reset-key="session?.sessionId || ''"
-            >
-              <template #default="{ item: group }">
-                <ToolTimeline
-                  v-if="group.kind === 'tools'"
-                  :items="group.items || []"
-                  :default-open="!chatUi.collapseToolDetails"
-                />
-                <template v-else-if="group.item">
-                  <ChatMessage
-                    v-if="group.item.type === 'user' || group.item.type === 'assistant'"
-                    :item="group.item" :show-reasoning="showReasoning"
-                    :live="isLiveItem(group.item)"
-                    :can-retry="!running && group.item.type === 'user' && group.item.index != null"
-                    @toggle-reasoning="toggleReasoning(group.item)"
-                    @retry="retryFromMessage(group.item)"
-                  />
-                  <button
-                    v-else-if="group.item.type === 'run' && group.item.run && chatUi.showRunStats"
-                    type="button" class="run-footer" :class="group.item.run.status"
-                    title="在右侧面板查看本轮运行统计"
-                    @click="openPanel('stats')"
-                  >
-                    <el-icon><Clock /></el-icon>
-                    <span class="run-footer-title">本轮运行</span>
-                    <span class="run-footer-meta">
-                      迭代 {{ group.item.run.iterations }} · 工具 {{ group.item.run.toolCalls }} ·
-                      {{ formatDurationMs(group.item.run.durationMs) }}
-                    </span>
-                    <span class="run-footer-status">{{ runStatusText(group.item.run) }}</span>
-                    <span class="run-footer-link">详情</span>
-                  </button>
-                  <div v-else-if="group.item.type === 'system'" class="note" :class="group.item.noteKind">
-                    {{ group.item.text }}
-                    <button
-                      v-if="group.item.noteKind === 'error' && retryText && !running"
-                      type="button" class="note-retry" @click="retryLast"
-                    >重试本轮</button>
-                  </div>
-                </template>
-              </template>
-            </VirtualTimeline>
-
-          <!-- 反问 / 澄清卡片：位于时间线之后、输入框之前，保持“问题就地回答”的位置 -->
-          <div
-            v-if="activeElicitation" ref="elicitCard" class="elicit-card" role="group"
-            :aria-label="activeElicitation.title || '需要你补充信息'"
-          >
-            <div class="elicit-head">
-              <el-icon color="var(--accent)"><QuestionFilled /></el-icon>
-              <b>{{ activeElicitation.title || '需要你补充信息' }}</b>
-              <el-tag size="small" :type="activeElicitation.source === 'tool' ? 'warning' : 'info'">
-                {{ activeElicitation.source === 'tool' ? '模型提问' : '规则判定' }}
-              </el-tag>
-              <span class="elicit-timer" role="timer" aria-live="off">
-                {{ elicitationRemaining }}s 内未回答将结束本轮
-              </span>
-            </div>
-
-            <div v-for="(question, qi) in activeQuestions" :key="question.id" class="elicit-q">
-              <p :id="`elicit-q-${question.id}`" class="elicit-question">
-                <span v-if="activeQuestions.length > 1" class="elicit-q-index">{{ qi + 1 }}.</span>
-                {{ question.question }}
-                <span v-if="question.required" class="elicit-required" aria-hidden="true">*</span>
-              </p>
-
-              <div
-                v-if="question.type === 'confirm'"
-                class="elicit-options" role="radiogroup" :aria-label="question.question"
-              >
-                <button
-                  type="button" class="elicit-option"
-                  :class="{ 'is-selected': isSelected(question, 'yes') }"
-                  role="radio" :aria-checked="isSelected(question, 'yes')"
-                  :disabled="elicitationSubmitting"
-                  @click="selectConfirm(question, 'yes')"
-                >
-                  <span class="elicit-option-mark" aria-hidden="true">{{ isSelected(question, 'yes') ? '✓' : '' }}</span>
-                  <span class="elicit-option-body"><span class="elicit-option-label">确认</span></span>
-                </button>
-                <button
-                  type="button" class="elicit-option"
-                  :class="{ 'is-selected': isSelected(question, 'no') }"
-                  role="radio" :aria-checked="isSelected(question, 'no')"
-                  :disabled="elicitationSubmitting"
-                  @click="selectConfirm(question, 'no')"
-                >
-                  <span class="elicit-option-mark" aria-hidden="true">{{ isSelected(question, 'no') ? '✓' : '' }}</span>
-                  <span class="elicit-option-body"><span class="elicit-option-label">取消</span></span>
-                </button>
-                <el-input
-                  v-if="question.type === 'confirm'"
-                  v-model="draftFor(question.id).answer"
-                  class="elicit-text elicit-confirm-note"
-                  type="textarea" :autosize="{ minRows: 1, maxRows: 3 }" resize="none"
-                  maxlength="4000"
-                  :placeholder="question.placeholder || '补充说明（可选）'"
-                  :aria-label="'补充说明：' + question.question"
-                  :disabled="elicitationSubmitting"
-                  @keydown.enter.exact.prevent="submitElicitOnEnter"
-                />
-              </div>
-
+            <div class="session-search">
               <el-input
-                v-else-if="question.type === 'text'"
-                v-model="draftFor(question.id).answer"
-                class="elicit-text"
-                type="textarea" :autosize="{ minRows: 1, maxRows: 6 }" resize="none"
-                :maxlength="question.maxLength || 4000"
-                :show-word-limit="Boolean(question.maxLength)"
-                :placeholder="question.placeholder || '请输入回答'"
-                :aria-label="question.question"
-                :disabled="elicitationSubmitting"
-                @keydown.enter.exact.prevent="submitElicitOnEnter"
+                v-model="sessionSearch" size="small" clearable placeholder="搜索会话标题"
+                :prefix-icon="Search"
               />
-
-              <template v-else>
+            </div>
+            <div class="session-list">
+              <template v-for="group in sessionGroups" :key="group.label">
+                <div class="session-group-title">{{ group.label }}<span>{{ group.items.length }}</span></div>
                 <div
-                  class="elicit-options"
-                  :role="question.type === 'multi' ? 'group' : 'radiogroup'"
-                  :aria-label="question.type === 'multi' ? '可多选' : '单选'"
+                  v-for="item in group.items" :key="item.sessionId"
+                  class="session-item" :class="{ active: item.sessionId === session?.sessionId }"
+                  @click="openSession(item.sessionId)"
                 >
-                  <button
-                    v-for="option in question.options" :key="option.value"
-                    type="button" class="elicit-option"
-                    :class="{ 'is-selected': isSelected(question, option.value) }"
-                    :role="question.type === 'multi' ? 'checkbox' : 'radio'"
-                    :aria-checked="isSelected(question, option.value)"
-                    :disabled="elicitationSubmitting"
-                    @click="toggleOption(question, option)"
-                  >
-                    <span class="elicit-option-mark" aria-hidden="true">
-                      {{ isSelected(question, option.value) ? '✓' : '' }}
+                  <div class="session-title" :title="item.title">{{ item.title }}</div>
+                  <div class="session-meta">
+                    <span>
+                      {{ item.messageCount }} 条
+                      <template v-if="chatUi.showTokenUsage"> · {{ item.tokenEstimate }} tok</template>
                     </span>
-                    <span class="elicit-option-body">
-                      <span class="elicit-option-label">{{ option.label || option.value }}</span>
-                      <span v-if="option.description" class="elicit-option-desc">{{ option.description }}</span>
+                    <span v-if="can('chat.use')" class="session-actions" @click.stop>
+                      <el-button text size="small" :icon="Edit" title="重命名" @click="renameSession(item)" />
+                      <el-button text size="small" type="danger" :icon="Delete" title="删除" @click="deleteSession(item)" />
                     </span>
-                  </button>
+                  </div>
+                </div>
+              </template>
+              <div v-if="!filteredSessions.length" class="session-empty">
+                {{ sessions.length ? '没有匹配的会话' : '暂无历史会话' }}
+              </div>
+            </div>
+            <div class="sidebar-foot-note">
+              能力、运行统计与检查点在右侧面板
+            </div>
+          </aside>
+
+          <main v-show="isChatPage" class="chat-panel">
+            <div class="chat-head">
+              <el-icon><ChatDotRound /></el-icon>
+              <span class="chat-head-title">{{ currentTitle }}</span>
+              <span v-if="session" class="chat-head-sub">{{ session.messageCount }} 条</span>
+              <span v-if="sessionLoading" class="chat-head-loading">加载中…</span>
+              <span class="top-spacer" />
+              <span v-if="running" class="chat-head-live">
+                <el-icon class="is-loading"><Clock /></el-icon>
+                运行中 · 迭代 {{ stats.iterations }} · 工具 {{ stats.toolCalls }}
+              </span>
+              <span v-else-if="!online" class="chat-head-offline">连接已断开</span>
+              <button
+                v-if="timeline.length" type="button" class="chat-head-find"
+                :aria-expanded="findOpen" aria-label="在当前对话中查找"
+                @click="toggleFind"
+              ><el-icon><Search /></el-icon></button>
+            </div>
+
+            <div
+              ref="chatScroll" class="chat-scroll" role="region" aria-label="对话消息流"
+              tabindex="0" :aria-busy="running" @scroll="onScroll"
+            >
+              <p class="sr-only" role="status" aria-live="polite">{{ liveAnnouncement }}</p>
+              <div class="chat-column">
+                <div v-if="findOpen" class="find-bar" role="search">
+                  <el-icon><Search /></el-icon>
+                  <input
+                    v-model="findText" class="find-input" placeholder="在当前对话中查找…"
+                    aria-label="查找内容" @keydown.enter.prevent="findNext" @keydown.esc.prevent="closeFind"
+                  />
+                  <span class="find-count" role="status" aria-live="polite">
+                    {{ findText.trim() ? (findMatches.length ? `${Math.max(findCursor, 0) + 1}/${findMatches.length}` : '无匹配') : '' }}
+                  </span>
+                  <button type="button" class="find-btn" :disabled="!findMatches.length" @click="findNext">下一条</button>
+                  <button type="button" class="find-btn" @click="closeFind">关闭</button>
+                </div>
+                <div v-if="!timeline.length" class="empty-state">
+                  <el-icon :size="42" color="var(--accent)"><MagicStick /></el-icon>
+                  <h2>开始一次智能体运行</h2>
+                  <p>
+                    当前档案 <b>{{ agentName }}</b>，
+                    可用工具 {{ meta?.tools.length || 0 }} 个、技能 {{ meta?.skills.length || 0 }} 个。
+                    输入问题后，思考过程、工具调用、审批与流式输出会实时展示在这里。
+                  </p>
+                  <div class="quick-prompts">
+                    <el-button size="small" @click="quickPrompt('请介绍你的能力与当前可用工具')">介绍能力</el-button>
+                    <el-button size="small" @click="quickPrompt('现在几点了？')">查看时间</el-button>
+                    <el-button size="small" @click="quickPrompt('列出工作目录的文件')">列目录</el-button>
+                    <el-button size="small" @click="quickPrompt('用表格对比三种排序算法的时间复杂度')">Markdown 表格</el-button>
+                  </div>
+                  <div class="empty-hints">
+                    <span>Enter 发送</span>
+                    <span>Shift + Enter 换行</span>
+                    <span v-if="imagesSupported">支持粘贴图片</span>
+                    <span>运行统计与检查点在右侧面板</span>
+                  </div>
                 </div>
 
-                <el-input
-                  v-if="question.allowOther"
-                  v-model="draftFor(question.id).otherText"
-                  class="elicit-other-input"
-                  :maxlength="MAX_OTHER_LENGTH" show-word-limit
-                  :placeholder="`${question.otherLabel || '其他'} / 自定义回答（可直接填写，不选预设项也可以）`"
-                  :aria-label="`${question.otherLabel || '其他'} / 自定义回答：${question.question}`"
-                  :disabled="elicitationSubmitting"
-                  @keydown.enter.exact.prevent="submitElicitOnEnter"
-                />
+                <div v-if="branches.length" class="branch-bar" role="group" aria-label="会话分支">
+                  <el-icon><Connection /></el-icon>
+                  <span class="branch-title">分支</span>
+                  <span class="branch-count">{{ branches.length }} 个历史快照</span>
+                  <el-select
+                    v-model="selectedBranchId" size="small" class="branch-select"
+                    placeholder="切换到分支" :disabled="running || branchBusy"
+                    @change="(value: string) => switchBranch(value)"
+                  >
+                    <el-option
+                      v-for="branch in branches" :key="branch.id"
+                      :label="`${branch.label} · ${branch.messageCount} 条`" :value="branch.id"
+                    />
+                  </el-select>
+                  <span v-if="branchBusy" class="branch-busy">切换中…</span>
+                </div>
 
-                <p v-if="question.type === 'multi'" class="elicit-hint">
-                  已选 {{ draftFor(question.id).selected.length + (draftFor(question.id).otherText.trim() ? 1 : 0) }} 项
-                  <template v-if="question.maxSelections"> · 最多 {{ question.maxSelections }} 项</template>
-                </p>
+                <VirtualTimeline
+                  ref="virtualRef" :items="timelineGroups" :scroll-element="chatScroll"
+                  :reset-key="session?.sessionId || ''"
+                >
+                  <template #default="{ item: group }">
+                    <ToolTimeline
+                      v-if="group.kind === 'tools'"
+                      :items="group.items || []"
+                      :default-open="!chatUi.collapseToolDetails"
+                    />
+                    <template v-else-if="group.item">
+                      <ChatMessage
+                        v-if="group.item.type === 'user' || group.item.type === 'assistant'"
+                        :item="group.item" :show-reasoning="showReasoning"
+                        :live="isLiveItem(group.item)"
+                        :can-retry="!running && group.item.type === 'user' && group.item.index != null"
+                        @toggle-reasoning="toggleReasoning(group.item)"
+                        @retry="retryFromMessage(group.item)"
+                      />
+                      <button
+                        v-else-if="group.item.type === 'run' && group.item.run && chatUi.showRunStats"
+                        type="button" class="run-footer" :class="group.item.run.status"
+                        title="在右侧面板查看本轮运行统计"
+                        @click="openPanel('stats')"
+                      >
+                        <el-icon><Clock /></el-icon>
+                        <span class="run-footer-title">本轮运行</span>
+                        <span class="run-footer-meta">
+                          迭代 {{ group.item.run.iterations }} · 工具 {{ group.item.run.toolCalls }} ·
+                          {{ formatDurationMs(group.item.run.durationMs) }}
+                        </span>
+                        <span class="run-footer-status">{{ runStatusText(group.item.run) }}</span>
+                        <span class="run-footer-link">详情</span>
+                      </button>
+                      <div v-else-if="group.item.type === 'system'" class="note" :class="group.item.noteKind">
+                        {{ group.item.text }}
+                        <button
+                          v-if="group.item.noteKind === 'error' && retryText && !running"
+                          type="button" class="note-retry" @click="retryLast"
+                        >重试本轮</button>
+                      </div>
+                    </template>
+                  </template>
+                </VirtualTimeline>
 
-              </template>
-
-              <p v-if="draftFor(question.id).error" class="elicit-error elicit-q-error" role="alert">
-                {{ draftFor(question.id).error }}
-              </p>
-            </div>
-
-            <p v-if="elicitationError" class="elicit-error" role="alert">{{ elicitationError }}</p>
-            <div class="elicit-actions">
-              <el-button
-                type="primary" :loading="elicitationSubmitting"
-                :disabled="elicitationSubmitting || !can('chat.use')"
-                @click="submitElicitation()"
+              <!-- 反问 / 澄清卡片：位于时间线之后、输入框之前，保持“问题就地回答”的位置 -->
+              <div
+                v-if="activeElicitation" ref="elicitCard" class="elicit-card" role="group"
+                :aria-label="activeElicitation.title || '需要你补充信息'"
               >
-                提交回答
-              </el-button>
-              <el-button :disabled="elicitationSubmitting" @click="dismissElicitation()">跳过</el-button>
-              <span v-if="elicitationQueue.length > 1" class="elicit-timer">
-                还有 {{ elicitationQueue.length - 1 }} 个问题排队
-              </span>
+                <div class="elicit-head">
+                  <el-icon color="var(--accent)"><QuestionFilled /></el-icon>
+                  <b>{{ activeElicitation.title || '需要你补充信息' }}</b>
+                  <el-tag size="small" :type="activeElicitation.source === 'tool' ? 'warning' : 'info'">
+                    {{ activeElicitation.source === 'tool' ? '模型提问' : '规则判定' }}
+                  </el-tag>
+                  <span class="elicit-timer" role="timer" aria-live="off">
+                    {{ elicitationRemaining }}s 内未回答将结束本轮
+                  </span>
+                </div>
+
+                <div v-for="(question, qi) in activeQuestions" :key="question.id" class="elicit-q">
+                  <p :id="`elicit-q-${question.id}`" class="elicit-question">
+                    <span v-if="activeQuestions.length > 1" class="elicit-q-index">{{ qi + 1 }}.</span>
+                    {{ question.question }}
+                    <span v-if="question.required" class="elicit-required" aria-hidden="true">*</span>
+                  </p>
+
+                  <div
+                    v-if="question.type === 'confirm'"
+                    class="elicit-options" role="radiogroup" :aria-label="question.question"
+                  >
+                    <button
+                      type="button" class="elicit-option"
+                      :class="{ 'is-selected': isSelected(question, 'yes') }"
+                      role="radio" :aria-checked="isSelected(question, 'yes')"
+                      :disabled="elicitationSubmitting"
+                      @click="selectConfirm(question, 'yes')"
+                    >
+                      <span class="elicit-option-mark" aria-hidden="true">{{ isSelected(question, 'yes') ? '✓' : '' }}</span>
+                      <span class="elicit-option-body"><span class="elicit-option-label">确认</span></span>
+                    </button>
+                    <button
+                      type="button" class="elicit-option"
+                      :class="{ 'is-selected': isSelected(question, 'no') }"
+                      role="radio" :aria-checked="isSelected(question, 'no')"
+                      :disabled="elicitationSubmitting"
+                      @click="selectConfirm(question, 'no')"
+                    >
+                      <span class="elicit-option-mark" aria-hidden="true">{{ isSelected(question, 'no') ? '✓' : '' }}</span>
+                      <span class="elicit-option-body"><span class="elicit-option-label">取消</span></span>
+                    </button>
+                    <el-input
+                      v-if="question.type === 'confirm'"
+                      v-model="draftFor(question.id).answer"
+                      class="elicit-text elicit-confirm-note"
+                      type="textarea" :autosize="{ minRows: 1, maxRows: 3 }" resize="none"
+                      maxlength="4000"
+                      :placeholder="question.placeholder || '补充说明（可选）'"
+                      :aria-label="'补充说明：' + question.question"
+                      :disabled="elicitationSubmitting"
+                      @keydown.enter.exact.prevent="submitElicitOnEnter"
+                    />
+                  </div>
+
+                  <el-input
+                    v-else-if="question.type === 'text'"
+                    v-model="draftFor(question.id).answer"
+                    class="elicit-text"
+                    type="textarea" :autosize="{ minRows: 1, maxRows: 6 }" resize="none"
+                    :maxlength="question.maxLength || 4000"
+                    :show-word-limit="Boolean(question.maxLength)"
+                    :placeholder="question.placeholder || '请输入回答'"
+                    :aria-label="question.question"
+                    :disabled="elicitationSubmitting"
+                    @keydown.enter.exact.prevent="submitElicitOnEnter"
+                  />
+
+                  <template v-else>
+                    <div
+                      class="elicit-options"
+                      :role="question.type === 'multi' ? 'group' : 'radiogroup'"
+                      :aria-label="question.type === 'multi' ? '可多选' : '单选'"
+                    >
+                      <button
+                        v-for="option in question.options" :key="option.value"
+                        type="button" class="elicit-option"
+                        :class="{ 'is-selected': isSelected(question, option.value) }"
+                        :role="question.type === 'multi' ? 'checkbox' : 'radio'"
+                        :aria-checked="isSelected(question, option.value)"
+                        :disabled="elicitationSubmitting"
+                        @click="toggleOption(question, option)"
+                      >
+                        <span class="elicit-option-mark" aria-hidden="true">
+                          {{ isSelected(question, option.value) ? '✓' : '' }}
+                        </span>
+                        <span class="elicit-option-body">
+                          <span class="elicit-option-label">{{ option.label || option.value }}</span>
+                          <span v-if="option.description" class="elicit-option-desc">{{ option.description }}</span>
+                        </span>
+                      </button>
+                    </div>
+
+                    <el-input
+                      v-if="question.allowOther"
+                      v-model="draftFor(question.id).otherText"
+                      class="elicit-other-input"
+                      :maxlength="MAX_OTHER_LENGTH" show-word-limit
+                      :placeholder="`${question.otherLabel || '其他'} / 自定义回答（可直接填写，不选预设项也可以）`"
+                      :aria-label="`${question.otherLabel || '其他'} / 自定义回答：${question.question}`"
+                      :disabled="elicitationSubmitting"
+                      @keydown.enter.exact.prevent="submitElicitOnEnter"
+                    />
+
+                    <p v-if="question.type === 'multi'" class="elicit-hint">
+                      已选 {{ draftFor(question.id).selected.length + (draftFor(question.id).otherText.trim() ? 1 : 0) }} 项
+                      <template v-if="question.maxSelections"> · 最多 {{ question.maxSelections }} 项</template>
+                    </p>
+
+                  </template>
+
+                  <p v-if="draftFor(question.id).error" class="elicit-error elicit-q-error" role="alert">
+                    {{ draftFor(question.id).error }}
+                  </p>
+                </div>
+
+                <p v-if="elicitationError" class="elicit-error" role="alert">{{ elicitationError }}</p>
+                <div class="elicit-actions">
+                  <el-button
+                    type="primary" :loading="elicitationSubmitting"
+                    :disabled="elicitationSubmitting || !can('chat.use')"
+                    @click="submitElicitation()"
+                  >
+                    提交回答
+                  </el-button>
+                  <el-button :disabled="elicitationSubmitting" @click="dismissElicitation()">跳过</el-button>
+                  <span v-if="elicitationQueue.length > 1" class="elicit-timer">
+                    还有 {{ elicitationQueue.length - 1 }} 个问题排队
+                  </span>
+                </div>
+              </div>
+              </div>
             </div>
-          </div>
-          </div>
+
+            <button v-if="showJump" type="button" class="jump-bottom" aria-label="回到底部查看最新内容" @click="scrollToBottom">
+              <el-icon><ArrowDown /></el-icon>
+              回到底部
+              <span v-if="pendingNewCount" class="jump-dot">新内容</span>
+            </button>
+
+            <ChatComposer
+              v-model="input"
+              v-model:injection="injection"
+              :running="running"
+              :can-use="can('chat.use')"
+              :can-send="canSend"
+              :images-supported="imagesSupported"
+              :multimodal="multimodal"
+              :pending-images="pendingImages"
+              :image-error="imageError"
+              :commands="commands"
+              @send="send"
+              @stop="stop"
+              @inject="inject"
+              @files="addFiles"
+              @remove-image="removeImage"
+              @image-unsupported="pickImages"
+            />
+          </main>
+
+          <div v-if="isChatPage && rightPanelOpen" class="panel-backdrop" @click="rightPanelOpen = false" />
+          <ChatRightPanel
+            v-show="isChatPage && rightPanelOpen" ref="panelRef"
+            :tab="rightPanelTab"
+            :meta="meta"
+            :session="session"
+            :timeline="timeline"
+            :stats="stats"
+            :running="running"
+            :agent-id="currentAgent"
+            :background-tasks="backgroundTasks"
+            :background-tasks-error="backgroundTasksError"
+            :show-run-stats="chatUi.showRunStats"
+            :show-token-usage="chatUi.showTokenUsage"
+            @update:tab="(value: string) => rightPanelTab = value"
+            @close="rightPanelOpen = false"
+            @rollback="rollbackSession"
+            @refresh-tasks="refreshBackgroundTasks"
+            @open-task="openBackgroundTask"
+            @cancel-task="cancelBackgroundTask"
+          />
+
+          <section v-show="!isChatPage" ref="pageAreaRef" class="page-area">
+            <PageHost
+              :tabs="hostTabs" :active-key="activeKey" :models="models" :epochs="tabEpochs"
+              @navigate="navigate"
+              @continue-session="continueSessionFromHome"
+              @open-notifications="openNotifications"
+              @changed="handleConfigChanged"
+              @users-changed="refreshSessions"
+            />
+          </section>
         </div>
-
-        <button v-if="showJump" type="button" class="jump-bottom" aria-label="回到底部查看最新内容" @click="scrollToBottom">
-          <el-icon><ArrowDown /></el-icon>
-          回到底部
-          <span v-if="pendingNewCount" class="jump-dot">新内容</span>
-        </button>
-
-        <ChatComposer
-          v-model="input"
-          v-model:injection="injection"
-          :running="running"
-          :can-use="can('chat.use')"
-          :can-send="canSend"
-          :images-supported="imagesSupported"
-          :multimodal="multimodal"
-          :pending-images="pendingImages"
-          :image-error="imageError"
-          :commands="commands"
-          @send="send"
-          @stop="stop"
-          @inject="inject"
-          @files="addFiles"
-          @remove-image="removeImage"
-          @image-unsupported="pickImages"
-        />
-      </main>
-
-      <div v-if="isChatPage && rightPanelOpen" class="panel-backdrop" @click="rightPanelOpen = false" />
-      <ChatRightPanel
-        v-if="isChatPage" v-show="rightPanelOpen" ref="panelRef"
-        :tab="rightPanelTab"
-        :meta="meta"
-        :session="session"
-        :timeline="timeline"
-        :stats="stats"
-        :running="running"
-        :agent-id="currentAgent"
-        :background-tasks="backgroundTasks"
-        :background-tasks-error="backgroundTasksError"
-        :show-run-stats="chatUi.showRunStats"
-        :show-token-usage="chatUi.showTokenUsage"
-        @update:tab="(value: string) => rightPanelTab = value"
-        @close="rightPanelOpen = false"
-        @rollback="rollbackSession"
-        @refresh-tasks="refreshBackgroundTasks"
-        @open-task="openBackgroundTask"
-        @cancel-task="cancelBackgroundTask"
-      />
-
-      <section v-if="!isChatPage" class="page-area">
-        <HomeView
-          v-if="currentPage?.component === 'home'"
-          @navigate="navigate"
-          @continue-session="continueSessionFromHome"
-          @open-notifications="openNotifications"
-        />
-        <DictAdmin v-if="currentPage?.code === 'config.dicts'" inline :model-value="true" />
-        <ParamAdmin v-else-if="currentPage?.code === 'config.params'" inline :model-value="true" />
-        <TeamCenter v-else-if="currentPage?.component === 'teams'" inline />
-        <ConfigCenter
-          v-else-if="currentPage?.component === 'config'" inline :model-value="true" :tab="configTab"
-          :models="models" @changed="handleConfigChanged"
-        />
-        <UserAdmin v-else-if="currentPage?.component === 'users'" inline :model-value="true" @changed="refreshSessions" />
-        <MenuAdmin v-else-if="currentPage?.component === 'menus'" />
-        <RoleAdmin v-else-if="currentPage?.component === 'roles'" inline :model-value="true" />
-        <ProfileView v-else-if="currentPage?.component === 'profile'" inline :model-value="true" />
-        <SystemView v-else-if="currentPage?.component === 'maintenance'" inline :model-value="true" />
-        <LogCenterView v-else-if="currentPage?.component === 'logs'" inline :model-value="true" />
-        <NotificationAdmin v-else-if="currentPage?.component === 'notices'" inline :model-value="true" />
-        <div v-else class="empty-page">
-          <p>当前账号没有可访问的页面，请联系管理员分配角色。</p>
-          <el-button @click="onUserCommand('logout')">退出登录</el-button>
-        </div>
-      </section>
+      </div>
     </div>
 
     <NotificationDrawer

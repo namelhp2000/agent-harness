@@ -1,0 +1,679 @@
+{
+  "generatedAt": "2026-12-20T23:49:10+0800",
+  "passed": 112,
+  "total": 112,
+  "results": [
+    {
+      "case": "R1",
+      "name": "管理端菜单接口可用",
+      "ok": true,
+      "detail": "200"
+    },
+    {
+      "case": "R1",
+      "name": "目标行 home（工作台）图标为 Grid",
+      "ok": true,
+      "detail": "Grid"
+    },
+    {
+      "case": "R1",
+      "name": "后端下发的图标名全部在前端目录中",
+      "ok": true,
+      "detail": "[]"
+    },
+    {
+      "case": "R1",
+      "name": "图标目录覆盖 26 个内置图标",
+      "ok": true,
+      "detail": "26"
+    },
+    {
+      "case": "R1",
+      "name": "菜单表格定位到工作台行",
+      "ok": true,
+      "detail": "0"
+    },
+    {
+      "case": "R1",
+      "name": "表格行渲染图标",
+      "ok": true,
+      "detail": "工作台\n系统"
+    },
+    {
+      "case": "R1",
+      "name": "表格图标带名称与别名提示（修复前无）",
+      "ok": true,
+      "detail": "图标：Grid（工作台）"
+    },
+    {
+      "case": "R1",
+      "name": "编辑弹窗标题为工作台",
+      "ok": true,
+      "detail": "编辑菜单 · 工作台"
+    },
+    {
+      "case": "R1",
+      "name": "图标输入框回填 Grid",
+      "ok": true,
+      "detail": "Grid"
+    },
+    {
+      "case": "R1",
+      "name": "图标有图形预览（修复前只有文字）",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "case": "R1",
+      "name": "旧的文本+130px 下拉双控件已移除",
+      "ok": true,
+      "detail": "0"
+    },
+    {
+      "case": "R1",
+      "name": "有独立的图形选择按钮",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "case": "R1",
+      "name": "图标行说明已选名称与别名",
+      "ok": true,
+      "detail": "已选 Grid（工作台）"
+    },
+    {
+      "case": "R1",
+      "name": "基线：侧栏图标字号一致",
+      "ok": true,
+      "detail": "[13, 13, 13, 13, 13, 13]"
+    },
+    {
+      "case": "R1",
+      "name": "基线：页签图标 13px",
+      "ok": true,
+      "detail": "[13]"
+    },
+    {
+      "case": "R1",
+      "name": "基线：预览框 34x34、字形 18px",
+      "ok": true,
+      "detail": "{'w': 34, 'h': 34}"
+    },
+    {
+      "case": "R1",
+      "name": "页面无 JS 异常",
+      "ok": true,
+      "detail": "[]"
+    },
+    {
+      "case": "R2",
+      "name": "暗色：预览用强调色",
+      "ok": true,
+      "detail": "('rgb(109, 124, 255)', 'rgb(109, 124, 255)')"
+    },
+    {
+      "case": "R2",
+      "name": "暗色：字形 18px 不模糊",
+      "ok": true,
+      "detail": "(18, 18)"
+    },
+    {
+      "case": "R2",
+      "name": "暗色：预览框 34x34 + 圆角边框",
+      "ok": true,
+      "detail": "(34, 34)"
+    },
+    {
+      "case": "R2",
+      "name": "留空：边框变虚线",
+      "ok": true,
+      "detail": "dashed"
+    },
+    {
+      "case": "R2",
+      "name": "留空：提示“留空表示不显示图标”",
+      "ok": true,
+      "detail": "留空表示不显示图标"
+    },
+    {
+      "case": "R2",
+      "name": "未知图标：预览转告警色",
+      "ok": true,
+      "detail": "('rgb(251, 191, 36)', 'rgb(251, 191, 36)')"
+    },
+    {
+      "case": "R2",
+      "name": "未知图标：边框转告警色",
+      "ok": true,
+      "detail": "rgb(251, 191, 36)"
+    },
+    {
+      "case": "R2",
+      "name": "未知图标：提示回退 Setting",
+      "ok": true,
+      "detail": "「GridX」未登记，将回退为 Setting"
+    },
+    {
+      "case": "R2",
+      "name": "未知图标：预览仍有字形（不空白）",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "case": "R2",
+      "name": "选择器网格渲染全部 26 个图标",
+      "ok": true,
+      "detail": "26"
+    },
+    {
+      "case": "R2",
+      "name": "当前图标在选择器中高亮",
+      "ok": true,
+      "detail": "1"
+    },
+    {
+      "case": "R2",
+      "name": "高亮项加粗并使用强调色边框",
+      "ok": true,
+      "detail": "{'weight': '600', 'border': 'rgb(109, 124, 255)'}"
+    },
+    {
+      "case": "R2",
+      "name": "hover 项有强调色边框反馈",
+      "ok": true,
+      "detail": "{'border': 'rgb(109, 124, 255)', 'cursor': 'pointer'}"
+    },
+    {
+      "case": "R2",
+      "name": "已切到亮色主题",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "case": "R2",
+      "name": "亮色：预览仍用强调色",
+      "ok": true,
+      "detail": "('rgb(91, 103, 245)', 'rgb(91, 103, 245)')"
+    },
+    {
+      "case": "R2",
+      "name": "亮色与暗色预览底色随主题变化",
+      "ok": true,
+      "detail": "('rgb(248, 250, 252)', 'rgb(11, 17, 32)')"
+    },
+    {
+      "case": "R2",
+      "name": "亮色与暗色强调色不同（说明吃的是主题变量）",
+      "ok": true,
+      "detail": "('rgb(91, 103, 245)', 'rgb(109, 124, 255)')"
+    },
+    {
+      "case": "R2",
+      "name": "亮色：选择器卡片底色不是暗色",
+      "ok": true,
+      "detail": "rgba(109, 124, 255, 0.16)"
+    },
+    {
+      "case": "R2",
+      "name": "1440：图标行在弹窗内不溢出",
+      "ok": true,
+      "detail": "({'x': 522, 'y': 492, 'width': 492, 'height': 34}, {'x': 410, 'y': 135, 'width': 620, 'height': 730.65625})"
+    },
+    {
+      "case": "R2",
+      "name": "1024：弹窗不出现横向滚动",
+      "ok": true,
+      "detail": "0"
+    },
+    {
+      "case": "R2",
+      "name": "1024：图标行在弹窗内不溢出",
+      "ok": true,
+      "detail": "({'x': 314, 'y': 477, 'width': 492, 'height': 34}, {'x': 202, 'y': 120, 'width': 620, 'height': 730.65625})"
+    },
+    {
+      "case": "R2",
+      "name": "1024：选择器在可视区内",
+      "ok": true,
+      "detail": "{'x': 314, 'y': 519, 'width': 492, 'height': 310}"
+    },
+    {
+      "case": "R3",
+      "name": "图标输入框有 aria-label",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "case": "R3",
+      "name": "预览有 role=img 与 aria-label",
+      "ok": true,
+      "detail": "当前图标 Grid"
+    },
+    {
+      "case": "R3",
+      "name": "预览有 title 提示",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "case": "R3",
+      "name": "选择按钮具备 aria-haspopup/aria-expanded/aria-label",
+      "ok": true,
+      "detail": "('true', 'false')"
+    },
+    {
+      "case": "R3",
+      "name": "点击打开图形选择器",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "case": "R3",
+      "name": "打开后 aria-expanded=true",
+      "ok": true,
+      "detail": "true"
+    },
+    {
+      "case": "R3",
+      "name": "触发按钮通过 aria-controls 关联面板",
+      "ok": true,
+      "detail": "menu-icon-picker"
+    },
+    {
+      "case": "R3",
+      "name": "listbox 语义存在",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "case": "R3",
+      "name": "选项为 role=option",
+      "ok": true,
+      "detail": "26"
+    },
+    {
+      "case": "R3",
+      "name": "打开后焦点落在搜索框",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "case": "R3",
+      "name": "选项 tooltip 含图标名与别名",
+      "ok": true,
+      "detail": "Grid · 工作台"
+    },
+    {
+      "case": "R3",
+      "name": "搜索 cha 只命中对话",
+      "ok": true,
+      "detail": "['对话']"
+    },
+    {
+      "case": "R3",
+      "name": "回车选中 ChatDotRound",
+      "ok": true,
+      "detail": "ChatDotRound"
+    },
+    {
+      "case": "R3",
+      "name": "选中后选择器关闭",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "case": "R3",
+      "name": "预览 title 同步为新图标",
+      "ok": true,
+      "detail": "当前图标：ChatDotRound（对话）"
+    },
+    {
+      "case": "R3",
+      "name": "上下键+回车选中 Tickets",
+      "ok": true,
+      "detail": "Tickets"
+    },
+    {
+      "case": "R3",
+      "name": "Esc 关闭选择器",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "case": "R3",
+      "name": "Esc 后焦点回到触发按钮",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "case": "R3",
+      "name": "鼠标点击选项生效",
+      "ok": true,
+      "detail": "Warning"
+    },
+    {
+      "case": "R3",
+      "name": "键盘可打开选择器（Enter）",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "case": "R3",
+      "name": "保存后接口返回 ChatDotRound",
+      "ok": true,
+      "detail": "ChatDotRound"
+    },
+    {
+      "case": "R3",
+      "name": "已打开页签的图标随菜单同步",
+      "ok": true,
+      "detail": "{'key': '/home', 'path': '/home', 'title': '工作台', 'icon': 'ChatDotRound', 'pinned': False, 'closable': True}"
+    },
+    {
+      "case": "R3",
+      "name": "还原为 Grid",
+      "ok": true,
+      "detail": "Grid"
+    },
+    {
+      "case": "R3",
+      "name": "无前端异常",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "case": "R3",
+      "name": "320：弹窗在视口内",
+      "ok": true,
+      "detail": "{'x': 12, 'y': 108, 'width': 296, 'height': 994.65625}"
+    },
+    {
+      "case": "R3",
+      "name": "320：图标行不超出弹窗",
+      "ok": true,
+      "detail": "({'x': 124, 'y': 497, 'width': 168, 'height': 74}, {'x': 12, 'y': 108, 'width': 296, 'height': 994.65625})"
+    },
+    {
+      "case": "R3",
+      "name": "320：选择器不超出视口",
+      "ok": true,
+      "detail": "{'x': 124, 'y': 579, 'width': 168, 'height': 342}"
+    },
+    {
+      "case": "R3",
+      "name": "320：选择器内部无横向溢出",
+      "ok": true,
+      "detail": "0"
+    },
+    {
+      "case": "R3",
+      "name": "390：弹窗在视口内",
+      "ok": true,
+      "detail": "{'x': 12, 'y': 108, 'width': 366, 'height': 962.65625}"
+    },
+    {
+      "case": "R3",
+      "name": "390：图标行不超出弹窗",
+      "ok": true,
+      "detail": "({'x': 124, 'y': 465, 'width': 238, 'height': 74}, {'x': 12, 'y': 108, 'width': 366, 'height': 962.65625})"
+    },
+    {
+      "case": "R3",
+      "name": "390：选择器不超出视口",
+      "ok": true,
+      "detail": "{'x': 124, 'y': 547, 'width': 238, 'height': 342}"
+    },
+    {
+      "case": "R3",
+      "name": "390：选择器内部无横向溢出",
+      "ok": true,
+      "detail": "0"
+    },
+    {
+      "case": "R4",
+      "name": "侧栏每个菜单图标都有 SVG",
+      "ok": true,
+      "detail": "{'total': 17, 'withSvg': 17, 'min': 13, 'max': 13, 'topbar': [12, 12, 12, 12]}"
+    },
+    {
+      "case": "R4",
+      "name": "侧栏图标尺寸统一",
+      "ok": true,
+      "detail": "(13, 13)"
+    },
+    {
+      "case": "R4",
+      "name": "顶栏图标尺寸统一",
+      "ok": true,
+      "detail": "[12, 12, 12, 12]"
+    },
+    {
+      "case": "R4",
+      "name": "所有页签都有图标",
+      "ok": true,
+      "detail": "{'count': 8, 'withIcon': 8, 'sizes': [13]}"
+    },
+    {
+      "case": "R4",
+      "name": "页签图标字号统一 13px",
+      "ok": true,
+      "detail": "[13]"
+    },
+    {
+      "case": "R4",
+      "name": "菜单表格图标全部渲染",
+      "ok": true,
+      "detail": "{'total': 20, 'withSvg': 20, 'sizes': [13]}"
+    },
+    {
+      "case": "R4",
+      "name": "菜单表格图标字号统一",
+      "ok": true,
+      "detail": "[13]"
+    },
+    {
+      "case": "R4",
+      "name": "表格图标不小于页签图标",
+      "ok": true,
+      "detail": "[13]"
+    },
+    {
+      "case": "R4",
+      "name": "折叠后侧栏图标仍完整",
+      "ok": true,
+      "detail": "{'collapsed': True, 'icons': 6, 'withSvg': 6, 'overflow': 0}"
+    },
+    {
+      "case": "R4",
+      "name": "折叠后侧栏无横向溢出",
+      "ok": true,
+      "detail": "0"
+    },
+    {
+      "case": "R4",
+      "name": "通知抽屉可打开且图标渲染",
+      "ok": true,
+      "detail": "3"
+    },
+    {
+      "case": "R4",
+      "name": "对话页页签仍带图标",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "case": "R4",
+      "name": "多智能体页页签带图标",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "case": "R4",
+      "name": "桌面端无横向滚动",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "case": "R4",
+      "name": "390：单页模式隐藏页签栏",
+      "ok": true,
+      "detail": "0"
+    },
+    {
+      "case": "R4",
+      "name": "390：抽屉菜单图标完整",
+      "ok": true,
+      "detail": "{'icons': 17, 'withSvg': 17, 'scroll': 0, 'railOverflow': 0}"
+    },
+    {
+      "case": "R4",
+      "name": "390：页面无横向溢出",
+      "ok": true,
+      "detail": "0"
+    },
+    {
+      "case": "R4",
+      "name": "320：单页模式隐藏页签栏",
+      "ok": true,
+      "detail": "0"
+    },
+    {
+      "case": "R4",
+      "name": "320：抽屉菜单图标完整",
+      "ok": true,
+      "detail": "{'icons': 17, 'withSvg': 17, 'scroll': 0, 'railOverflow': 0}"
+    },
+    {
+      "case": "R4",
+      "name": "320：页面无横向溢出",
+      "ok": true,
+      "detail": "0"
+    },
+    {
+      "case": "R4",
+      "name": "无前端异常",
+      "ok": true,
+      "detail": "[]"
+    },
+    {
+      "case": "R5",
+      "name": "元数据接口正常",
+      "ok": true,
+      "detail": "200"
+    },
+    {
+      "case": "R5",
+      "name": "菜单图标仍为 Grid（前几轮改动已还原）",
+      "ok": true,
+      "detail": "Grid"
+    },
+    {
+      "case": "R5",
+      "name": "只读账号可登录",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "case": "R5",
+      "name": "只读账号访问菜单管理接口被拒",
+      "ok": true,
+      "detail": "403"
+    },
+    {
+      "case": "R5",
+      "name": "配置中心智能体页渲染",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "case": "R5",
+      "name": "字典管理页渲染",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "case": "R5",
+      "name": "系统参数页渲染",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "case": "R5",
+      "name": "用户管理分页可见",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "case": "R5",
+      "name": "切换页签保留筛选输入（keep-alive）",
+      "ok": true,
+      "detail": "角色"
+    },
+    {
+      "case": "R5",
+      "name": "关闭页签生效",
+      "ok": true,
+      "detail": "(6, 5)"
+    },
+    {
+      "case": "R5",
+      "name": "刷新后页签恢复",
+      "ok": true,
+      "detail": "5"
+    },
+    {
+      "case": "R5",
+      "name": "恢复后的页签都有图标",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "case": "R5",
+      "name": "通知抽屉可打开",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "case": "R5",
+      "name": "主题可切到亮色",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "case": "R5",
+      "name": "主题可切回暗色",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "case": "R5",
+      "name": "对话返回助手消息",
+      "ok": true,
+      "detail": "1"
+    },
+    {
+      "case": "R5",
+      "name": "对话未中断/无错误提示",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "case": "R5",
+      "name": "只读账号看不到系统管理",
+      "ok": true,
+      "detail": "导航\n工作台\n对话工作台\n多智能体\n团队与运行\n配置中心\n智能体\n模型\n工具\nMCP\n技能\n字典管理\n系统参数\n个人中心"
+    },
+    {
+      "case": "R5",
+      "name": "只读账号页签从工作台开始",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "case": "R5",
+      "name": "无前端异常",
+      "ok": true,
+      "detail": "[]"
+    }
+  ]
+}
