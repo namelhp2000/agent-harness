@@ -112,7 +112,8 @@ public sealed record RunStatsDto(
     string? Error,
     DateTimeOffset At,
     int ContextTokens = 0,
-    int ContextBudget = 0);
+    int ContextBudget = 0,
+    string? TerminationReason = null);
 
 /// <summary>对话页展示开关（默认值保守，无数据时不渲染对应区域）。</summary>
 public sealed record ChatUiInfoDto(
@@ -427,7 +428,8 @@ public static class TimelineBuilder
             run.Error,
             run.At,
             run.ContextTokens,
-            run.ContextBudget),
+            run.ContextBudget,
+            run.TerminationReason),
     };
 
     /// <summary>合并工具元数据：历史恢复时补齐类别、耗时、状态与审批拒绝标记。</summary>

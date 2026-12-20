@@ -5811,3 +5811,38 @@ P0 结论：群聊/辩论、嵌套团队、检查点恢复在修复后均已落�
 修复项：轮内 `RoundStep`、重复发言熔断、轮次预算前置与 `budget_exhausted` 语义、发言轮转、检查点+事件单事务、检查点保留 24、引用保护与引用方重校验、嵌套预算预留、深度沿链取小、父恢复回收陈旧子运行、配置指纹、recover 租约拒绝与拒绝事件、聚合指标、`parentRunId` 过滤。
 
 未验证：真实模型、小时级长稳、跨机数据库、团队 ACL、OpenTelemetry；故障注入为直连 SQLite 修改状态/租约。
+
+## 17. 对话“连接中断，本轮已在服务端结束（cancelled）”修复（2026-12-20）
+
+用户截图提示原文：`连接中断，本轮已在服务端结束（cancelled），已同步终态。`
+
+### 根因（真实 HTTP/SSE 复现）
+
+1. 服务端 `SseWriter` 每 5s 发 `: ping` 心跳（`ApprovalBroker.cs:543`），但前端 `dispatch()` 只处理带 `data:` 的帧（`frontend/src/App.vue` 旧逻辑），心跳不重置 `lastStreamEventAt`。
+2. 前端默认 `streamIdleTimeoutSeconds=45`，ask_user/审批/长工具无业务事件超过 45s 即 `abortController.abort()`。
+3. abort 关闭 `/api/chat` 请求；服务端 `SessionManager.BeginRun(requestAborted)` 把请求断开令牌与运行联动，`Program.cs` 收尾按 `disconnect` 取消本轮。
+4. 前端退避核对会话详情，看到 `cancelled`，输出上述提示；用户实际只是在填写反问卡片。
+
+复现证据：临时库 + ask_user 桩模型，等待 55s 后 `/api/chat` 为 `net::ERR_ABORTED`，`ah_session_events.run_completed` 为 `terminationReason=disconnect, cancelled=true`，界面出现原提示；截图 `docs/screenshots/repro-ask-user-timeout-banner.png`。
+
+### 修复
+
+| 层 | 改动 |
+| --- | --- |
+| 前端 | `streamChat` 增加 `onActivity`：任何字节（含 `: ping`）都重置空闲计时；等待审批/反问期间暂停空闲判定 |
+| 前端 | 断流核对文案按终态与 `terminationReason` 生成，取消时提示“可重试”，不再只显示 status |
+| 后端 | `RunStatsDto` 增加 `TerminationReason`，会话详情可解释取消原因 |
+| 回归 | 新增 `scripts/e2e_chat_idle_heartbeat.py`（内置 ask_user 桩 + Playwright，锁定 55s 等待不被取消） |
+
+### 五轮
+
+| 轮次 | 覆盖 | 结果 |
+| --- | --- | --- |
+| R1 | 复现 + 根因 + 修复验证（55s 等待、回答后完成、DTO 暴露原因） | 8/8 |
+| R2 | 同类边界：慢模型 50s 仅心跳、跳过反问、空提交校验、用户停止 `user_cancel` | 8/8 |
+| R3 | 认证权限：无效 token 回登录页、跨用户读/写 403、viewer 管理接口与建团队 403 | 6/6 |
+| R4 | 重启同库恢复、第二实例同库读取、种子幂等、历史终态原因保留 | 10/10 |
+| R5 | UI 亮暗、320/390/1024/1440 无横向溢出、团队/工作台/模型页回归、无脚本错误 | 9/9 |
+| **合计** | — | **41/41** |
+
+构建 0 警告 0 错误；单测 165/165。另：截图中的 `ask_user 失败：参数校验失败：… options` 为模型输出非法参数（`options:[1,2,3]`）触发的工具契约错误，属预期防护并会自动重试，不是本次提示的根因；复现与修复过程中均保留该错误可见。

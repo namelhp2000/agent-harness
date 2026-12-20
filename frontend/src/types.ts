@@ -151,6 +151,8 @@ export interface RunStats {
   contextTokens?: number
   /** 压缩预算（0 表示未配置） */
   contextBudget?: number
+  /** 服务端终态原因：completed / user_cancel / disconnect / timeout 等 */
+  terminationReason?: string | null
 }
 
 export interface SessionSummary {

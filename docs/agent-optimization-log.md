@@ -872,3 +872,18 @@ python3 scripts/e2e_full_chain.py --base http://localhost:5170
 | UI 不展示新事件 | 时间线新增轮内步骤/重复/轮次预算/父恢复回收/恢复拒绝/重试 |
 
 数据：HTTP/SSE 84/84、Playwright 14/14、单测 159/159、构建 0/0。真实模型仍为 0（Ollama 不可用，未重复下载）。
+
+### 27.10 断流提示误报修复（2026-12-20）
+
+问题：用户在 ask_user 卡片填写超过 45s，界面出现“连接中断，本轮已在服务端结束（cancelled），已同步终态。”，本轮被取消。
+
+根因：SSE 每 5s 的 `: ping` 心跳未被前端计入活跃（只认 `event:` 数据帧）→ 空闲计时到 45s 主动 abort → 服务端把请求断开映射为 `disconnect` 并取消运行 → 断流核对把 `cancelled` 原样展示。
+
+修复：
+- `streamChat` 增加 `onActivity`，任何字节到达即重置空闲计时（覆盖心跳）。
+- 等待审批/反问期间不判定空闲，用户思考多久都不会取消。
+- 断流核对文案按 `terminationReason` 区分 `disconnect`/`user_cancel`/`error`，并提示可重试。
+- `RunStatsDto` 暴露 `TerminationReason`，历史运行可解释。
+- 新增回归脚本 `scripts/e2e_chat_idle_heartbeat.py`。
+
+验证：R1-R5 共 41/41（含 55s 等待、慢模型 50s、跳过、用户停止、权限、重启/双实例、亮暗与响应式）；构建 0/0；单测 165/165。

@@ -919,9 +919,16 @@ async function send() {
   abortController = new AbortController()
   streamTimedOut = false
   lastStreamEventAt = Date.now()
-  // 空闲超时：代理/网络断流后 fetch 流可能永久悬挂，超过配置秒数无事件即中止并进入终态核对。
+  // 空闲超时：代理/网络断流后 fetch 流可能永久悬挂，超过配置秒数无任何数据即中止并进入终态核对。
+  // 服务端每 5s 会发 `: ping` 心跳（见 SseWriter），只要连接健康就一定会有字节到达；
+  // 等待用户审批/回答期间不计空闲，避免“用户思考超过 45s”被误判为断流并取消本轮。
   const idleSeconds = Math.max(2, chatUi.value.streamIdleTimeoutSeconds || 45)
+  const waitingForUser = () => approvalQueue.value.length > 0 || elicitationQueue.value.length > 0
   const idleTimer = window.setInterval(() => {
+    if (waitingForUser()) {
+      lastStreamEventAt = Date.now()
+      return
+    }
     if (Date.now() - lastStreamEventAt > idleSeconds * 1000) {
       streamTimedOut = true
       abortController?.abort()
@@ -939,6 +946,10 @@ async function send() {
       },
       handleEvent,
       abortController.signal,
+      true,
+      () => {
+        lastStreamEventAt = Date.now()
+      },
     )
   } catch (error) {
     if ((error as Error)?.name !== 'AbortError') {
@@ -946,7 +957,7 @@ async function send() {
       addNote(String((error as Error)?.message || error), 'error')
       finishRun('error', String((error as Error)?.message || error))
     } else if (streamTimedOut) {
-      addNote(`流式输出 ${Math.max(2, chatUi.value.streamIdleTimeoutSeconds || 45)} 秒无数据，已按断流处理。`, 'warning')
+      addNote(`连接 ${Math.max(2, chatUi.value.streamIdleTimeoutSeconds || 45)} 秒无任何数据（含心跳），已断开并核对服务端终态。`, 'warning')
     }
   } finally {
     window.clearInterval(idleTimer)
@@ -989,18 +1000,29 @@ async function reconcileRunAfterDisconnect(): Promise<boolean> {
       liveRunId = null
       runSettled = true
       clearPendingInteractions()
-      addNote(
-        lastRun.status === 'ok'
-          ? '连接中断，但本轮已在服务端完成，已同步结果。'
-          : `连接中断，本轮已在服务端结束（${lastRun.status}），已同步终态。`,
-        'info',
-      )
+      addNote(disconnectSummary(lastRun), lastRun.status === 'ok' ? 'info' : 'warning')
       return true
     } catch {
       // 网络仍未恢复：继续退避，最终由调用方补断流终态。
     }
   }
   return false
+}
+
+/** 断流后按服务端终态给出可执行的说明，避免只显示 status 代码。 */
+function disconnectSummary(run: RunStats): string {
+  if (run.status === 'ok') {
+    return '连接中断，但本轮已在服务端完成，已同步结果。'
+  }
+  if (run.status === 'cancelled') {
+    return run.terminationReason === 'disconnect'
+      ? '连接中断，服务端已按断流取消本轮（未产生新输出）；可点击“重试”重新发起。'
+      : '本轮已在服务端取消，已同步状态；可点击“重试”重新发起。'
+  }
+  if (run.status === 'error') {
+    return `连接中断，本轮在服务端失败：${run.error || '未知错误'}`
+  }
+  return `连接中断，本轮已在服务端结束（${run.status}），已同步状态。`
 }
 
 /** 断流/失败后的显式重试：用上一条用户输入重新发起同一会话的一轮运行。 */
@@ -1931,6 +1953,7 @@ async function streamChat(
   onEvent: (event: string, data: Record<string, any>) => void,
   signal: AbortSignal,
   allowRefresh = true,
+  onActivity?: () => void,
 ) {
   const token = getToken()
   const response = await fetch('/api/chat', {
@@ -1945,7 +1968,7 @@ async function streamChat(
 
   // 访问令牌过期：先刷新再重放一次，避免长会话中直接报“未授权”。
   if (response.status === 401 && allowRefresh && !signal.aborted && (await refreshAccessToken())) {
-    return streamChat(payload, onEvent, signal, false)
+    return streamChat(payload, onEvent, signal, false, onActivity)
   }
 
   if (!response.ok) {
@@ -1966,6 +1989,8 @@ async function streamChat(
 
   while (true) {
     const { done, value } = await reader.read()
+    // 任何字节（含 `: ping` 心跳注释）都证明连接仍然健康，重置空闲计时。
+    if (value && value.length) onActivity?.()
     buffer += decoder.decode(value, { stream: !done }).replace(/\r\n/g, '\n')
     let index = buffer.indexOf('\n\n')
     while (index >= 0) {
