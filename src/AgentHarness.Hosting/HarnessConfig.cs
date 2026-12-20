@@ -422,10 +422,11 @@ public sealed class AgentSettings
     public int ToolTimeoutSeconds { get; set; } = 120;
 
     /// <summary>
-    /// 单轮运行的墙钟预算（秒）；默认 600，0 表示不限制。
-    /// 超时只在两次模型调用/工具批次之间协作式检查，不会中断在途工具（在途工具仍受单工具超时约束）。
+    /// 单轮运行的墙钟预算（秒）；默认 3600（1 小时），0 表示不限制。
+    /// 超时只在两次模型调用/工具批次之间协作式检查，不会中断在途工具（在途工具仍受单工具超时约束）；
+    /// 也不影响 SSE 空闲心跳、反问等待与审批等待。运行期可由系统参数 <c>agent.runTimeoutSeconds</c> 热覆盖。
     /// </summary>
-    public int RunTimeoutSeconds { get; set; } = 600;
+    public int RunTimeoutSeconds { get; set; } = 3600;
 
     /// <summary>同一批工具调用的最大并行度；1 表示保持串行（默认）。仅对标记为并行安全的只读工具生效。</summary>
     public int MaxParallelToolCalls { get; set; } = 1;

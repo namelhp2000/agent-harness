@@ -33,6 +33,8 @@ public sealed class ToolApprovalMiddleware : IToolMiddleware
 
         context.Sink.Emit(new ApprovalRequestedEvent(context.Call.CallId, tool.Name, context.Call.RawArguments));
         ToolApprovalDecision decision;
+        // 等待人工审批期间暂停运行预算：审批耗时属于“等用户”，不应吃掉单轮处理时间。
+        IDisposable? waitScope = context.Session.GetService<UserWaitClock>()?.Pause();
         try
         {
             decision = await policy
@@ -45,6 +47,10 @@ public sealed class ToolApprovalMiddleware : IToolMiddleware
         {
             decision = ToolApprovalDecision.Deny;
             context.Logger.Warn("tool", $"审批策略异常，按拒绝处理：{ex.Message}");
+        }
+        finally
+        {
+            waitScope?.Dispose();
         }
 
         context.Sink.Emit(new ApprovalDecidedEvent(tool.Name, decision == ToolApprovalDecision.Approve));

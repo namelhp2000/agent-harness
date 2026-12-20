@@ -163,7 +163,7 @@ Abstractions: AIAgent / AgentEvent / ChatMessage / AITool / ApprovalRules
     参数数组直传（禁止 shell 拼接）、超时杀进程树、输出上限；
     `run_command` 与 `run_skill_script` 改为同一契约的消费者；
   - 新增稳定错误码 `SANDBOX_VIOLATION`、`SANDBOX_UNAVAILABLE`，SSE `tool_end.errorCode` 同步；
-  - `runTimeoutSeconds` 默认 `600`，协作式收尾（不中断在途工具）。
+  - `runTimeoutSeconds` 默认 `3600`（1 小时，可用系统参数 `agent.runTimeoutSeconds` 热覆盖），协作式收尾（不中断在途工具），反问/审批等待不计入预算。
 - 收益：新增横切能力（限速、计费、脱敏）不再改主流程；中间件可替换、可单测；
   进程执行有统一安全边界，且边界可随部署环境替换。
 - 代价/风险：中间件顺序成为契约（已由顺序单测守护）；默认沙箱只是进程级约束，
@@ -207,7 +207,7 @@ Abstractions: AIAgent / AgentEvent / ChatMessage / AITool / ApprovalRules
 - `FunctionResultContent` 与模型可见文本未改，历史与模型请求保持兼容。
 - SSE `tool_end` 新增 `status/errorCode/attempts/truncated/resultChars` 字段，前端按需读取；
   `denied` 字段语义不变。
-- `config.agents.runTimeoutSeconds` 默认 0（不限制），不影响既有配置校验。
+- `config.agents.runTimeoutSeconds` 默认值由 0（不限制）改为 600，当前默认 3600（1 小时），仍可配置；运行期可用系统参数 `agent.runTimeoutSeconds`（0 或 60-86400 秒）热覆盖，既有配置校验不受影响。
 - token 估算变化会让压缩在相同配置下更早触发（中文场景），属于预期修正。
 
 ---

@@ -11,6 +11,7 @@ using AgentHarness.Core.Skills;
 using AgentHarness.Core.Tools;
 using AgentHarness.Data;
 using AgentHarness.Hosting;
+using AgentHarness.Hosting.Configuration;
 using AgentHarness.Hosting.Logging;
 using AgentHarness.Hosting.Notifications;
 using AgentHarness.Hosting.Seed;
@@ -344,14 +345,19 @@ app.MapGet("/api/hooks", () =>
     return Results.Ok(new HooksInfoDto(settings.Enabled, settings.Items.Count, events));
 });
 
-app.MapGet("/api/config", (string? agent) =>
+app.MapGet("/api/config", async (string? agent, CancellationToken cancellationToken) =>
 {
     if (!state.Config.Web.EnableConfigApi)
     {
         return Results.NotFound(new { error = "配置诊断接口已关闭（web.enableConfigApi=false）。" });
     }
 
-    return Results.Ok(state.GetConfigSnapshot(agent));
+    // 暴露本次运行实际生效的时间预算与来源，便于管理端/自动化断言“系统参数热覆盖”是否已生效。
+    AgentRuntimeEntry configEntry = state.GetEntry(agent);
+    RunTimeoutResolution runBudget = await RunTimeoutPolicy
+        .ResolveAsync(state.Params, configEntry.Profile.Agent.RunTimeoutSeconds, cancellationToken)
+        .ConfigureAwait(false);
+    return Results.Ok(state.GetConfigSnapshot(agent, runBudget));
 });
 
 app.MapGet("/api/sessions", async (HttpContext context, CancellationToken cancellationToken) =>
@@ -1057,12 +1063,19 @@ app.MapPost("/api/chat", async (HttpContext context, ChatRequest request, Cancel
         string? runError = null;
         string? cancelReason = null;
 
+        // 单轮墙钟预算：系统参数 agent.runTimeoutSeconds 热覆盖档案/appsettings；0 表示本轮不限制。
+        RunTimeoutResolution runBudget = await RunTimeoutPolicy
+            .ResolveAsync(state.Params, entryAgent.Profile.Agent.RunTimeoutSeconds, cancellationToken)
+            .ConfigureAwait(false);
+
         try
         {
             var runOptions = new AgentRunOptions
             {
                 EventSink = runSink,
                 ApprovalPolicy = state.Approvals,
+                // 预算只限制“两次模型调用之间”的总时长，不影响 SSE 心跳、工具内等待与反问/审批等待。
+                MaxDuration = runBudget.ToDuration(),
                 MessageProvider = current.MessageInjection.Enabled ? entry.DrainInjections : null,
                 CheckpointAsync = current.Sessions.CheckpointEachStep
                     ? (_, ct) => state.Sessions.SaveWithCheckpointAsync(entry, "step", ct)

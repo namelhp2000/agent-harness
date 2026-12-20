@@ -182,7 +182,18 @@ public static class ElicitationTools
                 }
             }
 
-            ElicitationAnswer? answer = await broker.WaitAsync(ticket, cancellationToken).ConfigureAwait(false);
+            // 等待用户回答期间暂停运行预算，避免“思考很久后一提交就超时”。
+            IDisposable? waitScope = session.GetService<UserWaitClock>()?.Pause();
+            ElicitationAnswer? answer;
+            try
+            {
+                answer = await broker.WaitAsync(ticket, cancellationToken).ConfigureAwait(false);
+            }
+            finally
+            {
+                waitScope?.Dispose();
+            }
+
             if (answer is null)
             {
                 return ticket.Dismissed

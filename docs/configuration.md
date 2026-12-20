@@ -204,7 +204,7 @@ dotnet run --project src/AgentHarness.Cli -- --prompt "你好"
 | `maxToolCalls` | int | `40` | 单轮最多工具调用 |
 | `maxToolResultChars` | int | `32000` | 单条工具结果截断 |
 | `toolTimeoutSeconds` | int | `120` | 单次工具执行超时 |
-| `runTimeoutSeconds` | int | `600` | 单轮运行墙钟预算；`0` 表示不限制。超时后在两次模型调用/工具批次之间协作式收尾（保留历史与检查点），发 `WarningEvent` 且 `run_complete.timedOut=true`；不会中断在途工具（在途工具受 `toolTimeoutSeconds` 约束） |
+| `runTimeoutSeconds` | int | `3600` | 单轮运行墙钟预算（1 小时）；`0` 表示不限制。超时后在两次模型调用/工具批次之间协作式收尾（保留历史与检查点），发 `WarningEvent` 且 `run_complete.timedOut=true`；不会中断在途工具（在途工具受 `toolTimeoutSeconds` 约束）。反问/审批等待期间预算暂停，等待用户不计入。运行期可被系统参数 `agent.runTimeoutSeconds` 覆盖（优先级：档案/appsettings < 系统参数；`HARNESS_RUN_TIMEOUT_SECONDS` 仅用于测试缩短） |
 
 | `maxParallelToolCalls` | int | `1` | 只读工具同批最大并行度（1-16）；1 保持串行 |
 | `toolMaxRetries` | int | `0` | 只读且并行安全工具的瞬时失败重试次数（0-3） |
@@ -271,7 +271,7 @@ dotnet run --project src/AgentHarness.Cli -- --prompt "你好"
     "maxToolCalls": 20,
     "maxToolResultChars": 16000,
     "toolTimeoutSeconds": 60,
-    "runTimeoutSeconds": 600,
+    "runTimeoutSeconds": 3600,
     "temperature": 0.2,
     "maxOutputTokens": 2000,
     "compactionTokenBudget": 32000,
@@ -1458,20 +1458,21 @@ schema 版本从 v14 升到 **v15**（建表），再升到 **v16**（为既有�
   1. 环境变量 `HARNESS_PARAM_SECRET`（任意口令，SHA-256 派生）；
   2. 仓库根 `.harness/param-secret.key`（首次自动生成 32 字节，Unix 权限 0600）。
   历史明文 secret 在启动时由 `EnsureEncryptedAsync()` 就地加密（幂等）；错误密钥解密会记录告警并回退默认值，不会把密文当明文返回。
-- 热更新：`SystemParameterService` 写入后失效缓存并触发 `Changed`；内置消费点 `notifications.pageSize.default` 在每次通知列表请求时读取，修改后无需重启立即生效。
+- 热更新：`SystemParameterService` 写入后失效缓存并触发 `Changed`；内置消费点 `notifications.pageSize.default` 在每次通知列表请求时读取，修改后无需重启立即生效。运行时间预算 `agent.runTimeoutSeconds` 同样每次运行读取（`RunTimeoutPolicy`），保存后下一次运行生效；跨实例通过配置变更表在 `web.configWatchSeconds` 内失效本地缓存。
+- 键级范围校验：`agent.runTimeoutSeconds` 仅接受 `0`（不限制）或 `60-86400`（秒），其它值保存时直接 400；appsettings 的 `agent.runTimeoutSeconds` 仍允许 0-86400，便于自动化把预算缩短到秒级验证同一代码路径。
 - 只读保护：`isEditable=false` 的系统参数拒绝修改；系统内置参数拒绝删除。
 - 操作日志：所有写接口由现有 `UseHarnessOperationLogging` 自动记录（模块 `dicts` / `sys-params`）；请求体字段 `paramValue` 已加入 `logs.sensitiveKeys`，敏感值不会以明文进入操作日志。
 
 ### 29.4 种子与升级
 
-- 代码种子（`SeedData(40/41/42)`，`profile=minimal`）写入 13 个字典类型与 81 个字典项、4 个系统参数；自然键分别为 `Code` 与 `TypeCode|Value`、`Key`。
+- 代码种子（`SeedData(40/41/42)`，`profile=minimal`）写入 13 个字典类型与 81 个字典项、5 个系统参数；自然键分别为 `Code` 与 `TypeCode|Value`、`Key`。
 - 菜单新增 `config.dicts`、`config.params` 及 9 个按钮权限；admin/operator 获得全部 11 个节点，viewer 只读 4 个（两个页面 + `dicts.view` / `params.view`）。
 - 升级时会话内菜单由 `CoreMenuSeed`（order=10）写入；角色授权由 `CoreRoleSeed`（order=20）写入。missing-only 模式只给 admin 补新菜单，
   因此 **v16 回填** `BackfillVersion16()` 会为既有内置 admin/operator/viewer 一次性补授缺失的字典/参数菜单，只插入缺失 `(RoleId, MenuCode)`，重复启动不产生重复行。
 - 全新库启动（不预跑 `--seed`）：`Initialize()` 建表 → 代码种子写入菜单、角色、字典/参数与管理员；实测 schema=16、13 类型、81 项、4 参数、11 个菜单。
 - 现有 v15 库启动：自动升级到 v16，字典/参数数据与菜单不重复插入；种子报告应为 `inserted=0`、`skipped=236`。
 - `force` 只重置内置项，管理员新增/修改的数据保留；禁用/删除行为与既有配置模块一致。
-- 自测：`--self-test` 的“字典配置”“系统参数”用例覆盖 13/81/4 种子计数、11 个菜单、三角色授权、重复种子幂等、v14→v16 建表、v15→v16 补授、树形、缓存失效、内置回退、AES 加解密、掩码、类型校验、热更新与删除保护。
+- 自测：`--self-test` 的“字典配置”“系统参数”用例覆盖 13/81/5 种子计数、11 个菜单、三角色授权、重复种子幂等、v14→v16 建表、v15→v16 补授、树形、缓存失效、内置回退、AES 加解密、掩码、类型校验、热更新与删除保护。
 
 ### 29.5 已知限制
 

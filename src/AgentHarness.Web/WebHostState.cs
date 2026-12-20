@@ -1213,7 +1213,7 @@ public sealed class WebHostState : IAsyncDisposable
     }
 
     /// <summary>生效配置 + 运行时诊断（不含密钥，只报告是否已从环境变量注入）。</summary>
-    public object GetConfigSnapshot(string? agentId)
+    public object GetConfigSnapshot(string? agentId, RunTimeoutResolution? runTimeout = null)
     {
         AgentRuntimeEntry entry = this.GetEntry(agentId);
         JsonElement configJson = JsonSerializer.Deserialize<JsonElement>(ConfigLoader.ToJson(this.Config));
@@ -1226,6 +1226,11 @@ public sealed class WebHostState : IAsyncDisposable
                 name = entry.Profile.Name,
                 description = entry.Profile.Description,
                 mode = entry.Profile.Agent.Mode,
+                // 实际生效的单轮墙钟预算与来源：env（测试覆盖）/ system-parameter（热覆盖）/ config（档案或 appsettings）。
+                runTimeoutSeconds = runTimeout?.Seconds ?? entry.Profile.Agent.RunTimeoutSeconds,
+                runTimeoutSource = runTimeout?.Source ?? RunTimeoutPolicy.SourceConfig,
+                runTimeoutParamKey = RunTimeoutPolicy.ParameterKey,
+                runTimeoutRange = RunTimeoutPolicy.RangeText,
             },
             profiles = this.DescribeAgents(),
             modelProviders = ModelProviderRegistry.List(),

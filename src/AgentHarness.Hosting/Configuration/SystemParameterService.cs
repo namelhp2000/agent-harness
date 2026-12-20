@@ -273,6 +273,12 @@ public sealed class SystemParameterService
             throw new InvalidOperationException(validation);
         }
 
+        string? semantic = ValidateSemantic(key, input.ParamValue);
+        if (semantic is not null)
+        {
+            throw new InvalidOperationException(semantic);
+        }
+
         var repository = new SystemParameterRepository(this._database);
         if (await repository.ExistsAsync(key).ConfigureAwait(false))
         {
@@ -346,6 +352,12 @@ public sealed class SystemParameterService
             if (validation is not null)
             {
                 throw new InvalidOperationException(validation);
+            }
+
+            string? semantic = ValidateSemantic(key, rawValue);
+            if (semantic is not null)
+            {
+                throw new InvalidOperationException(semantic);
             }
         }
 
@@ -492,6 +504,15 @@ public sealed class SystemParameterService
         string type = (valueType ?? string.Empty).Trim().ToLowerInvariant();
         return ValueTypes.Contains(type, StringComparer.OrdinalIgnoreCase) ? type : "string";
     }
+
+    /// <summary>
+    /// 键级语义校验：同一参数键除类型外还有业务范围（如运行时间预算 0 或 60-86400），
+    /// 必须在写入前拦住，避免非法值落库后只在运行期静默回退。
+    /// </summary>
+    private static string? ValidateSemantic(string key, string? value)
+        => string.Equals(key, RunTimeoutPolicy.ParameterKey, StringComparison.OrdinalIgnoreCase)
+            ? RunTimeoutPolicy.Validate(value)
+            : null;
 
     /// <summary>
     /// 写入前显式校验请求中的值类型：未知类型必须报错，不能静默归一化成 string，

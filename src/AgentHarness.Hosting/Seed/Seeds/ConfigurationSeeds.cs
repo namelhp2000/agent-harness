@@ -42,6 +42,10 @@ public sealed class CoreSystemParameterSeed : ISqlSugarEntitySeedData<SystemPara
             "前端状态标签是否优先使用字典配置（关闭后回退到内置文案）", isPublic: true),
         Parameter("integration", "integration.webhook.secret", "Webhook 签名密钥", "demo-webhook-secret", "secret",
             "第三方回调签名密钥；AES-GCM 加密存储，接口只返回掩码", isPublic: false),
+        Parameter("agent", "agent.runTimeoutSeconds", "单轮运行时间预算（秒）", "3600", "number",
+            "单轮运行的墙钟时间预算，默认 3600（1 小时）；可填 0（不限制）或 60-86400 秒。" +
+            "只限制同一轮内模型调用之间的总时长，不影响 SSE 心跳、单工具超时与反问/审批等待；保存后下一次运行即生效（无需重启）",
+            isPublic: false),
     ];
 
     private static SystemParameterEntity Parameter(

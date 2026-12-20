@@ -5881,3 +5881,57 @@ P0 结论：群聊/辩论、嵌套团队、检查点恢复在修复后均已落�
 | **合计** | — | **50/50** |
 
 构建 `-warnaserror` 0 警告 0 错误；单测 175/175（新增 10 项 elicitation 契约用例）。
+
+## 19. 单轮运行预算改为 1 小时（2026-12-20）
+
+用户截图：对话中出现「本轮运行已超过时间预算 600s，已停止继续调用模型；已产生的消息与检查点保留，可发送新消息继续。」
+
+### 19.1 命中项与逐项排除
+
+| 候选计时器 | 配置键/默认值 | 是否命中 | 证据 |
+| --- | --- | --- | --- |
+| 单轮运行墙钟预算 | `agent.runTimeoutSeconds` / 600 | **命中** | 提示文案唯一来源 `ChatClientAgent.IsRunBudgetExceeded`；`run_complete.timedOut=true` |
+| 前端 SSE 空闲 | `web.chat.streamIdleTimeoutSeconds` / 45 | 否 | 45s 只会 abort 连接，文案是“连接中断”而非“时间预算”；且心跳与等待用户已不计空闲 |
+| 单工具超时 | `agent.toolTimeoutSeconds` / 120 | 否 | 只终止单个工具，工具结果是超时错误，不产生本提示 |
+| 反问超时 | `elicitation.timeoutSeconds` / 300 | 否 | 超时走“未在时限内回答，按假设继续”，不停止本轮 |
+| 审批超时 | `web.approvalTimeoutSeconds` / 300 | 否 | 超时自动拒绝单个工具，文案为“审批等待超时” |
+| JWT/会话 | — | 否 | 过期返回 401 并跳登录，不会出现运行收尾提示 |
+
+结论：600s 来自单轮运行预算，代码位置 `src/AgentHarness.Hosting/HarnessConfig.cs`（默认值）、`HarnessRuntimeBuilder`（启动装配）、`Program.cs`（每轮 `AgentRunOptions`）、`ChatClientAgent.IsRunBudgetExceeded`（检查与提示）。该预算只统计“两次模型调用之间”的墙钟，不打断在途工具；把它改为 1 小时对长工具/长任务更友好，但不会绕过工具超时与断流取消。
+
+### 19.2 改动
+
+| 层 | 改动 |
+| --- | --- |
+| 默认值 | `AgentOptions.RunTimeoutSeconds` 600 → **3600（1 小时）**；配置校验仍为 0-86400（0=不限） |
+| 运行期覆盖 | 新增系统参数 `agent.runTimeoutSeconds`（种子 `3600`，number，group=agent，内置可编辑）；`RunTimeoutPolicy` 每次运行解析：档案/appsettings < 系统参数 |
+| 范围校验 | 系统参数仅接受 `0` 或 `60-86400` 秒，其它值保存返回 400（`SystemParameterService.ValidateSemantic`） |
+| 运行时应用 | `Program.cs` 每轮设置 `AgentRunOptions.MaxDuration`（0 显式表示本轮不限制）；`/api/config` 返回生效值与来源 |
+| 等待用户不计预算 | 新增 `UserWaitClock`：`ask_user` 与工具审批等待暂停计时，避免“等待 1 小时后一回答即超时” |
+| 管理端 | `/#/config/params` 可见“单轮运行时间预算（秒）”，编辑弹窗含范围提示；保存后下一次运行生效 |
+| 测试钩子 | `HARNESS_RUN_TIMEOUT_SECONDS`（1-86400）仅用于缩短同一代码路径，不落盘、生产默认不设置 |
+
+优先级：`profiles[].runTimeoutSeconds` / appsettings < 系统参数（热生效，跨实例 ≤ `web.configWatchSeconds`）< 测试环境变量；系统参数缺失或非法时回退到解析值，旧库无需迁移。
+
+### 19.3 五轮（真实 HTTP/SSE + Playwright，临时库 `/tmp/harness-run-budget-*.db`）
+
+生产值断言为 3600；真实超时路径用 `HARNESS_RUN_TIMEOUT_SECONDS=6` 缩短，同一份解析/应用/收尾代码。
+
+| 轮次 | 覆盖 | 结果 |
+| --- | --- | --- |
+| R1 | 复现提示（6s）、命中计时器、系统参数 3600、`run_complete.timedOut`、界面提示与可继续、同会话续跑 | 14/14 |
+| R2 | 默认 3600；3599/3600/3601/0 生效；59/-1/86401/abc/空值 400；非法值不覆盖旧值；缺失参数回退；内置参数禁删 | 16/16 |
+| R3 | 反问等待 9s（>6s 预算）不超时且心跳不断；审批等待 9s 不超时；长工具 8s 不被中断、之后协作式收尾；慢模型 8s 命中；真实断开按 disconnect 取消并可续聊 | 15/15 |
+| R4 | 第二实例热生效（≤10s）、A/B 预算来源隔离、跨实例同会话 409、未登录 401、viewer 403、重启后 120 持久化 | 11/11 |
+| R5 | 参数页可见/可改（1800↔3600 热生效）、分页、亮/暗、320/390/1024/1440 无横向溢出、对话/工具/技能/MCP/通知回归 | 16/16 |
+| **合计** | — | **72/72** |
+
+证据：`docs/evidence/run-budget/rounds.json`、`docs/screenshots/run-budget-r1-warning.png`、`run-budget-r5-param-{dark,light,320,390,1024,1440}.png`；脚本 `scripts/e2e_run_budget_rounds.py`。
+构建 `-warnaserror` 0 警告 0 错误；单测 194/194（新增 9 项预算策略/等待扣除用例）。
+
+### 19.4 限制
+
+- 1 小时为真实生产默认值，但无法墙钟等满；超时行为通过 6s/8s 的同一代码路径验证，并单独断言系统参数值为 3600。
+- `HARNESS_RUN_TIMEOUT_SECONDS` 是测试/自动化钩子（与 `HARNESS_WEB_TOKEN` 同类），生产部署不应设置；它只影响进程内预算，不改变系统参数。
+- 并行工具（`maxParallelToolCalls>1`）下若同时存在多段用户等待，`UserWaitClock` 按段累加，极端的并发重叠等待可能重复扣除；默认串行（1）不受影响。
+- 团队/后台任务有各自的预算（`MaxWallClockSeconds`、后台任务超时），本轮未统一改动。

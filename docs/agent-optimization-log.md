@@ -903,3 +903,21 @@ python3 scripts/e2e_full_chain.py --base http://localhost:5170
 - 运行终止清理遗留 pending 反问；切换会话清空上一会话卡片。
 
 验证：R1-R5 共 50/50（含真实重启前后 R4、12 题截断、旧结构兼容、断流）；构建 0/0；单测 175/175。
+
+### 27.12 单轮运行预算改为 1 小时（2026-12-20）
+
+问题：截图提示「本轮运行已超过时间预算 600s，已停止继续调用模型；已产生的消息与检查点保留，可发送新消息继续。」用户要求把“需要等用户的那一段”放宽到 1 小时，并做五轮验证。
+
+命中计时器（逐项排除）：
+- 命中：`agent.runTimeoutSeconds`（`HarnessConfig.AgentOptions.RunTimeoutSeconds`，默认 600）→ `AgentRunOptions.MaxDuration` → `ChatClientAgent.IsRunBudgetExceeded`，提示文案唯一来源 `ChatClientAgent.cs` 的 `WarningEvent`。
+- 未命中：前端 SSE 空闲 `web.chat.streamIdleTimeoutSeconds=45`（已有心跳/等待用户保护）、单工具 `toolTimeoutSeconds=120`、反问 `elicitation.timeoutSeconds=300`、审批 `web.approvalTimeoutSeconds=300`、JWT/会话。
+
+修复：
+- 默认值 600 → 3600（`HarnessConfig.cs`），注释与文档同步。
+- 新增系统参数 `agent.runTimeoutSeconds`（种子值 `3600`，number，group=agent，可在 `/#/config/params` 查看/修改）；`RunTimeoutPolicy` 每次运行解析：档案/appsettings < 系统参数；`HARNESS_RUN_TIMEOUT_SECONDS` 仅测试缩短，不落盘。
+- 键级范围校验：系统参数仅接受 `0`（不限制）或 `60-86400` 秒，非法值保存 400；appsettings 仍允许 0-86400 便于测试缩短。
+- 运行时应用：`Program.cs` 每轮把生效预算写入 `AgentRunOptions.MaxDuration`；`0` 显式表示本轮不限制（修正此前“0 会回退到内置值”的语义）。
+- 等待用户不计预算：新增 `UserWaitClock`，`ask_user` 与审批等待暂停计时；迁移/断流保护不变。
+- `/api/config` 暴露 `agent.runTimeoutSeconds / runTimeoutSource / runTimeoutParamKey / runTimeoutRange`，便于断言与排查。
+
+验证：五轮真实 HTTP/SSE + Playwright 共 72/72，见 `docs/test-report.md` §19；构建 0/0；单测 194/194。

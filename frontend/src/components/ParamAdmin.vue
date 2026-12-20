@@ -262,6 +262,9 @@ function fail(error: unknown) {
             :placeholder="editing?.isSecret ? '留空表示保留原密文（不回显）' : 'number/bool/json 会按类型校验'"
           />
           <span v-if="form.valueType === 'secret'" class="admin-sub">加密后落库，读取接口只返回 ******</span>
+          <span v-if="form.key.trim() === 'agent.runTimeoutSeconds'" class="admin-sub">
+            单轮运行墙钟预算：0 表示不限制，其余填 60-86400 秒（默认 3600）。保存后下一次运行即生效（无需重启），不影响 SSE 心跳与反问/审批等待
+          </span>
         </el-form-item>
         <el-form-item label="说明">
           <el-input v-model="form.description" type="textarea" :rows="2" maxlength="512" show-word-limit />

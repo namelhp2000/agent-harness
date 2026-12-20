@@ -721,6 +721,10 @@ public sealed class ChatClientAgent : AIAgent
             chatOptions.PromptCacheKey = prefix + "-" + composition.PrefixHash;
         }
 
+        // 用户等待时钟挂到会话服务上，ask_user 与审批中间件都能拿到同一个实例并暂停预算。
+        var userWait = new UserWaitClock();
+        actualSession.Services[typeof(UserWaitClock)] = userWait;
+
         var runState = new RunState
         {
             Session = actualSession,
@@ -742,6 +746,7 @@ public sealed class ChatClientAgent : AIAgent
             InputMessageCount = inputMessages.Count(message => !string.IsNullOrWhiteSpace(message.Text)),
             Stopwatch = stopwatch,
             Counter = counter,
+            UserWait = userWait,
             RequirePersistenceBeforeTools = options?.RequirePersistenceBeforeToolExecution ?? true,
         };
 
@@ -796,9 +801,14 @@ public sealed class ChatClientAgent : AIAgent
         // pending 记录写入 StateBag 后再落一次检查点，保证进程异常时仍可恢复。
         await this.CheckpointAsync(state, cancellationToken).ConfigureAwait(false);
 
-        ElicitationAnswer? answer = await elicitation.Broker
-            .WaitAsync(ticket, cancellationToken)
-            .ConfigureAwait(false);
+        ElicitationAnswer? answer;
+        using (state.UserWait.Pause())
+        {
+            answer = await elicitation.Broker
+                .WaitAsync(ticket, cancellationToken)
+                .ConfigureAwait(false);
+        }
+
         if (answer is null)
         {
             state.Sink.Emit(new WarningEvent("未收到澄清回答，已结束本轮；可直接回复补充信息继续。"));
@@ -1178,10 +1188,12 @@ public sealed class ChatClientAgent : AIAgent
     /// </summary>
     private bool IsRunBudgetExceeded(RunState state, TimeSpan? overrideDuration)
     {
-        TimeSpan budget = overrideDuration is { } value && value > TimeSpan.Zero
-            ? value
-            : this._options.MaxRunDuration;
-        if (budget <= TimeSpan.Zero || state.Stopwatch.Elapsed < budget)
+        // 运行选项显式给出预算时以它为准（含 0/负值 = 本轮不限制），
+        // 只有完全未提供时才回退到智能体自身的 MaxRunDuration。
+        TimeSpan budget = overrideDuration ?? this._options.MaxRunDuration;
+        // 等待用户（反问/审批）期间暂停计时：1 小时预算只覆盖真正的处理时间。
+        TimeSpan elapsed = state.Stopwatch.Elapsed - state.UserWait.Waited;
+        if (budget <= TimeSpan.Zero || elapsed < budget)
         {
             return false;
         }
@@ -1492,6 +1504,9 @@ public sealed class ChatClientAgent : AIAgent
         public required Stopwatch Stopwatch { get; init; }
 
         public IToolApprovalPolicy? ApprovalPolicy { get; init; }
+
+        /// <summary>本 run 的等待用户时钟：反问/审批等待不计入墙钟预算。</summary>
+        public required UserWaitClock UserWait { get; init; }
 
         public Func<IReadOnlyList<ChatMessage>>? MessageProvider { get; init; }
 

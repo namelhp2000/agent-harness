@@ -1372,7 +1372,8 @@ ToolCallStarted     ->  ToolCallCompleted(Status, ErrorCode, Attempts, Truncated
 ### 28.3 运行时间预算
 
 `ChatClientAgentOptions.MaxRunDuration` / `AgentRunOptions.MaxDuration` /
-`config.agents.runTimeoutSeconds`（秒，0 表示不限）三处入口，默认全部关闭。
+`config.agents.runTimeoutSeconds`（秒，0 表示不限，默认 3600）三处入口，默认 1 小时；
+运行期由系统参数 `agent.runTimeoutSeconds` 覆盖，反问/审批等待经 `UserWaitClock` 从预算中扣除。
 
 - 检查点是「每次模型调用前」，属于协作式预算：不强行中断在途工具，
   单次调用上限仍由 `ToolTimeout` 与模型客户端超时负责。
@@ -1484,13 +1485,16 @@ Task<ToolSandboxResult> ExecuteAsync(ToolSandboxRequest request, CancellationTok
 兼容性：旧消费方仍可按 `isError` + `result` 文本工作；新消费方可按 `status` / `errorCode` 分支。
 枚举值只追加不重排（`Succeeded=0` 起），SSE 与 REST 使用同一映射（`ToolErrorCodes.ForStatus`）。
 
-### 29.4 运行预算默认值
+### 29.4 运行预算默认值与热覆盖
 
-`config.agents.runTimeoutSeconds` 默认由 `0` 调整为 `600`，仍可配置：
+`config.agents.runTimeoutSeconds` 默认由 `0` → `600` → **`3600`（1 小时）**，并新增系统参数 `agent.runTimeoutSeconds` 运行期覆盖：
 
-- `600`：单轮最长 10 分钟，超时在两次模型调用/工具批次之间收尾，保留历史与检查点，`run_complete.timedOut=true`；
+- `3600`：单轮最长 1 小时；超时在两次模型调用/工具批次之间收尾，保留历史与检查点，`run_complete.timedOut=true`；
 - `0`：不限制（长任务/评测场景可显式关闭）；
-- 预算不会中断在途工具；在途工具仍受 `toolTimeoutSeconds`（默认 120s）约束。
+- 系统参数只接受 `0` 或 `60-86400`，保存时校验；缺失/非法回退到档案/appsettings 解析值，旧库无需迁移；
+- 优先级：`profiles[].runTimeoutSeconds` / appsettings < 系统参数（每次运行读取，热生效，跨实例 ≤ `web.configWatchSeconds`）；`HARNESS_RUN_TIMEOUT_SECONDS` 仅为测试/自动化缩短同一代码路径；
+- 预算不会中断在途工具（在途工具受 `toolTimeoutSeconds` 默认 120s 约束）；
+- **反问/审批等待暂停计时**：`UserWaitClock` 记录等待用户时长并从墙钟预算中扣除，避免“思考 1 小时后一提交就超时”；SSE 心跳与“等待用户不计空闲”的保护不变。
 
 ## 30. 事件溯源会话与管理端沙箱配置（2026-12-19，方案 C）
 

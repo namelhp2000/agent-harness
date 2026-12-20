@@ -198,7 +198,7 @@ internal static partial class SelfTestRunner
 
         var seedRepository = new SystemParameterRepository(database);
         List<SystemParameterEntity> seeded = await seedRepository.ListAllAsync();
-        Assert(seeded.Count == 4, "系统参数种子应为 4 个");
+        Assert(seeded.Count == 5, "系统参数种子应为 5 个");
         Assert(seeded.All(item => item.IsSystem && item.IsEditable), "内置参数应标记 IsSystem 且允许运行时修改");
         Assert(seeded.Count(item => item.ValueType == "secret") == 1, "内置参数应包含 1 个 secret 类型");
 
