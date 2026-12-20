@@ -15,6 +15,9 @@ public sealed class KeyedSemaphoreGate
     /// <summary>当前保留的 key 数量（测试与泄漏观测用）。</summary>
     public int Count => this._entries.Count;
 
+    /// <summary>当前保留的 key 快照（用于后台巡检回收）。</summary>
+    public IReadOnlyList<string> SnapshotKeys() => this._entries.Keys.ToList();
+
     /// <summary>取得该 key 的独占租约；释放租约后其他等待者继续。</summary>
     public async ValueTask<IDisposable> AcquireAsync(string key, CancellationToken cancellationToken = default)
     {

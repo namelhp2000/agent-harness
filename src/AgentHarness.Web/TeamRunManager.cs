@@ -48,6 +48,9 @@ public sealed class TeamRunManager : IAsyncDisposable
 
     public TeamRunHub Hub { get; }
 
+    /// <summary>当前保留的事件闸门数量；运行结束后应回落，用于观测是否泄漏。</summary>
+    public int EventGateCount => this._eventGates.Count;
+
     public TeamRepository Teams => this._teams;
 
     public TeamRunRepository Runs => this._runs;
@@ -132,6 +135,9 @@ public sealed class TeamRunManager : IAsyncDisposable
                         _ = Task.Run(() => this.DispatchAsync(run.Id), CancellationToken.None);
                     }
                 }
+
+                // 兜底回收：终态运行即便有迟到事件重新创建过闸门，也会在下一轮巡检中被清掉。
+                await this.SweepEventGatesAsync().ConfigureAwait(false);
             }
             catch (OperationCanceledException)
             {
@@ -140,6 +146,24 @@ public sealed class TeamRunManager : IAsyncDisposable
             catch (Exception ex)
             {
                 this._logger.Warn("team", $"团队运行租约回收失败：{ex.Message}");
+            }
+        }
+    }
+
+    /// <summary>回收终态运行的残留事件闸门（租约回收循环每 10 秒调用一次）。</summary>
+    private async Task SweepEventGatesAsync()
+    {
+        foreach (string runId in this._eventGates.SnapshotKeys())
+        {
+            if (this._active.ContainsKey(runId))
+            {
+                continue;
+            }
+
+            TeamRunEntity? run = await this._runs.GetAsync(runId, CancellationToken.None).ConfigureAwait(false);
+            if (run is null || TeamContracts.IsTerminal(run.Status))
+            {
+                this._eventGates.Retire(runId);
             }
         }
     }
@@ -355,11 +379,17 @@ public sealed class TeamRunManager : IAsyncDisposable
         try
         {
             string json = JsonSerializer.Serialize(payload, TeamContracts.JsonOptions);
+            // 运行已不在本实例活跃表：写完后顺手回收闸门，覆盖运行结束后的迟到 fire-and-forget 事件。
+            bool retireAfterWrite = !this._active.ContainsKey(runId);
             using IDisposable gate = await this._eventGates
                 .AcquireAsync(runId, cancellationToken)
                 .ConfigureAwait(false);
             long seq = await this._runs.AppendEventAsync(runId, type, json, cancellationToken).ConfigureAwait(false);
             this.Hub.Publish(runId, type, payload, seq);
+            if (retireAfterWrite)
+            {
+                this._eventGates.Retire(runId);
+            }
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {

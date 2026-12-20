@@ -402,6 +402,8 @@ public static class TeamApi
                 checkpoints,
                 budget = new { warnings = budgetWarnings, exhaustedRuns = budgetExhausted },
                 handoff = new { rejected = handoffRejected, pending = handoffPending },
+                // 事件闸门数量：所有运行结束后应回落到 0（迟到事件除外），用于验证回收。
+                eventGates = manager.EventGateCount,
             });
         });
 
