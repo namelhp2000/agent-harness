@@ -75,7 +75,7 @@ public sealed class ShellTools
         ];
     }
 
-    public async Task<string> RunCommand(string command, int timeoutSeconds = 0)
+    public async Task<string> RunCommand(string command, int timeoutSeconds = 0, CancellationToken cancellationToken = default)
     {
         if (string.IsNullOrWhiteSpace(command))
         {
@@ -109,7 +109,7 @@ public sealed class ShellTools
             Timeout = timeout,
             MaxOutputChars = this._options.MaxOutputChars,
             Purpose = "shell",
-        }).ConfigureAwait(false);
+        }, cancellationToken).ConfigureAwait(false);
 
         if (result.FailureKind == ToolSandboxFailure.PathEscape)
         {
