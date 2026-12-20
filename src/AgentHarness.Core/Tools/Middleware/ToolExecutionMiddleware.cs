@@ -30,6 +30,17 @@ public sealed class ToolExecutionMiddleware : IToolMiddleware
 
         ToolCallEmitter.EnsureStarted(context);
 
+        // 连续不响应取消的工具已熔断：快速失败，避免继续堆积无法回收的后台线程。
+        if (ToolAbandonmentGuard.IsTripped(tool.Name))
+        {
+            string tripped =
+                $"错误：工具 '{tool.Name}' 连续多次未响应取消令牌，已临时熔断 60 秒；" +
+                "请改用其他工具或稍后重试。";
+            context.Activity?.SetTag("harness.tool.error", "abandoned_circuit_open");
+            context.Logger.Warn("tool", tripped);
+            return ToolCallEmitter.Complete(context, ToolCallStatus.Failed, tripped, attempts: 1, truncated: false);
+        }
+
         int maxAttempts = tool.IsParallelSafe && !tool.RequiresApproval
             ? Math.Max(1, context.Options.MaxRetries + 1)
             : 1;
@@ -74,6 +85,7 @@ public sealed class ToolExecutionMiddleware : IToolMiddleware
                         (context.Truncated ? "（已截断）" : string.Empty));
                 }
 
+                ToolAbandonmentGuard.Succeeded(tool.Name);
                 return ToolCallEmitter.Complete(
                     context,
                     context.Status,
@@ -88,10 +100,16 @@ public sealed class ToolExecutionMiddleware : IToolMiddleware
                     $"错误：工具 '{tool.Name}' 执行超时（{executionTimeout.TotalSeconds:0}s，工具未响应取消令牌，已放弃等待）。";
                 context.Activity?.SetTag("harness.tool.error", "timeout");
                 context.Logger.Warn("tool", message);
+                ToolAbandonmentGuard.Abandon(tool.Name);
                 _ = downstream.ContinueWith(
-                    finished => _ = finished.Exception,
+                    finished =>
+                    {
+                        _ = finished.Exception;
+                        // 后台调用最终结束：减少活跃泄漏计数（熔断状态保留到冷却结束）。
+                        ToolAbandonmentGuard.Release(tool.Name);
+                    },
                     CancellationToken.None,
-                    TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously,
+                    TaskContinuationOptions.ExecuteSynchronously,
                     TaskScheduler.Default);
                 return ToolCallEmitter.Complete(context, ToolCallStatus.TimedOut, message, attempt, truncated: false);
             }
