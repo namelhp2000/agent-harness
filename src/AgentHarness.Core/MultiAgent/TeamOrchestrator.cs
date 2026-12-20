@@ -304,6 +304,8 @@ public sealed class TeamExecutionContext
             return result;
         }
 
+        // 活跃成员登记：墙钟暂停只在“所有活跃成员都在等用户”时生效。
+        using IDisposable activeAgent = this.Budget.EnterActiveAgent();
         int maxAttempts = Math.Max(1, this.Team.MaxRetries + 1);
         for (int attempt = 0; attempt < maxAttempts; attempt++)
         {
@@ -313,11 +315,10 @@ public sealed class TeamExecutionContext
             await this.Observer.OnAgentStartedAsync(result, brief, cancellationToken).ConfigureAwait(false);
 
             using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, this.Control.Token);
-            TimeSpan? remaining = this.Budget.RemainingTime;
-            if (remaining is { } budgetLeft)
-            {
-                timeoutCts.CancelAfter(budgetLeft <= TimeSpan.Zero ? TimeSpan.FromMilliseconds(1) : budgetLeft);
-            }
+            // 成员超时不再用一次性 CancelAfter：等待用户期间团队墙钟会暂停，
+            // 由看门狗按“有效墙钟”动态判断，避免用户思考时间把成员提前判超时。
+            using var watchStop = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            Task budgetWatch = this.WatchWallClockAsync(timeoutCts, watchStop.Token);
 
             var stopwatch = Stopwatch.StartNew();
             TeamAgentResult executed;
@@ -392,6 +393,18 @@ public sealed class TeamExecutionContext
                     SortOrder = member.SortOrder,
                 };
             }
+            finally
+            {
+                watchStop.Cancel();
+                try
+                {
+                    await budgetWatch.ConfigureAwait(false);
+                }
+                catch (OperationCanceledException)
+                {
+                    // 成员已结束或运行被取消：看门狗正常退出。
+                }
+            }
 
             stopwatch.Stop();
             executed.Attempt = attempt;
@@ -420,6 +433,44 @@ public sealed class TeamExecutionContext
         this.AddResult(result);
         await this.TryCheckpointAsync(cancellationToken).ConfigureAwait(false);
         return result;
+    }
+
+    /// <summary>
+    /// 墙钟看门狗：按“有效墙钟”轮询，等待用户期间不取消成员。
+    /// 替代一次性 CancelAfter，避免用户思考 6 秒就让 5 秒预算的成员超时。
+    /// </summary>
+    private async Task WatchWallClockAsync(CancellationTokenSource timeoutCts, CancellationToken stopToken)
+    {
+        if (this.Budget.RemainingTime is null)
+        {
+            return;
+        }
+
+        TimeSpan poll = TimeSpan.FromMilliseconds(200);
+        while (!timeoutCts.IsCancellationRequested && !stopToken.IsCancellationRequested)
+        {
+            TimeSpan? remaining = this.Budget.RemainingTime;
+            if (remaining is null)
+            {
+                return;
+            }
+
+            if (remaining <= TimeSpan.Zero)
+            {
+                timeoutCts.Cancel();
+                return;
+            }
+
+            TimeSpan delay = remaining < poll ? remaining.Value : poll;
+            try
+            {
+                await Task.Delay(delay, stopToken).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                return;
+            }
+        }
     }
 
     /// <summary>

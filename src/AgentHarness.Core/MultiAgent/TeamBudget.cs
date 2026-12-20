@@ -20,6 +20,10 @@ public sealed class TeamBudgetTracker
     private readonly object _gate = new();
     private readonly DateTimeOffset _startedAt = DateTimeOffset.UtcNow;
     private int _agentRuns;
+    private int _activeAgents;
+    private int _userWaiters;
+    private DateTimeOffset? _pausedAt;
+    private TimeSpan _pausedTotal;
     private int _handoffs;
     private long _inputTokens;
     private long _outputTokens;
@@ -30,16 +34,23 @@ public sealed class TeamBudgetTracker
     {
         this.Budget = budget;
         this._startedAt = startedAt ?? DateTimeOffset.UtcNow;
-        this.Deadline = budget.MaxWallClockSeconds > 0
-            ? this._startedAt.AddSeconds(budget.MaxWallClockSeconds)
-            : (DateTimeOffset?)null;
     }
 
     public TeamBudgetSnapshot Budget { get; }
 
     public DateTimeOffset StartedAt => this._startedAt;
 
-    public DateTimeOffset? Deadline { get; }
+    /// <summary>当前活跃成员数（已启动、尚未结束）。用于判断是否“全部成员都在等用户”。</summary>
+    public int ActiveAgents
+    {
+        get { lock (this._gate) { return this._activeAgents; } }
+    }
+
+    /// <summary>用户等待累计时长（反问/审批），不计入墙钟预算。</summary>
+    public TimeSpan PausedTotal
+    {
+        get { lock (this._gate) { return this._pausedTotal; } }
+    }
 
     public int AgentRuns
     {
@@ -72,20 +83,39 @@ public sealed class TeamBudgetTracker
         get { lock (this._gate) { return this._stopReason; } }
     }
 
-    public bool WallClockExceeded => this.Deadline is { } deadline && DateTimeOffset.UtcNow >= deadline;
+    public bool WallClockExceeded
+    {
+        get
+        {
+            if (this.Budget.MaxWallClockSeconds <= 0)
+            {
+                return false;
+            }
 
-    /// <summary>剩余墙钟；未配置上限时为 null。</summary>
+            lock (this._gate)
+            {
+                return this.EffectiveElapsedLocked(DateTimeOffset.UtcNow) >=
+                       TimeSpan.FromSeconds(this.Budget.MaxWallClockSeconds);
+            }
+        }
+    }
+
+    /// <summary>剩余墙钟；未配置上限时为 null。等待用户期间墙钟暂停，剩余时间不会继续减少。</summary>
     public TimeSpan? RemainingTime
     {
         get
         {
-            if (this.Deadline is not { } deadline)
+            if (this.Budget.MaxWallClockSeconds <= 0)
             {
                 return null;
             }
 
-            TimeSpan remaining = deadline - DateTimeOffset.UtcNow;
-            return remaining < TimeSpan.Zero ? TimeSpan.Zero : remaining;
+            lock (this._gate)
+            {
+                TimeSpan remaining = TimeSpan.FromSeconds(this.Budget.MaxWallClockSeconds) -
+                                     this.EffectiveElapsedLocked(DateTimeOffset.UtcNow);
+                return remaining < TimeSpan.Zero ? TimeSpan.Zero : remaining;
+            }
         }
     }
 
@@ -203,6 +233,82 @@ public sealed class TeamBudgetTracker
         }
     }
 
+    /// <summary>
+    /// 登记一个活跃成员（成员启动后到结束前）；Dispose 时注销。
+    /// 用于判断墙钟是否应暂停：只有“所有活跃成员都在等用户”时才暂停，
+    /// 并行 fan-out 中其他成员仍在计算时不暂停，避免把他们的计算时间也一起豁免。
+    /// </summary>
+    public IDisposable EnterActiveAgent()
+    {
+        lock (this._gate)
+        {
+            this._activeAgents++;
+            this.UpdatePauseLocked(DateTimeOffset.UtcNow);
+        }
+
+        return new ActiveAgentScope(this);
+    }
+
+    /// <summary>
+    /// 开始一段用户等待（反问/审批）。等待时长不计入团队墙钟；
+    /// 返回的 scope 释放时结束等待。可嵌套/并行调用，按计数配对。
+    /// </summary>
+    public IDisposable BeginUserWait()
+    {
+        lock (this._gate)
+        {
+            this._userWaiters++;
+            this.UpdatePauseLocked(DateTimeOffset.UtcNow);
+        }
+
+        return new UserWaitScope(this);
+    }
+
+    private void EndActiveAgent()
+    {
+        lock (this._gate)
+        {
+            this._activeAgents = Math.Max(0, this._activeAgents - 1);
+            this.UpdatePauseLocked(DateTimeOffset.UtcNow);
+        }
+    }
+
+    private void EndUserWait()
+    {
+        lock (this._gate)
+        {
+            this._userWaiters = Math.Max(0, this._userWaiters - 1);
+            this.UpdatePauseLocked(DateTimeOffset.UtcNow);
+        }
+    }
+
+    /// <summary>暂停条件：有等待者，且所有活跃成员都在等待（没有成员能继续推进）。</summary>
+    private void UpdatePauseLocked(DateTimeOffset now)
+    {
+        bool paused = this._userWaiters > 0 && this._userWaiters >= Math.Max(1, this._activeAgents);
+        if (paused)
+        {
+            this._pausedAt ??= now;
+        }
+        else if (this._pausedAt is { } since)
+        {
+            this._pausedTotal += now - since;
+            this._pausedAt = null;
+        }
+    }
+
+    /// <summary>有效墙钟 = 真实经过时间 - 已完成等待 - 当前等待中已过去的时长。</summary>
+    private TimeSpan EffectiveElapsedLocked(DateTimeOffset now)
+    {
+        TimeSpan elapsed = now - this._startedAt - this._pausedTotal;
+        if (this._pausedAt is { } since)
+        {
+            elapsed -= now - since;
+        }
+
+        return elapsed < TimeSpan.Zero ? TimeSpan.Zero : elapsed;
+    }
+
     /// <summary>交接前的预算检查（交接本身不消耗 token，但受 maxHandoffs 限制）。</summary>
     public bool TryBeginHandoff(out string? reason)
     {
@@ -250,7 +356,8 @@ public sealed class TeamBudgetTracker
                 Handoffs = this._handoffs,
                 InputTokens = this._inputTokens,
                 OutputTokens = this._outputTokens,
-                WallClockMs = (long)(DateTimeOffset.UtcNow - this._startedAt).TotalMilliseconds,
+                // 墙钟口径 = 有效处理时间，不含用户回答反问/审批的等待。
+                WallClockMs = (long)this.EffectiveElapsedLocked(DateTimeOffset.UtcNow).TotalMilliseconds,
             };
         }
     }
@@ -263,8 +370,7 @@ public sealed class TeamBudgetTracker
         }
 
         if (this.Budget.MaxWallClockSeconds > 0 &&
-            this.Deadline is { } deadline &&
-            DateTimeOffset.UtcNow >= deadline)
+            this.EffectiveElapsedLocked(DateTimeOffset.UtcNow) >= TimeSpan.FromSeconds(this.Budget.MaxWallClockSeconds))
         {
             this._stopReason = TeamBudgetReasons.WallClock;
             return this._stopReason;
@@ -277,6 +383,26 @@ public sealed class TeamBudgetTracker
         }
 
         return null;
+    }
+
+    private sealed class ActiveAgentScope : IDisposable
+    {
+        private TeamBudgetTracker? _owner;
+
+        public ActiveAgentScope(TeamBudgetTracker owner) => this._owner = owner;
+
+        public void Dispose()
+            => Interlocked.Exchange(ref this._owner, null)?.EndActiveAgent();
+    }
+
+    private sealed class UserWaitScope : IDisposable
+    {
+        private TeamBudgetTracker? _owner;
+
+        public UserWaitScope(TeamBudgetTracker owner) => this._owner = owner;
+
+        public void Dispose()
+            => Interlocked.Exchange(ref this._owner, null)?.EndUserWait();
     }
 }
 

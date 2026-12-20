@@ -461,7 +461,8 @@ public sealed class TeamRunManager : IAsyncDisposable
         TeamRunEntity run,
         TeamDefinition team,
         CancellationToken parentToken,
-        int depthCeiling)
+        int depthCeiling,
+        IReadOnlyList<TeamBudgetTracker>? ancestorBudgets = null)
     {
         string runId = run.Id;
         using var control = new TeamRunControl(parentToken);
@@ -575,7 +576,8 @@ public sealed class TeamRunManager : IAsyncDisposable
                 this._runtimeFactory,
                 runId,
                 run.OwnerUserId,
-                run.ParentAgentId);
+                run.ParentAgentId,
+                ancestorBudgets);
             var orchestrator = new TeamOrchestrator();
             var sink = new RepositoryCheckpointSink(this, runId);
             await this.PersistEventAsync(
@@ -730,7 +732,8 @@ public sealed class TeamRunManager : IAsyncDisposable
         string? ownerUserId,
         long? tokenCeiling,
         CancellationToken cancellationToken = default,
-        int depthCeiling = 0)
+        int depthCeiling = 0,
+        IReadOnlyList<TeamBudgetTracker>? ancestorBudgets = null)
     {
         if (depth < 1 || depth > TeamValidation.MaxDepthUpperBound)
         {
@@ -805,7 +808,7 @@ public sealed class TeamRunManager : IAsyncDisposable
         TeamRunEntity? claimed = await this._runs.GetAsync(runId, cancellationToken).ConfigureAwait(false);
         return claimed is null
             ? NestedFailure("嵌套团队运行创建后不可读。")
-            : await this.ExecuteClaimedAsync(claimed, definition, cancellationToken, effectiveCeiling).ConfigureAwait(false);
+            : await this.ExecuteClaimedAsync(claimed, definition, cancellationToken, effectiveCeiling, ancestorBudgets).ConfigureAwait(false);
     }
 
     private static TeamRunResult NestedFailure(string error) => new()
