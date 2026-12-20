@@ -96,6 +96,10 @@ public static partial class TeamValidation
         {
             errors.Add($"MaxRounds 需在 0-{TeamLimits.MaxRoundsUpperBound} 之间。");
         }
+        else if (team.Strategy is TeamStrategy.GroupChat or TeamStrategy.Debate && team.MaxRounds < 1)
+        {
+            errors.Add("群聊/辩论的 MaxRounds 需在 1-20 之间。");
+        }
 
         if (team.MaxRetries is < 0 or > MaxRetriesUpperBound)
         {

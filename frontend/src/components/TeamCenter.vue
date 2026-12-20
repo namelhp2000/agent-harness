@@ -717,6 +717,18 @@ function strategyText(strategy: string) {
   }[strategy] || strategy
 }
 
+function handoffStatusText(status: string) {
+  return { pending: '待接受', accepted: '已接受', completed: '已完成', rejected: '已拒绝' }[status] || status
+}
+
+function handoffStatusType(status: string) {
+  if (status === 'completed') return 'success'
+  if (status === 'pending') return 'info'
+  if (status === 'accepted') return 'primary'
+  if (status === 'rejected') return 'danger'
+  return 'info'
+}
+
 function roleText(role: string) {
   return { lead: '负责人', worker: '成员', supervisor: '监督者', reviewer: '复核' }[role] || role
 }
@@ -1167,7 +1179,11 @@ function readError(error: unknown) {
 
               <div class="panel-title handoff-title">交接</div>
               <div v-for="handoff in detail.handoffs" :key="handoff.id" class="handoff-row">
-                <span class="mono">{{ handoff.fromMemberId }} → {{ handoff.toMemberId }}</span>
+                <span class="mono">
+                  {{ handoff.fromMemberId }} → {{ handoff.toMemberId }}
+                  <el-tag size="small" :type="handoffStatusType(handoff.status)">{{ handoffStatusText(handoff.status) }}</el-tag>
+                  <span v-if="handoff.payloadJson" class="muted">含上下文包</span>
+                </span>
                 <span class="muted">{{ handoff.reason }}</span>
               </div>
               <div v-if="!detail.handoffs.length" class="muted empty-hint">暂无交接</div>

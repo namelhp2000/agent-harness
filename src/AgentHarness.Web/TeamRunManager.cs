@@ -234,8 +234,14 @@ public sealed class TeamRunManager : IAsyncDisposable
         }
 
         ActiveRun? active = this.GetActive(runId);
-        active?.Control.Cancel(reason);
+        // 先以条件 UPDATE 抢占终态，再取消执行令牌：避免编排器先完成导致 cancel 返回 409，
+        // 但运行实际上已经被取消的竞态。
         bool cancelled = await this._runs.CancelAsync(runId, reason, DateTime.UtcNow, cancellationToken).ConfigureAwait(false);
+        if (cancelled)
+        {
+            active?.Control.Cancel(reason);
+        }
+
         await this._runs
             .CancelPendingAgentRunsAsync(runId, "团队运行已取消。", DateTime.UtcNow, cancellationToken)
             .ConfigureAwait(false);
@@ -560,9 +566,17 @@ public sealed class TeamRunManager : IAsyncDisposable
                 DateTime.UtcNow).ConfigureAwait(false);
             if (!completed)
             {
+                // 取消请求会先用条件 UPDATE 写入 cancelled，再取消执行令牌；此时编排器收尾写入失败属于预期。
+                TeamRunEntity? current = await this._runs.GetAsync(runId, CancellationToken.None).ConfigureAwait(false);
+                if (current is not null && TeamContracts.IsTerminal(current.Status))
+                {
+                    this._logger.Info("team", $"团队运行 {runId} 已由 {current.Status} 终态写入，忽略本实例收尾结果。");
+                    return result;
+                }
+
                 // 租约已失效或被其他实例接管：终态由回收器写成 interrupted 并补发 run_complete，
                 // 这里不能再用本实例的计算结果广播终态，避免 SSE 与数据库状态冲突。
-                this._logger.Warn("team", $"团队运行 {runId} 终态未写入：租约已失效或已被取消，等待回收器写入 interrupted。");
+                this._logger.Warn("team", $"团队运行 {runId} 终态未写入：租约已失效，等待回收器写入 interrupted。");
                 return result;
             }
 

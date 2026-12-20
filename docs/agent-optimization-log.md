@@ -821,3 +821,28 @@ python3 scripts/e2e_full_chain.py --base http://localhost:5170
 | `[SugarTable]` 并入 XML 注释，事件落到 `TeamRunEventEntity` | 恢复注释换行，表名回到 `ah_team_run_events` |
 | `TeamRepository.UpdateAsync` 漏写 `MaxRounds` | 补齐更新列 |
 | 乐观锁测试用 `version-1` 在 Version=0 时无效 | 测试改用 `version+1`，服务端行为不变 |
+
+### 27.8 P0/P1 追溯复核（2026-12-20）
+
+新增 `docs/multi-agent-p0p1-traceability.md`，逐项复核缺口 ID、设计、数据模型、API、运行时、事件、UI、权限、种子与证据。
+
+| 项 | 结果 |
+| --- | --- |
+| P0/P1 落实 | 6/6（群聊/辩论、嵌套、检查点、handoff、跨实例里程碑、种子收窄） |
+| 部分（取舍） | 2（类型化状态、可观测性指标导出） |
+| P2 未实现 | 1（团队级 ACL） |
+| 主五轮 | 82/82 |
+| 追溯补充 | 40/40（迁移、种子、嵌套预算/取消、无检查点中断、handoff rejected、轮次边界） |
+| UI | 20/20（含从检查点恢复、交接状态可见） |
+| 单测/构建 | 150/150；0 警告 0 错误 |
+
+本轮映射缺口修复：
+
+| 问题 | 修复 |
+| --- | --- |
+| 群聊/辩论 `MaxRounds=0` 可保存 | 校验要求 1-20（`TeamValidation.cs`） |
+| cancel 竞态返回 409 而运行已取消 | 先条件 UPDATE 终态，再取消令牌（`TeamRunManager.CancelAsync`） |
+| 交接状态 UI 只有 from→to | 交接行增加状态标签与“含上下文包” |
+| 取消后日志误报 interrupted | 收尾失败先读终态，已 cancelled 记 info |
+
+真实模型：Ollama 仍不可用，真实调用 0；Mock + 慢速桩单独统计。

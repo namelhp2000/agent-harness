@@ -584,6 +584,83 @@ public sealed class MultiAgentTests
     }
 
     [Fact]
+    public async Task Handoff_PayloadAndBriefLimitsAreEnforced()
+    {
+        var context = new TeamExecutionContext(
+            Team(TeamStrategy.Supervisor, Member("lead", "supervisor"), Member("worker-a", sort: 10)),
+            "tr-handoff-limits",
+            "limits",
+            null,
+            new FakeExecutor((ctx, _) => Task.FromResult(Completed(ctx, "ok"))),
+            NullTeamRunObserver.Instance,
+            new TeamRunControl());
+        try
+        {
+            TeamMemberDefinition supervisor = context.Team.Members[0];
+            TeamMemberDefinition worker = context.Team.Members[1];
+            Assert.Null(await context.RegisterHandoffAsync(
+                supervisor, worker, "payload", "brief", new string('x', TeamLimits.MaxHandoffPayloadChars + 1)));
+            Assert.Empty(context.Handoffs);
+
+            TeamHandoff? truncated = await context.RegisterHandoffAsync(
+                supervisor, worker, "long-brief", new string('y', TeamLimits.MaxHandoffBriefChars + 50));
+            Assert.NotNull(truncated);
+            Assert.True(truncated!.Brief.Length <= TeamLimits.MaxHandoffBriefChars + 1);
+            Assert.Equal(TeamHandoffStatus.Pending, truncated.Status);
+
+            TeamHandoff accepted = await context.AcceptHandoffAsync(truncated);
+            await context.CompleteHandoffAsync(accepted, TeamHandoffStatus.Rejected);
+            TeamHandoff rejected = Assert.Single(context.Handoffs);
+            Assert.Equal(TeamHandoffStatus.Rejected, rejected.Status);
+            Assert.NotNull(rejected.CompletedAt);
+
+            Assert.Null(await context.RegisterHandoffAsync(worker, supervisor, "回流", "brief"));
+        }
+        finally
+        {
+            context.Control.Dispose();
+        }
+    }
+
+    [Fact]
+    public void Validation_RequiresBoundedRoundsForGroupChatAndDebate()
+    {
+        TeamDefinition group = new()
+        {
+            Id = "team-group",
+            Name = "群聊",
+            Strategy = TeamStrategy.GroupChat,
+            MaxMembers = 4,
+            MaxConcurrency = 1,
+            MaxDepth = 1,
+            MaxTokens = 1000,
+            MaxWallClockSeconds = 30,
+            MaxRounds = 0,
+            Members = [Member("a"), Member("b", sort: 10)],
+        };
+        Assert.Contains(
+            TeamValidation.Validate(group).Errors,
+            error => error.Contains("MaxRounds", StringComparison.Ordinal));
+
+        TeamDefinition debate = new()
+        {
+            Id = "team-debate",
+            Name = "辩论",
+            Strategy = TeamStrategy.Debate,
+            MaxMembers = 4,
+            MaxConcurrency = 1,
+            MaxDepth = 1,
+            MaxTokens = 1000,
+            MaxWallClockSeconds = 30,
+            MaxRounds = 21,
+            Members = [Member("a"), Member("b", sort: 10)],
+        };
+        Assert.Contains(
+            TeamValidation.Validate(debate).Errors,
+            error => error.Contains("MaxRounds", StringComparison.Ordinal));
+    }
+
+    [Fact]
     public async Task Retry_RetriesFailedMemberUpToConfiguredCount()
     {
         int attempts = 0;

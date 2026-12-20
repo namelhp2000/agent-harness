@@ -226,7 +226,8 @@
 
 ## 4. 复现与证据
 
-- 单测：`dotnet test tests/AgentHarness.Core.Tests`（148 通过，含群聊/辩论/恢复/嵌套图/handoff 边界）。
+- 单测：`dotnet test tests/AgentHarness.Core.Tests`（150 通过，含群聊/辩论/恢复/嵌套图/handoff 边界）。
+- 追溯复核：`docs/multi-agent-p0p1-traceability.md`（6 个 P0/P1 全部有代码与运行证据；2 个部分项、1 个 P2 明示取舍）。
 - 构建：`dotnet build` 0 警告 0 错误；`npm run build` 通过。
 - 五轮：`docs/multi-agent-five-round-report.md` §13（本轮五轮记录）。
 - 真实模型：Ollama 在本轮环境不可用（无 `/tmp/ollama`、11434 无监听），真实模型轮次使用本地 OpenAI 兼容桩并单独标注；详见五轮报告。
