@@ -1,3 +1,5 @@
+using System.Text.Json;
+
 namespace AgentHarness.Abstractions.Tools;
 
 /// <summary>
@@ -104,7 +106,32 @@ public static class ToolResultText
         }
 
         string trimmed = text.TrimStart();
-        return trimmed.StartsWith("错误：", StringComparison.Ordinal) ||
-               trimmed.StartsWith("错误:", StringComparison.Ordinal);
+        if (trimmed.StartsWith("错误：", StringComparison.Ordinal) ||
+            trimmed.StartsWith("错误:", StringComparison.Ordinal))
+        {
+            return true;
+        }
+
+        // 结构化失败：部分工具（后台任务等）用 {"ok":false,"error":...} 表达失败。
+        // 若只认「错误：」前缀，这类结果会被当作成功卡片，模型也会误判操作已生效。
+        if (trimmed.StartsWith('{') && trimmed.Contains("\"ok\"", StringComparison.Ordinal))
+        {
+            try
+            {
+                using JsonDocument document = JsonDocument.Parse(trimmed);
+                if (document.RootElement.ValueKind == JsonValueKind.Object &&
+                    document.RootElement.TryGetProperty("ok", out JsonElement ok) &&
+                    ok.ValueKind == JsonValueKind.False)
+                {
+                    return true;
+                }
+            }
+            catch (JsonException)
+            {
+                // 截断/非法 JSON 按普通文本处理，不影响原有判定。
+            }
+        }
+
+        return false;
     }
 }

@@ -151,6 +151,22 @@ public sealed class ToolContractTests
     }
 
     [Fact]
+    public async Task StructuredJsonFailure_IsClassifiedAsError()
+    {
+        (AgentSession session, RecordingSink sink) = Context();
+        FunctionResultContent result = await CreateInvoker().InvokeAsync(
+            TestTools.Call("json_failure"),
+            [TestTools.JsonFailure()],
+            session,
+            sink);
+
+        Assert.True(result.IsError);
+        ToolCallCompletedEvent completed = Assert.Single(sink.OfType<ToolCallCompletedEvent>());
+        Assert.Equal(ToolCallStatus.Failed, completed.Status);
+        Assert.Equal(ToolErrorCodes.ToolError, completed.ErrorCode);
+    }
+
+    [Fact]
     public async Task SuccessfulTool_ReportsOkCode()
     {
         (AgentSession session, RecordingSink sink) = Context();

@@ -498,19 +498,32 @@ public sealed class SessionRunLease : IAsyncDisposable
         }
 
         {
-            int rows = await DbRetry.ExecuteAsync(
-                    () => db.Updateable<SessionLeaseEntity>()
-                        .SetColumns(row => new SessionLeaseEntity
-                        {
-                            Owner = owner,
-                            LeaseUntil = until,
-                            UpdatedAt = now,
-                        })
-                        .Where(row => row.SessionId == sessionId &&
-                                      (row.Owner == owner || row.LeaseUntil < now))
-                        .ExecuteCommandAsync(),
-                    "session.lease.acquire")
-                .ConfigureAwait(false);
+            int rows;
+            try
+            {
+                rows = await DbRetry.ExecuteAsync(
+                        () => db.Updateable<SessionLeaseEntity>()
+                            .SetColumns(row => new SessionLeaseEntity
+                            {
+                                Owner = owner,
+                                LeaseUntil = until,
+                                UpdatedAt = now,
+                            })
+                            .Where(row => row.SessionId == sessionId &&
+                                          (row.Owner == owner || row.LeaseUntil < now))
+                            .ExecuteCommandAsync(),
+                        "session.lease.acquire")
+                    .ConfigureAwait(false);
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                // 存储不可用（只读库/磁盘故障）时不能当作“会话忙”返回 409，
+                // 更不能绕过租约继续执行；明确告知调用方稍后重试。
+                HarnessMetrics.Count("session.lease.unavailable");
+                throw new SessionLeaseUnavailableException(
+                    "会话租约存储不可用：" + ex.Message, ex);
+            }
+
             if (rows > 0)
             {
                 HarnessMetrics.Count("session.lease.acquired");
@@ -573,13 +586,25 @@ public sealed class SessionRunLease : IAsyncDisposable
         }
 
         using SqlSugarClient db = this._database.CreateIsolatedClient();
-        await DbRetry.ExecuteAsync(
-                () => db.Deleteable<SessionLeaseEntity>()
-                    .Where(row => row.SessionId == this._sessionId && row.Owner == this._owner)
-                    .ExecuteCommandAsync(),
-                "session.lease.release")
-            .ConfigureAwait(false);
-        this._cts.Dispose();
+        try
+        {
+            await DbRetry.ExecuteAsync(
+                    () => db.Deleteable<SessionLeaseEntity>()
+                        .Where(row => row.SessionId == this._sessionId && row.Owner == this._owner)
+                        .ExecuteCommandAsync(),
+                    "session.lease.release")
+                .ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            // 释放也写库：库只读/磁盘故障时释放会失败。此时不能把异常抛给运行收尾
+            // （会跳过进程内锁释放），租约按 LeaseUntil 自然过期即可。
+            HarnessMetrics.Count("session.lease.release.failed");
+        }
+        finally
+        {
+            this._cts.Dispose();
+        }
     }
 }
 
@@ -615,9 +640,20 @@ public sealed class SessionExecution : IAsyncDisposable
             return new SessionExecution(local, null);
         }
 
-        SessionRunLease? lease = await SessionRunLease
-            .TryAcquireAsync(database, sessionId, owner, duration, cancellationToken)
-            .ConfigureAwait(false);
+        SessionRunLease? lease;
+        try
+        {
+            lease = await SessionRunLease
+                .TryAcquireAsync(database, sessionId, owner, duration, cancellationToken)
+                .ConfigureAwait(false);
+        }
+        catch
+        {
+            // 租约存储不可用时也必须释放进程内锁，否则同一会话会被永久阻塞。
+            local.Release();
+            throw;
+        }
+
         if (lease is null)
         {
             local.Release();
@@ -629,12 +665,30 @@ public sealed class SessionExecution : IAsyncDisposable
 
     public async ValueTask DisposeAsync()
     {
-        if (this._lease is not null)
+        try
         {
-            await this._lease.DisposeAsync().ConfigureAwait(false);
+            if (this._lease is not null)
+            {
+                await this._lease.DisposeAsync().ConfigureAwait(false);
+            }
         }
+        finally
+        {
+            // 无论租约释放是否成功，进程内锁必须释放，否则该会话在本地被永久阻塞。
+            this._local.Release();
+        }
+    }
+}
 
-        this._local.Release();
+/// <summary>
+/// 会话租约存储不可用（只读库、磁盘故障等）：既不是“会话忙”，也不能绕开租约执行，
+/// 由端点转成 503，提示稍后重试。
+/// </summary>
+public sealed class SessionLeaseUnavailableException : Exception
+{
+    public SessionLeaseUnavailableException(string message, Exception? inner = null)
+        : base(message, inner)
+    {
     }
 }
 

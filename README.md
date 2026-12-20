@@ -117,7 +117,7 @@ HARNESS_API_TARGET=http://localhost:5180 npm run dev
 
 配置文件位于 `src/AgentHarness.Web/appsettings.json`（环境覆盖文件同目录）；CLI 通过仓库根自动定位，发布时从输出目录回退读取，`--config` / `HARNESS_CONFIG` 可显式覆盖。
 
-配置分四层：全局能力层（`models` / `tools` / `skills` / `mcpServers` / `database` / 各模块）、智能体档案层（`agents`）、运行期环境变量、数据库配置实体。加载链路为 `appsettings.json → appsettings.{环境}.json → HARNESS_CFG__* / HARNESS_* → 数据库`。完整字段见 [docs/configuration.md](docs/configuration.md)。
+配置分四层：全局能力层（`models` / `tools` / `skills` / `mcpServers` / `database` / 各模块）、智能体档案层（`agents`）、运行期环境变量、数据库配置实体。加载链路为 `appsettings.json → appsettings.{环境}.json → HARNESS_CFG__* / HARNESS_* → 数据库`；其中模型端点（`HARNESS_MODEL_PROVIDER`/`HARNESS_MODEL`/`HARNESS_BASE_URL`）与工具总开关（`HARNESS_ENABLE_SHELL` 等）在数据库之后仍强制生效，便于同一数据库在不同部署环境切换模型服务。完整字段见 [docs/configuration.md](docs/configuration.md)。
 
 ```json
 {

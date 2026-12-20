@@ -30,6 +30,8 @@ public sealed class ConfigReloadService
                 .ConfigureAwait(false);
         }
 
+        ConfigLoader.ApplyDeploymentOverrides(fresh);
+
         ConfigLoader.ValidateOrThrow(fresh, this._state.RepoRoot, "appsettings + database");
         return fresh;
     }

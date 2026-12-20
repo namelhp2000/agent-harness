@@ -206,6 +206,7 @@ internal static class Program
                     .SeedAsync(database, config, repoRoot, cliSeedMode, logger)
                     .ConfigureAwait(false);
                 await DatabaseConfigStore.ApplyAsync(database, config, repoRoot).ConfigureAwait(false);
+                ConfigLoader.ApplyDeploymentOverrides(config);
             }
 
             HarnessPluginHost.Load(config, repoRoot, logger);

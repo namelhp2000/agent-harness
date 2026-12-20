@@ -466,11 +466,32 @@ public sealed class SessionManager : IAsyncDisposable
     {
         string? json = null;
         IReadOnlyList<FileSnapshotRecord> files = [];
+        // 记录「目标检查点及之后所有检查点」见过的文件写后状态。
+        // 跨多步回滚时，当前内容通常等于某个更晚检查点的 AfterBase64：
+        // 说明文件只被智能体改过，应当允许覆盖；只有不在集合中才视为外部修改。
+        var knownAfter = new Dictionary<string, HashSet<string?>>(StringComparer.Ordinal);
         lock (entry.Checkpoints)
         {
-            SessionCheckpointRecord? record = entry.Checkpoints.FirstOrDefault(item => item.Id == checkpointId);
+            int targetIndex = entry.Checkpoints.FindIndex(item => item.Id == checkpointId);
+            SessionCheckpointRecord? record = targetIndex >= 0 ? entry.Checkpoints[targetIndex] : null;
             json = record?.Json;
             files = record?.Files ?? [];
+            if (targetIndex >= 0)
+            {
+                for (int i = targetIndex; i < entry.Checkpoints.Count; i++)
+                {
+                    foreach (FileSnapshotRecord item in entry.Checkpoints[i].Files)
+                    {
+                        if (!knownAfter.TryGetValue(item.Path, out HashSet<string?>? values))
+                        {
+                            values = new HashSet<string?>(StringComparer.Ordinal);
+                            knownAfter[item.Path] = values;
+                        }
+
+                        values.Add(item.AfterBase64);
+                    }
+                }
+            }
         }
 
         if (json is null)
@@ -561,7 +582,7 @@ public sealed class SessionManager : IAsyncDisposable
             .ConfigureAwait(false);
 
         return this._config.Sessions.FileSnapshots
-            ? await this.RestoreFilesAsync(files, cancellationToken).ConfigureAwait(false)
+            ? await this.RestoreFilesAsync(files, knownAfter, cancellationToken).ConfigureAwait(false)
             : new FileRestoreOutcome(0, 0, []);
     }
 
@@ -619,6 +640,7 @@ public sealed class SessionManager : IAsyncDisposable
 
     private async Task<FileRestoreOutcome> RestoreFilesAsync(
         IReadOnlyList<FileSnapshotRecord> files,
+        IReadOnlyDictionary<string, HashSet<string?>> knownAfter,
         CancellationToken cancellationToken)
     {
         var items = new List<FileRestoreItem>();
@@ -677,7 +699,8 @@ public sealed class SessionManager : IAsyncDisposable
                 continue;
             }
 
-            bool sameAsAfter = string.Equals(current, snapshot.AfterBase64, StringComparison.Ordinal);
+            bool sameAsAfter = string.Equals(current, snapshot.AfterBase64, StringComparison.Ordinal)
+                || (knownAfter.TryGetValue(snapshot.Path, out HashSet<string?>? seen) && seen.Contains(current));
             if (!sameAsAfter && !this._config.Sessions.RollbackOverwriteExternal)
             {
                 items.Add(new FileRestoreItem(snapshot.Path, false, "文件在工具执行后又被修改，已跳过（可用 rollbackOverwriteExternal 强制覆盖）"));

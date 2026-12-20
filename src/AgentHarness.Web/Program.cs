@@ -52,6 +52,7 @@ try
         }
 
         await DatabaseConfigStore.ApplyAsync(database, config, repoRoot);
+        ConfigLoader.ApplyDeploymentOverrides(config);
     }
 
     // 插件必须先于校验加载：自定义 provider / 传输 / 技能来源需要参与配置校验。
@@ -811,14 +812,31 @@ app.MapPost("/api/chat", async (HttpContext context, ChatRequest request, Cancel
 {
     // 同一会话的执行闸门必须在读取会话之前获取：进程内串行 + 跨实例租约，
     // 避免并发请求各自持有旧快照导致消息/事件后写覆盖。
-    await using SessionExecution? execution = request.SessionId is null
-        ? null
-        : await SessionExecution.AcquireAsync(
-            database,
-            request.SessionId,
-            HealthEndpoints.InstanceId,
-            TimeSpan.FromMinutes(5),
-            cancellationToken).ConfigureAwait(false);
+    SessionExecution? execution;
+    try
+    {
+        execution = request.SessionId is null
+            ? null
+            : await SessionExecution.AcquireAsync(
+                database,
+                request.SessionId,
+                HealthEndpoints.InstanceId,
+                TimeSpan.FromMinutes(5),
+                cancellationToken).ConfigureAwait(false);
+    }
+    catch (SessionLeaseUnavailableException ex)
+    {
+        // 存储不可用时拒绝执行：既不能当作“会话忙”（会误导用户反复重试同一实例），
+        // 也不能绕开租约继续跑工具（多实例下可能重复副作用）。
+        return Results.Json(new
+        {
+            error = "会话租约存储暂不可用，已拒绝执行以免重复运行：" + ex.Message,
+            code = "session_lease_unavailable",
+        }, statusCode: StatusCodes.Status503ServiceUnavailable);
+    }
+
+    await using (execution)
+    {
     if (request.SessionId is not null && execution is null)
     {
         return Results.Json(new
@@ -1187,6 +1205,7 @@ app.MapPost("/api/chat", async (HttpContext context, ChatRequest request, Cancel
         entry.ClearCancelReason();
         entry.EndRun();
         entry.Gate.Release();
+    }
     }
 });
 

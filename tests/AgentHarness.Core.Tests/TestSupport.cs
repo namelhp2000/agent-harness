@@ -159,6 +159,14 @@ internal static class TestTools
             (_, _) => throw new InvalidOperationException(message),
             category: "test");
 
+    public static AIFunction JsonFailure(string payload = "{\"ok\":false,\"error\":\"未找到后台任务 'x'。\"}")
+        => new(
+            "json_failure",
+            "返回结构化失败",
+            JsonSchemaFactory.EmptyObjectSchema,
+            (_, _) => new ValueTask<object?>(payload),
+            category: "test");
+
     public static AIFunction Slow(long delayMs)
         => new(
             "slow",

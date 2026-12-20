@@ -242,7 +242,8 @@ public sealed class AgentSkillsProvider : AIContextProvider
         return Truncate(content, this._options.MaxSkillBodyChars);
     }
 
-    private async Task<string> RunScript(string skill, string script, string arguments = "")
+    private async Task<string> RunScript(string skill, string script, string arguments = "",
+        CancellationToken cancellationToken = default)
     {
         AgentSkill? found = this._source.Find(skill);
         if (found is null)
@@ -254,7 +255,8 @@ public sealed class AgentSkillsProvider : AIContextProvider
         {
             try
             {
-                string output = await found.ContentProvider.RunScriptAsync(found, script, arguments).ConfigureAwait(false);
+                string output = await found.ContentProvider
+                    .RunScriptAsync(found, script, arguments, cancellationToken).ConfigureAwait(false);
                 return Truncate(output, Math.Max(this._options.MaxSkillBodyChars, this._options.MaxScriptResultChars));
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidOperationException or NotSupportedException)
@@ -278,7 +280,7 @@ public sealed class AgentSkillsProvider : AIContextProvider
             return $"错误：脚本 '{script}' 不存在。可用：{string.Join(", ", found.Scripts)}";
         }
 
-        return await this._scriptRunner.RunAsync(found, full, arguments).ConfigureAwait(false);
+        return await this._scriptRunner.RunAsync(found, full, arguments, cancellationToken).ConfigureAwait(false);
     }
 
     private static string Truncate(string value, int maxChars)
@@ -332,7 +334,11 @@ public sealed class SkillScriptRunner
         this._sandbox = sandbox;
     }
 
-    public async Task<string> RunAsync(AgentSkill skill, string scriptPath, string arguments = "")
+    public async Task<string> RunAsync(
+        AgentSkill skill,
+        string scriptPath,
+        string arguments = "",
+        CancellationToken cancellationToken = default)
     {
         if (!this._enabled)
         {
@@ -376,7 +382,7 @@ public sealed class SkillScriptRunner
             Timeout = this._timeout,
             MaxOutputChars = MaxCapturedChars,
             Purpose = "skill-script",
-        }).ConfigureAwait(false);
+        }, cancellationToken).ConfigureAwait(false);
 
         if (result.FailureKind == ToolSandboxFailure.LaunchFailed)
         {
