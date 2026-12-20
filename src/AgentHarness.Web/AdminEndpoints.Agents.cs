@@ -143,26 +143,38 @@ public static partial class AdminApi
                 return Invalid("默认智能体不能被禁用或取消默认；请先把其他档案设为默认。");
             }
 
+            int? expectedVersion = ExpectedVersion(context, request.Version);
             AgentConfigEntity snapshot = CloneEntity(existing);
             AgentConfigEntity entity = BuildAgentEntity(request, existing, id, makeDefault);
             using (HarnessMetrics.Measure("agent.put.dbwrite.ms"))
             {
-                await repo.UpdateAsync(entity);
+                bool updated = await repo.UpdateAsync(entity, expectedVersion);
+                if (!updated)
+                {
+                    HarnessMetrics.Count("config.version.conflict");
+                    AgentConfigEntity? latest = await repo.FindAsync(id);
+                    return VersionConflict(context, latest?.Version ?? existing.Version, $"智能体 '{id}' ");
+                }
+
                 // 仅在“默认档案真的发生变化”时执行事务式双重写；对已是默认的档案重复保存
                 // 每次都跑 SetDefaultAsync 只会白白多一次事务与 fsync。
-                if (makeDefault && !existing.IsDefault)
+                if (makeDefault && !existing.IsDefault &&
+                    !await repo.SetDefaultAsync(id, entity.Version).ConfigureAwait(false))
                 {
-                    await repo.SetDefaultAsync(id);
+                    HarnessMetrics.Count("config.version.conflict");
+                    return VersionConflict(context, entity.Version, $"智能体 '{id}' 的默认状态");
                 }
             }
 
+            SetETag(context, entity.Version);
             IResult result = await ApplyWithRollbackAsync(
                 state,
                 "智能体已更新",
                 ToDto(entity),
                 async () =>
                 {
-                    await repo.UpdateAsync(snapshot);
+                    // 回滚也走版本条件：若其他实例已写入更高版本，不覆盖新值。
+                    await repo.UpdateAsync(snapshot, entity.Version);
                     if (snapshot.IsDefault)
                     {
                         await repo.SetDefaultAsync(snapshot.Id);
@@ -284,8 +296,15 @@ public static partial class AdminApi
                 return Invalid("不能把已禁用或未启用的智能体设为默认。");
             }
 
-            await repo.SetDefaultAsync(id);
+            int? expectedVersion = ExpectedVersion(context, null);
+            if (!await repo.SetDefaultAsync(id, expectedVersion).ConfigureAwait(false))
+            {
+                HarnessMetrics.Count("config.version.conflict");
+                return VersionConflict(context, existing.Version, $"智能体 '{id}' ");
+            }
+
             AgentConfigEntity updated = await repo.FindAsync(id) ?? existing;
+            SetETag(context, updated.Version);
             IResult result = await ApplyAndRespondAsync(state, "默认智能体已切换", ToDto(updated));
             await AuditConfigChangeAsync(auth, context, "agents", "agent.default", "agent", id, $"previous=default");
             return result;
@@ -313,9 +332,15 @@ public static partial class AdminApi
             }
 
             bool previousEnabled = existing.Enabled;
+            int? expectedVersion = ExpectedVersion(context, null);
             existing.Enabled = enabled;
-            existing.UpdatedAt = DateTime.UtcNow;
-            await repo.UpdateAsync(existing);
+            if (!await repo.UpdateAsync(existing, expectedVersion).ConfigureAwait(false))
+            {
+                HarnessMetrics.Count("config.version.conflict");
+                return VersionConflict(context, existing.Version, $"智能体 '{id}' ");
+            }
+
+            SetETag(context, existing.Version);
             IResult result = await ApplyWithRollbackAsync(
                 state,
                 enabled ? "智能体已启用" : "智能体已禁用",
@@ -323,8 +348,7 @@ public static partial class AdminApi
                 async () =>
                 {
                     existing.Enabled = previousEnabled;
-                    existing.UpdatedAt = DateTime.UtcNow;
-                    await repo.UpdateAsync(existing);
+                    await repo.UpdateAsync(existing, existing.Version);
                 });
             await AuditConfigChangeAsync(auth, context, "agents", "agent.toggle", "agent", id, $"enabled={enabled}");
             return result;
@@ -522,6 +546,7 @@ public static partial class AdminApi
             : JsonSerializer.Serialize(request.McpServers, JsonOptions),
         Enabled = request.Enabled ?? existing?.Enabled ?? true,
         IsDefault = isDefault,
+        Version = existing?.Version ?? 0,
         UpdatedAt = DateTime.UtcNow,
     };
 
@@ -577,7 +602,8 @@ public static partial class AdminApi
             entity.Enabled,
             entity.IsDefault,
             entity.UpdatedAt,
-            entity.IsSystem);
+            entity.IsSystem,
+            entity.Version);
     }
 
 }

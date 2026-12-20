@@ -4,6 +4,7 @@ import { ElMessage, ElMessageBox, ElDialog } from 'element-plus'
 import { api, ApiError } from '../api'
 import { can } from '../auth'
 import type { AdminDatabase, AdminPlugins, AdminSandbox, AuthAuditEntry } from '../types'
+import type { MultiInstanceSnapshot } from '../api'
 import PermissionButton from './PermissionButton.vue'
 
 const props = defineProps<{ modelValue: boolean; inline?: boolean }>()
@@ -20,6 +21,7 @@ const auditCategory = ref('')
 const auditAction = ref('')
 const seed = ref<SeedStatus | null>(null)
 const sandbox = ref<AdminSandbox | null>(null)
+const multiInstance = ref<MultiInstanceSnapshot | null>(null)
 const sandboxForm = reactive({
   implementation: 'process',
   customProvider: '',
@@ -72,13 +74,14 @@ onMounted(() => { if (props.inline) void load() })
 async function load() {
   loading.value = true
   try {
-    const [db, plugin, seedStatus, sandboxStatus] = await Promise.allSettled([
-      api.adminDatabase(), api.adminPlugins(), api.seedStatus(), api.sandbox(),
+    const [db, plugin, seedStatus, sandboxStatus, multi] = await Promise.allSettled([
+      api.adminDatabase(), api.adminPlugins(), api.seedStatus(), api.sandbox(), api.adminMultiInstance(),
     ])
     database.value = db.status === 'fulfilled' ? db.value : null
     plugins.value = plugin.status === 'fulfilled' ? plugin.value : null
     seed.value = seedStatus.status === 'fulfilled' ? seedStatus.value : null
     sandbox.value = sandboxStatus.status === 'fulfilled' ? sandboxStatus.value : null
+    multiInstance.value = multi.status === 'fulfilled' ? multi.value : null
     if (sandbox.value) fillSandboxForm(sandbox.value)
     if (can('system.audit')) await loadAudit()
   } finally {
@@ -256,6 +259,35 @@ async function resetSandbox() {
       <el-descriptions-item label="文件">{{ database.path || '—' }}</el-descriptions-item>
     </el-descriptions>
     <el-alert v-else type="warning" :closable="false" show-icon title="数据库未启用，维护操作不可用。" class="config-alert" />
+
+    <template v-if="multiInstance?.enabled">
+      <div class="admin-toolbar" style="margin-top: 14px">
+        <div>
+          <b>多实例写入</b>
+          <span class="admin-sub">
+            实例心跳、后台任务租约、事件序号冲突与写治理指标（当前实例 {{ multiInstance.instance?.id }}）。
+          </span>
+        </div>
+      </div>
+      <el-descriptions :column="3" border size="small">
+        <el-descriptions-item label="数据库">{{ multiInstance.provider }}{{ multiInstance.sqlite ? '（单写者）' : '' }}</el-descriptions-item>
+        <el-descriptions-item label="活跃实例">{{ multiInstance.instances?.filter(i => i.alive).length ?? 0 }} / {{ multiInstance.instances?.length ?? 0 }}</el-descriptions-item>
+        <el-descriptions-item label="配置版本">v{{ multiInstance.integrity?.configVersion }}</el-descriptions-item>
+        <el-descriptions-item label="重复事件序号">
+          <el-tag :type="multiInstance.integrity?.duplicateSessionSeq ? 'danger' : 'success'" size="small">
+            {{ multiInstance.integrity?.duplicateSessionSeq ?? 0 }}
+          </el-tag>
+        </el-descriptions-item>
+        <el-descriptions-item label="重复告警键">{{ multiInstance.integrity?.duplicateNotificationDedup ?? 0 }}</el-descriptions-item>
+        <el-descriptions-item label="过期租约">{{ multiInstance.backgroundTasks?.expiredLeases ?? 0 }}</el-descriptions-item>
+        <el-descriptions-item label="后台任务">{{ Object.entries(multiInstance.backgroundTasks?.byStatus || {}).map(([k, v]) => `${k}:${v}`).join('  ') || '—' }}</el-descriptions-item>
+        <el-descriptions-item label="配置冲突">{{ multiInstance.counters?.['config.version.conflict'] ?? 0 }}</el-descriptions-item>
+        <el-descriptions-item label="事件序号冲突">{{ multiInstance.counters?.['session.seq.conflict'] ?? 0 }}</el-descriptions-item>
+        <el-descriptions-item label="DB 重试">{{ multiInstance.counters?.['db.retry'] ?? 0 }}</el-descriptions-item>
+        <el-descriptions-item label="锁等待">{{ multiInstance.counters?.['db.lock.wait'] ?? 0 }}</el-descriptions-item>
+        <el-descriptions-item label="租约回收">{{ multiInstance.counters?.['background.lease.reclaim'] ?? 0 }}</el-descriptions-item>
+      </el-descriptions>
+    </template>
 
     <template v-if="seed">
       <div class="admin-toolbar" style="margin-top: 14px">

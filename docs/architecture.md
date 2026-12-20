@@ -2116,3 +2116,90 @@ IntersectionObserver（200px 预取）在进入视口时调用 `highlightCodeEle
 - **多实例**：配置版本号存库，实例按 `web.configWatchSeconds` 轮询；保存失败会回滚数据库并重建运行时。
 - **MCP**：HTTP/SSE 传输支持自定义 headers、`${VAR}` 展开（缺失时点名变量）、超时与自动重连；
   真实第三方端点（DeepWiki）与本地独立进程均已验证，但 OS 级隔离仍不可用。
+
+## 40. 高并发多实例写入（2026-12-20，schema v23）
+
+目标：让多个 Web 实例共享同一数据库时，配置、会话事件、后台任务、通知与缓存具备
+“不丢更新、不重复、可重试、可解释”的写入语义；SQLite 只承诺正确性，PostgreSQL 才承诺并发吞吐。
+
+### 40.1 数据模型
+
+| 表/列 | 作用 |
+| --- | --- |
+| `ah_agents/models/tools/mcp_servers/skills.Version` | 乐观并发版本；`UPDATE ... WHERE Version=@expected` |
+| `ah_config_changes` | 配置变更表，自增 `Id` 即全局版本号（原子分配） |
+| `ah_instances` | 实例注册与 5s 心跳，60s 未活跃视为离线 |
+| `ah_idempotency_keys` | 写请求幂等键（用户+方法+路径+Key），完成后 24h 可重放 |
+| `ah_background_tasks.LeaseOwner/LeaseUntil/HeartbeatAt/Attempt` | 后台任务租约与认领次数 |
+| `ah_session_leases` | 会话执行租约（跨实例互斥） |
+| `ah_session_events(SessionId,Seq)` | 唯一索引，作为事件序号最后防线 |
+
+### 40.2 写入链路
+
+```mermaid
+sequenceDiagram
+  participant C as 客户端
+  participant W as Web 实例
+  participant M as 中间件
+  participant D as 数据库
+  C->>W: PUT /api/admin/agents/coder (If-Match/version=v)
+  W->>M: 认证
+  M->>D: Idempotency-Key? 查/占位
+  W->>D: UPDATE ... WHERE Id=? AND Version=v
+  alt 0 行
+    W-->>C: 409 config_version_conflict + ETag
+  else 1 行
+    W->>W: 应用运行时（失败则带版本条件回滚）
+    M->>D: INSERT ah_config_changes（自增版本）
+    M->>W: MarkConfigVersion（本实例不重复重载）
+    W-->>C: 200 + ETag/version
+  end
+```
+
+其他实例每 5s（带 0-1s 抖动）读取 `MAX(Id)`；发现新版本后按 `Kind` 分类：
+`dict/param` 立即失效本地缓存；`agent/model/tool/mcp/skill/approval/runtime/seed` 在无运行会话/
+后台任务时去抖 800ms 后重载一次，避免多实例重载风暴。
+
+### 40.3 后台任务
+
+- 派生时生成全局唯一 ID（时间戳+随机后缀），先落 `queued`。
+- 任意实例的调度循环每 2s 回收过期租约（标记 `interrupted`，**不重复执行**）并列出 `queued`。
+- 认领是单条条件 UPDATE：`Status='queued'` → `running`，同时写 `LeaseOwner/LeaseUntil/Attempt+1`；
+  只有一个实例能成功。
+- 执行期间每 10s 心跳续租；续租失败立即取消本地执行，避免双写。
+- 调度器按本实例空闲并发槽认领，避免一次认领过多导致本地排队超过租约。
+- 状态回写带 `LeaseOwner` 条件，非持有者不能覆盖。
+- 配置热重载前检查 `BackgroundAgents.AnyRunning`，避免释放仍被任务使用的运行时。
+
+### 40.4 会话事件与会话执行
+
+- `AppendAsync`：进程内 `SemaphoreSlim` → 数据库事务内读取 last seq → 幂等键去重 → 连续分配 →
+  插入 → 提交；唯一冲突/锁忙按指数退避+抖动重试 6 次，仍失败返回 conflict。
+- 会话执行：`SessionExecution` 在读取会话**之前**获取（进程内按会话 `SemaphoreSlim` + 跨实例
+  `ah_session_leases`），抢不到返回 409 `session_busy`。这保证两个实例不会各自持旧快照后写覆盖，
+  也不再出现同一进程内并发修改非并发集合的异常。
+
+### 40.5 瞬时错误与 SQLite
+
+- `DbRetry`：识别 `database is locked / busy / deadlock / serialization / timeout` 等，
+  50ms 起指数退避并叠加全抖动，最多 5-6 次。
+- SQLite 启动设置 `journal_mode=WAL`、`synchronous=NORMAL`、`busy_timeout=30000`；
+  连接串追加 `Default Timeout=30`，让每个连接都等待写锁而不是立即失败。
+- 后台任务/心跳/会话租约使用 `SqlSugarScope.CopyNew()` 的独立客户端，避免长生命周期
+  `Task.Run` 共享 AsyncLocal 上下文导致 `sqlite3_stmt` 已释放。
+
+### 40.6 可观测性
+
+`GET /api/admin/multi-instance`（RBAC `system.database`）返回：
+实例存活列表、后台任务状态/过期租约、重复事件序号、重复告警键、幂等键数量、配置版本、
+以及 `HarnessMetrics` 计数器（配置冲突、事件序号冲突、DB 重试/锁等待、租约回收、幂等重放）。
+前端「系统维护」页新增“多实例写入”卡片。
+
+### 40.7 边界与回滚
+
+- SQLite 共享文件仍是单写者；本改造保证正确性，不宣称写吞吐线性扩展。
+- 后台任务是至多一次：进程被 kill 时 running 任务标记 interrupt，不自动重跑。
+- 多实例同时首次种子仍建议单实例执行。
+- 文件快照/检查点/日志目录默认同机共享，多机部署需独立目录或对象存储。
+- 所有新增列/表可保留，回退对应中间件或条件更新即可恢复旧行为；详见
+  [multi-instance-write-analysis.md](./multi-instance-write-analysis.md) 第 10.4 节。

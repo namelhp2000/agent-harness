@@ -255,13 +255,16 @@ public sealed class NotificationRepository
     /// </summary>
     public async Task<bool> RaiseAlertAsync(AlertDraft draft)
     {
-        DateTime now = DateTime.UtcNow;
-        NotificationEntity? existing = await this.Db.Queryable<NotificationEntity>()
-            .Where(item => item.DedupKey == draft.DedupKey)
-            .FirstAsync()
-            .ConfigureAwait(false);
-        if (existing is not null)
+        // 命名锁事务：把 check-then-insert 串行化，避免多实例并发产生重复告警行。
+        return await this.Database.InNamedLockTransactionAsync("notify:" + draft.DedupKey, async () =>
         {
+            DateTime now = DateTime.UtcNow;
+            NotificationEntity? existing = await this.Db.Queryable<NotificationEntity>()
+                .Where(item => item.DedupKey == draft.DedupKey)
+                .FirstAsync()
+                .ConfigureAwait(false);
+            if (existing is not null)
+            {
             existing.Level = draft.Level;
             existing.Title = draft.Title;
             existing.Body = draft.Body;
@@ -270,34 +273,35 @@ public sealed class NotificationRepository
             existing.Occurrences += 1;
             existing.LastOccurredAt = now;
             existing.UpdatedAt = now;
-            existing.Enabled = true;
-            existing.Status = NotificationStatuses.Published;
-            await this.Db.Updateable(existing).ExecuteCommandAsync().ConfigureAwait(false);
-            return false;
-        }
+                existing.Enabled = true;
+                existing.Status = NotificationStatuses.Published;
+                await this.Db.Updateable(existing).ExecuteCommandAsync().ConfigureAwait(false);
+                return false;
+            }
 
-        await this.Db.Insertable(new NotificationEntity
-        {
-            Type = NotificationTypes.Alert,
-            Level = draft.Level,
-            Title = Truncate(draft.Title, 200),
-            Body = Truncate(draft.Body, 8000),
-            Source = Truncate(draft.Source, 32),
-            Link = draft.Link,
-            TargetScope = NotificationScopes.All,
-            TargetValue = null,
-            Status = NotificationStatuses.Published,
-            PublishAt = now,
-            Enabled = true,
-            DedupKey = Truncate(draft.DedupKey, 160),
-            CreatedBy = "system",
-            CreatedByName = "系统",
-            CreatedAt = now,
-            UpdatedAt = now,
-            Occurrences = 1,
-            LastOccurredAt = now,
-        }).ExecuteCommandAsync().ConfigureAwait(false);
-        return true;
+            await this.Db.Insertable(new NotificationEntity
+            {
+                Type = NotificationTypes.Alert,
+                Level = draft.Level,
+                Title = Truncate(draft.Title, 200),
+                Body = Truncate(draft.Body, 8000),
+                Source = Truncate(draft.Source, 32),
+                Link = draft.Link,
+                TargetScope = NotificationScopes.All,
+                TargetValue = null,
+                Status = NotificationStatuses.Published,
+                PublishAt = now,
+                Enabled = true,
+                DedupKey = Truncate(draft.DedupKey, 160),
+                CreatedBy = "system",
+                CreatedByName = "系统",
+                CreatedAt = now,
+                UpdatedAt = now,
+                Occurrences = 1,
+                LastOccurredAt = now,
+            }).ExecuteCommandAsync().ConfigureAwait(false);
+            return true;
+        }).ConfigureAwait(false);
     }
 
     /// <summary>目标范围判定：全员 / 角色交集 / 指定用户。</summary>

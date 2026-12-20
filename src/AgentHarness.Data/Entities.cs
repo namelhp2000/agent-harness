@@ -107,6 +107,10 @@ public sealed class AgentConfigEntity
     [SugarColumn(ColumnName = nameof(SeedSource), Length = 192, IsNullable = true, ColumnDescription = "种子来源：json / code:类名")]
     public string? SeedSource { get; set; }
 
+    /// <summary>乐观并发版本号：每次更新 +1，条件更新失败返回 409。</summary>
+    [SugarColumn(ColumnName = nameof(Version), DefaultValue = "0", ColumnDescription = "乐观并发版本号")]
+    public int Version { get; set; }
+
     [SugarColumn(ColumnName = nameof(UpdatedAt), ColumnDescription = "更新时间（UTC，应用写入）")]
     public DateTime UpdatedAt { get; set; } = DateTime.UtcNow;
 }
@@ -146,6 +150,10 @@ public sealed class ToolConfigEntity
     /// <summary>种子来源：json（分层文件）或 code:完整类名；用于 force 时区分归属。</summary>
     [SugarColumn(ColumnName = nameof(SeedSource), Length = 192, IsNullable = true, ColumnDescription = "种子来源：json / code:类名")]
     public string? SeedSource { get; set; }
+
+    /// <summary>乐观并发版本号：每次更新 +1，条件更新失败返回 409。</summary>
+    [SugarColumn(ColumnName = nameof(Version), DefaultValue = "0", ColumnDescription = "乐观并发版本号")]
+    public int Version { get; set; }
 
     [SugarColumn(ColumnName = nameof(UpdatedAt), ColumnDescription = "更新时间（UTC，应用写入）")]
     public DateTime UpdatedAt { get; set; } = DateTime.UtcNow;
@@ -236,6 +244,10 @@ public sealed class McpServerConfigEntity
     [SugarColumn(ColumnName = nameof(SeedSource), Length = 192, IsNullable = true, ColumnDescription = "种子来源：json / code:类名")]
     public string? SeedSource { get; set; }
 
+    /// <summary>乐观并发版本号：每次更新 +1，条件更新失败返回 409。</summary>
+    [SugarColumn(ColumnName = nameof(Version), DefaultValue = "0", ColumnDescription = "乐观并发版本号")]
+    public int Version { get; set; }
+
     [SugarColumn(ColumnName = nameof(UpdatedAt), ColumnDescription = "更新时间（UTC，应用写入）")]
     public DateTime UpdatedAt { get; set; } = DateTime.UtcNow;
 }
@@ -273,6 +285,10 @@ public sealed class SkillConfigEntity
     /// <summary>种子来源：json（分层文件）或 code:完整类名；用于 force 时区分归属。</summary>
     [SugarColumn(ColumnName = nameof(SeedSource), Length = 192, IsNullable = true, ColumnDescription = "种子来源：json / code:类名")]
     public string? SeedSource { get; set; }
+
+    /// <summary>乐观并发版本号：每次更新 +1，条件更新失败返回 409。</summary>
+    [SugarColumn(ColumnName = nameof(Version), DefaultValue = "0", ColumnDescription = "乐观并发版本号")]
+    public int Version { get; set; }
 
     [SugarColumn(ColumnName = nameof(UpdatedAt), ColumnDescription = "更新时间（UTC，应用写入）")]
     public DateTime UpdatedAt { get; set; } = DateTime.UtcNow;
@@ -344,6 +360,10 @@ public sealed class ModelConfigEntity
     /// <summary>种子来源：json（分层文件）或 code:完整类名；用于 force 时区分归属。</summary>
     [SugarColumn(ColumnName = nameof(SeedSource), Length = 192, IsNullable = true, ColumnDescription = "种子来源：json / code:类名")]
     public string? SeedSource { get; set; }
+
+    /// <summary>乐观并发版本号：每次更新 +1，条件更新失败返回 409。</summary>
+    [SugarColumn(ColumnName = nameof(Version), DefaultValue = "0", ColumnDescription = "乐观并发版本号")]
+    public int Version { get; set; }
 
     [SugarColumn(ColumnName = nameof(UpdatedAt), ColumnDescription = "更新时间（UTC，应用写入）")]
     public DateTime UpdatedAt { get; set; } = DateTime.UtcNow;
@@ -470,8 +490,142 @@ public sealed class BackgroundTaskEntity
     [SugarColumn(ColumnName = nameof(CompletedAt), IsNullable = true, ColumnDescription = "完成时间（UTC）")]
     public DateTime? CompletedAt { get; set; }
 
+    /// <summary>租约持有者实例 ID；空表示未认领。</summary>
+    [SugarColumn(ColumnName = nameof(LeaseOwner), Length = 64, IsNullable = true, ColumnDescription = "租约持有者实例 ID")]
+    public string? LeaseOwner { get; set; }
+
+    /// <summary>租约到期时间（UTC）；到期后其他实例可回收。</summary>
+    [SugarColumn(ColumnName = nameof(LeaseUntil), IsNullable = true, ColumnDescription = "租约到期时间（UTC）")]
+    public DateTime? LeaseUntil { get; set; }
+
+    [SugarColumn(ColumnName = nameof(HeartbeatAt), IsNullable = true, ColumnDescription = "最近心跳时间（UTC）")]
+    public DateTime? HeartbeatAt { get; set; }
+
+    /// <summary>认领次数：用于区分首次执行与租约过期回收。</summary>
+    [SugarColumn(ColumnName = nameof(Attempt), DefaultValue = "0", ColumnDescription = "认领/执行次数")]
+    public int Attempt { get; set; }
+
     [SugarColumn(ColumnName = nameof(UpdatedAt), ColumnDescription = "更新时间（UTC）")]
     public DateTime UpdatedAt { get; set; } = DateTime.UtcNow;
+}
+
+/// <summary>
+/// 配置变更表：自增 Id 即全局单调版本号，供其他实例轮询热重载/缓存失效。
+/// 相比 ah_meta 的读改写，自增主键在 SQLite/PostgreSQL 上都是原子分配，不会少记版本。
+/// </summary>
+[SugarTable("ah_config_changes", "配置变更表")]
+[SugarIndex("ix_ah_config_changes_created", nameof(CreatedAt), OrderByType.Desc)]
+[SugarIndex("ix_ah_config_changes_kind", nameof(Kind), OrderByType.Asc, nameof(Id), OrderByType.Desc)]
+public sealed class ConfigChangeEntity
+{
+    [SugarColumn(ColumnName = nameof(Id), IsPrimaryKey = true, IsIdentity = true, ColumnDescription = "自增主键（即版本号）")]
+    public int Id { get; set; }
+
+    [SugarColumn(ColumnName = nameof(Kind), Length = 32, ColumnDescription = "变更类别：agent/model/tool/mcp/skill/dict/param/rbac/...")]
+    public string Kind { get; set; } = string.Empty;
+
+    [SugarColumn(ColumnName = nameof(ResourceId), Length = 128, IsNullable = true, ColumnDescription = "资源标识")]
+    public string? ResourceId { get; set; }
+
+    [SugarColumn(ColumnName = nameof(Action), Length = 32, ColumnDescription = "动作：create/update/delete/toggle/...")]
+    public string Action { get; set; } = string.Empty;
+
+    [SugarColumn(ColumnName = nameof(Actor), Length = 64, IsNullable = true, ColumnDescription = "操作人")]
+    public string? Actor { get; set; }
+
+    [SugarColumn(ColumnName = nameof(InstanceId), Length = 64, IsNullable = true, ColumnDescription = "写入实例")]
+    public string? InstanceId { get; set; }
+
+    [SugarColumn(ColumnName = nameof(Summary), ColumnDataType = "TEXT", IsNullable = true, ColumnDescription = "变更摘要（不含密钥）")]
+    public string? Summary { get; set; }
+
+    [SugarColumn(ColumnName = nameof(CreatedAt), ColumnDescription = "创建时间（UTC）")]
+    public DateTime CreatedAt { get; set; } = DateTime.UtcNow;
+}
+
+/// <summary>实例注册与心跳：用于诊断多实例存活与租约回收。</summary>
+[SugarTable("ah_instances", "实例心跳")]
+public sealed class InstanceEntity
+{
+    [SugarColumn(ColumnName = nameof(InstanceId), Length = 64, IsPrimaryKey = true, ColumnDescription = "实例 ID")]
+    public string InstanceId { get; set; } = string.Empty;
+
+    [SugarColumn(ColumnName = nameof(ProcessId), ColumnDescription = "进程 ID")]
+    public int ProcessId { get; set; }
+
+    [SugarColumn(ColumnName = nameof(Machine), Length = 128, IsNullable = true, ColumnDescription = "主机名")]
+    public string? Machine { get; set; }
+
+    [SugarColumn(ColumnName = nameof(Provider), Length = 32, IsNullable = true, ColumnDescription = "数据库类型")]
+    public string? Provider { get; set; }
+
+    [SugarColumn(ColumnName = nameof(StartedAt), ColumnDescription = "启动时间（UTC）")]
+    public DateTime StartedAt { get; set; } = DateTime.UtcNow;
+
+    [SugarColumn(ColumnName = nameof(LastSeenAt), ColumnDescription = "最近心跳（UTC）")]
+    public DateTime LastSeenAt { get; set; } = DateTime.UtcNow;
+
+    [SugarColumn(ColumnName = nameof(Status), Length = 16, DefaultValue = "'running'", ColumnDescription = "running/stopped")]
+    public string Status { get; set; } = "running";
+}
+
+/// <summary>会话运行租约：保证同一会话同一时刻只有一个实例执行模型/工具链，避免 payload 后写覆盖。</summary>
+[SugarTable("ah_session_leases", "会话运行租约")]
+public sealed class SessionLeaseEntity
+{
+    [SugarColumn(ColumnName = nameof(SessionId), Length = 64, IsPrimaryKey = true, ColumnDescription = "会话 ID")]
+    public string SessionId { get; set; } = string.Empty;
+
+    [SugarColumn(ColumnName = nameof(Owner), Length = 64, ColumnDescription = "持有者实例 ID")]
+    public string Owner { get; set; } = string.Empty;
+
+    [SugarColumn(ColumnName = nameof(LeaseUntil), ColumnDescription = "租约到期时间（UTC）")]
+    public DateTime LeaseUntil { get; set; }
+
+    [SugarColumn(ColumnName = nameof(UpdatedAt), ColumnDescription = "更新时间（UTC）")]
+    public DateTime UpdatedAt { get; set; } = DateTime.UtcNow;
+}
+
+/// <summary>
+/// 写接口幂等键：同一用户 + 方法 + 路径 + Idempotency-Key 只执行一次。
+/// InProgress 行带过期时间，进程崩溃后过期即可被重新占用。
+/// </summary>
+[SugarTable("ah_idempotency_keys", "写接口幂等键")]
+[SugarIndex("ix_ah_idempotency_expires", nameof(ExpiresAt), OrderByType.Asc)]
+public sealed class IdempotencyKeyEntity
+{
+    [SugarColumn(ColumnName = nameof(Key), Length = 128, IsPrimaryKey = true, ColumnDescription = "幂等键（含作用域哈希）")]
+    public string Key { get; set; } = string.Empty;
+
+    [SugarColumn(ColumnName = nameof(Scope), Length = 64, ColumnDescription = "作用域：用户名/令牌哈希")]
+    public string Scope { get; set; } = string.Empty;
+
+    [SugarColumn(ColumnName = nameof(Method), Length = 8, ColumnDescription = "HTTP 方法")]
+    public string Method { get; set; } = string.Empty;
+
+    [SugarColumn(ColumnName = nameof(Path), Length = 256, ColumnDescription = "请求路径")]
+    public string Path { get; set; } = string.Empty;
+
+    [SugarColumn(ColumnName = nameof(RequestHash), Length = 64, ColumnDescription = "请求体哈希")]
+    public string RequestHash { get; set; } = string.Empty;
+
+    [SugarColumn(ColumnName = nameof(State), Length = 16, DefaultValue = "'in-progress'", ColumnDescription = "in-progress/completed")]
+    public string State { get; set; } = "in-progress";
+
+    [SugarColumn(ColumnName = nameof(StatusCode), IsNullable = true, ColumnDescription = "已完成响应状态码")]
+    public int? StatusCode { get; set; }
+
+    [SugarColumn(ColumnName = nameof(ContentType), Length = 128, IsNullable = true, ColumnDescription = "已完成响应 Content-Type")]
+    public string? ContentType { get; set; }
+
+    [SugarColumn(ColumnName = nameof(ResponseBody), ColumnDataType = "TEXT", IsNullable = true, ColumnDescription = "已完成响应体（≤256KB）")]
+    public string? ResponseBody { get; set; }
+
+    [SugarColumn(ColumnName = nameof(CreatedAt), ColumnDescription = "创建时间（UTC）")]
+    public DateTime CreatedAt { get; set; } = DateTime.UtcNow;
+
+    [SugarColumn(ColumnName = nameof(ExpiresAt), ColumnDescription = "过期时间（UTC）")]
+    public DateTime ExpiresAt { get; set; } = DateTime.UtcNow.AddMinutes(10);
 }
 
 /// <summary>

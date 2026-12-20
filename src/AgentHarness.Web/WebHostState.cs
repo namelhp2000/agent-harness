@@ -46,6 +46,12 @@ public sealed class AgentRuntimeEntry
     public string Fingerprint { get; init; } = string.Empty;
 
     /// <summary>
+    /// 创建该运行时使用的后台智能体宿主。宿主每次热重载都会新建并在切换后释放旧实例，
+    /// 指纹相同也不能复用旧运行时，否则旧 Provider 会持有已释放的 Manager。
+    /// </summary>
+    public object? BackgroundAgentHost { get; init; }
+
+    /// <summary>
     /// 是否接受图片输入：配置声明了视觉能力，或实际客户端是离线 Mock
     /// （缺少密钥时会回退 Mock，此时仍允许演示多模态链路）。
     /// </summary>
@@ -513,6 +519,7 @@ public sealed class WebHostState : IAsyncDisposable
         {
             HarnessMetrics.Count("config.apply");
             using HarnessMetrics.Scope applyScope = HarnessMetrics.Measure("config.apply.ms");
+            bool backgroundBusy = this.BackgroundAgents?.AnyRunning == true;
             if (force && this.Sessions.AnyRunning)
             {
                 this.Sessions.CancelAllRuns(RunTerminationReasons.UserCancel);
@@ -522,9 +529,9 @@ public sealed class WebHostState : IAsyncDisposable
                 }
             }
 
-            if (this.Sessions.AnyRunning)
+            if (this.Sessions.AnyRunning || backgroundBusy)
             {
-                throw new InvalidOperationException("存在运行中的会话，请停止后再应用配置。");
+                throw new InvalidOperationException("存在运行中的会话或后台任务，请停止后再应用配置。");
             }
 
             var newEntries = new Dictionary<string, AgentRuntimeEntry>(StringComparer.OrdinalIgnoreCase);
@@ -562,7 +569,7 @@ public sealed class WebHostState : IAsyncDisposable
             }
 
             // 构建期间可能启动了新会话；重新检查，避免销毁正在使用的运行时。
-            if (this.Sessions.AnyRunning)
+            if (this.Sessions.AnyRunning || this.BackgroundAgents?.AnyRunning == true)
             {
                 await WebRuntimeComposer.DisposeEntriesAsync(entries.Values).ConfigureAwait(false);
                 if (newBackground is not null)

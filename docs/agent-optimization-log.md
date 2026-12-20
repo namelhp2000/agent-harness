@@ -615,3 +615,76 @@ python3 scripts/e2e_full_chain.py --base http://localhost:5170
 - 旧库迁移 72/72（v14/v16/v19/v20 → v22）。
 - 真实第三方远程 MCP（DeepWiki）已验证；本地独立进程覆盖鉴权/`${VAR}`/超时/重连/1MB。
 - 真实厂商模型（无密钥）、MySQL/PostgreSQL、容器隔离、真机：环境阻塞，未计入通过。
+
+## 13. 高并发多实例写入治理（2026-12-20，schema v23）
+
+### 13.1 审计发现（先不改代码）
+
+全链路审计记录在 [multi-instance-write-analysis.md](./multi-instance-write-analysis.md)。核心 P0：
+
+1. **配置丢失更新**：5 张配置表无版本列，两个实例并发保存后写覆盖先写，且回滚是无条件回写。
+2. **事件 `MAX+1` 竞态**：唯一索引只保证“不重复”，冲突后仅重试一次，压力下事件失败/丢失。
+3. **后台任务跨实例重复**：任务 ID 进程内自增会撞主键；实例启动把其他实例 running 任务全部标 interrupted；
+   无租约/心跳，无法区分“孤儿”和“别人正在执行”。
+4. **配置版本读改写**：`ah_meta.config.version` 的 `SELECT+UPDATE` 会少记版本，其他实例漏掉热重载。
+5. **告警 check-then-insert**：`DedupKey` 无唯一约束/无锁，并发产生重复通知。
+6. **SQLite 未开 WAL**：写冲突直接 `database is locked`；进程内 `SemaphoreSlim` 不能跨进程。
+7. **同会话并发**：两个实例/两个请求各自持旧 payload 快照，后写覆盖，消息丢失；同进程并发还会
+   触发 `Collection was modified`。
+
+### 13.2 改动清单
+
+| 层 | 文件 | 改动 |
+| --- | --- | --- |
+| 数据模型 | `Entities.cs` | 5 表 `Version`；后台任务 `LeaseOwner/LeaseUntil/HeartbeatAt/Attempt`；新增 `ah_config_changes`/`ah_instances`/`ah_idempotency_keys`/`ah_session_leases` |
+| 数据库初始化 | `HarnessDatabase.cs` | schema v23；SQLite WAL/synchronous/busy_timeout；`Default Timeout=30`；命名锁事务；配置变更记录/查询；`CreateIsolatedClient()` |
+| 重试 | `DbRetry.cs` | 指数退避 50ms 起 + 全抖动；识别 SQLite busy/locked、PG 40001/40P01、SQL Server 1205、超时/连接抖动 |
+| 配置仓储 | `ConfigRepositories.cs` | 5 类 `UpdateAsync(entity, expectedVersion)` 条件更新；默认档案切换事务内版本校验 |
+| 事件 | `SqlSugarSessionEventStore.cs` | 事务内 Seq 分配 + 幂等去重 + 唯一索引 + 6 次退避重试；`AppendOnceAsync` 短事务 |
+| 后台任务 | `BackgroundAgents.cs` | 全局唯一 ID；数据库租约认领/心跳/过期回收；调度器按空闲槽认领；`AnyRunning` 阻止热重载释放运行时 |
+| 后台仓储 | `BackgroundTaskRepository.cs` | 条件 UPDATE 认领/续租/回收/带租约回写；每次操作用 `CopyNew()` 独立客户端 |
+| Web 中间件 | `MultiInstance.cs` | 幂等键中间件；配置变更记录中间件；实例心跳；会话执行闸门；多实例诊断端点 |
+| Web 宿主 | `Program.cs` | 注册中间件/实例心跳；新轮询器（变更表 + 分类失效 + 去抖 + 抖动）；会话执行闸门前置 |
+| 配置 API | `AdminEndpoints.*`/`ModelAdminApi.cs` | DTO 返回 `version`；PUT 读取 body `version`/`If-Match`；冲突 409+ETag；成功 ETag；回滚带版本条件 |
+| 前端 | `ConfigCenter.vue`/`types.ts`/`Api` | 保存回传 `version`；409 提示“已被其他实例修改，已刷新”并刷新列表 |
+| 前端 | `SystemView.vue`/`api.ts` | “多实例写入”卡片：实例数、重复 Seq、冲突、重试、锁等待、租约回收 |
+| 测试 | `OptimizationRegressionTests.cs` | 内存 Store 支持租约语义；断言改为“过期才回收”和“全局唯一 ID” |
+| 验证 | `scripts/multi_instance_rounds.py` | 真实双进程 + 真实 HTTP + Playwright 五轮；R1-R5 与 10 分钟长稳 |
+
+### 13.3 设计取舍
+
+- **配置版本**：用整型 `Version` 条件更新，而不是数据库行版本（rowversion），保证 SQLite/PG/MySQL 语义一致。
+- **配置版本号**：从 `ah_meta` 读改写改为 `ah_config_changes` 自增 Id，天然单调；`ah_meta.config.version`
+  继续同步，兼容旧脚本/诊断。
+- **后台任务语义**：选择“至多一次”——过期 running 标记 interrupted，不自动重跑，避免重复副作用；
+  queued 任务可被任意实例认领，保证重启恢复。
+- **会话执行**：选择“读取前加锁 + 冲突 409”，而不是事后合并 payload；合并难以处理分支/工具结果更新，
+  且会让删除/回滚语义模糊。
+- **SQLite**：WAL + busy_timeout + 短事务 + 退避重试，保证正确性；不承诺写吞吐。
+- **独立客户端**：后台任务/心跳等长生命周期 `Task.Run` 使用 `CopyNew()`，避免 SqlSugarScope 的
+  AsyncLocal 上下文共享导致 `sqlite3_stmt` 已释放。
+
+### 13.4 数据
+
+| 指标 | 结果 |
+| --- | --- |
+| 构建 | 0 警告 0 错误（`-warnaserror`） |
+| 单测 | 117/117 |
+| 五轮请求 | R1 80 + R2 若干 + R3 若干 + R4 980；R4 全部 200 |
+| R4 p50/p95/p99 | 61.78 / 2914.85 / 4828.13 ms |
+| R4 错误率 | 0.00% |
+| R2 配置冲突 | [200, 409]，落库值=200 写入 |
+| R2 事件 | 55 事件 / 55 唯一 Seq，history=22（11 成功×2） |
+| R2 后台任务 | 20 个，A/B 各 10，`Attempt=1`，全部 completed |
+| R3 外部锁 3s | 6/6 成功，max 4211.26ms |
+| R3 租约过期 | interrupted，Attempt=1，不重复执行 |
+| R4 长稳 | 600s，720/720 成功，p99 755.38ms |
+| 完整性 | 重复 Seq=0、重复通知键=0、后台重复 child=0、过期租约=0 |
+
+### 13.5 结论与限制
+
+- 原审计中的 P0 全部关闭：配置丢失更新、事件序号竞态、后台重复执行、任务 ID 冲突、启动误标中断。
+- 新增的 409 语义（配置版本、会话忙、幂等在途）均在前端/客户端可解释、可重试。
+- SQLite 仍是单写者；本次证明正确性/恢复性，不证明吞吐线性扩展。
+- PostgreSQL 环境无法安装（apt 镜像网络不可达），代码保持数据库无关但未做真实服务端验证。
+- 后台任务至多一次、多实例首次种子、文件快照目录仍是已知限制，详见五轮报告第 9 节。

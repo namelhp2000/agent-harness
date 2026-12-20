@@ -311,4 +311,52 @@ public static partial class AdminApi
 
     private static IResult Invalid(List<string> errors)
         => Results.BadRequest(new { error = string.Join("；", errors), fields = errors });
+
+    /// <summary>读取期望版本：优先请求体 version，其次 If-Match（支持 "3" / 3 / W/"3"）。</summary>
+    internal static int? ExpectedVersion(HttpContext context, int? bodyVersion)
+    {
+        if (bodyVersion is not null)
+        {
+            return bodyVersion;
+        }
+
+        string ifMatch = context.Request.Headers.IfMatch.ToString().Trim();
+        if (ifMatch.Length == 0)
+        {
+            return null;
+        }
+
+        if (ifMatch.StartsWith("W/", StringComparison.OrdinalIgnoreCase))
+        {
+            ifMatch = ifMatch[2..];
+        }
+
+        ifMatch = ifMatch.Trim('"');
+        return int.TryParse(ifMatch, out int version) && version >= 0 ? version : null;
+    }
+
+    internal static void SetETag(HttpContext context, int version)
+        => context.Response.Headers.ETag = $"\"{version}\"";
+
+    internal static IResult VersionConflict(HttpContext context, int currentVersion, string resource)
+    {
+        SetETag(context, currentVersion);
+        return Results.Json(new
+        {
+            error = $"{resource}已被其他实例修改（版本冲突），请刷新后重试。",
+            code = "config_version_conflict",
+            currentVersion,
+        }, statusCode: StatusCodes.Status409Conflict);
+    }
+
+    internal static int CurrentVersionOf(object entity)
+        => entity switch
+        {
+            AgentConfigEntity item => item.Version,
+            ModelConfigEntity item => item.Version,
+            ToolConfigEntity item => item.Version,
+            McpServerConfigEntity item => item.Version,
+            SkillConfigEntity item => item.Version,
+            _ => 0,
+        };
 }

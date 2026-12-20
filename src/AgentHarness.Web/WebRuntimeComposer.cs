@@ -85,6 +85,7 @@ internal static class WebRuntimeComposer
                 if (previous is not null &&
                     fingerprint.Length > 0 &&
                     previous.TryGetValue(profile.Id, out AgentRuntimeEntry? reusable) &&
+                    ReferenceEquals(reusable.BackgroundAgentHost, backgroundAgents) &&
                     string.Equals(reusable.Fingerprint, fingerprint, StringComparison.Ordinal))
                 {
                     entries[profile.Id] = reusable;
@@ -112,6 +113,7 @@ internal static class WebRuntimeComposer
                     Runtime = runtime,
                     RuntimeIssues = options.RuntimeIssues.ToList(),
                     Fingerprint = fingerprint,
+                    BackgroundAgentHost = backgroundAgents,
                 };
                 built.Add(entries[profile.Id]);
                 HarnessMetrics.Count("runtime.profile.built");

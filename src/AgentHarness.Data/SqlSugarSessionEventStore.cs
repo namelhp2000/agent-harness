@@ -1,5 +1,6 @@
 using System.Collections.Concurrent;
 using System.Text.Json;
+using AgentHarness.Core.Diagnostics;
 using AgentHarness.Core.Sessions;
 using SqlSugar;
 
@@ -21,7 +22,10 @@ public sealed class SqlSugarSessionEventStore : ISessionEventStore
     public async Task<long> GetLastSeqAsync(string sessionId, CancellationToken cancellationToken = default)
     {
         cancellationToken.ThrowIfCancellationRequested();
-        return await this.ReadLastSeqAsync(sessionId).ConfigureAwait(false);
+        return await DbRetry.ExecuteAsync(
+                () => this.ReadLastSeqAsync(sessionId),
+                "session.seq.read")
+            .ConfigureAwait(false);
     }
 
     public async Task<SessionEventAppendResult> AppendAsync(
@@ -41,6 +45,76 @@ public sealed class SqlSugarSessionEventStore : ISessionEventStore
         await gate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
+            const int maxAttempts = 6;
+            string? lastError = null;
+            for (int attempt = 1; attempt <= maxAttempts; attempt++)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                try
+                {
+                    return await this.AppendOnceAsync(sessionId, expectedSeq, events, actor, cancellationToken)
+                        .ConfigureAwait(false);
+                }
+                catch (Exception ex) when (ex is not OperationCanceledException)
+                {
+                    bool unique = IsUniqueViolation(ex);
+                    bool transient = DbRetry.IsTransient(ex);
+                    if (!unique && !transient)
+                    {
+                        throw;
+                    }
+
+                    lastError = ex.Message;
+                    HarnessMetrics.Count("session.append.retry");
+                    if (unique)
+                    {
+                        HarnessMetrics.Count("session.seq.conflict");
+                    }
+                    else
+                    {
+                        HarnessMetrics.Count("db.lock.wait");
+                    }
+
+                    if (attempt == maxAttempts)
+                    {
+                        break;
+                    }
+
+                    await Task.Delay(DbRetry.Backoff(attempt), cancellationToken).ConfigureAwait(false);
+                }
+            }
+
+            long actual = await this.ReadLastSeqAsync(sessionId).ConfigureAwait(false);
+            return new SessionEventAppendResult(
+                false,
+                actual,
+                0,
+                0,
+                Conflict: true,
+                ActualSeq: actual,
+                Error: lastError);
+        }
+        finally
+        {
+            gate.Release();
+        }
+    }
+
+    /// <summary>
+    /// 单次尝试：事务内读取最后序号 → 去重幂等键 → 连续分配 Seq → 插入 → 提交。
+    /// (SessionId, Seq) 唯一索引是最后防线；并发插入失败会回滚并由外层退避重试。
+    /// </summary>
+    private async Task<SessionEventAppendResult> AppendOnceAsync(
+        string sessionId,
+        long expectedSeq,
+        IReadOnlyList<SessionEventDraft> events,
+        string? actor,
+        CancellationToken cancellationToken)
+    {
+        using DbRetry.Scope scope = DbRetry.Measure("session.append.ms");
+        return await this._database.InTransactionAsync(async () =>
+        {
+            cancellationToken.ThrowIfCancellationRequested();
             long last = await this.ReadLastSeqAsync(sessionId).ConfigureAwait(false);
             if (expectedSeq >= 0 && expectedSeq != last)
             {
@@ -97,23 +171,25 @@ public sealed class SqlSugarSessionEventStore : ISessionEventStore
                 return new SessionEventAppendResult(true, last, 0, duplicates);
             }
 
-            try
-            {
-                await this._database.Db.Insertable(rows).ExecuteCommandAsync().ConfigureAwait(false);
-            }
-            catch (Exception ex) when (ex is not OperationCanceledException)
-            {
-                // 唯一索引冲突：说明其他进程/连接已写入，按冲突返回并让调用方重试。
-                long actual = await this.ReadLastSeqAsync(sessionId).ConfigureAwait(false);
-                return new SessionEventAppendResult(false, actual, 0, duplicates, Conflict: true, ActualSeq: actual, Error: ex.Message);
-            }
-
+            await this._database.Db.Insertable(rows).ExecuteCommandAsync().ConfigureAwait(false);
             return new SessionEventAppendResult(true, last, rows.Count, duplicates);
-        }
-        finally
+        }).ConfigureAwait(false);
+    }
+
+    private static bool IsUniqueViolation(Exception exception)
+    {
+        for (Exception? current = exception; current is not null; current = current.InnerException)
         {
-            gate.Release();
+            string message = current.Message ?? string.Empty;
+            if (message.Contains("UNIQUE", StringComparison.OrdinalIgnoreCase) ||
+                message.Contains("duplicate", StringComparison.OrdinalIgnoreCase) ||
+                message.Contains("重复", StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
         }
+
+        return false;
     }
 
     public async Task<IReadOnlyList<SessionEventRecord>> ReadAsync(

@@ -178,6 +178,29 @@ async function requestBlob(path: string, allowRefresh = true): Promise<Blob> {
   return response.blob()
 }
 
+export interface MultiInstanceSnapshot {
+  enabled: boolean
+  provider?: string
+  sqlite?: boolean
+  instance?: { id: string; processId: number; startedAt?: string; configVersion: number }
+  instances?: Array<{
+    id: string
+    processId: number
+    machine?: string
+    status: string
+    lastSeenAt: string
+    alive: boolean
+  }>
+  backgroundTasks?: { byStatus: Record<string, number>; expiredLeases: number; attempts: number }
+  integrity?: {
+    duplicateSessionSeq: number
+    duplicateNotificationDedup: number
+    idempotencyKeys: number
+    configVersion: number
+  }
+  counters?: Record<string, number>
+}
+
 export interface ListQuery {
   page?: number
   pageSize?: number
@@ -506,6 +529,7 @@ export const api = {
       `/api/admin/sys-params/${encodeURIComponent(key)}`, { method: 'DELETE' }),
 
   adminDatabase: () => request<AdminDatabase>('/api/admin/database'),
+  adminMultiInstance: () => request<MultiInstanceSnapshot>('/api/admin/multi-instance'),
   sandbox: () => request<AdminSandbox>('/api/admin/sandbox'),
   updateSandbox: (body: unknown) => request<any>('/api/admin/sandbox', put(body)),
   resetSandbox: () => request<any>('/api/admin/sandbox/reset', { method: 'POST' }),

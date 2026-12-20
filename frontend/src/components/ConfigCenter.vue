@@ -1143,6 +1143,11 @@ async function loadAll() {
 
 function fail(error: unknown) {
   if (error instanceof ApiError) {
+    if (error.status === 409 && error.code === 'config_version_conflict') {
+      ElMessage.warning('配置已被其他实例修改，已刷新最新版本，请确认后重新保存。')
+      loadAll()
+      return
+    }
     ElMessage.error(error.fields?.length ? error.fields.join('；') : error.message)
   } else if (error instanceof Error) {
     ElMessage.error(error.message)
@@ -1811,8 +1816,9 @@ function validateMcp(): boolean {
   return Object.keys(errors).length === 0
 }
 
-function agentPayload() {
+function agentPayload(version?: number) {
   return {
+    version,
     name: agentForm.name,
     description: agentForm.description || null,
     model: agentForm.model,
@@ -1911,8 +1917,9 @@ function agentDiff(payload: Record<string, any>, row: AdminAgent) {
   return rows
 }
 
-function modelPayload() {
+function modelPayload(version?: number) {
   return {
+    version,
     name: modelForm.name,
     provider: modelForm.provider,
     model: modelForm.model,
@@ -1931,8 +1938,9 @@ function modelPayload() {
   }
 }
 
-function toolPayload() {
+function toolPayload(version?: number) {
   return {
+    version,
     name: toolForm.name,
     kind: toolForm.kind,
     category: toolForm.category,
@@ -1942,8 +1950,9 @@ function toolPayload() {
   }
 }
 
-function mcpPayload() {
+function mcpPayload(version?: number) {
   return {
+    version,
     name: mcpForm.name,
     transport: mcpForm.transport,
     command: mcpForm.command || null,
@@ -2008,21 +2017,27 @@ async function performSave() {
   saving.value = true
   try {
     let result: MutationResult
+    const versionOf = <T extends { version?: number }>(rows: T[], key: string, field: 'id' | 'name') =>
+      rows.find(row => String((row as any)[field]) === key)?.version
     if (editorType.value === 'agents') {
+      const version = editingId.value ? versionOf(agents.value, editingId.value, 'id') : undefined
       result = editingId.value
-        ? await api.updateAgent(editingId.value, agentPayload())
+        ? await api.updateAgent(editingId.value, agentPayload(version))
         : await api.createAgent({ ...agentPayload(), id: agentForm.id })
     } else if (editorType.value === 'models') {
+      const version = editingId.value ? versionOf(models.value, editingId.value, 'name') : undefined
       result = editingId.value
-        ? await api.updateModel(editingId.value, modelPayload())
+        ? await api.updateModel(editingId.value, modelPayload(version))
         : await api.createModel(modelPayload())
     } else if (editorType.value === 'tools') {
+      const version = editingId.value ? versionOf(tools.value, editingId.value, 'name') : undefined
       result = editingId.value
-        ? await api.updateTool(editingId.value, toolPayload())
+        ? await api.updateTool(editingId.value, toolPayload(version))
         : await api.createTool(toolPayload())
     } else {
+      const version = editingId.value ? versionOf(mcps.value, editingId.value, 'name') : undefined
       result = editingId.value
-        ? await api.updateMcp(editingId.value, mcpPayload())
+        ? await api.updateMcp(editingId.value, mcpPayload(version))
         : await api.createMcp(mcpPayload())
     }
     editorVisible.value = false

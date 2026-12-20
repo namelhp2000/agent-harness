@@ -2,6 +2,7 @@ using System.Diagnostics;
 using System.Text.Json;
 using System.Text.RegularExpressions;
 using AgentHarness.Abstractions.Chat;
+using AgentHarness.Core.Diagnostics;
 using AgentHarness.Core.Mcp;
 using AgentHarness.Core.Skills;
 using AgentHarness.Data;
@@ -87,7 +88,7 @@ internal static class ModelAdminApi
             return await AdminApi.ApplyAndRespondAsync(state, "模型档案已创建", ToDto(entity, Protector(state)));
         });
 
-        app.MapPut("/api/admin/models/{name}", async (string name, ModelUpsertRequest request) =>
+        app.MapPut("/api/admin/models/{name}", async (string name, ModelUpsertRequest request, HttpContext context) =>
         {
             if (state.Database is null)
             {
@@ -119,13 +120,21 @@ internal static class ModelAdminApi
                 return Invalid("至少需要保留一个启用的模型档案。");
             }
 
+            int? expectedVersion = AdminApi.ExpectedVersion(context, request.Version);
             ModelConfigEntity entity = BuildEntity(request, existing, name, makeDefault, Protector(state));
-            await repo.UpdateAsync(entity);
-            if (makeDefault)
+            if (!await repo.UpdateAsync(entity, expectedVersion).ConfigureAwait(false))
             {
-                await repo.SetDefaultAsync(name);
+                HarnessMetrics.Count("config.version.conflict");
+                return AdminApi.VersionConflict(context, existing.Version, $"模型档案 '{name}' ");
             }
 
+            if (makeDefault && !await repo.SetDefaultAsync(name, entity.Version).ConfigureAwait(false))
+            {
+                HarnessMetrics.Count("config.version.conflict");
+                return AdminApi.VersionConflict(context, entity.Version, $"模型档案 '{name}' 的默认状态");
+            }
+
+            AdminApi.SetETag(context, entity.Version);
             return await AdminApi.ApplyAndRespondAsync(state, "模型档案已更新", ToDto(entity, Protector(state)));
         });
 
@@ -608,6 +617,7 @@ internal static class ModelAdminApi
             Enabled = request.Enabled ?? existing?.Enabled ?? true,
             IsDefault = isDefault,
             SupportsVision = request.SupportsVision ?? existing?.SupportsVision,
+            Version = existing?.Version ?? 0,
             UpdatedAt = DateTime.UtcNow,
         };
     }
@@ -647,7 +657,8 @@ internal static class ModelAdminApi
             entity.IsSystem,
             entity.SupportsVision,
             HasApiKey: !string.IsNullOrWhiteSpace(entity.ApiKeyCipher),
-            ApiKeyMasked: MaskKey(plainKey));
+            ApiKeyMasked: MaskKey(plainKey),
+            Version: entity.Version);
     }
 
     private static Dictionary<string, string> DeserializeHeaders(string? json)

@@ -128,6 +128,11 @@ builder.Services.AddSingleton(auth);
 WebApplication app = builder.Build();
 await auth.InitializeAsync();
 
+var instanceRegistry = new InstanceRegistry(database, logger);
+await instanceRegistry.RegisterAsync();
+_ = instanceRegistry.RunAsync(app.Lifetime.ApplicationStopping);
+app.Lifetime.ApplicationStopping.Register(() => _ = instanceRegistry.StopAsync());
+
 // 安全响应头：所有响应（含 API、静态资源与错误页）统一添加。
 app.Use(async (context, next) =>
 {
@@ -198,6 +203,9 @@ app.UseStaticFiles();
 app.UseHarnessOperationLogging(logCenter);
 
 app.UseHarnessAuth(auth, webToken, logger);
+// 多实例写治理：幂等键（重复请求保护）→ 配置变更记录（自增版本）。
+app.UseHarnessIdempotency(database, logger);
+app.UseHarnessConfigChangeTracking(state, database, logger);
 
 // 配置管理 API：智能体 / 工具 / MCP / 技能 CRUD + 数据库诊断。
 app.MapAdminApi(state);
@@ -223,6 +231,8 @@ app.MapHealthEndpoints(
     () => Volatile.Read(ref stopping) == 1,
     () => Volatile.Read(ref startupMs),
     notificationService);
+
+app.MapMultiInstanceEndpoints(state, database);
 
 app.MapGet("/api/admin/metrics", () =>
 {
@@ -781,6 +791,25 @@ app.MapPost("/api/sessions/{sessionId}/cancel", async (string sessionId, HttpCon
 
 app.MapPost("/api/chat", async (HttpContext context, ChatRequest request, CancellationToken cancellationToken) =>
 {
+    // 同一会话的执行闸门必须在读取会话之前获取：进程内串行 + 跨实例租约，
+    // 避免并发请求各自持有旧快照导致消息/事件后写覆盖。
+    await using SessionExecution? execution = request.SessionId is null
+        ? null
+        : await SessionExecution.AcquireAsync(
+            database,
+            request.SessionId,
+            HealthEndpoints.InstanceId,
+            TimeSpan.FromMinutes(5),
+            cancellationToken).ConfigureAwait(false);
+    if (request.SessionId is not null && execution is null)
+    {
+        return Results.Json(new
+        {
+            error = "该会话正在其他实例运行，请稍后重试或刷新会话列表。",
+            code = "session_busy",
+        }, statusCode: StatusCodes.Status409Conflict);
+    }
+
     string messageText = (request.Message ?? string.Empty).Trim();
     CommandDefinition? matchedCommand = null;
     string commandArguments = string.Empty;
@@ -891,6 +920,7 @@ app.MapPost("/api/chat", async (HttpContext context, ChatRequest request, Cancel
     }
 
     StampOwner(context, entry);
+
     await entry.Gate.WaitAsync(cancellationToken);
 
     try
@@ -2191,7 +2221,10 @@ static async Task WatchExternalConfigAsync(
 
         try
         {
-            await Task.Delay(TimeSpan.FromSeconds(Math.Clamp(seconds, 1, 300)), cancellationToken)
+            int baseSeconds = Math.Clamp(seconds, 1, 300);
+            // 抖动：避免多个实例在同一毫秒同时轮询/重载。
+            int jitterMs = Random.Shared.Next(0, 1000);
+            await Task.Delay(TimeSpan.FromSeconds(baseSeconds) + TimeSpan.FromMilliseconds(jitterMs), cancellationToken)
                 .ConfigureAwait(false);
         }
         catch (OperationCanceledException)
@@ -2214,15 +2247,49 @@ static async Task WatchExternalConfigAsync(
                 continue;
             }
 
-            // 有运行中的会话时推迟到下一轮，不打断正在执行的工具调用。
-            if (state.Sessions.AnyRunning)
+            IReadOnlyList<ConfigChangeEntity> changes = await database
+                .GetConfigChangesAfterAsync(state.ConfigVersion)
+                .ConfigureAwait(false);
+            bool dictChanged = changes.Any(change => change.Kind == "dict");
+            bool paramChanged = changes.Any(change => change.Kind == "param");
+            HashSet<string> runtimeKinds = new(StringComparer.OrdinalIgnoreCase)
+            {
+                "agent", "model", "tool", "mcp", "skill", "approval", "runtime", "seed",
+            };
+            bool runtimeChanged = changes.Any(change => runtimeKinds.Contains(change.Kind));
+
+            // 缓存类变更随时可失效，不影响运行中会话。
+            if (dictChanged)
+            {
+                state.Dicts.Invalidate();
+            }
+
+            if (paramChanged)
+            {
+                state.Params.Invalidate();
+            }
+
+            if (!runtimeChanged)
+            {
+                state.MarkConfigVersion(databaseVersion);
+                logger.Info("config", $"检测到其他实例的缓存类配置变更（v{databaseVersion}），已失效本地缓存。");
+                continue;
+            }
+
+            // 有运行中的会话时推迟运行时重建，不打断正在执行的工具调用；版本不推进，下一轮重试。
+            if (state.Sessions.AnyRunning || state.BackgroundAgents?.AnyRunning == true)
             {
                 continue;
             }
 
+            // 去抖：短时间内多次保存只重载一次，避免多实例重载风暴。
+            await Task.Delay(TimeSpan.FromMilliseconds(800), cancellationToken).ConfigureAwait(false);
+            databaseVersion = await database.GetConfigVersionAsync().ConfigureAwait(false);
+
             HarnessConfig fresh = await state.ConfigReload.LoadEffectiveAsync(cancellationToken).ConfigureAwait(false);
             await state.ApplyConfigAndReloadAsync(fresh, force: false, cancellationToken).ConfigureAwait(false);
             state.MarkConfigVersion(databaseVersion);
+            HarnessMetrics.Count("config.external.reload");
             logger.Info("config", $"检测到其他实例的配置变更（v{databaseVersion}），已热重载。");
         }
         catch (OperationCanceledException)

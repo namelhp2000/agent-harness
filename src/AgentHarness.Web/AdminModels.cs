@@ -41,7 +41,8 @@ public sealed record AdminAgentDto(
     bool Enabled,
     bool IsDefault,
     DateTime UpdatedAt,
-    bool IsSystem = false);
+    bool IsSystem = false,
+    int Version = 0);
 
 public sealed record AgentUpsertRequest(
     string? Id,
@@ -66,7 +67,8 @@ public sealed record AgentUpsertRequest(
     AdminSkillSelectionDto? Skills,
     List<string>? McpServers,
     bool? Enabled,
-    bool? IsDefault);
+    bool? IsDefault,
+    int? Version = null);
 
 /// <summary>
 /// 复制智能体：新标识必填（不合法或冲突时拒绝），名称缺省为「原名称 副本」。
@@ -83,7 +85,8 @@ public sealed record AdminToolDto(
     JsonElement Settings,
     bool BuiltInModule,
     DateTime UpdatedAt,
-    bool IsSystem = false);
+    bool IsSystem = false,
+    int Version = 0);
 
 public sealed record ToolUpsertRequest(
     string? Name,
@@ -91,7 +94,8 @@ public sealed record ToolUpsertRequest(
     string? Category,
     bool? Enabled,
     string? Description,
-    JsonElement? Settings);
+    JsonElement? Settings,
+    int? Version = null);
 
 /// <summary>管理页展示的 MCP 工具：远端名、智能体暴露名、说明与输入参数 schema（JSON 原文）。</summary>
 public sealed record AdminMcpToolDto(
@@ -133,7 +137,8 @@ public sealed record AdminMcpServerDto(
     string? Description = null,
     IReadOnlyList<string>? MissingEnv = null,
     IReadOnlyList<AdminMcpToolDto>? Tools = null,
-    DateTimeOffset? ToolsFetchedAt = null);
+    DateTimeOffset? ToolsFetchedAt = null,
+    int Version = 0);
 
 public sealed record McpServerUpsertRequest(
     string? Name,
@@ -157,7 +162,8 @@ public sealed record McpServerUpsertRequest(
     int? ReconnectBaseDelayMs = null,
     int? ReconnectMaxDelayMs = null,
     int? MaxOutputChars = null,
-    string? Description = null);
+    string? Description = null,
+    int? Version = null);
 
 /// <summary>mcpServers JSON 导入（Claude Desktop / Cursor / Continue 兼容格式）。</summary>
 public sealed record McpImportRequest(string? Json, string? Mode = "skip");
@@ -197,7 +203,8 @@ public sealed record AdminSkillDto(
     bool IsSystem = false,
     bool? PathExists = null,
     string Status = "ok",
-    string? Issue = null);
+    string? Issue = null,
+    int Version = 0);
 
 /// <summary>
 /// 配置文件（appsettings）声明的接入来源：MCP / 类技能等。只读，启停与增删仍在配置文件维护。
@@ -238,7 +245,8 @@ public sealed record SkillUpsertRequest(
     string? Path,
     string? Description,
     string? Body,
-    bool? Enabled);
+    bool? Enabled,
+    int? Version = null);
 
 /// <summary>只读预览请求：zip 走 multipart，目录/内联走该 JSON 结构。</summary>
 public sealed record SkillPreviewRequest(
@@ -292,7 +300,8 @@ public sealed record AdminModelDto(
     bool IsSystem = false,
     bool? SupportsVision = null,
     bool HasApiKey = false,
-    string? ApiKeyMasked = null);
+    string? ApiKeyMasked = null,
+    int Version = 0);
 
 public sealed record ModelUpsertRequest(
     string? Name,
@@ -309,7 +318,8 @@ public sealed record ModelUpsertRequest(
     bool? IsDefault,
     bool? SupportsVision = null,
     string? ApiKey = null,
-    bool? ClearApiKey = null);
+    bool? ClearApiKey = null,
+    int? Version = null);
 
 public sealed record AdminModelProviderDto(
     string Name,

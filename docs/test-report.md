@@ -5589,3 +5589,22 @@ python3 scripts/e2e_harness_v3.py --round 1|2|3
   `evidence/unverified-model-20261220-110350/`、`evidence/unverified-sandbox-20261220-110505/`。
 - 未验证：真实厂商模型、MySQL/PostgreSQL、容器/OS 隔离、真实手机与蜂窝网络、高并发多写实例。
 - 详见 `docs/agent-unverified-closure.md`、`docs/agent-unverified-five-round-report.md`。
+
+## 10. 高并发多实例写入五轮（2026-12-20，schema v23）
+
+- 构建：`dotnet build AgentHarness.sln -warnaserror` → **0 警告 0 错误**；`npm run build` 通过。
+- 单测：**117/117**（更新 `OptimizationRegressionTests` 以匹配租约语义和全局唯一任务 ID）。
+- 五轮：真实双进程 5170/5171 + 真实 HTTP + Playwright；R1/R2/R3/R4/R5 全部通过，`failures=[]`。
+- R4：980 请求全部 200，p50/p95/p99 = 61.78 / 2914.85 / 4828.13ms，错误率 0.00%；
+  10 分钟长稳 720/720，p99 755.38ms。
+- 完整性：`duplicateSessionSeq=0`、`duplicateNotificationDedup=0`、后台重复 child=0、
+  过期租约=0；配置版本 v492；SQLite `journal_mode=wal`。
+- R2：配置并发 [200,409]；缓存跨实例 24.52ms；同会话 12 请求 = 11 成功 + 1×409，
+  55 事件/55 唯一 Seq、history=22；20 个后台任务 A/B 各 10、Attempt=1、全部 completed。
+- R3：外部写锁 3s 下 6/6 成功（max 4211ms）；kill B 后重启恢复；租约过期标记 interrupted；
+  6 个排队任务重启后 Attempt=1 完成；事件/通知/后台/租约完整性均为 0 异常。
+- R5：登录、对话、配置页、409 冲突提示、通知、日志分页、主题、320/390/1024/1440、
+  实例 B 同会话访问全部 ok；API 138 会话 = DB 138。
+- 证据：`evidence/multi-instance-five-rounds/`（rounds.json、instance-a/b.log、12 张截图）。
+- 未验证：PostgreSQL/MySQL 真实服务端（apt 镜像网络不可达）、真实厂商模型、多机文件共享。
+- 详见 `docs/multi-instance-write-analysis.md`、`docs/multi-instance-five-round-report.md`。

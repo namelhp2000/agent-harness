@@ -24,7 +24,7 @@ public sealed record TransactionProbeResult(bool RolledBack, bool Committed, int
 /// </summary>
 public sealed class HarnessDatabase : IDisposable
 {
-    public const int SchemaVersion = 22;
+    public const int SchemaVersion = 23;
 
     private static readonly Regex PasswordPattern = new(
         @"(?i)\b(password|pwd)\s*=\s*[^;]*",
@@ -51,6 +51,13 @@ public sealed class HarnessDatabase : IDisposable
     }
 
     public SqlSugarScope Db => this._db;
+
+    /// <summary>
+    /// 独立的 SqlSugar 客户端：用于后台任务/心跳等并发长生命周期任务，
+    /// 避免 SqlSugarScope 的 AsyncLocal 上下文在多个 Task.Run 之间共享同一个连接/命令。
+    /// 调用方负责 using 释放。
+    /// </summary>
+    public SqlSugarClient CreateIsolatedClient() => this._db.CopyNew();
 
     /// <summary>规范化后的数据库类型（sqlite/mysql/postgresql/sqlserver/oracle）。</summary>
     public string Provider { get; }
@@ -142,6 +149,8 @@ public sealed class HarnessDatabase : IDisposable
             this.Log?.Invoke(this.Warning);
         }
 
+        this.ApplySqlitePragmas();
+
         int previousVersion = this.ReadSchemaVersion();
 
         // 唯一索引上线前先去重关联表，避免历史脏数据导致索引创建失败、启动中断。
@@ -177,7 +186,11 @@ public sealed class HarnessDatabase : IDisposable
             typeof(SessionBranchEntity),
             typeof(DictTypeEntity),
             typeof(DictItemEntity),
-            typeof(SystemParameterEntity));
+            typeof(SystemParameterEntity),
+            typeof(ConfigChangeEntity),
+            typeof(InstanceEntity),
+            typeof(IdempotencyKeyEntity),
+            typeof(SessionLeaseEntity));
 
         // SQL Server：TEXT 为旧类型且不支持中文/默认值/索引，启动时统一升级为 nvarchar(max)。
         this.ApplySqlServerTextCompatibility();
@@ -286,26 +299,157 @@ public sealed class HarnessDatabase : IDisposable
             this.Log?.Invoke("数据库已升级到 schema v22：会话分支快照表已就绪。");
         }
 
+        // v23：多实例写入治理——配置版本列、配置变更表、实例心跳、幂等键、后台任务租约列。
+        if (previousVersion < 23)
+        {
+            this.Log?.Invoke("数据库已升级到 schema v23：多实例配置版本/变更表/实例心跳/幂等键/后台任务租约已就绪。");
+        }
+
         this.SetMeta("schema.version", SchemaVersion.ToString());
     }
 
-    /// <summary>读取配置版本号（多实例轮询热重载用）；不存在时返回 0。</summary>
+    /// <summary>
+    /// SQLite 多进程写优化：WAL 允许读写并行，busy_timeout 让写冲突等待而不是立刻报错。
+    /// journal_mode 是数据库文件级设置（持久生效），其余 PRAGMA 尽力而为。
+    /// </summary>
+    private void ApplySqlitePragmas()
+    {
+        if (!this.IsSqlite)
+        {
+            return;
+        }
+
+        foreach (string pragma in new[]
+                 {
+                     "PRAGMA journal_mode=WAL;",
+                     "PRAGMA synchronous=NORMAL;",
+                     "PRAGMA busy_timeout=30000;",
+                     "PRAGMA wal_autocheckpoint=1000;",
+                 })
+        {
+            try
+            {
+                this._db.Ado.ExecuteCommand(pragma);
+            }
+            catch (Exception ex)
+            {
+                this.Warning = $"SQLite PRAGMA 设置失败（{pragma}）：{ex.Message}";
+                this.Log?.Invoke(this.Warning);
+            }
+        }
+    }
+
+    /// <summary>读取配置版本号（多实例轮询热重载用）；以变更表自增 Id 为准，不存在时返回 0。</summary>
     public async Task<long> GetConfigVersionAsync()
     {
-        string? value = await this.GetMetaAsync("config.version").ConfigureAwait(false);
-        return long.TryParse(value, out long version) ? version : 0;
+        try
+        {
+            int latest = await this._db.Queryable<ConfigChangeEntity>()
+                .MaxAsync(row => row.Id)
+                .ConfigureAwait(false);
+            return latest;
+        }
+        catch
+        {
+            string? value = await this.GetMetaAsync("config.version").ConfigureAwait(false);
+            return long.TryParse(value, out long version) ? version : 0;
+        }
     }
 
     /// <summary>
-    /// 递增配置版本号。写操作串行度低，采用读改写；多实例极端并发下可能少记一次，
-    /// 但下一次配置变更仍会被轮询发现，不影响最终一致性。
+    /// 记录一条配置变更：自增 Id 即全局版本号（原子分配，不再读改写 ah_meta），
+    /// 同时把 ah_meta.config.version 同步为最新值，兼容旧诊断/脚本。
     /// </summary>
-    public async Task<long> BumpConfigVersionAsync()
+    public async Task<long> RecordConfigChangeAsync(
+        string kind,
+        string? resourceId,
+        string action,
+        string? actor,
+        string? instanceId,
+        string? summary = null)
     {
-        long next = await this.GetConfigVersionAsync().ConfigureAwait(false) + 1;
-        this.SetMeta("config.version", next.ToString(System.Globalization.CultureInfo.InvariantCulture));
-        return next;
+        var entity = new ConfigChangeEntity
+        {
+            Kind = (kind ?? "config").Trim().ToLowerInvariant(),
+            ResourceId = Truncate(resourceId, 128),
+            Action = string.IsNullOrWhiteSpace(action)
+                ? "update"
+                : Truncate(action.Trim().ToLowerInvariant(), 32) ?? "update",
+            Actor = Truncate(actor, 64),
+            InstanceId = Truncate(instanceId, 64),
+            Summary = Truncate(summary, 2000),
+            CreatedAt = DateTime.UtcNow,
+        };
+        long id = await this._db.Insertable(entity).ExecuteReturnIdentityAsync().ConfigureAwait(false);
+        try
+        {
+            this.SetMeta("config.version", id.ToString(System.Globalization.CultureInfo.InvariantCulture));
+        }
+        catch
+        {
+            // 兼容字段写入失败不影响变更表；轮询以变更表为准。
+        }
+
+        return id;
     }
+
+    /// <summary>兼容旧调用：递增版本号（写入变更表，自增 Id 原子分配）。</summary>
+    public Task<long> BumpConfigVersionAsync()
+        => this.RecordConfigChangeAsync("runtime", null, "bump", "system", null, "兼容旧调用");
+
+    /// <summary>读取某个版本之后的配置变更，供实例分类失效（运行时重载 / 字典参数缓存）。</summary>
+    public async Task<IReadOnlyList<ConfigChangeEntity>> GetConfigChangesAfterAsync(
+        long version,
+        int limit = 200)
+    {
+        int threshold = version <= 0 ? 0 : (int)Math.Min(version, int.MaxValue);
+        return await this._db.Queryable<ConfigChangeEntity>()
+            .Where(row => row.Id > threshold)
+            .OrderBy(row => row.Id, OrderByType.Asc)
+            .Take(Math.Clamp(limit, 1, 1000))
+            .ToListAsync()
+            .ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// 命名锁事务：对 ah_meta 中固定 key 的行做一次更新取得行锁，再执行 action。
+    /// SQLite 下等价于串行化写事务；PostgreSQL/MySQL 下等价于行级互斥，用于告警合并等 check-then-insert。
+    /// </summary>
+    public async Task<T> InNamedLockTransactionAsync<T>(string lockKey, Func<Task<T>> action)
+    {
+        string key = "__lock__:" + (lockKey ?? string.Empty);
+        return await this.InTransactionAsync(async () =>
+        {
+            bool exists = await this._db.Queryable<MetaEntity>().AnyAsync(row => row.Key == key).ConfigureAwait(false);
+            if (!exists)
+            {
+                try
+                {
+                    await this._db.Insertable(new MetaEntity
+                    {
+                        Key = key,
+                        Value = "1",
+                        UpdatedAt = DateTime.UtcNow,
+                    }).ExecuteCommandAsync().ConfigureAwait(false);
+                }
+                catch
+                {
+                    // 并发插入同名锁行：唯一主键冲突等价于锁已存在。
+                }
+            }
+
+            await this._db.Updateable<MetaEntity>()
+                .SetColumns(row => row.UpdatedAt == DateTime.UtcNow)
+                .Where(row => row.Key == key)
+                .ExecuteCommandAsync()
+                .ConfigureAwait(false);
+
+            return await action().ConfigureAwait(false);
+        }).ConfigureAwait(false);
+    }
+
+    private static string? Truncate(string? value, int max)
+        => string.IsNullOrEmpty(value) || value.Length <= max ? value : value[..max];
 
     /// <summary>
     /// 唯一索引上线前的兼容清理：关联表中历史上可能存在重复行（早期实现未加唯一约束）。
@@ -1024,6 +1168,9 @@ public sealed class HarnessDatabase : IDisposable
         string[] segments = connectionString.Split(';', StringSplitOptions.RemoveEmptyEntries);
         var rebuilt = new List<string>();
         bool found = false;
+        bool hasTimeout = segments.Any(segment =>
+            segment.TrimStart().StartsWith("Default Timeout", StringComparison.OrdinalIgnoreCase) ||
+            segment.TrimStart().StartsWith("Command Timeout", StringComparison.OrdinalIgnoreCase));
 
         foreach (string segment in segments)
         {
@@ -1065,6 +1212,13 @@ public sealed class HarnessDatabase : IDisposable
             absolutePath = Path.GetFullPath(Path.Combine(baseDirectory, ".harness", "harness.db"));
             Directory.CreateDirectory(Path.GetDirectoryName(absolutePath)!);
             rebuilt.Add("Data Source=" + absolutePath);
+        }
+
+        // Microsoft.Data.Sqlite 的 Default Timeout 会设置每个连接的 busy_timeout，
+        // 让多进程写冲突等待而不是立刻抛 "database is locked"（PRAGMA 只作用于单连接）。
+        if (!hasTimeout)
+        {
+            rebuilt.Add("Default Timeout=30");
         }
 
         return string.Join(';', rebuilt) + ";";

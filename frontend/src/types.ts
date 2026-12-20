@@ -370,6 +370,8 @@ export interface AdminAgent {
   enabled: boolean
   isDefault: boolean
   updatedAt: string
+  /** 乐观并发版本号（保存时回传，冲突返回 409）。 */
+  version?: number
 }
 
 export interface AdminTool {
@@ -381,6 +383,8 @@ export interface AdminTool {
   settings: Record<string, unknown>
   builtInModule: boolean
   updatedAt: string
+  /** 乐观并发版本号（保存时回传，冲突返回 409）。 */
+  version?: number
 }
 
 export interface AdminMcp {
@@ -407,6 +411,8 @@ export interface AdminMcp {
   exposePromptsAsTools: boolean
   updatedAt: string
   isSystem?: boolean
+  /** 乐观并发版本号（保存时回传，冲突返回 409）。 */
+  version?: number
   source?: string
   /** 说明/禁用原因（npx 种子标记依赖与密钥要求） */
   description?: string | null
@@ -469,6 +475,8 @@ export interface AdminSkill {
   resolvedSkills: string[]
   updatedAt: string
   isSystem?: boolean
+  /** 乐观并发版本号（保存时回传，冲突返回 409）。 */
+  version?: number
   /** 目录来源是否存在；null/不适用表示内联或 MCP 来源。 */
   pathExists?: boolean | null
   /** ok | missing | disabled | empty | invalid */
@@ -594,6 +602,8 @@ export interface AdminModel {
   /** 是否支持图片输入；null 表示按厂商默认（mock 为 true，其它为 false）。 */
   supportsVision?: boolean | null
   updatedAt: string
+  /** 乐观并发版本号（保存时回传，冲突返回 409）。 */
+  version?: number
 }
 
 /** 模型连通性测试结果（/api/admin/models/test 与 /api/admin/models/{name}/test）。 */

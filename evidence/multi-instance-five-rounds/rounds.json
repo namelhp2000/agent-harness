@@ -1,0 +1,256 @@
+{
+  "R1": {
+    "requests": 80,
+    "status": {
+      "200": 80
+    },
+    "latencyMs": {
+      "count": 80,
+      "p50": 810.05,
+      "p95": 3243.16,
+      "p99": 3929.98,
+      "max": 4171.75,
+      "avg": 1100.99
+    },
+    "errorRate": 0.0,
+    "kinds": {
+      "notification.create": 20,
+      "chat": 20,
+      "agent.create": 20,
+      "dict.create": 20
+    },
+    "events": 100,
+    "notifications": 21,
+    "agents": 24,
+    "integrity": {
+      "duplicateSessionSeq": 0,
+      "duplicateNotificationDedup": 0,
+      "duplicateBackgroundChild": 0,
+      "expiredBackgroundLeases": 0
+    }
+  },
+  "R2": {
+    "configConflict": {
+      "statuses": [
+        200,
+        409
+      ],
+      "persistedDescription": "R2 实例A写入",
+      "version": 1,
+      "pass": true
+    },
+    "cacheInvalidationMs": 24.52,
+    "defaultSwitch": {
+      "statuses": [
+        200,
+        200
+      ],
+      "defaultCount": 1
+    },
+    "sessionSeq": {
+      "success": 11,
+      "busy409": 1,
+      "events": 55,
+      "distinctSeq": 55,
+      "history": 22,
+      "pass": true
+    },
+    "backgroundTasks": {
+      "groups": [
+        {
+          "attempt": 1,
+          "status": "completed",
+          "owner": "mi-a-20261220-122914",
+          "count": 10
+        },
+        {
+          "attempt": 1,
+          "status": "completed",
+          "owner": "mi-b-20261220-122914",
+          "count": 10
+        }
+      ],
+      "maxAttempt": 1,
+      "completed": 20,
+      "total": 20,
+      "pass": true
+    },
+    "integrity": {
+      "duplicateSessionSeq": 0,
+      "duplicateNotificationDedup": 0,
+      "duplicateBackgroundChild": 0,
+      "expiredBackgroundLeases": 0
+    }
+  },
+  "R3": {
+    "dbBusy": {
+      "status": {
+        "200": 6
+      },
+      "maxMs": 4211.26,
+      "pass": true
+    },
+    "killInstance": {
+      "status": {
+        "-1": 11,
+        "200": 9
+      },
+      "errors": 11
+    },
+    "leaseExpiry": {
+      "status": "interrupted",
+      "attempt": 1,
+      "owner": null,
+      "error": "租约过期，任务已回收（未重复执行）。",
+      "pass": true
+    },
+    "networkInterrupt": {
+      "status": -1,
+      "sessions": 0
+    },
+    "restartRecovery": {
+      "groups": [
+        {
+          "attempt": 1,
+          "count": 6
+        }
+      ],
+      "pass": true
+    },
+    "integrity": {
+      "duplicateSessionSeq": 0,
+      "duplicateNotificationDedup": 0,
+      "duplicateBackgroundChild": 0,
+      "expiredBackgroundLeases": 0
+    }
+  },
+  "R4": {
+    "write100": {
+      "status": {
+        "200": 160
+      },
+      "latencyMs": {
+        "count": 160,
+        "p50": 1717.9,
+        "p95": 4830.19,
+        "p99": 4990.5,
+        "max": 5609.35,
+        "avg": 2127.82
+      }
+    },
+    "read100": {
+      "status": {
+        "200": 100
+      },
+      "latencyMs": {
+        "count": 100,
+        "p50": 134.08,
+        "p95": 251.32,
+        "p99": 260.5,
+        "max": 261.36,
+        "avg": 133.96
+      }
+    },
+    "idempotency": {
+      "first": 200,
+      "second": 200,
+      "replayHeader": "true",
+      "rows": 1,
+      "concurrentStatus": {
+        "409": 5,
+        "200": 1
+      },
+      "concurrentRows": 1,
+      "pass": true
+    },
+    "soak": {
+      "seconds": 600.0,
+      "requests": 720,
+      "status": {
+        "200": 720
+      },
+      "latencyMs": {
+        "count": 720,
+        "p50": 15.03,
+        "p95": 550.47,
+        "p99": 755.38,
+        "max": 1857.08,
+        "avg": 127.82
+      }
+    },
+    "total": {
+      "requests": 980,
+      "status": {
+        "200": 980
+      },
+      "latencyMs": {
+        "count": 980,
+        "p50": 61.78,
+        "p95": 2914.85,
+        "p99": 4828.13,
+        "max": 5609.35,
+        "avg": 454.98
+      },
+      "errorRate": 0.0
+    },
+    "integrity": {
+      "duplicateSessionSeq": 0,
+      "duplicateNotificationDedup": 0,
+      "duplicateBackgroundChild": 0,
+      "expiredBackgroundLeases": 0
+    },
+    "serverIntegrity": {
+      "duplicateSessionSeq": 0,
+      "duplicateNotificationDedup": 0,
+      "idempotencyKeys": 2,
+      "configVersion": 492
+    },
+    "counters": {
+      "config.apply": 119,
+      "http.request": 494,
+      "config.external.reload": 48,
+      "skills.scan": 12507,
+      "sse.frame": 350,
+      "sse.flush": 82,
+      "skills.cache.hit": 12506,
+      "mcp.server.load": 12506,
+      "runtime.tool.built": 236211,
+      "sse.batch": 82,
+      "config.load": 119,
+      "config.change": 211,
+      "skills.load": 1,
+      "factory.build": 12506,
+      "runtime.profile.built": 12506,
+      "sse.bytes": 531281
+    }
+  },
+  "R5": {
+    "viewports": {
+      "320": "evidence/multi-instance-five-rounds/screenshots/r5-07-config-320.png",
+      "390": "evidence/multi-instance-five-rounds/screenshots/r5-07-config-390.png",
+      "1024": "evidence/multi-instance-five-rounds/screenshots/r5-07-config-1024.png",
+      "1440": "evidence/multi-instance-five-rounds/screenshots/r5-07-config-1440.png"
+    },
+    "checks": {
+      "login": "ok",
+      "chat": "ok",
+      "configPage": "ok",
+      "configConflictPrompt": "ok",
+      "notificationPage": "ok",
+      "multiInstanceCard": "ok",
+      "pagination": "ok",
+      "theme": "ok",
+      "instanceBSessions": "ok"
+    },
+    "reconciliation": {
+      "apiSessions": 138,
+      "dbSessions": 138,
+      "duplicateSeq": 0
+    }
+  },
+  "failures": [],
+  "generatedAt": "2026-12-20T04:41:11.958476+00:00",
+  "database": ".harness/mi-rounds.db",
+  "schemaVersion": "23",
+  "journalMode": "wal"
+}
