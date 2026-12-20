@@ -304,6 +304,18 @@ Web 创建会话时把当前登录用户写入状态包 `web_owner`，持久化�
 - `web.allowedOrigins`：配置后启用 CORS 白名单。
 - `web.host` 默认 `0.0.0.0`；仅本机使用可设为 `127.0.0.1`。
 
+### 6.4 前端页签宿主与状态保留
+
+菜单页在前端以浏览器式页签打开，路由仍是 Hash（`#/config/models`），路由表来自后端菜单树，因此页签天然受 RBAC 约束。核心由三部分组成：
+
+| 模块 | 职责 |
+| --- | --- |
+| `frontend/src/tabs.ts` | 页签模型 `{key,path,title,icon,pinned,closable}`、固定优先排序、拖拽/键盘移动、按用户读写 localStorage、恢复时按当前权限过滤 |
+| `frontend/src/components/TabBar.vue` | 页签栏交互：切换、关闭、固定、右键菜单、拖拽、中键关闭、双击刷新、横向滚轮、键盘操作 |
+| `frontend/src/components/PageHost.vue` | 页面宿主：按页签懒挂载业务页面，用 `v-show` 保留表单/筛选/滚动；关闭页签即销毁实例；`epochs` 变化时重建以支持“刷新当前页签” |
+
+对话页内联在 `App.vue` 中常驻（`v-show` 而非 `v-if`），切换页签不会卸载 SSE 读取循环，也不会重复订阅；切回时按需贴底。移动端（< 768px）隐藏页签栏但保留页签状态，放大后恢复。详见 [tabs-ui.md](tabs-ui.md)。
+
 ## 7. 扩展点
 
 | 扩展点 | 方式 |
