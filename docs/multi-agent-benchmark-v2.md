@@ -83,7 +83,7 @@
 | --- | --- |
 | 开源机制 | `GroupChatManager` 维护规范历史、选择下一位发言者并判定终止（`GroupChatManager.cs:16-95`、`RoundRobinGroupChatManager.cs:55-63`、`Specialized/GroupChatHost.cs:56-80`）；Magentic 的 round 上限（`MagenticTaskContext.cs:11-16`）。 |
 | 本系统状态 | 已实现（本轮新增） |
-| 代码证据 | `GroupChatTeamStrategy`（`TeamOrchestrator.cs:1236`）与 `DebateTeamStrategy`（`TeamOrchestrator.cs:1401`）：`MaxRounds` 上下界 1-20；按 `SortOrder` 轮转；辩论固定两方交替 + 可选评审；终止标记 `[[FINAL]]` / `FINAL:` / “已达成共识” / “结论已明确”；连续两次无效发言熔断为 `partial`；每轮写检查点。 |
+| 代码证据 | `GroupChatTeamStrategy`（`TeamOrchestrator.cs:1249`）与 `DebateTeamStrategy`（`TeamOrchestrator.cs:1414`）：`MaxRounds` 上下界 1-20；按 `SortOrder` 轮转；辩论固定两方交替 + 可选评审；终止标记 `[[FINAL]]` / `FINAL:` / “已达成共识” / “结论已明确”；连续两次无效发言熔断为 `partial`；每轮写检查点。 |
 | 风险 | 共享转录按 6000 字符裁剪，早期发言会被丢弃；群聊不是“无限自治”，这是刻意取舍。 |
 | 结论 | 满足“有界轮次、发言者选择、终止条件、预算与取消”，不做无界循环。 |
 
@@ -123,7 +123,7 @@
 | --- | --- |
 | 开源机制 | agent-framework `CheckpointManager` + `ICheckpointStore`，Executor 回调 `OnCheckpointingAsync/OnCheckpointRestoredAsync`（`CheckpointManager.cs:14-30`、`InProc/InProcessRunnerContext.cs:401-453`）；hermes `resumable_subagents` + `auto_resume` 对可恢复/放弃分类（`agent/subagents/resumable.py:1-11`、`auto_resume.py:1-20`）；deepseek journal 先 append 后 flush，未确认则要求读取后重试（`packages/team/agent-team/src/journal.ts:57-75`）。 |
 | 本系统状态 | 已实现（本轮新增） |
-| 代码证据 | `TeamCheckpointState` / `ITeamCheckpointSink`（`TeamModels.cs:398-460`）；成员结束即写检查点（`TeamOrchestrator.cs:148-215`）；`ah_team_run_checkpoints`（`TeamEntities.cs`）；租约过期时“有检查点→重新排队，无检查点→interrupted”（`TeamRunRepository.ReclaimExpiredAsync:129`）；`ExecuteClaimedAsync` 加载最近检查点（`TeamRunManager.cs:451-520`）；`POST /api/team-runs/{id}/recover`。 |
+| 代码证据 | `TeamCheckpointState` / `ITeamCheckpointSink`（`TeamModels.cs:433-465`）；成员结束即写检查点（`TeamOrchestrator.cs:148-215`）；`ah_team_run_checkpoints`（`TeamEntities.cs`）；租约过期时“有检查点→重新排队，无检查点→interrupted”（`TeamRunRepository.ReclaimExpiredAsync:129`）；`ExecuteClaimedAsync` 加载最近检查点（`TeamRunManager.cs:451-520`）；`POST /api/team-runs/{id}/recover`。 |
 | 风险 | 成员内部的外部副作用不保证幂等；恢复以“成员边界”为单位，组内半轮群聊会从轮次起点重跑。检查点损坏时明确失败，不静默重放。 |
 | 结论 | 与现有 `interrupted` 语义兼容：没有检查点仍然明确失败；有检查点才自动/手动续跑，已完成成员不重跑。 |
 
@@ -143,7 +143,7 @@
 | --- | --- |
 | 开源机制 | deepseek 把 Team 状态作为 Session 投影下发（`packages/team/agent-team/src/projection.ts:201-214`）；agent-framework 有 Workflow/Executor/SuperStep 事件与 OpenTelemetry（`Observability/EventNames.cs:7-15`）。 |
 | 本系统状态 | 已实现（跨实例里程碑可续传；delta 本实例） |
-| 代码证据 | `ah_team_run_events` 唯一 `(RunId, Seq)`；`AppendEventAsync` 分配序号并重试唯一冲突（`TeamRunRepository.cs:333-369`）；SSE `GET /api/team-runs/{id}/events?afterSeq=` 先回放数据库再接收本实例实时事件（`TeamApi.StreamEventsAsync:670+`）；`TeamRunHub` 注释明确 delta 只在本实例内存（`TeamRunHub.cs:9-12`）。 |
+| 代码证据 | `ah_team_run_events` 唯一 `(RunId, Seq)`；`AppendEventAsync` 分配序号并重试唯一冲突（`TeamRunRepository.cs:333-369`）；SSE `GET /api/team-runs/{id}/events?afterSeq=` 先回放数据库再接收本实例实时事件（`TeamApi.StreamEventsAsync:745+`）；`TeamRunHub` 注释明确 delta 只在本实例内存（`TeamRunHub.cs:9-12`）。 |
 | 风险 | 逐 token delta 不跨实例；客户端切到另一实例时只能拿到已落库里程碑，这是明确限制。 |
 | 结论 | 里程碑事件与 `afterSeq` 跨实例可续传；delta 保持内存级，避免高频写库。 |
 
