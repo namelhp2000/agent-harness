@@ -1,5 +1,5 @@
 {
-  "generatedAt": "2026-12-21T09:23:48+0800",
+  "generatedAt": "2026-12-21T12:10:34+0800",
   "passed": 37,
   "total": 37,
   "results": [
@@ -25,13 +25,13 @@
       "case": "R1",
       "name": "Vite 内存增长 < 150MB",
       "ok": true,
-      "detail": "331→328 MB"
+      "detail": "333→323 MB"
     },
     {
       "case": "R1",
       "name": "浏览器堆 < 400MB",
       "ok": true,
-      "detail": "50"
+      "detail": "49"
     },
     {
       "case": "R1",
@@ -121,19 +121,19 @@
       "case": "R3",
       "name": "4MB 消息渲染完成",
       "ok": true,
-      "detail": "0.9274249076843262"
+      "detail": "1.045379877090454"
     },
     {
       "case": "R3",
       "name": "渲染耗时 < 20s",
       "ok": true,
-      "detail": "0.9274249076843262"
+      "detail": "1.045379877090454"
     },
     {
       "case": "R3",
       "name": "大输出后页面可交互（<1s）",
       "ok": true,
-      "detail": "0.008145332336425781"
+      "detail": "0.01800370216369629"
     },
     {
       "case": "R3",
@@ -229,22 +229,22 @@
   "metrics": [
     {
       "case": "R1",
-      "baselineRssMb": 331,
+      "baselineRssMb": 333,
       "samples": [
         {
           "round": 10,
-          "viteRssMb": 331,
+          "viteRssMb": 334,
           "jsHeapMb": 23
         },
         {
           "round": 20,
-          "viteRssMb": 331,
+          "viteRssMb": 323,
           "jsHeapMb": 39
         },
         {
           "round": 30,
-          "viteRssMb": 328,
-          "jsHeapMb": 50
+          "viteRssMb": 323,
+          "jsHeapMb": 49
         }
       ],
       "stream": {
@@ -265,9 +265,9 @@
     },
     {
       "case": "R3",
-      "renderSeconds": 0.93,
-      "responsiveSeconds": 0.008,
-      "jsHeapMb": 199
+      "renderSeconds": 1.05,
+      "responsiveSeconds": 0.018,
+      "jsHeapMb": 163
     }
   ],
   "stream": {

@@ -55,31 +55,138 @@ function resolveLanguage(raw: string): string {
   return hljs.getLanguage(mapped) ? mapped : ''
 }
 
+/**
+ * 代码块「下载」规则（对照开源 harness 的代码块动作）：
+ * - 只给「能作为文件带走」的块下载：内容非空，且语言能映射到扩展名，或 info 里写了文件名；
+ * - `diff`/`patch` 以及未知语言（纯日志、命令输出）只保留「复制」，不硬塞下载；
+ * - 流式输出中未闭合的最后一个围栏不提供下载，避免用户下到半截文件。
+ */
+const downloadExtensions: Record<string, string> = {
+  html: 'html', htm: 'html', css: 'css', scss: 'scss', less: 'less', svg: 'svg',
+  js: 'js', javascript: 'js', mjs: 'mjs', cjs: 'cjs', jsx: 'jsx',
+  ts: 'ts', typescript: 'ts', tsx: 'tsx', vue: 'vue',
+  json: 'json', jsonc: 'json', yaml: 'yaml', yml: 'yml', toml: 'toml', ini: 'ini',
+  xml: 'xml', md: 'md', markdown: 'md', txt: 'txt', text: 'txt', plaintext: 'txt',
+  py: 'py', python: 'py', cs: 'cs', csharp: 'cs', java: 'java', go: 'go',
+  rs: 'rs', rust: 'rs', c: 'c', h: 'h', cpp: 'cpp', hpp: 'hpp', php: 'php',
+  rb: 'rb', ruby: 'rb', kt: 'kt', kotlin: 'kt', swift: 'swift', scala: 'scala', dart: 'dart',
+  sh: 'sh', bash: 'sh', shell: 'sh', zsh: 'sh', ps1: 'ps1', powershell: 'ps1',
+  sql: 'sql', csv: 'csv', graphql: 'graphql', proto: 'proto', tex: 'tex', lua: 'lua', r: 'r',
+}
+
+/** 下载时给 Blob 的 MIME；未命中一律按 UTF-8 纯文本，避免浏览器猜成二进制。 */
+const downloadMimeTypes: Record<string, string> = {
+  html: 'text/html', htm: 'text/html', css: 'text/css', js: 'text/javascript', mjs: 'text/javascript',
+  cjs: 'text/javascript', jsx: 'text/javascript', ts: 'text/typescript', tsx: 'text/typescript',
+  json: 'application/json', jsonc: 'application/json', md: 'text/markdown', markdown: 'text/markdown',
+  csv: 'text/csv', xml: 'application/xml', svg: 'image/svg+xml', yaml: 'text/yaml', yml: 'text/yaml',
+  py: 'text/x-python', sh: 'text/x-shellscript', sql: 'application/sql', vue: 'text/plain',
+}
+
+/** 下载文件名长度上限（保留扩展名）。 */
+const MAX_FILE_NAME = 80
+
+/** info 串里的语言部分：`html title=x.html` / `html:x.html` 都取 `html`。 */
+function infoLanguage(info: string): string {
+  const head = (info.trim().split(/\s+/)[0] || '').toLowerCase()
+  return head.split(':')[0]
+}
+
+/**
+ * 文件名清洗：去掉路径分隔符与 Windows 保留字符/控制字符，压缩空白，去掉首尾点与短横；
+ * 中文/emoji 原样保留（这些是合法文件名，不该被替换）。超长时截断主体、保留扩展名。
+ */
+export function sanitizeFileName(name: string, language = ''): string {
+  const ext = downloadExtensions[language] || ''
+  let value = (name || '').trim().replace(/^["'“”]+|["'“”]+$/g, '')
+  value = value.replace(/[\u0000-\u001f\u007f<>:"/\\|?*]/g, '-')
+  value = value.replace(/\s+/g, ' ').replace(/^[.\s_-]+|[.\s_-]+$/g, '')
+  if (value && ext && !value.includes('.')) value = `${value}.${ext}`
+  if (!value) value = ext ? `snippet.${ext}` : ''
+  if (value.length > MAX_FILE_NAME) {
+    const dot = value.lastIndexOf('.')
+    const tail = dot > 0 && value.length - dot <= 12 ? value.slice(dot) : ''
+    value = value.slice(0, MAX_FILE_NAME - tail.length) + tail
+  }
+  return value
+}
+
+/** 从 info 串提取作者写的文件名：`title=`/`filename=`/`name=`、`lang:file`、`lang file`。 */
+function extractFileName(info: string, language: string): string {
+  const text = info.trim()
+  if (!text) return ''
+  const kv = /(?:^|\s)(?:title|filename|file|name)\s*=\s*(?:"([^"]*)"|'([^']*)'|(\S+))/i.exec(text)
+  const named = kv ? (kv[1] ?? kv[2] ?? kv[3] ?? '') : ''
+  if (named) return sanitizeFileName(named, language)
+  const head = text.split(/\s+/)[0] || ''
+  const colon = head.indexOf(':') >= 0 ? head.slice(head.indexOf(':') + 1) : ''
+  if (colon) return sanitizeFileName(colon, language)
+  const rest = text.split(/\s+/).slice(1).join(' ').trim()
+  if (rest && !rest.includes('=')) return sanitizeFileName(rest, language)
+  return ''
+}
+
+/** 该代码块可下载时返回文件名，否则返回空串（只保留复制）。 */
+function downloadFileName(info: string, language: string, raw: string): string {
+  if (!raw.trim()) return ''
+  const named = extractFileName(info, language)
+  if (named) return named
+  const ext = downloadExtensions[language] || ''
+  return ext ? `snippet.${ext}` : ''
+}
+
+/** 按文件名里的扩展名给出 Blob MIME，文本类统一带 charset=utf-8。 */
+export function downloadMimeType(name: string): string {
+  const ext = (name.split('.').pop() || '').toLowerCase()
+  const base = downloadMimeTypes[ext] || 'text/plain'
+  return base.includes('charset') ? base : `${base};charset=utf-8`
+}
+
 /** 代码高亮指标：用于验证“离屏代码块不 tokenize、进入视口才高亮”。 */
 export const highlightMetrics = { blocks: 0, highlighted: 0 }
 if (typeof globalThis !== 'undefined') {
   (globalThis as unknown as { __ahHighlight?: typeof highlightMetrics }).__ahHighlight = highlightMetrics
 }
 
+/** 渲染期上下文：流式中间态下，末尾未闭合的围栏不给下载按钮。 */
+interface MarkdownEnv {
+  streaming?: boolean
+  trailingOpenFence?: boolean
+  lastFenceIndex?: number
+}
+
 /**
- * 代码块：语言标签 + 复制按钮；高亮延迟到进入视口（IntersectionObserver 调用
+ * 代码块：语言标签 + 下载/复制动作；高亮延迟到进入视口（IntersectionObserver 调用
  * highlightCodeElement），长历史里离屏的大代码块不再在首屏做 tokenize。
  * 复制内容放在 data-copy 里，保持原文，不受高亮影响。
+ * 下载只给 data-name（清洗后的文件名），内容复用同一份 data-copy，避免属性体积翻倍。
  */
-md.renderer.rules.fence = (tokens, idx) => {
+md.renderer.rules.fence = (tokens, idx, _options, env) => {
   const token = tokens[idx]
   const raw = token.content || ''
-  const language = resolveLanguage(token.info || '')
+  const info = token.info || ''
+  // 作者写的语言名：`html` / `html title=x` / `html:x` 都取 `html`；没写语言则为空。
+  const langKey = infoLanguage(info)
+  const language = resolveLanguage(langKey || info.trim())
   // 标签优先显示作者写的语言名（html/js/ts 等），解析后的 hljs 名只用于高亮。
   // 否则 ```html 会显示成 “xml”，与代码内容/常见习惯不一致。
-  const label = (token.info || '').trim().toLowerCase() || language || 'text'
+  const label = langKey || language || 'text'
   const encoded = encodeURIComponent(raw)
   const escaped = md.utils.escapeHtml(raw)
   const pending = language && raw.length > 0 ? ' data-highlight-pending="1"' : ''
   if (language && raw.length > 0) highlightMetrics.blocks += 1
+  const context = env as MarkdownEnv | undefined
+  // 流式时最后一个围栏可能还没闭合：此时内容不完整，不给下载。
+  const unfinished = Boolean(context?.streaming && context.trailingOpenFence) && idx === context?.lastFenceIndex
+  const fileName = unfinished ? '' : downloadFileName(info, langKey, raw)
+  const download = fileName
+    ? `<button type="button" class="code-download" data-download="1" data-name="${encodeURIComponent(fileName)}"`
+      + ` aria-label="下载 ${md.utils.escapeHtml(fileName)}">下载</button>`
+    : ''
   return `<div class="code-block">`
     + `<div class="code-head"><span class="code-lang">${md.utils.escapeHtml(label)}</span>`
-    + `<button type="button" class="code-copy" data-copy="${encoded}">复制</button></div>`
+    + `<span class="code-actions">${download}`
+    + `<button type="button" class="code-copy" data-copy="${encoded}">复制</button></span></div>`
     + `<pre class="hljs" data-lang="${language}"${pending}><code>${escaped}</code></pre></div>`
 }
 
@@ -115,14 +222,28 @@ md.renderer.rules.link_open = (tokens, idx, options, env, self) => {
   return defaultLinkOpen(tokens, idx, options, env, self)
 }
 
-/** 渲染 Markdown；解析失败时退回纯文本，避免整条消息消失。 */
-export function renderMarkdown(text: string): string {
+function renderMarkdownWith(text: string, streaming: boolean, trailingOpenFence: boolean): string {
   if (!text) return ''
   try {
-    return md.render(text)
+    const env: MarkdownEnv = { streaming, trailingOpenFence }
+    const tokens = md.parse(text, env)
+    let lastFenceIndex = -1
+    for (let i = 0; i < tokens.length; i += 1) {
+      if (tokens[i].type === 'fence') lastFenceIndex = i
+    }
+    env.lastFenceIndex = lastFenceIndex
+    return md.renderer.render(tokens, md.options, env)
   } catch {
     return `<p>${md.utils.escapeHtml(text)}</p>`
   }
+}
+
+/**
+ * 渲染一段 Markdown；解析失败时退回纯文本，避免整条消息消失。
+ * streaming=true 时把「末尾围栏是否未闭合」带进渲染上下文，未闭合的代码块不显示下载。
+ */
+export function renderMarkdown(text: string, streaming = false): string {
+  return renderMarkdownWith(text, streaming, streaming && Boolean(openFenceAtEnd(text)))
 }
 
 // ---------------- 增量渲染 ----------------
@@ -319,21 +440,25 @@ export function renderMarkdownIncremental(state: MarkdownStreamState, text: stri
     state.tailText = ''
     state.tailHtml = ''
     state.tailStreaming = false
-    return renderMarkdown(streaming ? stabilizeStreamingMarkdown(text) : text)
+    // 稳定前缀按「已完成」渲染（边界一定在围栏外），下载按钮照常显示；
+    // 尾部可能停在未闭合围栏里，只有这一段需要把 streaming/openFence 带下去。
+    return renderMarkdownWith(streaming ? stabilizeStreamingMarkdown(text) : text,
+      streaming, streaming && Boolean(openFenceAtEnd(text)))
   }
 
   // 首次切分：把已稳定前缀一次性渲染并缓存；之后只在边界前移时追加新稳定段。
   if (state.boundary > state.prefixLength) {
     const chunk = text.slice(state.prefixLength, state.boundary)
     state.prefixHtml = state.prefixLength === 0 && firstRender
-      ? renderMarkdown(chunk)
-      : state.prefixHtml + renderMarkdown(chunk)
+      ? renderMarkdownWith(chunk, false, false)
+      : state.prefixHtml + renderMarkdownWith(chunk, false, false)
     state.prefixLength = state.boundary
   }
 
   const tail = text.slice(state.prefixLength)
   if (tail !== state.tailText || state.tailStreaming !== streaming) {
-    state.tailHtml = renderMarkdown(streaming ? stabilizeStreamingMarkdown(tail) : tail)
+    state.tailHtml = renderMarkdownWith(streaming ? stabilizeStreamingMarkdown(tail) : tail,
+      streaming, streaming && Boolean(openFenceAtEnd(tail)))
     state.tailText = tail
     state.tailStreaming = streaming
     markdownMetrics.incremental += 1

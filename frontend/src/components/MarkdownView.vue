@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
-import { createMarkdownStreamState, highlightCodeElement, renderMarkdownIncremental } from '../markdown'
+import { createMarkdownStreamState, downloadMimeType, highlightCodeElement, renderMarkdownIncremental } from '../markdown'
 
 const props = withDefaults(defineProps<{
   text: string
@@ -69,8 +69,13 @@ onBeforeUnmount(() => {
   observer = null
 })
 
-/** 代码块复制：事件委托，避免为每个代码块单独绑定。 */
+/** 代码块动作：事件委托，避免为每个代码块单独绑定。 */
 async function onClick(event: MouseEvent) {
+  const link = (event.target as HTMLElement | null)?.closest('[data-download]') as HTMLElement | null
+  if (link) {
+    downloadCodeBlock(link)
+    return
+  }
   const target = (event.target as HTMLElement | null)?.closest('[data-copy]') as HTMLElement | null
   if (!target) return
   const code = decodeURIComponent(target.dataset.copy || '')
@@ -78,6 +83,30 @@ async function onClick(event: MouseEvent) {
   const original = target.textContent || '复制'
   target.textContent = ok ? '已复制' : '复制失败'
   window.setTimeout(() => { target.textContent = original }, 1600)
+}
+
+/**
+ * 下载代码块：内容取自同一份 data-copy（与复制逐字节一致），前端 Blob 生成，
+ * 不经过服务器；下载后延迟释放 objectURL，避免部分浏览器拿到空文件。
+ */
+function downloadCodeBlock(button: HTMLElement): void {
+  const block = button.closest('.code-block')
+  const source = block?.querySelector('[data-copy]') as HTMLElement | null
+  if (!block || !source) return
+  const raw = decodeURIComponent(source.dataset.copy || '')
+  const name = decodeURIComponent(button.dataset.name || '') || 'snippet.txt'
+  const url = URL.createObjectURL(new Blob([raw], { type: downloadMimeType(name) }))
+  const anchor = document.createElement('a')
+  anchor.href = url
+  anchor.download = name
+  anchor.rel = 'noopener'
+  document.body.appendChild(anchor)
+  anchor.click()
+  anchor.remove()
+  window.setTimeout(() => URL.revokeObjectURL(url), 1000)
+  const original = button.textContent || '下载'
+  button.textContent = '已下载'
+  window.setTimeout(() => { button.textContent = original }, 1600)
 }
 
 async function copyText(text: string): Promise<boolean> {

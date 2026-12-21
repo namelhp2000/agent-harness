@@ -1,5 +1,5 @@
 {
-  "generatedAt": "2026-12-21T11:39:46+0800",
+  "generatedAt": "2026-12-21T12:08:57+0800",
   "passed": 47,
   "total": 47,
   "results": [
@@ -31,7 +31,7 @@
       "case": "R1",
       "name": "代码块带复制按钮且无裸围栏",
       "ok": true,
-      "detail": "html复制<html><body>hi</body></html>\n"
+      "detail": "html下载复制<html><body>hi</body></html>\n"
     },
     {
       "case": "R1",
@@ -151,7 +151,7 @@
       "case": "R2",
       "name": "未闭合围栏：中间态无裸围栏",
       "ok": true,
-      "detail": "html复制<div>hello</div>\n"
+      "detail": "html下载复制<div>hello</div>\n"
     },
     {
       "case": "R2",
@@ -169,13 +169,13 @@
       "case": "R2",
       "name": "3 字切片：结束态与静态一致",
       "ok": true,
-      "detail": "重点：下面是表格与示例。\n\n\n\n功能\n说明\n\n\n\n\n随机\n半透明预览\n\n\n\nhtml复制<!DOCTYPE html>\n<html lang=\"zh-CN\"><"
+      "detail": "重点：下面是表格与示例。\n\n\n\n功能\n说明\n\n\n\n\n随机\n半透明预览\n\n\n\nhtml下载复制<!DOCTYPE html>\n<html lang=\"zh-CN\""
     },
     {
       "case": "R2",
       "name": "3 字切片：无裸标记残留",
       "ok": true,
-      "detail": "重点：下面是表格与示例。\n\n\n\n功能\n说明\n\n\n\n\n随机\n半透明预览\n\n\n\nhtml复制<!DOCTYPE html>\n<html lang=\"zh-CN\"><"
+      "detail": "重点：下面是表格与示例。\n\n\n\n功能\n说明\n\n\n\n\n随机\n半透明预览\n\n\n\nhtml下载复制<!DOCTYPE html>\n<html lang=\"zh-CN\""
     },
     {
       "case": "R2",
@@ -241,7 +241,7 @@
       "case": "R3",
       "name": "正文无裸 ** 与围栏",
       "ok": true,
-      "detail": "AI\n\n重点：下面是表格与示例。\n\n功能\t说明\n随机\t半透明预览\nhtml\n复制\n<!DOCTYPE html>\n<html lang=\"zh-CN\"><tit"
+      "detail": "AI\n\n重点：下面是表格与示例。\n\n功能\t说明\n随机\t半透明预览\nhtml\n下载\n复制\n<!DOCTYPE html>\n<html lang=\"zh-CN\"><"
     },
     {
       "case": "R3",

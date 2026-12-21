@@ -1,0 +1,745 @@
+{
+  "generatedAt": "2026-12-21T12:07:57+0800",
+  "passed": 123,
+  "total": 123,
+  "results": [
+    {
+      "case": "R1",
+      "name": "lang-only：下载文件名 = snippet.html",
+      "ok": true,
+      "detail": "['snippet.html']"
+    },
+    {
+      "case": "R1",
+      "name": "lang-only：复制按钮始终存在",
+      "ok": true,
+      "detail": "1"
+    },
+    {
+      "case": "R1",
+      "name": "title：下载文件名 = tetris.html",
+      "ok": true,
+      "detail": "['tetris.html']"
+    },
+    {
+      "case": "R1",
+      "name": "title：复制按钮始终存在",
+      "ok": true,
+      "detail": "1"
+    },
+    {
+      "case": "R1",
+      "name": "colon：下载文件名 = index-副本.html",
+      "ok": true,
+      "detail": "['index-副本.html']"
+    },
+    {
+      "case": "R1",
+      "name": "colon：复制按钮始终存在",
+      "ok": true,
+      "detail": "1"
+    },
+    {
+      "case": "R1",
+      "name": "space：下载文件名 = demo page.html",
+      "ok": true,
+      "detail": "['demo page.html']"
+    },
+    {
+      "case": "R1",
+      "name": "space：复制按钮始终存在",
+      "ok": true,
+      "detail": "1"
+    },
+    {
+      "case": "R1",
+      "name": "python：下载文件名 = snippet.py",
+      "ok": true,
+      "detail": "['snippet.py']"
+    },
+    {
+      "case": "R1",
+      "name": "python：复制按钮始终存在",
+      "ok": true,
+      "detail": "1"
+    },
+    {
+      "case": "R1",
+      "name": "markdown：下载文件名 = snippet.md",
+      "ok": true,
+      "detail": "['snippet.md']"
+    },
+    {
+      "case": "R1",
+      "name": "markdown：复制按钮始终存在",
+      "ok": true,
+      "detail": "1"
+    },
+    {
+      "case": "R1",
+      "name": "unknown：下载文件名 = 不显示",
+      "ok": true,
+      "detail": "[]"
+    },
+    {
+      "case": "R1",
+      "name": "unknown：复制按钮始终存在",
+      "ok": true,
+      "detail": "1"
+    },
+    {
+      "case": "R1",
+      "name": "no-info：下载文件名 = 不显示",
+      "ok": true,
+      "detail": "[]"
+    },
+    {
+      "case": "R1",
+      "name": "no-info：复制按钮始终存在",
+      "ok": true,
+      "detail": "1"
+    },
+    {
+      "case": "R1",
+      "name": "empty：下载文件名 = 不显示",
+      "ok": true,
+      "detail": "[]"
+    },
+    {
+      "case": "R1",
+      "name": "empty：复制按钮始终存在",
+      "ok": true,
+      "detail": "1"
+    },
+    {
+      "case": "R1",
+      "name": "diff：下载文件名 = 不显示",
+      "ok": true,
+      "detail": "[]"
+    },
+    {
+      "case": "R1",
+      "name": "diff：复制按钮始终存在",
+      "ok": true,
+      "detail": "1"
+    },
+    {
+      "case": "R1",
+      "name": "patch：下载文件名 = 不显示",
+      "ok": true,
+      "detail": "[]"
+    },
+    {
+      "case": "R1",
+      "name": "patch：复制按钮始终存在",
+      "ok": true,
+      "detail": "1"
+    },
+    {
+      "case": "R1",
+      "name": "traversal：下载文件名 = etc-passwd.txt",
+      "ok": true,
+      "detail": "['etc-passwd.txt']"
+    },
+    {
+      "case": "R1",
+      "name": "traversal：复制按钮始终存在",
+      "ok": true,
+      "detail": "1"
+    },
+    {
+      "case": "R1",
+      "name": "illegal：下载文件名 = a-b-c-d-e-f-g.txt",
+      "ok": true,
+      "detail": "['a-b-c-d-e-f-g.txt']"
+    },
+    {
+      "case": "R1",
+      "name": "illegal：复制按钮始终存在",
+      "ok": true,
+      "detail": "1"
+    },
+    {
+      "case": "R1",
+      "name": "long：下载文件名 = long-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.json",
+      "ok": true,
+      "detail": "['long-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.json']"
+    },
+    {
+      "case": "R1",
+      "name": "long：复制按钮始终存在",
+      "ok": true,
+      "detail": "1"
+    },
+    {
+      "case": "R1",
+      "name": "emoji：下载文件名 = 标题-🚀.html",
+      "ok": true,
+      "detail": "['标题-🚀.html']"
+    },
+    {
+      "case": "R1",
+      "name": "emoji：复制按钮始终存在",
+      "ok": true,
+      "detail": "1"
+    },
+    {
+      "case": "R1",
+      "name": "unknown-named：下载文件名 = notes.xyz",
+      "ok": true,
+      "detail": "['notes.xyz']"
+    },
+    {
+      "case": "R1",
+      "name": "unknown-named：复制按钮始终存在",
+      "ok": true,
+      "detail": "1"
+    },
+    {
+      "case": "R1",
+      "name": "closed-streaming：下载文件名 = snippet.html",
+      "ok": true,
+      "detail": "['snippet.html']"
+    },
+    {
+      "case": "R1",
+      "name": "closed-streaming：复制按钮始终存在",
+      "ok": true,
+      "detail": "1"
+    },
+    {
+      "case": "R1",
+      "name": "open-streaming：下载文件名 = 不显示",
+      "ok": true,
+      "detail": "[]"
+    },
+    {
+      "case": "R1",
+      "name": "open-streaming：复制按钮始终存在",
+      "ok": true,
+      "detail": "1"
+    },
+    {
+      "case": "R1",
+      "name": "open-complete：下载文件名 = snippet.html",
+      "ok": true,
+      "detail": "['snippet.html']"
+    },
+    {
+      "case": "R1",
+      "name": "open-complete：复制按钮始终存在",
+      "ok": true,
+      "detail": "1"
+    },
+    {
+      "case": "R1",
+      "name": "mixed-streaming：下载文件名 = a.html",
+      "ok": true,
+      "detail": "['a.html']"
+    },
+    {
+      "case": "R1",
+      "name": "mixed-streaming：复制按钮始终存在",
+      "ok": true,
+      "detail": "2"
+    },
+    {
+      "case": "R1",
+      "name": "未知语言只给复制（不硬塞下载）",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "case": "R1",
+      "name": "无语言围栏不下载",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "case": "R1",
+      "name": "空内容不下载",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "case": "R1",
+      "name": "diff 不下载",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "case": "R1",
+      "name": "patch 不下载",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "case": "R1",
+      "name": "路径穿越被清洗（无 /、无 ..）",
+      "ok": true,
+      "detail": "['etc-passwd.txt']"
+    },
+    {
+      "case": "R1",
+      "name": "非法字符替换为 -",
+      "ok": true,
+      "detail": "['a-b-c-d-e-f-g.txt']"
+    },
+    {
+      "case": "R1",
+      "name": "超长文件名截断到 80 且保留扩展名",
+      "ok": true,
+      "detail": "80"
+    },
+    {
+      "case": "R1",
+      "name": "CJK+emoji 文件名原样保留",
+      "ok": true,
+      "detail": "['标题-🚀.html']"
+    },
+    {
+      "case": "R1",
+      "name": "显式文件名 + 未知语言仍可下载",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "case": "R1",
+      "name": "流式中已闭合的块可下载",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "case": "R1",
+      "name": "流式中未闭合的块不下载",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "case": "R1",
+      "name": "完成后同一块（未写闭合围栏）可下载",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "case": "R1",
+      "name": "流式中只有末尾未闭合块不下载，前面的块照常",
+      "ok": true,
+      "detail": "['a.html']"
+    },
+    {
+      "case": "R1",
+      "name": "下载是 type=button 的真按钮（键盘可达）",
+      "ok": true,
+      "detail": "(['button'], ['button'])"
+    },
+    {
+      "case": "R1",
+      "name": "aria-label 含文件名",
+      "ok": true,
+      "detail": "['下载 tetris.html']"
+    },
+    {
+      "case": "R1",
+      "name": "每个代码块最多一个下载按钮",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "case": "R3",
+      "name": "流式中最后一块不显示下载",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "case": "R3",
+      "name": "流式中已闭合块仍显示下载",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "case": "R3",
+      "name": "捕获到流式中未闭合窗口",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "case": "R2",
+      "name": "流式回复完整到达",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "case": "R3",
+      "name": "完成后最后一块出现下载",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "case": "R2",
+      "name": "块数量与文件名映射一致",
+      "ok": true,
+      "detail": "['tetris.html', 'snippet.py', '', 'etc-passwd.txt', '标题-🚀.html', 'long-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.json', 'big.txt']"
+    },
+    {
+      "case": "R3",
+      "name": "表格仍渲染为 table",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "case": "R3",
+      "name": "粗体未回归",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "case": "R2",
+      "name": "html+文件名：建议文件名 = tetris.html",
+      "ok": true,
+      "detail": "tetris.html"
+    },
+    {
+      "case": "R2",
+      "name": "html+文件名：内容逐字节一致（UTF-8）",
+      "ok": true,
+      "detail": "(61, 61)"
+    },
+    {
+      "case": "R2",
+      "name": "html+文件名：无 BOM",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "case": "R2",
+      "name": "html+文件名：Blob MIME = text/html",
+      "ok": true,
+      "detail": "{'url': 'blob:http://127.0.0.1:5170/0830dfb4-3bf1-4f6d-9ce0-94257cd0a314', 'type': 'text/html;charset=utf-8', 'size': 61}"
+    },
+    {
+      "case": "R2",
+      "name": "html+文件名：Blob 大小 = 内容字节数",
+      "ok": true,
+      "detail": "{'url': 'blob:http://127.0.0.1:5170/0830dfb4-3bf1-4f6d-9ce0-94257cd0a314', 'type': 'text/html;charset=utf-8', 'size': 61}"
+    },
+    {
+      "case": "R2",
+      "name": "html+文件名：objectURL 已释放",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "case": "R2",
+      "name": "python 无文件名：建议文件名 = snippet.py",
+      "ok": true,
+      "detail": "snippet.py"
+    },
+    {
+      "case": "R2",
+      "name": "python 无文件名：内容逐字节一致（UTF-8）",
+      "ok": true,
+      "detail": "(21, 21)"
+    },
+    {
+      "case": "R2",
+      "name": "python 无文件名：无 BOM",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "case": "R2",
+      "name": "python 无文件名：Blob MIME = text/x-python",
+      "ok": true,
+      "detail": "{'url': 'blob:http://127.0.0.1:5170/5e655087-bb19-414a-8bcc-7b1d897b4867', 'type': 'text/x-python;charset=utf-8', 'size': 21}"
+    },
+    {
+      "case": "R2",
+      "name": "python 无文件名：Blob 大小 = 内容字节数",
+      "ok": true,
+      "detail": "{'url': 'blob:http://127.0.0.1:5170/5e655087-bb19-414a-8bcc-7b1d897b4867', 'type': 'text/x-python;charset=utf-8', 'size': 21}"
+    },
+    {
+      "case": "R2",
+      "name": "python 无文件名：objectURL 已释放",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "case": "R2",
+      "name": "路径穿越清洗：建议文件名 = etc-passwd.txt",
+      "ok": true,
+      "detail": "etc-passwd.txt"
+    },
+    {
+      "case": "R2",
+      "name": "路径穿越清洗：内容逐字节一致（UTF-8）",
+      "ok": true,
+      "detail": "(2, 2)"
+    },
+    {
+      "case": "R2",
+      "name": "路径穿越清洗：无 BOM",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "case": "R2",
+      "name": "路径穿越清洗：Blob MIME = text/plain",
+      "ok": true,
+      "detail": "{'url': 'blob:http://127.0.0.1:5170/90c4b60e-c6e1-4c55-a489-3d486837d8e6', 'type': 'text/plain;charset=utf-8', 'size': 2}"
+    },
+    {
+      "case": "R2",
+      "name": "路径穿越清洗：Blob 大小 = 内容字节数",
+      "ok": true,
+      "detail": "{'url': 'blob:http://127.0.0.1:5170/90c4b60e-c6e1-4c55-a489-3d486837d8e6', 'type': 'text/plain;charset=utf-8', 'size': 2}"
+    },
+    {
+      "case": "R2",
+      "name": "路径穿越清洗：objectURL 已释放",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "case": "R2",
+      "name": "CJK+emoji 文件名：建议文件名 = 标题-🚀.html",
+      "ok": true,
+      "detail": "标题-🚀.html"
+    },
+    {
+      "case": "R2",
+      "name": "CJK+emoji 文件名：内容逐字节一致（UTF-8）",
+      "ok": true,
+      "detail": "(17, 17)"
+    },
+    {
+      "case": "R2",
+      "name": "CJK+emoji 文件名：无 BOM",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "case": "R2",
+      "name": "CJK+emoji 文件名：Blob MIME = text/html",
+      "ok": true,
+      "detail": "{'url': 'blob:http://127.0.0.1:5170/e7d4816b-a798-4974-a21f-70329f8f420e', 'type': 'text/html;charset=utf-8', 'size': 17}"
+    },
+    {
+      "case": "R2",
+      "name": "CJK+emoji 文件名：Blob 大小 = 内容字节数",
+      "ok": true,
+      "detail": "{'url': 'blob:http://127.0.0.1:5170/e7d4816b-a798-4974-a21f-70329f8f420e', 'type': 'text/html;charset=utf-8', 'size': 17}"
+    },
+    {
+      "case": "R2",
+      "name": "CJK+emoji 文件名：objectURL 已释放",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "case": "R2",
+      "name": "超长文件名截断：建议文件名 = long-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.json",
+      "ok": true,
+      "detail": "long-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.json"
+    },
+    {
+      "case": "R2",
+      "name": "超长文件名截断：内容逐字节一致（UTF-8）",
+      "ok": true,
+      "detail": "(8, 8)"
+    },
+    {
+      "case": "R2",
+      "name": "超长文件名截断：无 BOM",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "case": "R2",
+      "name": "超长文件名截断：Blob MIME = application/json",
+      "ok": true,
+      "detail": "{'url': 'blob:http://127.0.0.1:5170/aa3153b6-3fca-42d9-ba34-9139d8ed3cef', 'type': 'application/json;charset=utf-8', 'size': 8}"
+    },
+    {
+      "case": "R2",
+      "name": "超长文件名截断：Blob 大小 = 内容字节数",
+      "ok": true,
+      "detail": "{'url': 'blob:http://127.0.0.1:5170/aa3153b6-3fca-42d9-ba34-9139d8ed3cef', 'type': 'application/json;charset=utf-8', 'size': 8}"
+    },
+    {
+      "case": "R2",
+      "name": "超长文件名截断：objectURL 已释放",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "case": "R2",
+      "name": "90KB 大内容：建议文件名 = big.txt",
+      "ok": true,
+      "detail": "big.txt"
+    },
+    {
+      "case": "R2",
+      "name": "90KB 大内容：内容逐字节一致（UTF-8）",
+      "ok": true,
+      "detail": "(106890, 106890)"
+    },
+    {
+      "case": "R2",
+      "name": "90KB 大内容：无 BOM",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "case": "R2",
+      "name": "90KB 大内容：Blob MIME = text/plain",
+      "ok": true,
+      "detail": "{'url': 'blob:http://127.0.0.1:5170/c7d066ac-e50e-4489-a77f-8846856cf848', 'type': 'text/plain;charset=utf-8', 'size': 106890}"
+    },
+    {
+      "case": "R2",
+      "name": "90KB 大内容：Blob 大小 = 内容字节数",
+      "ok": true,
+      "detail": "{'url': 'blob:http://127.0.0.1:5170/c7d066ac-e50e-4489-a77f-8846856cf848', 'type': 'text/plain;charset=utf-8', 'size': 106890}"
+    },
+    {
+      "case": "R2",
+      "name": "90KB 大内容：objectURL 已释放",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "case": "R2",
+      "name": "90KB 大内容逐字节一致",
+      "ok": true,
+      "detail": "106890"
+    },
+    {
+      "case": "R2",
+      "name": "90KB 大内容文件名正确",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "case": "R2",
+      "name": "下载后有轻提示（按钮反馈 / 已恢复原文）",
+      "ok": true,
+      "detail": "下载"
+    },
+    {
+      "case": "R3",
+      "name": "复制内容与代码块一致",
+      "ok": true,
+      "detail": "'<!DOCTYPE html>\\n<html><body>中文 🚀 测试</bod'"
+    },
+    {
+      "case": "R3",
+      "name": "代码高亮仍生效",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "case": "R3",
+      "name": "切页签后代码块与下载仍在",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "case": "R3",
+      "name": "刷新后历史回放的文件名一致",
+      "ok": true,
+      "detail": "['tetris.html', 'snippet.py', '', 'etc-passwd.txt', '标题-🚀.html', 'long-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.json', 'big.txt']"
+    },
+    {
+      "case": "R3",
+      "name": "刷新后下载内容仍逐字节一致",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "case": "R3",
+      "name": "暗色下下载按钮可见",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "case": "R3",
+      "name": "暗色无横向溢出",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "case": "R3",
+      "name": "390 无横向溢出",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "case": "R3",
+      "name": "390 消息区无横向溢出",
+      "ok": true,
+      "detail": "0"
+    },
+    {
+      "case": "R3",
+      "name": "390 下载按钮完整在视口内",
+      "ok": true,
+      "detail": "{'bodyOverflow': 0, 'buttonVisible': True, 'headOverflow': 0, 'tableScrolls': True}"
+    },
+    {
+      "case": "R3",
+      "name": "390 代码块头部不溢出",
+      "ok": true,
+      "detail": "0"
+    },
+    {
+      "case": "R3",
+      "name": "390 宽表格在块内滚动",
+      "ok": true,
+      "detail": "{'bodyOverflow': 0, 'buttonVisible': True, 'headOverflow': 0, 'tableScrolls': True}"
+    },
+    {
+      "case": "R3",
+      "name": "320 无横向溢出",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "case": "R3",
+      "name": "320 消息区无横向溢出",
+      "ok": true,
+      "detail": "0"
+    },
+    {
+      "case": "R3",
+      "name": "320 下载按钮完整在视口内",
+      "ok": true,
+      "detail": "{'bodyOverflow': 0, 'buttonVisible': True, 'headOverflow': 0, 'tableScrolls': True}"
+    },
+    {
+      "case": "R3",
+      "name": "320 代码块头部不溢出",
+      "ok": true,
+      "detail": "0"
+    },
+    {
+      "case": "R3",
+      "name": "320 宽表格在块内滚动",
+      "ok": true,
+      "detail": "{'bodyOverflow': 0, 'buttonVisible': True, 'headOverflow': 0, 'tableScrolls': True}"
+    },
+    {
+      "case": "R3",
+      "name": "控制台无 error",
+      "ok": true,
+      "detail": "[]"
+    },
+    {
+      "case": "R3",
+      "name": "无未捕获 JS 异常",
+      "ok": true,
+      "detail": "[]"
+    }
+  ]
+}

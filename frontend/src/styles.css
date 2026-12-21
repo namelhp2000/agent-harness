@@ -373,12 +373,14 @@ button, input, textarea { font-family: inherit; }
 .msg.user { flex-direction: row-reverse; }
 .msg.user .msg-avatar { background: rgba(34, 211, 238, 0.15); color: var(--accent-2); border: 1px solid rgba(34, 211, 238, 0.3); }
 .msg.assistant .msg-avatar { background: rgba(109, 124, 255, 0.16); color: var(--accent-text); border: 1px solid rgba(109, 124, 255, 0.32); }
-.msg-body { max-width: min(820px, 82%); }
+.msg-body { max-width: min(820px, 82%); min-width: 0; }
 .msg.user .msg-body { text-align: right; }
 .bubble {
   display: inline-block; text-align: left; white-space: normal; word-break: break-word;
   padding: 11px 15px; border-radius: 14px; line-height: 1.7; font-size: 14px;
   background: var(--panel); border: 1px solid var(--line);
+  /* 表格/代码块的 min-content 不能把气泡撑出视口：气泡封顶，宽内容在块内滚动 */
+  max-width: 100%;
 }
 .msg.user .bubble { background: rgba(34, 211, 238, 0.1); border-color: rgba(34, 211, 238, 0.22); }
 .msg-time { font-size: 10px; color: var(--muted); margin-top: 5px; }
@@ -1471,22 +1473,32 @@ button, input, textarea { font-family: inherit; }
 .markdown-body th { background: rgba(148, 163, 184, 0.08); color: var(--accent-soft); font-weight: 600; }
 .markdown-body tr:last-child td { border-bottom: 0; }
 
-/* 代码块 + 复制 */
+/* 代码块 + 下载/复制 */
 .markdown-body .code-block {
   margin: 0 0 10px; border: 1px solid var(--line); border-radius: 10px; overflow: hidden;
   background: var(--surface-deep);
 }
 .markdown-body .code-head {
-  display: flex; align-items: center; justify-content: space-between;
+  display: flex; align-items: center; justify-content: space-between; gap: 8px; min-width: 0;
   padding: 5px 10px; font-size: 10.5px; color: var(--muted);
   background: rgba(148, 163, 184, 0.07); border-bottom: 1px solid var(--line);
 }
-.markdown-body .code-lang { font-family: var(--mono); letter-spacing: 0.4px; text-transform: lowercase; }
-.markdown-body .code-copy {
+.markdown-body .code-lang {
+  font-family: var(--mono); letter-spacing: 0.4px; text-transform: lowercase;
+  min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+/* 动作区固定在右侧，窄屏只压缩语言标签，按钮不换行、不溢出 */
+.markdown-body .code-actions { display: flex; align-items: center; gap: 4px; flex-shrink: 0; }
+.markdown-body .code-copy,
+.markdown-body .code-download {
   border: 1px solid var(--line); background: transparent; color: var(--muted);
   font-size: 10.5px; padding: 1px 8px; border-radius: 999px; cursor: pointer;
+  white-space: nowrap; font-family: inherit; line-height: 1.5;
 }
-.markdown-body .code-copy:hover { color: var(--accent-soft); border-color: rgba(109, 124, 255, 0.4); }
+.markdown-body .code-copy:hover,
+.markdown-body .code-download:hover { color: var(--accent-soft); border-color: rgba(109, 124, 255, 0.4); }
+.markdown-body .code-copy:focus-visible,
+.markdown-body .code-download:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
 .markdown-body pre.hljs {
   margin: 0; padding: 10px 12px; overflow: auto; max-height: 360px;
   font-family: var(--mono); font-size: 12px; line-height: 1.65; color: var(--code-text);
