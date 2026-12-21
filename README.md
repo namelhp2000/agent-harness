@@ -106,8 +106,10 @@ HARNESS_MODEL_PROVIDER=mock dotnet run --project src/AgentHarness.Web
 cd frontend && npm run dev
 #      pnpm 用户：pnpm run dev
 #     后端不在 5170 时用 HARNESS_API_TARGET 覆盖代理目标（必须是进程环境变量，不读 frontend/.env）
-HARNESS_API_TARGET=http://localhost:5180 npm run dev
+HARNESS_API_TARGET=http://127.0.0.1:5180 npm run dev
 ```
+
+> 开发态代理默认指向 `http://127.0.0.1:5170`，不要改回 `localhost`：Windows 会先解析成 `::1`，Node 双栈重试失败时报 `AggregateError [ECONNREFUSED]`（`internalConnectMultiple`）并可能中断 dev server。后端未启动时代理返回带 `BACKEND_UNREACHABLE` 的 502 JSON、终端只提示一条“请先启动 dotnet run --project src/AgentHarness.Web”，Vite 进程保持存活；后端起来后无需重启 Vite 即自动恢复。
 
 > 若 `pnpm install` 报 `ERR_PNPM_IGNORED_BUILDS: esbuild`：仓库已通过 `frontend/pnpm-workspace.yaml` 同时配置 pnpm 10/11 的 `onlyBuiltDependencies` 与 pnpm 12+ 的 `allowBuilds`；仍失败时执行 `corepack enable` 升级 pnpm，或运行 `pnpm approve-builds` 勾选 `esbuild`。详见 [docs/frontend-backend.md](docs/frontend-backend.md) 5.8。
 

@@ -265,13 +265,32 @@ dotnet run --project src/AgentHarness.Web      # 直接访问 http://localhost:5
 
 | 环节 | 取值 | 位置 |
 | --- | --- | --- |
-| 开发服务器端口 | `5173`（`strictPort: true`，被占用直接失败，不会静默换端口） | `frontend/vite.config.ts:8-10` |
-| 代理规则 | `'/api'` → `process.env.HARNESS_API_TARGET \|\| 'http://localhost:5170'`，`changeOrigin: true` | `frontend/vite.config.ts:11-16` |
+| 开发服务器端口 | `5173`（`strictPort: true`，被占用直接失败，不会静默换端口） | `frontend/vite.config.ts:35-38` |
+| 代理规则 | `'/api'` → `process.env.HARNESS_API_TARGET \|\| 'http://127.0.0.1:5170'`，`changeOrigin: true` | `frontend/vite.config.ts:12-57` |
+| 代理失败兜底 | 后端不可达时返回 `502` + `{"code":"BACKEND_UNREACHABLE"}`，终端只打印一条启动提示；Vite 不退出 | `frontend/vite.config.ts:17-33` |
 | 前端请求基址 | 全部相对路径 `/api/...`，没有 `VITE_API_BASE` / `VITE_API_BASE_URL` 之类的基址变量 | `frontend/src/api.ts`（`refreshAccessToken`、`request`、`requestBlob`） |
-| 构建输出 | `../src/AgentHarness.Web/wwwroot`（生产由 ASP.NET Core 静态托管） | `frontend/vite.config.ts:18-21` |
+| 构建输出 | `../src/AgentHarness.Web/wwwroot`（生产由 ASP.NET Core 静态托管） | `frontend/vite.config.ts:59-62` |
 | 后端 CORS | 仅当 `web.allowedOrigins` 非空才注册并启用；默认空数组 → 不下发任何 `Access-Control-Allow-*` 头 | `src/AgentHarness.Web/Program.cs:72-78`、`130-133`；`src/AgentHarness.Web/appsettings.json:322-330` |
 
-浏览器 → `http://localhost:5173` → Vite（`changeOrigin` 改写 Host）→ `http://localhost:5170/api/*`。对浏览器而言始终是同源，因此开发态既不需要前端 API 基址，也不需要后端 CORS。
+浏览器 → `http://localhost:5173` → Vite（`changeOrigin` 改写 Host）→ `http://127.0.0.1:5170/api/*`。对浏览器而言始终是同源，因此开发态既不需要前端 API 基址，也不需要后端 CORS。
+
+#### 为什么代理目标写 127.0.0.1 而不是 localhost
+
+Windows 上 `localhost` 会同时解析出 `::1` 与 `127.0.0.1`，Node 的 `autoSelectFamily` 会并发尝试（`internalConnectMultiple` / `afterConnectMultiple`）。后端未启动或只监听 IPv4 时，两个连接都失败并抛出 `AggregateError [ECONNREFUSED]`，终端只剩一堆栈，dev server 也可能随之中断（`exit code -1073740791`）。固定 `127.0.0.1` 只走单地址连接，既匹配 Kestrel 默认的 `0.0.0.0:5170`，也不会再产生聚合错误。
+
+#### 后端未启动时
+
+- 代理返回 `502` 与 `{"error":"后端未启动或不可达（http://127.0.0.1:5170）…","code":"BACKEND_UNREACHABLE"}`，登录页直接把这句话弹出来，而不是“请求失败（HTTP 502）”。
+- 终端打印一次（5 秒内节流）：
+
+  ```text
+  [vite] /api 代理失败：http://127.0.0.1:5170 不可达（ECONNREFUSED）
+         请先启动后端：dotnet run --project src/AgentHarness.Web
+         后端不在该地址时，用进程环境变量 HARNESS_API_TARGET 覆盖。
+  ```
+
+- Vite 进程保持存活；后端起来后无需重启前端，下一次请求自动恢复。
+- 回归脚本：`python3 scripts/dev_proxy_check.py`（在线/离线/恢复/自定义端口/开发态页签、图标保存、SSE、主题、390 窄屏）。
 
 #### 后端不在 5170 时
 
@@ -279,9 +298,9 @@ dotnet run --project src/AgentHarness.Web      # 直接访问 http://localhost:5
 
 ```bash
 # 后端跑在 5180
-HARNESS_API_TARGET=http://localhost:5180 npm run dev          # Linux / macOS / Git Bash
-$env:HARNESS_API_TARGET="http://localhost:5180"; npm run dev   # Windows PowerShell
-set HARNESS_API_TARGET=http://localhost:5180&& npm run dev     # Windows CMD
+HARNESS_API_TARGET=http://127.0.0.1:5180 npm run dev          # Linux / macOS / Git Bash
+$env:HARNESS_API_TARGET="http://127.0.0.1:5180"; npm run dev   # Windows PowerShell
+set HARNESS_API_TARGET=http://127.0.0.1:5180&& npm run dev     # Windows CMD
 ```
 
 - 变量名：**`HARNESS_API_TARGET`**，只影响开发态代理，生产构建不读取它。
