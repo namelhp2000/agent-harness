@@ -1,6 +1,10 @@
 # AgentHarness · C# 智能体 Harness
 
-一套 C# 智能体运行时（harness），参考 [microsoft/agent-framework](https://github.com/microsoft/agent-framework) 的分层架构，把模型、工具、技能、MCP、上下文提供器、会话、审批、压缩、消息注入、评测循环、数据库持久化和 Web 控制台组装成可直接使用的系统。核心运行时零第三方依赖，数据层使用 SqlSugar。
+Agent Harness 是一个配置驱动、前后端分离的智能体运行平台。后端基于 .NET 11 / ASP.NET Core，前端使用 Vue 3 + TypeScript + Vite + Element Plus，数据层通过 SqlSugar 支持 SQLite、SQL Server、MySQL、PostgreSQL 和 Oracle。系统参考 [microsoft/agent-framework](https://github.com/microsoft/agent-framework) 的分层架构，把模型、工具、技能、MCP、上下文提供器、会话、审批、压缩、消息注入、评测循环、数据库持久化和 Web 控制台组装成可直接使用的系统；核心运行时零第三方依赖。
+
+系统覆盖智能体全生命周期：模型与智能体配置、工具/技能/MCP 绑定、SSE 流式对话、思考过程、多模态输入、工具审批、反问交互、会话检查点与文件回滚、后台子智能体、上下文压缩，以及顺序、并行、监督者、群聊/辩论和嵌套团队的多智能体编排。配套 JWT/RBAC、菜单与按钮权限、字典与系统参数、通知中心、日志中心、主题与多页签，以及事件溯源、租约和多实例并发写入。
+
+An extensible agent harness built with .NET 11 and Vue 3: multi-agent orchestration, tools/skills/MCP binding, streaming chat, approvals, checkpoints, RBAC, event sourcing and multi-instance writes.
 
 - 完整架构说明：[docs/architecture.md](docs/architecture.md)
 - 前后端分层与接口说明：[docs/frontend-backend.md](docs/frontend-backend.md)
