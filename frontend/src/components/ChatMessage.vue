@@ -87,7 +87,7 @@ function formatBytes(bytes?: number | null) {
         />
       </div>
       <div v-if="item.text" class="bubble">
-        <MarkdownView :text="item.text" :collapsible="true" />
+        <MarkdownView :text="item.text" :collapsible="true" :streaming="live" />
       </div>
       <div v-if="item.text" class="msg-actions">
         <button type="button" class="msg-action" :aria-label="copied ? '已复制消息' : '复制消息'" @click="copyMessage">

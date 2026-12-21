@@ -70,7 +70,9 @@ md.renderer.rules.fence = (tokens, idx) => {
   const token = tokens[idx]
   const raw = token.content || ''
   const language = resolveLanguage(token.info || '')
-  const label = language || (token.info || '').trim() || 'text'
+  // 标签优先显示作者写的语言名（html/js/ts 等），解析后的 hljs 名只用于高亮。
+  // 否则 ```html 会显示成 “xml”，与代码内容/常见习惯不一致。
+  const label = (token.info || '').trim().toLowerCase() || language || 'text'
   const encoded = encodeURIComponent(raw)
   const escaped = md.utils.escapeHtml(raw)
   const pending = language && raw.length > 0 ? ' data-highlight-pending="1"' : ''
@@ -147,6 +149,8 @@ export interface MarkdownStreamState {
   prefixLength: number
   tailText: string
   tailHtml: string
+  /** 缓存尾部是否按“流式中间态”渲染（结束后需要按静态重渲染一次） */
+  tailStreaming: boolean
   renders: number
 }
 
@@ -161,6 +165,7 @@ export function createMarkdownStreamState(): MarkdownStreamState {
     prefixLength: 0,
     tailText: '',
     tailHtml: '',
+    tailStreaming: false,
     renders: 0,
   }
 }
@@ -175,6 +180,7 @@ function resetState(state: MarkdownStreamState): void {
   state.prefixLength = 0
   state.tailText = ''
   state.tailHtml = ''
+  state.tailStreaming = false
   state.renders = 0
 }
 
@@ -239,11 +245,59 @@ if (typeof globalThis !== 'undefined') {
   diagnostics.__ahMarkdownNewState = createMarkdownStreamState
 }
 
+/** 扫描文本末尾是否停在未闭合的代码围栏里，返回该围栏标记（如 ```）或 null。 */
+function openFenceAtEnd(text: string): string | null {
+  let fence: string | null = null
+  for (const line of text.split('\n')) {
+    const marker = /^ {0,3}(`{3,}|~{3,})/.exec(line)?.[1] || ''
+    if (!marker) continue
+    if (fence) {
+      if (marker[0] === fence[0] && marker.length >= fence.length && line.trim().length === marker.length) fence = null
+    } else {
+      fence = marker
+    }
+  }
+  return fence
+}
+
+/**
+ * 流式中间态稳定化：只补齐“最后一行/最后一块”里还没闭合的标记。
+ *
+ * 流式输出中 `**重点`、`` `code ``、`[标题](` 这类半成品会被原样吐出反引号/星号，
+ * 甚至把后面的内容吞进代码块；这里按最小规则补上闭合符，让中间态也保持可读。
+ * 只在 streaming=true 时调用，消息结束后按静态重渲染，最终结果与整段渲染完全一致。
+ * 不处理裸 HTML 标签：`html:false` 会把它转义成可见文本，这本身就是明确的降级。
+ */
+export function stabilizeStreamingMarkdown(text: string): string {
+  if (!text) return ''
+  const fence = openFenceAtEnd(text)
+  // 围栏未闭合：显式补一个闭合围栏，避免后续内容被一直当成代码
+  if (fence) return `${text}\n${fence}`
+  const index = text.lastIndexOf('\n')
+  const head = text.slice(0, index + 1)
+  let tail = text.slice(index + 1)
+  if (!tail) return text
+  // 行内代码：奇数个反引号
+  if ((tail.match(/`/g) || []).length % 2 === 1) tail += '`'
+  // 粗体：奇数个 **（单个 * 多为列表符号或强调，交给 markdown-it 原样处理）
+  if ((tail.match(/\*\*/g) || []).length % 2 === 1) tail += '**'
+  // 链接：补 [] 与 ()
+  const opens = (tail.match(/\[/g) || []).length
+  const closes = (tail.match(/\]/g) || []).length
+  if (opens > closes) tail += ']()'
+  else if (/\]\([^)]*$/.test(tail)) tail += ')'
+  // 表格行：补上结尾竖线，半行单元格不会把整行挤成普通段落
+  if (/^\s*\|/.test(tail) && !/\|\s*$/.test(tail)) tail += ' |'
+  return head + tail
+}
+
 /**
  * 增量渲染一条流式消息：文本只追加时复用稳定前缀 HTML，仅重解析尾部。
  * 文本被替换（切换会话/编辑）时自动退回整段渲染。
+ * streaming=true 时尾部按“流式中间态”补齐未闭合标记；结束后传 false 会重渲染一次，
+ * 保证最终 HTML 与整段静态渲染一致。
  */
-export function renderMarkdownIncremental(state: MarkdownStreamState, text: string): string {
+export function renderMarkdownIncremental(state: MarkdownStreamState, text: string, streaming = false): string {
   markdownMetrics.renders += 1
   if (!text) {
     resetState(state)
@@ -264,7 +318,8 @@ export function renderMarkdownIncremental(state: MarkdownStreamState, text: stri
     state.prefixLength = 0
     state.tailText = ''
     state.tailHtml = ''
-    return renderMarkdown(text)
+    state.tailStreaming = false
+    return renderMarkdown(streaming ? stabilizeStreamingMarkdown(text) : text)
   }
 
   // 首次切分：把已稳定前缀一次性渲染并缓存；之后只在边界前移时追加新稳定段。
@@ -277,9 +332,10 @@ export function renderMarkdownIncremental(state: MarkdownStreamState, text: stri
   }
 
   const tail = text.slice(state.prefixLength)
-  if (tail !== state.tailText) {
-    state.tailHtml = renderMarkdown(tail)
+  if (tail !== state.tailText || state.tailStreaming !== streaming) {
+    state.tailHtml = renderMarkdown(streaming ? stabilizeStreamingMarkdown(tail) : tail)
     state.tailText = tail
+    state.tailStreaming = streaming
     markdownMetrics.incremental += 1
   } else {
     markdownMetrics.tailReuse += 1

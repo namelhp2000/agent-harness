@@ -8,9 +8,12 @@ const props = withDefaults(defineProps<{
   collapsible?: boolean
   /** 折叠阈值：字符数超过该值才显示“展开全文”。 */
   threshold?: number
+  /** 是否仍在流式输出：中间态会补齐未闭合标记，结束后按静态重渲染。 */
+  streaming?: boolean
 }>(), {
   collapsible: true,
   threshold: 1600,
+  streaming: false,
 })
 
 const expanded = ref(false)
@@ -24,7 +27,7 @@ const streamState = createMarkdownStreamState()
 const RENDER_LIMIT = 120_000
 const clipped = computed(() => (props.text || '').length > RENDER_LIMIT)
 const renderText = computed(() => (clipped.value ? (props.text || '').slice(0, RENDER_LIMIT) : (props.text || '')))
-const html = computed(() => renderMarkdownIncremental(streamState, renderText.value))
+const html = computed(() => renderMarkdownIncremental(streamState, renderText.value, props.streaming))
 const foldable = computed(() => props.collapsible && !clipped.value && renderText.value.length > props.threshold)
 
 // 离屏代码块不 tokenize：只观察待高亮的 pre，进入视口（含 200px 预取）后再调用 highlight.js。

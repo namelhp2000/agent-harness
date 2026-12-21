@@ -1,0 +1,289 @@
+{
+  "generatedAt": "2026-12-21T11:39:46+0800",
+  "passed": 47,
+  "total": 47,
+  "results": [
+    {
+      "case": "R1",
+      "name": "粗体渲染为 strong 且无裸 **",
+      "ok": true,
+      "detail": "这是 重点内容，结束。\n"
+    },
+    {
+      "case": "R1",
+      "name": "行内代码渲染为 code",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "case": "R1",
+      "name": "html 围栏渲染为代码块",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "case": "R1",
+      "name": "代码块语言标签显示 html（不是 xml）",
+      "ok": true,
+      "detail": "html"
+    },
+    {
+      "case": "R1",
+      "name": "代码块带复制按钮且无裸围栏",
+      "ok": true,
+      "detail": "html复制<html><body>hi</body></html>\n"
+    },
+    {
+      "case": "R1",
+      "name": "表格渲染为 table",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "case": "R1",
+      "name": "链接新窗口打开且带 noopener",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "case": "R1",
+      "name": "裸 <mark> 被转义（不产生真实标签）",
+      "ok": true,
+      "detail": "['p']"
+    },
+    {
+      "case": "R1",
+      "name": "<script> 被转义，不存在可执行标签",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "case": "R1",
+      "name": "emoji 原样保留",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "case": "R1",
+      "name": "超长 URL 渲染为链接",
+      "ok": true,
+      "detail": "<p><a href=\"https://example.com/a/very/long/path?with=query&amp;and=more\" target"
+    },
+    {
+      "case": "R1",
+      "name": "LaTeX 原样降级为文本（不注入 HTML）",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "case": "R2",
+      "name": "bold：流式结束态与静态渲染一致",
+      "ok": true,
+      "detail": "这是 重点内容，结束。\n"
+    },
+    {
+      "case": "R2",
+      "name": "bold：流式结束态无裸标记",
+      "ok": true,
+      "detail": "这是 重点内容，结束。\n"
+    },
+    {
+      "case": "R2",
+      "name": "inline-code：流式结束态与静态渲染一致",
+      "ok": true,
+      "detail": "执行 npm run build 即可。\n"
+    },
+    {
+      "case": "R2",
+      "name": "inline-code：流式结束态无裸标记",
+      "ok": true,
+      "detail": "执行 npm run build 即可。\n"
+    },
+    {
+      "case": "R2",
+      "name": "link：流式结束态与静态渲染一致",
+      "ok": true,
+      "detail": "参考 文档。\n"
+    },
+    {
+      "case": "R2",
+      "name": "link：流式结束态无裸标记",
+      "ok": true,
+      "detail": "参考 文档。\n"
+    },
+    {
+      "case": "R2",
+      "name": "table：流式结束态与静态渲染一致",
+      "ok": true,
+      "detail": "\n\n\n功能\n说明\n\n\n\n\n随机\n预览\n\n\n\n"
+    },
+    {
+      "case": "R2",
+      "name": "table：流式结束态无裸标记",
+      "ok": true,
+      "detail": "\n\n\n功能\n说明\n\n\n\n\n随机\n预览\n\n\n\n"
+    },
+    {
+      "case": "R2",
+      "name": "bold：中间态不出现裸 **",
+      "ok": true,
+      "detail": "这是 重点内容，结束。\n"
+    },
+    {
+      "case": "R2",
+      "name": "bold：中间态已渲染 strong",
+      "ok": true,
+      "detail": "['p', 'strong']"
+    },
+    {
+      "case": "R2",
+      "name": "inline-code：中间态不出现裸反引号",
+      "ok": true,
+      "detail": "执行 npm run build 即可。\n"
+    },
+    {
+      "case": "R2",
+      "name": "未闭合围栏：中间态已是代码块",
+      "ok": true,
+      "detail": "<div class=\"code-block\"><div class=\"code-head\"><span class=\""
+    },
+    {
+      "case": "R2",
+      "name": "未闭合围栏：中间态无裸围栏",
+      "ok": true,
+      "detail": "html复制<div>hello</div>\n"
+    },
+    {
+      "case": "R2",
+      "name": "link：中间态不露出未闭合括号",
+      "ok": true,
+      "detail": "参考 文档。\n"
+    },
+    {
+      "case": "R2",
+      "name": "table：中间态与静态一致",
+      "ok": true,
+      "detail": "\n\n\n功能\n说明\n\n\n\n\n随机\n预览\n\n\n\n"
+    },
+    {
+      "case": "R2",
+      "name": "3 字切片：结束态与静态一致",
+      "ok": true,
+      "detail": "重点：下面是表格与示例。\n\n\n\n功能\n说明\n\n\n\n\n随机\n半透明预览\n\n\n\nhtml复制<!DOCTYPE html>\n<html lang=\"zh-CN\"><"
+    },
+    {
+      "case": "R2",
+      "name": "3 字切片：无裸标记残留",
+      "ok": true,
+      "detail": "重点：下面是表格与示例。\n\n\n\n功能\n说明\n\n\n\n\n随机\n半透明预览\n\n\n\nhtml复制<!DOCTYPE html>\n<html lang=\"zh-CN\"><"
+    },
+    {
+      "case": "R2",
+      "name": "长文本走增量切分（prefix>0）",
+      "ok": true,
+      "detail": "(1599, 2387)"
+    },
+    {
+      "case": "R2",
+      "name": "长文本结束态与静态一致",
+      "ok": true,
+      "detail": "补充说明段落，用来把长度推过切分阈值。补充说明段落，用来把长度推过切分阈值。\n最后一段 需要补齐的粗体 与 行内代码。\n"
+    },
+    {
+      "case": "R2",
+      "name": "粗体写到一半时不露出 **（中间态）",
+      "ok": true,
+      "detail": "把长度推过切分阈值。补充说明段落，用来把长度推过切分阈值。\n最后一段 需要补齐\n"
+    },
+    {
+      "case": "R2",
+      "name": "长文本结束态无裸标记",
+      "ok": true,
+      "detail": "充说明段落，用来把长度推过切分阈值。\n最后一段 需要补齐的粗体 与 行内代码。\n"
+    },
+    {
+      "case": "R2",
+      "name": "无真实 <mark>/<script> 标签",
+      "ok": true,
+      "detail": "['p', 'strong', 'div', 'table', 'thead', 'tr', 'th', 'th']"
+    },
+    {
+      "case": "R3",
+      "name": "流式特殊内容完整到达",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "case": "R3",
+      "name": "粗体渲染为 strong",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "case": "R3",
+      "name": "表格渲染为 table",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "case": "R3",
+      "name": "代码块语言标签为 html",
+      "ok": true,
+      "detail": "html"
+    },
+    {
+      "case": "R3",
+      "name": "代码块只有复制按钮",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "case": "R3",
+      "name": "正文无裸 ** 与围栏",
+      "ok": true,
+      "detail": "AI\n\n重点：下面是表格与示例。\n\n功能\t说明\n随机\t半透明预览\nhtml\n复制\n<!DOCTYPE html>\n<html lang=\"zh-CN\"><tit"
+    },
+    {
+      "case": "R3",
+      "name": "裸 HTML 被转义为文本",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "case": "R3",
+      "name": "emoji 保留",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "case": "R3",
+      "name": "切页签后内容与表格仍在",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "case": "R3",
+      "name": "390 无横向溢出",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "case": "R3",
+      "name": "390 代码块与表格仍可见",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "case": "R3",
+      "name": "控制台无 error",
+      "ok": true,
+      "detail": "[]"
+    },
+    {
+      "case": "R3",
+      "name": "无未捕获 JS 异常",
+      "ok": true,
+      "detail": "[]"
+    }
+  ]
+}
