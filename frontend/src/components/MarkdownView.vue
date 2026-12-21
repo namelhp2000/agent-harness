@@ -17,8 +17,15 @@ const expanded = ref(false)
 const root = ref<HTMLElement | null>(null)
 // 每条消息一份增量渲染状态：流式追加时复用稳定前缀，只重解析尾部。
 const streamState = createMarkdownStreamState()
-const html = computed(() => renderMarkdownIncremental(streamState, props.text || ''))
-const foldable = computed(() => props.collapsible && (props.text || '').length > props.threshold)
+/**
+ * 单条消息渲染上限：超过后只渲染前缀。
+ * 全文仍保留在状态里（「复制」取全量），避免 4MB 级别的大输出把 DOM/高亮拖到卡死。
+ */
+const RENDER_LIMIT = 120_000
+const clipped = computed(() => (props.text || '').length > RENDER_LIMIT)
+const renderText = computed(() => (clipped.value ? (props.text || '').slice(0, RENDER_LIMIT) : (props.text || '')))
+const html = computed(() => renderMarkdownIncremental(streamState, renderText.value))
+const foldable = computed(() => props.collapsible && !clipped.value && renderText.value.length > props.threshold)
 
 // 离屏代码块不 tokenize：只观察待高亮的 pre，进入视口（含 200px 预取）后再调用 highlight.js。
 let observer: IntersectionObserver | null = null
@@ -95,6 +102,10 @@ async function copyText(text: string): Promise<boolean> {
 
 <template>
   <div ref="root" class="markdown" :class="{ folded: foldable && !expanded }" @click="onClick">
+    <p v-if="clipped" class="markdown-clip">
+      内容过长，仅渲染前 {{ RENDER_LIMIT.toLocaleString() }} 字（共 {{ text.length.toLocaleString() }} 字）；
+      「复制」仍可取全文。
+    </p>
     <div class="markdown-body" v-html="html" />
     <button v-if="foldable" type="button" class="fold-toggle" @click.stop="expanded = !expanded">
       {{ expanded ? '收起' : `展开全文（${text.length} 字）` }}

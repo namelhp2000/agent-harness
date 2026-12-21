@@ -1432,6 +1432,12 @@ button, input, textarea { font-family: inherit; }
 
 /* Markdown 正文 */
 .markdown { text-align: left; word-break: break-word; }
+/* 超长消息只渲染前缀：明确告知截断，避免误以为内容丢失 */
+.markdown-clip {
+  margin: 0 0 8px; padding: 6px 9px; border-radius: 8px;
+  border: 1px solid var(--line); background: var(--surface-solid-2);
+  color: var(--muted); font-size: 12px; line-height: 1.6;
+}
 .markdown-body > :first-child { margin-top: 0; }
 .markdown-body > :last-child { margin-bottom: 0; }
 .markdown-body p { margin: 0 0 9px; line-height: 1.75; }

@@ -484,9 +484,20 @@ function syncTabMeta() {
   if (changed) tabs.value = next
 }
 
+/**
+ * 刷新/关标签页（非 bfcache）时中断在飞的对话流。
+ * 浏览器本来也会断，但显式 abort 能让请求立即结束：代理侧不会在响应已关闭后继续向后端转发，
+ * 后端也能马上收到 RequestAborted 取消本轮 Agent（避免白跑一轮模型调用）。
+ */
+function onPageHide(event: PageTransitionEvent) {
+  if (event.persisted) return
+  abortController?.abort()
+}
+
 onMounted(async () => {
   viewportWidth.value = window.innerWidth
   tabsHidden.value = window.innerWidth < TAB_BAR_MIN_WIDTH
+  window.addEventListener('pagehide', onPageHide)
   window.addEventListener('hashchange', applyRoute)
   window.addEventListener('online', onOnline)
   window.addEventListener('offline', onOffline)
@@ -522,6 +533,7 @@ onMounted(async () => {
 })
 
 onUnmounted(() => {
+  window.removeEventListener('pagehide', onPageHide)
   window.removeEventListener('hashchange', applyRoute)
   window.removeEventListener('online', onOnline)
   window.removeEventListener('offline', onOffline)
@@ -2226,20 +2238,29 @@ async function streamChat(
   const decoder = new TextDecoder()
   let buffer = ''
 
-  while (true) {
-    const { done, value } = await reader.read()
-    // 任何字节（含 `: ping` 心跳注释）都证明连接仍然健康，重置空闲计时。
-    if (value && value.length) onActivity?.()
-    buffer += decoder.decode(value, { stream: !done }).replace(/\r\n/g, '\n')
-    let index = buffer.indexOf('\n\n')
-    while (index >= 0) {
-      dispatch(buffer.slice(0, index), onEvent)
-      buffer = buffer.slice(index + 2)
-      index = buffer.indexOf('\n\n')
+  try {
+    while (true) {
+      const { done, value } = await reader.read()
+      // 任何字节（含 `: ping` 心跳注释）都证明连接仍然健康，重置空闲计时。
+      if (value && value.length) onActivity?.()
+      buffer += decoder.decode(value, { stream: !done }).replace(/\r\n/g, '\n')
+      let index = buffer.indexOf('\n\n')
+      while (index >= 0) {
+        dispatch(buffer.slice(0, index), onEvent)
+        buffer = buffer.slice(index + 2)
+        index = buffer.indexOf('\n\n')
+      }
+      if (done) {
+        if (buffer.trim()) dispatch(buffer, onEvent)
+        break
+      }
     }
-    if (done) {
-      if (buffer.trim()) dispatch(buffer, onEvent)
-      break
+  } finally {
+    // 正常结束/中止/异常都释放读锁，避免 body 与底层连接被悬挂持有。
+    try {
+      reader.releaseLock()
+    } catch {
+      // 已释放或流已关闭：无需处理。
     }
   }
 }

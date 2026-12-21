@@ -1,4 +1,4 @@
-import type { IncomingMessage, ServerResponse } from 'node:http'
+import type { ClientRequest, IncomingMessage, ServerResponse } from 'node:http'
 import type { Socket } from 'node:net'
 import { defineConfig } from 'vite'
 import vue from '@vitejs/plugin-vue'
@@ -40,6 +40,17 @@ function onProxyError(error: Error, _request: IncomingMessage, response: ServerR
   }
 }
 
+/** 已建立的上游请求，按浏览器请求索引：客户端断开时用来主动销毁，避免继续写已关闭的 socket。 */
+const upstreamOf = new WeakMap<IncomingMessage, ClientRequest>()
+
+/** SSE 链路错误只打印一行（带地址与恢复方式），不隐藏失败。 */
+function logStreamFailure(label: string, error: Error) {
+  const now = Date.now()
+  if (now - lastProxyHintAt <= 5000) return
+  lastProxyHintAt = now
+  console.error(`\n[vite] ${label}：${(error as NodeJS.ErrnoException).code || error.message}（${apiTarget}）\n`)
+}
+
 export default defineConfig({
   plugins: [vue()],
   server: {
@@ -51,6 +62,35 @@ export default defineConfig({
         changeOrigin: true,
         configure: (proxy) => {
           proxy.on('error', onProxyError)
+          proxy.on('proxyReq', (proxyReq, req) => {
+            upstreamOf.set(req, proxyReq)
+            // 对话是长连接：不设超时，关掉 Nagle，避免把长流当成“空闲请求”或攒包。
+            proxyReq.setTimeout(0)
+            proxyReq.socket?.setNoDelay(true)
+            proxyReq.socket?.setKeepAlive(true, 30000)
+          })
+          proxy.on('proxyRes', (proxyRes, req, res) => {
+            const contentType = String(proxyRes.headers['content-type'] || '')
+            if (!contentType.startsWith('text/event-stream')) return
+            // SSE：立刻把响应头交给浏览器，并关闭代理侧读写超时。
+            if (!res.headersSent) res.flushHeaders()
+            res.setTimeout(0)
+            res.socket?.setNoDelay(true)
+            res.socket?.setKeepAlive(true, 30000)
+            const dropUpstream = () => {
+              if (!proxyRes.complete) proxyRes.destroy()
+              upstreamOf.get(req)?.destroy()
+            }
+            // 浏览器刷新/切走/点停止 → 立即断开上游，后端才能收到 RequestAborted 取消本轮 Agent。
+            res.on('close', dropUpstream)
+            // 两端的 error 必须有监听器：否则写已关闭 socket 会变成未捕获错误，直接把 Node 进程带崩。
+            res.on('error', (error) => { dropUpstream(); logStreamFailure('SSE 响应写入失败', error) })
+            proxyRes.on('error', (error) => {
+              dropUpstream()
+              if (!res.writableEnded) res.destroy()
+              logStreamFailure('SSE 上游中断', error)
+            })
+          })
         },
       },
     },

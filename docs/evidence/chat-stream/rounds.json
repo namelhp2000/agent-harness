@@ -1,0 +1,279 @@
+{
+  "generatedAt": "2026-12-21T09:23:48+0800",
+  "passed": 37,
+  "total": 37,
+  "results": [
+    {
+      "case": "R1",
+      "name": "30 轮对话全部拿到回复",
+      "ok": true,
+      "detail": "30/30"
+    },
+    {
+      "case": "R1",
+      "name": "30 轮后 Vite 进程存活",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "case": "R1",
+      "name": "30 轮后无前端 JS 异常",
+      "ok": true,
+      "detail": "[]"
+    },
+    {
+      "case": "R1",
+      "name": "Vite 内存增长 < 150MB",
+      "ok": true,
+      "detail": "331→328 MB"
+    },
+    {
+      "case": "R1",
+      "name": "浏览器堆 < 400MB",
+      "ok": true,
+      "detail": "50"
+    },
+    {
+      "case": "R1",
+      "name": "上游 SSE 连接全部关闭",
+      "ok": true,
+      "detail": "{'active': 0, 'total': 30, 'cancelled': 0, 'peak': 1}"
+    },
+    {
+      "case": "R2",
+      "name": "停止按钮 5 次都能回到可发送态",
+      "ok": true,
+      "detail": "5/5"
+    },
+    {
+      "case": "R2",
+      "name": "停止后没有残留“本轮运行中”",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "case": "R2",
+      "name": "停止 5 次后 Vite 存活",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "case": "R2",
+      "name": "停止过程无前端异常",
+      "ok": true,
+      "detail": "[]"
+    },
+    {
+      "case": "R2",
+      "name": "切回后消息仍完整",
+      "ok": true,
+      "detail": "w 切页签⟧片段0。片段1。片段2。片段3。片段4。片段5。片段6。片段7。片段8。片段9。片段10。片段11。\n\n复制"
+    },
+    {
+      "case": "R2",
+      "name": "切页签没有重复消息",
+      "ok": true,
+      "detail": "(4, 4)"
+    },
+    {
+      "case": "R2",
+      "name": "离开页面后上游 SSE 被关闭",
+      "ok": true,
+      "detail": "(1, {'active': 0, 'total': 37, 'cancelled': 6, 'peak': 2})"
+    },
+    {
+      "case": "R2",
+      "name": "离页中止后 Vite 存活",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "case": "R2",
+      "name": "刷新后没有卡在运行中",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "case": "R2",
+      "name": "刷新后可从历史会话恢复对话",
+      "ok": true,
+      "detail": "1"
+    },
+    {
+      "case": "R2",
+      "name": "刷新恢复后仍可继续对话",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "case": "R2",
+      "name": "刷新过程无前端异常",
+      "ok": true,
+      "detail": "[]"
+    },
+    {
+      "case": "R2",
+      "name": "中断场景后 Vite 存活",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "case": "R3",
+      "name": "4MB 消息渲染完成",
+      "ok": true,
+      "detail": "0.9274249076843262"
+    },
+    {
+      "case": "R3",
+      "name": "渲染耗时 < 20s",
+      "ok": true,
+      "detail": "0.9274249076843262"
+    },
+    {
+      "case": "R3",
+      "name": "大输出后页面可交互（<1s）",
+      "ok": true,
+      "detail": "0.008145332336425781"
+    },
+    {
+      "case": "R3",
+      "name": "超大消息按上限截断渲染",
+      "ok": true,
+      "detail": "119891"
+    },
+    {
+      "case": "R3",
+      "name": "截断有明确提示",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "case": "R3",
+      "name": "标签页未崩溃",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "case": "R3",
+      "name": "无前端异常",
+      "ok": true,
+      "detail": "[]"
+    },
+    {
+      "case": "R3",
+      "name": "Vite 存活",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "case": "R4",
+      "name": "390 单页隐藏页签栏",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "case": "R4",
+      "name": "390 窄屏可完成一轮对话",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "case": "R4",
+      "name": "390 无横向溢出",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "case": "R4",
+      "name": "亮色主题下对话正常",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "case": "R4",
+      "name": "390/亮色无前端异常",
+      "ok": true,
+      "detail": "[]"
+    },
+    {
+      "case": "R4",
+      "name": "Vite 存活",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "case": "R5",
+      "name": "生产入口 3 轮对话正常",
+      "ok": true,
+      "detail": "3/3"
+    },
+    {
+      "case": "R5",
+      "name": "生产入口可停止本轮",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "case": "R5",
+      "name": "生产入口无前端异常",
+      "ok": true,
+      "detail": "[]"
+    },
+    {
+      "case": "R5",
+      "name": "离开页面后上游连接关闭",
+      "ok": true,
+      "detail": "{'active': 0, 'total': 46, 'cancelled': 9, 'peak': 2}"
+    }
+  ],
+  "metrics": [
+    {
+      "case": "R1",
+      "baselineRssMb": 331,
+      "samples": [
+        {
+          "round": 10,
+          "viteRssMb": 331,
+          "jsHeapMb": 23
+        },
+        {
+          "round": 20,
+          "viteRssMb": 331,
+          "jsHeapMb": 39
+        },
+        {
+          "round": 30,
+          "viteRssMb": 328,
+          "jsHeapMb": 50
+        }
+      ],
+      "stream": {
+        "active": 0,
+        "total": 30,
+        "cancelled": 0,
+        "peak": 1
+      }
+    },
+    {
+      "case": "R2",
+      "stream": {
+        "active": 0,
+        "total": 39,
+        "cancelled": 7,
+        "peak": 2
+      }
+    },
+    {
+      "case": "R3",
+      "renderSeconds": 0.93,
+      "responsiveSeconds": 0.008,
+      "jsHeapMb": 199
+    }
+  ],
+  "stream": {
+    "active": 0,
+    "total": 46,
+    "cancelled": 9,
+    "peak": 2
+  }
+}
